@@ -616,6 +616,129 @@ pub struct Storage {
     /// [`Storage::commit_migrated_checkpoints`]. Shared across clones so the
     /// handle the boot path holds sees what `load_state` recorded.
     pending_migrations: Arc<std::sync::Mutex<Vec<MigratedCheckpoint>>>,
+    /// Checkpoint heights at which [`Storage::checkpoint_state_bytes`]
+    /// declined to produce a checkpoint because the state did not encode, or
+    /// did not read back. The block at such a height is persisted WITHOUT a
+    /// checkpoint: the previous checkpoint and the WAL stay as they are.
+    /// Shared across clones; bounded (see `note_skipped_checkpoint`).
+    skipped_checkpoints: Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>,
+}
+
+/// Stable log code: a checkpoint was NOT written because the state did not
+/// encode or the encoded bytes did not read back. The node keeps running on
+/// its previous checkpoint and its write-ahead log.
+pub const CHECKPOINT_SKIPPED_CODE: &str = "SP_STORE_CHECKPOINT_SKIPPED_UNREADABLE";
+
+/// How many skipped checkpoint heights are remembered. A skip is consumed by
+/// the persist of the same block, so this only bounds a caller that asks for
+/// checkpoint bytes and then never persists.
+const MAX_REMEMBERED_SKIPPED_CHECKPOINTS: usize = 64;
+
+/// Encode a checkpoint and prove it reads back with THIS binary before anyone
+/// is allowed to store it.
+///
+/// A release build used to skip the read-back (it was a `debug_assert!`), and
+/// storing a checkpoint prunes the checkpoint before it and the write-ahead log
+/// it covers. A checkpoint that encodes and cannot be decoded therefore left a
+/// node with nothing to restart from. The read-back is a full decode. It is
+/// not a byte comparison: `State` holds hash maps, whose iteration order after
+/// a decode need not match the original, so equal states can encode to
+/// different bytes. The decoded state root is compared instead.
+///
+/// The error is a short description of the codec failure, never state content.
+fn encode_verified_checkpoint(state: &State, height: u64) -> Result<Vec<u8>, String> {
+    let bytes = encode_state_checkpoint(state).map_err(|e| codec_failure_summary(&e.to_string()))?;
+    let decoded = decode_state_checkpoint(&bytes, height)
+        .map_err(|e| codec_failure_summary(&e.to_string()))?;
+    if decoded.state_root != state.state_root {
+        return Err("the decoded checkpoint carries a different state root".to_string());
+    }
+    Ok(bytes)
+}
+
+/// The first line of a codec error, cut short. Codec errors name the type or
+/// the unsupported operation; this keeps a long or multi-line one out of the
+/// log.
+fn codec_failure_summary(error: &str) -> String {
+    let first_line = error.lines().next().unwrap_or_default();
+    first_line.chars().take(160).collect()
+}
+
+/// Stable log code: at startup, the checkpoint the database names as its
+/// newest does not decode.
+pub const CHECKPOINT_UNREADABLE_AT_START_CODE: &str = "SP_STORE_CHECKPOINT_UNREADABLE_AT_START";
+
+/// What a node is carrying because checkpoints are not being written: read
+/// from the database, so it is right after a restart too.
+struct CheckpointBacklog {
+    /// Height of the newest stored checkpoint (0 = only the genesis anchor).
+    last_good_height: u64,
+    /// Write-ahead log entries currently retained.
+    wal_entries: u64,
+}
+
+fn checkpoint_backlog(db: &Database, encryption: Option<&StorageEncryption>) -> Option<CheckpointBacklog> {
+    let read_txn = db.begin_read().ok()?;
+    let meta = read_txn.open_table(META_TABLE).ok()?;
+    let last_good_height = meta
+        .get(META_LAST_CHECKPOINT)
+        .ok()
+        .flatten()
+        .and_then(|v| decrypt_value(encryption, v.value()).ok())
+        .and_then(|bytes| decode_u64_meta(&bytes, META_LAST_CHECKPOINT).ok())
+        .unwrap_or(0);
+    let wal_entries = read_txn.open_table(WAL_TABLE).ok()?.len().ok()?;
+    Some(CheckpointBacklog { last_good_height, wal_entries })
+}
+
+/// Refresh the retained-log gauge after a checkpoint was written.
+fn sample_wal_entries_retained(db: &Database, encryption: Option<&StorageEncryption>) {
+    if let Some(backlog) = checkpoint_backlog(db, encryption) {
+        wrfcoin_shared_protocol::monitoring::CORE_METRICS
+            .wal_entries_retained
+            .set(i64::try_from(backlog.wal_entries).unwrap_or(i64::MAX));
+    }
+}
+
+/// The one loud line for a checkpoint that was not written. `interval` is the
+/// checkpoint interval when known (periodic checkpoints), so the line can say
+/// how many checkpoints in a row have now been skipped.
+fn log_checkpoint_skipped(
+    kind: &str,
+    height: u64,
+    reason: &str,
+    backlog: Option<CheckpointBacklog>,
+    interval: Option<u64>,
+) {
+    // Exported on the node's metrics endpoint: the counter says a checkpoint
+    // was skipped, the gauge shows the log that is piling up behind it.
+    wrfcoin_shared_protocol::monitoring::CORE_METRICS.checkpoints_skipped_total.inc();
+    if let Some(backlog) = &backlog {
+        wrfcoin_shared_protocol::monitoring::CORE_METRICS
+            .wal_entries_retained
+            .set(i64::try_from(backlog.wal_entries).unwrap_or(i64::MAX));
+    }
+    let growth = match backlog {
+        Some(backlog) => {
+            let skipped = interval
+                .filter(|interval| *interval > 0)
+                .map(|interval| height.saturating_sub(backlog.last_good_height) / interval)
+                .map(|n| format!("checkpoints skipped since then: {n}; "))
+                .unwrap_or_default();
+            format!(
+                "last checkpoint that reads back: height {}; {skipped}write-ahead log entries \
+                 retained: {}",
+                backlog.last_good_height, backlog.wal_entries
+            )
+        },
+        None => "backlog figures unavailable".to_string(),
+    };
+    log::error!(
+        "{CHECKPOINT_SKIPPED_CODE}: {kind} checkpoint at height {height} was NOT written: the \
+         state does not survive a checkpoint encode and read-back ({reason}). The previous \
+         checkpoint and the write-ahead log are kept and the node keeps running. {growth}. The \
+         log grows until a checkpoint succeeds, and a restart replays all of it."
+    );
 }
 
 /// A checkpoint that was migrated in memory and not yet written back (#3091).
@@ -705,6 +828,7 @@ impl Storage {
             wal_sequence,
             checkpoint_interval,
             pending_migrations: Arc::new(std::sync::Mutex::new(Vec::new())),
+            skipped_checkpoints: Arc::new(std::sync::Mutex::new(Default::default())),
         })
     }
 
@@ -836,7 +960,23 @@ impl Storage {
                     let (state, migrated) = decode_state_checkpoint_migrating(
                         &self.decrypt_value(v.value())?,
                         last_checkpoint_height,
-                    )?;
+                    )
+                    .inspect_err(|error| {
+                        // Say what happened and what to do, once, before the
+                        // typed error stops startup. No state content: only
+                        // the height and a summary of the codec error.
+                        log::error!(
+                            "{CHECKPOINT_UNREADABLE_AT_START_CODE}: the newest checkpoint, at \
+                             height {last_checkpoint_height}, does not decode ({}). The chain \
+                             height on disk is {height}. Older checkpoints and the log they \
+                             covered were pruned when this one was written, so this node \
+                             cannot rebuild its state from this database. The chain itself is \
+                             intact on the other nodes. Recovery: move this data directory \
+                             aside and resync, from a join snapshot or from genesis. Do not \
+                             delete it before the node is back.",
+                            codec_failure_summary(&error.to_string())
+                        );
+                    })?;
                     if let Some(migrated) = migrated {
                         // #3091: decoded through a registered migration.
                         // Recorded, NOT written: the write-back happens in
@@ -1069,7 +1209,12 @@ impl Storage {
     ) -> Result<(), StorageError> {
         let db = Arc::clone(&self.db);
         let encryption = self.encryption.clone();
-        let checkpoint_due = self.needs_checkpoint(block.height);
+        // A checkpoint height whose checkpoint was declined
+        // (`checkpoint_state_bytes`) persists the block alone. A caller that
+        // simply forgot the bytes still gets the "missing checkpoint state
+        // bytes" error below, as before.
+        let skipped = checkpoint_state_bytes.is_none() && self.take_skipped_checkpoint(block.height);
+        let checkpoint_due = self.needs_checkpoint(block.height) && !skipped;
         let mut wal_seq = self.wal_sequence;
 
         let new_wal_seq = tokio::task::spawn_blocking(move || {
@@ -1105,6 +1250,14 @@ impl Storage {
         let db = Arc::clone(&self.db);
         let encryption = self.encryption.clone();
         let checkpoint_interval = self.checkpoint_interval;
+        // Fork blocks whose checkpoint was declined (`checkpoint_state_bytes`).
+        let skipped_heights: std::collections::BTreeSet<u64> = replacement
+            .iter()
+            .filter(|(block, _, checkpoint)| {
+                checkpoint.is_none() && self.take_skipped_checkpoint(block.height)
+            })
+            .map(|(block, _, _)| block.height)
+            .collect();
         let mut wal_seq = self.wal_sequence;
         let tip_bytes = bincode::serialize(&fork_tip)
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
@@ -1113,7 +1266,9 @@ impl Storage {
             rollback_in_transaction(&txn, encryption.as_ref(), fork_height, &tip_bytes)?;
             for (block, transitions, checkpoint) in replacement {
                 // Same rule as `Storage::needs_checkpoint`.
-                let checkpoint_due = block.height > 0 && block.height % checkpoint_interval == 0;
+                let checkpoint_due = block.height > 0
+                    && block.height % checkpoint_interval == 0
+                    && !skipped_heights.contains(&block.height);
                 persist_block_in_transaction(
                     &txn,
                     encryption.as_ref(),
@@ -1256,15 +1411,47 @@ impl Storage {
         height: u64,
         state: &State,
     ) -> Result<Option<Vec<u8>>, StorageError> {
-        if self.needs_checkpoint(height) {
-            Ok(Some(Self::serialize_state(state)?))
-        } else {
-            Ok(None)
+        if !self.needs_checkpoint(height) {
+            return Ok(None);
+        }
+        match encode_verified_checkpoint(state, height) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(reason) => {
+                // Not an error for the caller: the block must still be
+                // persisted. Returning `Err` here used to stop block
+                // persistence at every checkpoint height for as long as the
+                // state held something the codec cannot round-trip.
+                log_checkpoint_skipped(
+                    "periodic",
+                    height,
+                    &reason,
+                    checkpoint_backlog(&self.db, self.encryption.as_ref()),
+                    Some(self.checkpoint_interval),
+                );
+                self.note_skipped_checkpoint(height);
+                Ok(None)
+            },
         }
     }
 
-    fn serialize_state(state: &State) -> Result<Vec<u8>, StorageError> {
-        encode_state_checkpoint(state)
+    fn note_skipped_checkpoint(&self, height: u64) {
+        if let Ok(mut skipped) = self.skipped_checkpoints.lock() {
+            skipped.insert(height);
+            while skipped.len() > MAX_REMEMBERED_SKIPPED_CHECKPOINTS {
+                let Some(oldest) = skipped.iter().next().copied() else { break };
+                skipped.remove(&oldest);
+            }
+        }
+    }
+
+    /// Whether the block at `height` is to be persisted without the checkpoint
+    /// its height calls for, because [`Self::checkpoint_state_bytes`] declined
+    /// to produce one. Consumes the record.
+    fn take_skipped_checkpoint(&self, height: u64) -> bool {
+        self.skipped_checkpoints
+            .lock()
+            .map(|mut skipped| skipped.remove(&height))
+            .unwrap_or(false)
     }
 
     fn decrypt_value(&self, stored: &[u8]) -> Result<Vec<u8>, StorageError> {
@@ -2092,11 +2279,14 @@ fn persist_genesis_state_sync(
     encryption: Option<&StorageEncryption>,
     state: &State,
 ) -> Result<(), StorageError> {
-    let state_bytes = encode_state_checkpoint(state)?;
-    debug_assert!(
-        decode_state_checkpoint(&state_bytes, GENESIS_ANCHOR_HEIGHT).is_ok(),
-        "persist_genesis_state: state checkpoint round-trip failed"
-    );
+    // The anchor is what a node below its first checkpoint restarts from, so
+    // it must read back. Refuse to write one that does not.
+    let state_bytes = encode_verified_checkpoint(state, GENESIS_ANCHOR_HEIGHT).map_err(|reason| {
+        StorageError::Serialization(format!(
+            "{CHECKPOINT_SKIPPED_CODE}: the genesis state does not read back as a checkpoint \
+             ({reason}); no anchor was written"
+        ))
+    })?;
 
     let incoming_root = state.state_root.to_string();
     let write_txn = db.begin_write()?;
@@ -2166,16 +2356,23 @@ fn force_checkpoint_sync(
     state: &State,
     height: u64,
 ) -> Result<(), StorageError> {
-    let state_bytes = encode_state_checkpoint(state)?;
-
-    // Round-trip verification (debug only): the root cause of the bincode
-    // round-trip failure (#1053) was `skip_serializing_if` on State fields,
-    // which is incompatible with bincode's positional format.  Now fixed,
-    // but keep a debug assertion as a canary.
-    debug_assert!(
-        decode_state_checkpoint(&state_bytes, height).is_ok(),
-        "force_checkpoint: state checkpoint round-trip failed at height {height}"
-    );
+    // Encode and read back BEFORE the transaction below, which replaces the
+    // previous checkpoint and prunes the write-ahead log it makes redundant.
+    // If the state does not survive the round trip, nothing is written: the
+    // previous checkpoint and the log are what the next start needs.
+    let state_bytes = match encode_verified_checkpoint(state, height) {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            log_checkpoint_skipped(
+                "shutdown",
+                height,
+                &reason,
+                checkpoint_backlog(db, encryption),
+                None,
+            );
+            return Ok(());
+        },
+    };
 
     let write_txn = db.begin_write()?;
     {
@@ -2223,6 +2420,7 @@ fn force_checkpoint_sync(
         }
     }
     write_txn.commit()?;
+    sample_wal_entries_retained(db, encryption);
 
     log::info!(
         "Shutdown checkpoint at height {} ({} bytes)",
@@ -2250,10 +2448,16 @@ fn install_snapshot_sync(
     blocks: &[Block],
     finalized_height: u64,
 ) -> Result<(), StorageError> {
-    debug_assert!(
-        decode_state_checkpoint(state_bytes, height).is_ok(),
-        "install_snapshot: state checkpoint round-trip failed at height {height}"
-    );
+    // Installing a snapshot makes these bytes the node's only checkpoint. If
+    // they do not read back, refuse before anything is written: the join
+    // fails now, visibly, instead of at the next restart.
+    if let Err(error) = decode_state_checkpoint(state_bytes, height) {
+        return Err(StorageError::Serialization(format!(
+            "{CHECKPOINT_SKIPPED_CODE}: snapshot state at height {height} does not read back \
+             as a checkpoint ({}); nothing was installed",
+            codec_failure_summary(&error.to_string())
+        )));
+    }
     let write_txn = db.begin_write()?;
     {
         let mut meta = write_txn.open_table(META_TABLE)?;
@@ -2327,6 +2531,7 @@ fn persist_block_sync(
     )?;
     write_txn.commit()?;
     if let Some(state_bytes) = checkpoint_state_bytes.filter(|_| checkpoint_due) {
+        sample_wal_entries_retained(db, encryption);
         log::info!(
             "Created checkpoint at height {} (state size: {} bytes)",
             block.height,
@@ -2597,6 +2802,8 @@ mod tests {
     }
 
     use super::*;
+
+    mod checkpoint_safety_net_tests;
     use crate::blockchain::block::Block;
     use crate::blockchain::chain::Blockchain;
     use crate::blockchain::state::{

@@ -1,0 +1,182 @@
+//! A checkpoint that does not read back must never replace one that does.
+//!
+//! The states here hold an audit event with `details`. The checkpoint codec
+//! cannot round-trip that value (the write-ahead log and join snapshots can),
+//! so it stands in for "a state this binary cannot checkpoint", whatever the
+//! cause.
+
+use super::*;
+
+/// Persist blocks `from..=to` on `blockchain` through `storage`, one reward
+/// transition each. At `audit_at` the block also records an audit event with
+/// details, which the state then carries from that height on.
+async fn extend_chain(
+    storage: &mut Storage,
+    blockchain: &mut Blockchain,
+    user: Address,
+    from: u64,
+    to: u64,
+    audit_at: Option<u64>,
+) {
+    for height in from..=to {
+        let mut transitions = vec![StateTransition::ApplyReward {
+            address: user,
+            amount: Balance(10),
+            reason: "block".to_string(),
+        }];
+        if audit_at == Some(height) {
+            transitions.push(json_bearing_transition());
+        }
+        for transition in &transitions {
+            blockchain
+                .apply_state_transition(transition.clone())
+                .expect("transition applies");
+        }
+        let mut block = Block::new(3, blockchain.tip, vec![], 1, height);
+        let hash = block.calculate_hash();
+        block.set_hash(hash);
+        blockchain.add_block(block.clone()).expect("block extends the chain");
+
+        let checkpoint = storage
+            .checkpoint_state_bytes(block.height, &blockchain.state)
+            .expect("asking for checkpoint bytes must not fail the block");
+        storage
+            .persist_block(block, transitions, checkpoint)
+            .await
+            .unwrap_or_else(|e| panic!("block {height} must be persisted: {e}"));
+    }
+}
+
+fn details_survived(state: &State) -> bool {
+    state.audit_events.len() == 1 && state.audit_events[0].details.is_some()
+}
+
+/// The premise: this state cannot be checkpointed, and the reason given for it
+/// carries none of the state's content.
+#[test]
+fn a_state_with_audit_details_does_not_survive_the_checkpoint_codec() {
+    let mut blockchain = Blockchain::default();
+    blockchain
+        .apply_state_transition(json_bearing_transition())
+        .expect("audit event applies");
+    let reason = encode_verified_checkpoint(&blockchain.state, 5)
+        .expect_err("a state with audit details must not pass the checkpoint read-back");
+    assert!(
+        !reason.contains("station-42") && !reason.contains("wal-regression"),
+        "the reason must not quote state content: {reason}"
+    );
+
+    let plain = Blockchain::default();
+    encode_verified_checkpoint(&plain.state, 5).expect("a state without details reads back");
+}
+
+/// At a checkpoint height, a state that cannot be checkpointed must not stop
+/// the block being persisted. The block and its transitions are written, no
+/// checkpoint is written, and the previous checkpoint and the write-ahead log
+/// stay, so a restart rebuilds the full state from them.
+#[tokio::test]
+async fn an_uncheckpointable_state_still_persists_its_block_and_keeps_the_previous_checkpoint() {
+    let path = temp_db_path();
+    let user = addr(31);
+    {
+        let mut storage = Storage::open(&path, 5).unwrap();
+        let mut blockchain = Blockchain::default();
+        blockchain.state.create_account(user, Balance(0));
+        // Checkpoint at 5 is written normally; the audit event arrives at 7;
+        // the checkpoint due at 10 cannot be written.
+        let skipped_before =
+            wrfcoin_shared_protocol::monitoring::CORE_METRICS.checkpoints_skipped_total.get();
+        extend_chain(&mut storage, &mut blockchain, user, 1, 12, Some(7)).await;
+        assert!(details_survived(&blockchain.state), "vacuity guard: the live state holds the event");
+        // The counter is process-wide and other tests may skip checkpoints
+        // too, so it is compared as "moved by at least this test's one skip".
+        assert!(
+            wrfcoin_shared_protocol::monitoring::CORE_METRICS.checkpoints_skipped_total.get()
+                > skipped_before,
+            "the skipped checkpoint at height 10 must be counted"
+        );
+        // The figures the log line and the gauge are fed from, read from this
+        // database: checkpoint 5 is the last good one, and the log holds every
+        // transition since (blocks 6..=12, plus the audit event at 7).
+        let backlog = checkpoint_backlog(&storage.db, storage.encryption.as_ref())
+            .expect("backlog figures are readable");
+        assert_eq!(backlog.last_good_height, 5);
+        assert_eq!(backlog.wal_entries, 8);
+    }
+
+    let storage = Storage::open(&path, 5).unwrap();
+    let (checkpoint_height, _) = storage
+        .load_checkpoint_at_or_before(12)
+        .unwrap()
+        .expect("a checkpoint is still stored");
+    assert_eq!(checkpoint_height, 5, "the last checkpoint that reads back is kept");
+
+    let restarted = storage
+        .load_state()
+        .expect("the node restarts from the kept checkpoint and the log")
+        .expect("history is present");
+    assert_eq!(restarted.height, 12, "every block was persisted, the one at height 10 included");
+    assert_eq!(
+        restarted.state.get_account(&user).unwrap().balance,
+        Balance(120),
+        "the log replay covers every block after the kept checkpoint"
+    );
+    assert!(details_survived(&restarted.state), "and restores the audit event from the log");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The shutdown checkpoint follows the same rule: if the state does not read
+/// back, nothing is replaced or pruned, and the call does not fail.
+#[tokio::test]
+async fn an_unreadable_shutdown_checkpoint_replaces_nothing() {
+    let path = temp_db_path();
+    let user = addr(32);
+    {
+        let mut storage = Storage::open(&path, 5).unwrap();
+        let mut blockchain = Blockchain::default();
+        blockchain.state.create_account(user, Balance(0));
+        extend_chain(&mut storage, &mut blockchain, user, 1, 7, Some(7)).await;
+        storage
+            .force_checkpoint(&blockchain.state, 7)
+            .await
+            .expect("a shutdown checkpoint that cannot be written must not fail shutdown");
+    }
+
+    let storage = Storage::open(&path, 5).unwrap();
+    let (checkpoint_height, _) = storage
+        .load_checkpoint_at_or_before(7)
+        .unwrap()
+        .expect("a checkpoint is still stored");
+    assert_eq!(checkpoint_height, 5, "the previous checkpoint was not replaced");
+    let restarted = storage.load_state().expect("the node restarts").expect("history is present");
+    assert_eq!(restarted.height, 7);
+    assert_eq!(restarted.state.get_account(&user).unwrap().balance, Balance(70));
+    assert!(details_survived(&restarted.state), "the log for heights 6 and 7 was not pruned");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A caller that reaches a checkpoint height without having asked for
+/// checkpoint bytes is still told so. Only a checkpoint this module declined
+/// is skipped.
+#[tokio::test]
+async fn a_checkpoint_height_without_bytes_is_still_an_error_unless_it_was_declined() {
+    let path = temp_db_path();
+    let mut storage = Storage::open(&path, 5).unwrap();
+    let mut blockchain = Blockchain::default();
+    let user = addr(33);
+    blockchain.state.create_account(user, Balance(0));
+    extend_chain(&mut storage, &mut blockchain, user, 1, 4, None).await;
+
+    let mut block = Block::new(3, blockchain.tip, vec![], 1, 5);
+    let hash = block.calculate_hash();
+    block.set_hash(hash);
+    let error = storage
+        .persist_block(block, vec![], None)
+        .await
+        .expect_err("height 5 is a checkpoint height and no bytes were supplied");
+    assert!(
+        error.to_string().contains("missing checkpoint state bytes"),
+        "unexpected error: {error}"
+    );
+    let _ = std::fs::remove_file(&path);
+}
