@@ -629,6 +629,10 @@ pub struct Storage {
 /// its previous checkpoint and its write-ahead log.
 pub const CHECKPOINT_SKIPPED_CODE: &str = "SP_STORE_CHECKPOINT_SKIPPED_UNREADABLE";
 
+/// Stable log code: a checkpoint rewritten by a startup format migration did
+/// not decode, so the stored checkpoint was kept as it was.
+pub const CHECKPOINT_MIGRATION_UNREADABLE_CODE: &str = "SP_STORE_CHECKPOINT_MIGRATION_UNREADABLE";
+
 /// How many skipped checkpoint heights are remembered. A skip is consumed by
 /// the persist of the same block, so this only bounds a caller that asks for
 /// checkpoint bytes and then never persists.
@@ -643,7 +647,11 @@ const MAX_REMEMBERED_SKIPPED_CHECKPOINTS: usize = 64;
 /// node with nothing to restart from. The read-back is a full decode. It is
 /// not a byte comparison: `State` holds hash maps, whose iteration order after
 /// a decode need not match the original, so equal states can encode to
-/// different bytes. The decoded state root is compared instead.
+/// different bytes. Instead the decoded `state_root` FIELD is compared with the
+/// original's. That is the stored value, not a root recomputed from the
+/// decoded state. So this proves the bytes decode with this binary and that a
+/// misread of the fields laid out before `state_root` did not go unnoticed; it
+/// does not prove every decoded field equals the original.
 ///
 /// The error is a short description of the codec failure, never state content.
 fn encode_verified_checkpoint(state: &State, height: u64) -> Result<Vec<u8>, String> {
@@ -861,15 +869,34 @@ impl Storage {
         if pending.is_empty() {
             return Ok(Vec::new());
         }
+        // The stored row is often the node's only checkpoint. Replace it only
+        // with bytes this binary has just decoded; otherwise keep it as it is
+        // (the in-memory migration runs again on the next start).
+        let pending: Vec<MigratedCheckpoint> = pending
+            .into_iter()
+            .filter(|migrated| match decode_state_checkpoint(&migrated.bytes, migrated.height) {
+                Ok(_) => true,
+                Err(error) => {
+                    wrfcoin_shared_protocol::monitoring::CORE_METRICS.checkpoints_skipped_total.inc();
+                    log::error!(
+                        "{CHECKPOINT_MIGRATION_UNREADABLE_CODE}: the migrated checkpoint at height \
+                         {} (from format {}) does not decode, so the stored checkpoint was kept \
+                         unchanged: {}",
+                        migrated.height,
+                        migrated.from_version,
+                        codec_failure_summary(&error.to_string()),
+                    );
+                    false
+                },
+            })
+            .collect();
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
         let write_txn = self.db.begin_write()?;
         {
             let mut checkpoints = write_txn.open_table(CHECKPOINTS_TABLE)?;
             for migrated in &pending {
-                debug_assert!(
-                    decode_state_checkpoint(&migrated.bytes, migrated.height).is_ok(),
-                    "commit_migrated_checkpoints: migrated bytes must decode at height {}",
-                    migrated.height
-                );
                 let encrypted = encrypt_value(self.encryption.as_ref(), &migrated.bytes)?;
                 checkpoints.insert(migrated.height, encrypted.as_slice())?;
             }
@@ -2607,13 +2634,9 @@ fn persist_block_in_transaction(
             ))
         })?;
 
-        // Round-trip verification (debug only): see #1053 fix — the root cause
-        // was `skip_serializing_if` on State fields.  Keep a debug assertion as canary.
-        debug_assert!(
-            decode_state_checkpoint(state_bytes, block.height).is_ok(),
-            "persist_block_sync: state checkpoint round-trip failed at height {}",
-            block.height
-        );
+        // No read-back here: production callers take these bytes from
+        // `checkpoint_state_bytes`, which has already decoded them
+        // (`encode_verified_checkpoint`, in every build, not only debug).
 
         let encrypted_state = encrypt_value(encryption, state_bytes)?;
 

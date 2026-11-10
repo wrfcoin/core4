@@ -180,3 +180,67 @@ async fn a_checkpoint_height_without_bytes_is_still_an_error_unless_it_was_decli
     );
     let _ = std::fs::remove_file(&path);
 }
+
+/// The stored row for the checkpoint at `height`, decrypted.
+fn stored_checkpoint_row(storage: &Storage, height: u64) -> Vec<u8> {
+    let read_txn = storage.db.begin_read().unwrap();
+    let table = read_txn.open_table(CHECKPOINTS_TABLE).unwrap();
+    let row = table.get(height).unwrap().expect("a checkpoint row at this height");
+    decrypt_value(storage.encryption.as_ref(), row.value()).unwrap()
+}
+
+/// A startup migration rewrites the stored checkpoint in the new format. If
+/// the rewritten bytes do not decode, the node's only checkpoint must stay as
+/// it was: overwriting it would leave nothing to restart from.
+#[tokio::test]
+async fn an_unreadable_migrated_checkpoint_never_replaces_the_stored_one() {
+    let path = temp_db_path();
+    let user = addr(34);
+    let mut storage = Storage::open(&path, 5).unwrap();
+    let mut blockchain = Blockchain::default();
+    blockchain.state.create_account(user, Balance(0));
+    extend_chain(&mut storage, &mut blockchain, user, 1, 5, None).await;
+    let stored = stored_checkpoint_row(&storage, 5);
+
+    // Same envelope header, body cut short: a migration result that does not
+    // decode.
+    let mut unreadable = stored.clone();
+    unreadable.truncate(unreadable.len() - 16);
+    assert!(decode_state_checkpoint(&unreadable, 5).is_err(), "vacuity guard: the bytes are unreadable");
+    storage.pending_migrations.lock().unwrap().push(MigratedCheckpoint {
+        height: 5,
+        from_version: 14,
+        bytes: unreadable,
+    });
+    let written = storage.commit_migrated_checkpoints().expect("an unreadable migration is not an error");
+    assert!(written.is_empty(), "nothing is reported as written: {written:?}");
+    assert_eq!(stored_checkpoint_row(&storage, 5), stored, "the stored checkpoint is untouched");
+    drop(storage);
+
+    let storage = Storage::open(&path, 5).unwrap();
+    let restarted = storage.load_state().expect("the node restarts").expect("history is present");
+    assert_eq!(restarted.height, 5);
+    assert_eq!(restarted.state.get_account(&user).unwrap().balance, Balance(50));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The other half: a migration result that decodes is still written.
+#[tokio::test]
+async fn a_readable_migrated_checkpoint_is_written() {
+    let path = temp_db_path();
+    let user = addr(35);
+    let mut storage = Storage::open(&path, 5).unwrap();
+    let mut blockchain = Blockchain::default();
+    blockchain.state.create_account(user, Balance(0));
+    extend_chain(&mut storage, &mut blockchain, user, 1, 5, None).await;
+    let stored = stored_checkpoint_row(&storage, 5);
+    storage.pending_migrations.lock().unwrap().push(MigratedCheckpoint {
+        height: 5,
+        from_version: 14,
+        bytes: stored.clone(),
+    });
+    let written = storage.commit_migrated_checkpoints().expect("commit");
+    assert_eq!(written, vec![(5, 14)]);
+    assert_eq!(stored_checkpoint_row(&storage, 5), stored);
+    let _ = std::fs::remove_file(&path);
+}
