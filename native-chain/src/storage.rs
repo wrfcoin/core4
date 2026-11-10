@@ -2289,11 +2289,18 @@ fn decode_state_checkpoint_migrating(
 /// valid data reads at most its own length, so the limit never binds on it.
 fn bounded_state_decode(bytes: &[u8]) -> Result<State, bincode::Error> {
     use bincode::Options;
-    let mut state: State = bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .allow_trailing_bytes()
-        .with_limit(bytes.len() as u64)
-        .deserialize(bytes)?;
+    // Positional checkpoint bytes: audit details are JSON text inside them
+    // (see `audit_details_codec`).
+    let mut state: State =
+        wrfcoin_shared_protocol::blockchain::state::audit_details_codec::with_positional_codec(
+            || {
+                bincode::DefaultOptions::new()
+                    .with_fixint_encoding()
+                    .allow_trailing_bytes()
+                    .with_limit(bytes.len() as u64)
+                    .deserialize(bytes)
+            },
+        )?;
     state.restore_node_emission_runtime()
         .map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?;
     Ok(state)
@@ -2827,6 +2834,7 @@ mod tests {
     use super::*;
 
     mod checkpoint_safety_net_tests;
+    mod audit_details_codec_tests;
     use crate::blockchain::block::Block;
     use crate::blockchain::chain::Blockchain;
     use crate::blockchain::state::{

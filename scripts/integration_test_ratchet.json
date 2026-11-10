@@ -264,6 +264,10 @@
     },
     {
       "package": "wrfcoin-native-chain",
+      "target": "private_checkpoint_details_restart"
+    },
+    {
+      "package": "wrfcoin-native-chain",
       "target": "producer_auth_append_boundary_2290"
     },
     {

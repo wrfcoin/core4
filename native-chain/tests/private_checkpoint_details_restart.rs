@@ -1,0 +1,231 @@
+//! PRIVATE, never pushed. A node whose state holds an advisory proposal AND an
+//! audit event with details must write a checkpoint it can restart from.
+//!
+//! Before the audit-details adapter the two together were the worst case: an
+//! advisory proposal makes the checkpoint encoder take the full current layout
+//! and return without reading its own bytes back, so the write succeeds; the
+//! audit details then make those bytes unreadable, and the node cannot start.
+//!
+//! The control cases pin down the cause: an advisory proposal alone has always
+//! round-tripped, so a failure here is about the details.
+//!
+//! Own process: the feature schedule overlay is process-wide.
+
+use std::path::PathBuf;
+
+use wrfcoin_native_chain::storage::Storage;
+use wrfcoin_shared_protocol::blockchain::block::Block;
+use wrfcoin_shared_protocol::blockchain::chain::Blockchain;
+use wrfcoin_shared_protocol::blockchain::state::{
+    AuditEventKind, AuditEventRecord, State, StateTransition,
+};
+use wrfcoin_shared_protocol::blockchain::transaction::{
+    Transaction, TransactionInput, TransactionOutput, TransactionType,
+};
+use wrfcoin_shared_protocol::common::types::{Address, Balance};
+use wrfcoin_shared_protocol::crypto::chain_binding::{
+    refresh_feature_schedule_extensions, ChainIdentity,
+};
+use wrfcoin_shared_protocol::crypto::hash::hash_string;
+use wrfcoin_shared_protocol::crypto::signature::{PrivateKey, PublicKey};
+use wrfcoin_shared_protocol::governance::advisory::{AdvisoryAction, SignedAdvisoryAction};
+
+const WRF: u128 = 100_000_000;
+/// Height the advisory feature is switched on at, for this process only.
+const ADVISORY_ON: u64 = 10;
+/// Checkpoint interval and the height the checkpoint lands on.
+const CHECKPOINT: u64 = 12;
+
+fn key(seed: u8) -> PrivateKey {
+    PrivateKey::from_bytes(&[seed; 32]).unwrap()
+}
+
+fn address_of(key: &PrivateKey) -> Address {
+    Address::from_public_key(&PublicKey::from_private_key(key))
+}
+
+fn enable_advisory_governance() {
+    refresh_feature_schedule_extensions(vec![("advisory_governance".to_string(), ADVISORY_ON)]);
+}
+
+fn advisory_propose_tx(key: &PrivateKey) -> Transaction {
+    let identity = ChainIdentity::active();
+    let signed = SignedAdvisoryAction::sign(
+        &identity.chain_id,
+        &identity.network_id,
+        key,
+        AdvisoryAction::Propose { title: "A title".into(), summary: "A summary".into() },
+        0,
+    );
+    let sender = address_of(key);
+    let mut tx = Transaction::new(
+        vec![TransactionInput {
+            txid: hash_string(&format!("adv-0-{sender}")),
+            vout: 0,
+            signature: None,
+            public_key: Some(signed.public_key.clone()),
+            coinbase_data: None,
+        }],
+        vec![TransactionOutput {
+            amount: 0,
+            address: sender.to_string(),
+            script: "OP_TRUE".into(),
+            nft_data: None,
+        }],
+    );
+    tx.tx_type = TransactionType::AdvisoryGovernance;
+    tx.sender_address = sender;
+    tx.nonce = 0;
+    tx.data = Some(serde_json::to_string(&signed).unwrap());
+    tx.set_id();
+    tx
+}
+
+/// The transitions of an advisory proposal, produced by the real sink.
+fn advisory_proposal_transitions(state: &State) -> Vec<StateTransition> {
+    let transitions = state.governance_transitions_for_block(
+        &[advisory_propose_tx(&key(0x11))],
+        ADVISORY_ON,
+        1_800_000_000,
+    );
+    assert!(!transitions.is_empty(), "the advisory proposal was refused");
+    transitions
+}
+
+fn details() -> serde_json::Value {
+    serde_json::json!({ "quality_band": "low", "streak": 3, "nested": { "ids": [1, 2] } })
+}
+
+fn audit_event_with_details() -> StateTransition {
+    StateTransition::RecordAuditEvent {
+        event: AuditEventRecord {
+            event_id: 0,
+            block_height: ADVISORY_ON + 1,
+            timestamp: 1_800_000_001,
+            kind: AuditEventKind::QualityChallengeTriggered,
+            subject_id: Some("subject".into()),
+            actor_id: None,
+            details: Some(details()),
+        },
+    }
+}
+
+fn db_path(name: &str) -> PathBuf {
+    let path = std::env::temp_dir()
+        .join(format!("private-ckpt-details-{name}-{}.redb", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+struct Built {
+    path: PathBuf,
+    state: State,
+}
+
+/// Run a chain to `CHECKPOINT` through the storage API a node uses. The
+/// advisory proposal goes in at `ADVISORY_ON`, the audit event one block
+/// later; the periodic checkpoint is written at `CHECKPOINT`.
+async fn run_chain(name: &str, with_advisory: bool, with_details: bool) -> Built {
+    enable_advisory_governance();
+    let path = db_path(name);
+    let mut storage = Storage::open(&path, CHECKPOINT).unwrap();
+    let mut blockchain = Blockchain::default();
+    blockchain.state.create_account(address_of(&key(0x11)), Balance::new(10_000 * WRF));
+    for height in 1..=CHECKPOINT {
+        let mut transitions = Vec::new();
+        if with_advisory && height == ADVISORY_ON {
+            transitions.extend(advisory_proposal_transitions(&blockchain.state));
+        }
+        if with_details && height == ADVISORY_ON + 1 {
+            transitions.push(audit_event_with_details());
+        }
+        for transition in &transitions {
+            blockchain.apply_state_transition(transition.clone()).unwrap();
+        }
+        let mut block = Block::new(3, blockchain.tip, vec![], 1, height);
+        let hash = block.calculate_hash();
+        block.set_hash(hash);
+        blockchain.add_block(block.clone()).unwrap();
+        let checkpoint = storage
+            .checkpoint_state_bytes(block.height, &blockchain.state)
+            .unwrap_or_else(|e| panic!("{name}: the checkpoint did not encode: {e}"));
+        assert_eq!(checkpoint.is_some(), height == CHECKPOINT);
+        storage
+            .persist_block(block, transitions, checkpoint)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: block {height} was not persisted: {e}"));
+    }
+    assert_eq!(blockchain.state.advisory_proposals.len(), usize::from(with_advisory));
+    assert_eq!(blockchain.state.audit_events().iter().filter(|e| e.details.is_some()).count(), usize::from(with_details));
+    Built { path, state: blockchain.state }
+}
+
+/// Reopen the database as a starting node does and check what it loads.
+fn assert_restart_loads(name: &str, built: &Built) {
+    let storage = Storage::open(&built.path, CHECKPOINT).unwrap();
+    let (height, checkpointed) = storage
+        .load_checkpoint_at_or_before(CHECKPOINT)
+        .unwrap_or_else(|e| panic!("{name}: the checkpoint is unreadable: {e}"))
+        .unwrap_or_else(|| panic!("{name}: no checkpoint was written"));
+    assert_eq!(height, CHECKPOINT, "{name}: the restart must anchor on the new checkpoint");
+    assert_eq!(checkpointed.audit_events(), built.state.audit_events(), "{name}: audit log");
+    assert_eq!(checkpointed.advisory_proposals, built.state.advisory_proposals, "{name}");
+
+    let restarted = storage
+        .load_state()
+        .unwrap_or_else(|e| panic!("{name}: the node does not restart: {e}"))
+        .unwrap_or_else(|| panic!("{name}: restart found no chain"));
+    assert_eq!(restarted.height, CHECKPOINT, "{name}");
+    assert_eq!(restarted.state.state_root, built.state.state_root, "{name}: state root");
+    assert_eq!(restarted.state.audit_events(), built.state.audit_events(), "{name}: audit log");
+    assert_eq!(restarted.state.advisory_proposals, built.state.advisory_proposals, "{name}");
+    let _ = std::fs::remove_file(&built.path);
+}
+
+/// The case this file exists for.
+#[tokio::test]
+async fn a_node_with_an_advisory_proposal_and_audit_details_restarts_from_its_checkpoint() {
+    let built = run_chain("both", true, true).await;
+    assert_restart_loads("both", &built);
+}
+
+/// Audit details without an advisory proposal: the encoder takes the older
+/// layouts and reads its own bytes back.
+#[tokio::test]
+async fn a_node_with_audit_details_alone_restarts_from_its_checkpoint() {
+    let built = run_chain("details-only", false, true).await;
+    assert_restart_loads("details-only", &built);
+}
+
+/// Control: an advisory proposal alone never depended on the adapter.
+#[tokio::test]
+async fn a_node_with_an_advisory_proposal_alone_restarts_from_its_checkpoint() {
+    let built = run_chain("advisory-only", true, false).await;
+    assert_restart_loads("advisory-only", &built);
+}
+
+/// The shutdown checkpoint takes a different write path; same requirement.
+#[tokio::test]
+async fn a_shutdown_checkpoint_with_an_advisory_proposal_and_audit_details_reads_back() {
+    enable_advisory_governance();
+    let mut state = State::new();
+    state.create_account(address_of(&key(0x11)), Balance::new(10_000 * WRF));
+    let transitions = advisory_proposal_transitions(&state);
+    state.apply_transitions_batch(transitions).unwrap();
+    state.apply_transition(audit_event_with_details()).unwrap();
+    state.recalculate_state_root();
+
+    let path = db_path("shutdown");
+    let storage = Storage::open(&path, 1_000_000).unwrap();
+    storage.force_checkpoint(&state, 7).await.expect("the shutdown checkpoint is written");
+    drop(storage);
+    let storage = Storage::open(&path, 1_000_000).unwrap();
+    let (height, loaded) = storage
+        .load_checkpoint_at_or_before(7)
+        .expect("the shutdown checkpoint reads back")
+        .expect("and is present");
+    assert_eq!(height, 7);
+    assert_eq!(loaded.audit_events(), state.audit_events());
+    assert_eq!(loaded.advisory_proposals, state.advisory_proposals);
+    let _ = std::fs::remove_file(&path);
+}
