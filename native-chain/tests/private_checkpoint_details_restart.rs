@@ -9,6 +9,10 @@
 //! The control cases pin down the cause: an advisory proposal alone has always
 //! round-tripped, so a failure here is about the details.
 //!
+//! The forecast late-score cases do the same for format 18: a non-empty
+//! `forecast_late_score` state also takes the full current layout, so it is
+//! checked together with audit details on both write paths.
+//!
 //! Own process: the feature schedule overlay is process-wide.
 
 use std::path::PathBuf;
@@ -110,6 +114,16 @@ fn audit_event_with_details() -> StateTransition {
     }
 }
 
+/// Put one pending forecast in the forecast late-score state, as a forecast
+/// commit does, and re-root the state. The checkpoint at `CHECKPOINT` is the
+/// last block, so a restart anchors on it and replays nothing after it.
+fn add_pending_forecast(state: &mut State) {
+    state
+        .forecast_late_score
+        .note_commit("forecast-commit-1", address_of(&key(0x22)), CHECKPOINT, CHECKPOINT + 3);
+    state.recalculate_state_root();
+}
+
 fn db_path(name: &str) -> PathBuf {
     let path = std::env::temp_dir()
         .join(format!("private-ckpt-details-{name}-{}.redb", std::process::id()));
@@ -126,6 +140,17 @@ struct Built {
 /// advisory proposal goes in at `ADVISORY_ON`, the audit event one block
 /// later; the periodic checkpoint is written at `CHECKPOINT`.
 async fn run_chain(name: &str, with_advisory: bool, with_details: bool) -> Built {
+    run_chain_with(name, with_advisory, with_details, false).await
+}
+
+/// [`run_chain`], optionally with a pending forecast in the forecast
+/// late-score state at `CHECKPOINT` (format 18: the full current layout).
+async fn run_chain_with(
+    name: &str,
+    with_advisory: bool,
+    with_details: bool,
+    with_forecast: bool,
+) -> Built {
     enable_advisory_governance();
     let path = db_path(name);
     let mut storage = Storage::open(&path, CHECKPOINT).unwrap();
@@ -142,6 +167,9 @@ async fn run_chain(name: &str, with_advisory: bool, with_details: bool) -> Built
         for transition in &transitions {
             blockchain.apply_state_transition(transition.clone()).unwrap();
         }
+        if with_forecast && height == CHECKPOINT {
+            add_pending_forecast(&mut blockchain.state);
+        }
         let mut block = Block::new(3, blockchain.tip, vec![], 1, height);
         let hash = block.calculate_hash();
         block.set_hash(hash);
@@ -156,6 +184,7 @@ async fn run_chain(name: &str, with_advisory: bool, with_details: bool) -> Built
             .unwrap_or_else(|e| panic!("{name}: block {height} was not persisted: {e}"));
     }
     assert_eq!(blockchain.state.advisory_proposals.len(), usize::from(with_advisory));
+    assert_eq!(!blockchain.state.forecast_late_score.is_empty(), with_forecast);
     assert_eq!(blockchain.state.audit_events().iter().filter(|e| e.details.is_some()).count(), usize::from(with_details));
     Built { path, state: blockchain.state }
 }
@@ -170,6 +199,7 @@ fn assert_restart_loads(name: &str, built: &Built) {
     assert_eq!(height, CHECKPOINT, "{name}: the restart must anchor on the new checkpoint");
     assert_eq!(checkpointed.audit_events(), built.state.audit_events(), "{name}: audit log");
     assert_eq!(checkpointed.advisory_proposals, built.state.advisory_proposals, "{name}");
+    assert_eq!(checkpointed.forecast_late_score, built.state.forecast_late_score, "{name}: forecast state");
 
     let restarted = storage
         .load_state()
@@ -179,6 +209,7 @@ fn assert_restart_loads(name: &str, built: &Built) {
     assert_eq!(restarted.state.state_root, built.state.state_root, "{name}: state root");
     assert_eq!(restarted.state.audit_events(), built.state.audit_events(), "{name}: audit log");
     assert_eq!(restarted.state.advisory_proposals, built.state.advisory_proposals, "{name}");
+    assert_eq!(restarted.state.forecast_late_score, built.state.forecast_late_score, "{name}: forecast state");
     let _ = std::fs::remove_file(&built.path);
 }
 
@@ -227,5 +258,51 @@ async fn a_shutdown_checkpoint_with_an_advisory_proposal_and_audit_details_reads
     assert_eq!(height, 7);
     assert_eq!(loaded.audit_events(), state.audit_events());
     assert_eq!(loaded.advisory_proposals, state.advisory_proposals);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Format 18: a non-empty forecast late-score state with audit details.
+#[tokio::test]
+async fn a_node_with_forecast_late_score_state_and_audit_details_restarts_from_its_checkpoint() {
+    let built = run_chain_with("forecast-and-details", false, true, true).await;
+    assert_restart_loads("forecast-and-details", &built);
+}
+
+/// Format 18 with everything: forecast state, an advisory proposal and audit
+/// details.
+#[tokio::test]
+async fn a_node_with_forecast_state_an_advisory_proposal_and_audit_details_restarts() {
+    let built = run_chain_with("forecast-advisory-details", true, true, true).await;
+    assert_restart_loads("forecast-advisory-details", &built);
+}
+
+/// Control: forecast state alone.
+#[tokio::test]
+async fn a_node_with_forecast_late_score_state_alone_restarts_from_its_checkpoint() {
+    let built = run_chain_with("forecast-only", false, false, true).await;
+    assert_restart_loads("forecast-only", &built);
+}
+
+/// The shutdown checkpoint with forecast state and audit details.
+#[tokio::test]
+async fn a_shutdown_checkpoint_with_forecast_state_and_audit_details_reads_back() {
+    let mut state = State::new();
+    state.create_account(address_of(&key(0x11)), Balance::new(10_000 * WRF));
+    state.apply_transition(audit_event_with_details()).unwrap();
+    add_pending_forecast(&mut state);
+    assert!(!state.forecast_late_score.is_empty(), "vacuity guard: format 18 layout");
+
+    let path = db_path("shutdown-forecast");
+    let storage = Storage::open(&path, 1_000_000).unwrap();
+    storage.force_checkpoint(&state, 7).await.expect("the shutdown checkpoint is written");
+    drop(storage);
+    let storage = Storage::open(&path, 1_000_000).unwrap();
+    let (height, loaded) = storage
+        .load_checkpoint_at_or_before(7)
+        .expect("the shutdown checkpoint reads back")
+        .expect("and is present");
+    assert_eq!(height, 7);
+    assert_eq!(loaded.audit_events(), state.audit_events());
+    assert_eq!(loaded.forecast_late_score, state.forecast_late_score);
     let _ = std::fs::remove_file(&path);
 }
