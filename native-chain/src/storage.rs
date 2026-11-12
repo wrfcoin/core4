@@ -655,6 +655,10 @@ const MAX_REMEMBERED_SKIPPED_CHECKPOINTS: usize = 64;
 ///
 /// The error is a short description of the codec failure, never state content.
 fn encode_verified_checkpoint(state: &State, height: u64) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    if forced_unreadable_for_test(state) {
+        return Err("forced unreadable checkpoint (test marker)".to_string());
+    }
     let bytes = encode_state_checkpoint(state).map_err(|e| codec_failure_summary(&e.to_string()))?;
     let decoded = decode_state_checkpoint(&bytes, height)
         .map_err(|e| codec_failure_summary(&e.to_string()))?;
@@ -662,6 +666,21 @@ fn encode_verified_checkpoint(state: &State, height: u64) -> Result<Vec<u8>, Str
         return Err("the decoded checkpoint carries a different state root".to_string());
     }
     Ok(bytes)
+}
+
+/// Test builds only: the subject id of an audit event that makes
+/// [`encode_verified_checkpoint`] refuse the state, so the safety-net tests can
+/// drive the "does not read back" path without a real codec defect. Per state,
+/// so tests running in parallel do not affect each other.
+#[cfg(test)]
+pub(crate) const FORCED_UNREADABLE_CHECKPOINT_SUBJECT: &str = "test-forced-unreadable-checkpoint";
+
+#[cfg(test)]
+fn forced_unreadable_for_test(state: &State) -> bool {
+    state
+        .audit_events
+        .iter()
+        .any(|event| event.subject_id.as_deref() == Some(FORCED_UNREADABLE_CHECKPOINT_SUBJECT))
 }
 
 /// The first line of a codec error, cut short. Codec errors name the type or

@@ -1,15 +1,17 @@
 //! A checkpoint that does not read back must never replace one that does.
 //!
-//! The states here hold an audit event with `details`. The checkpoint codec
-//! cannot round-trip that value (the write-ahead log and join snapshots can),
-//! so it stands in for "a state this binary cannot checkpoint", whatever the
-//! cause.
+//! The states here hold an audit event whose subject is
+//! [`FORCED_UNREADABLE_CHECKPOINT_SUBJECT`]: in test builds the checkpoint
+//! read-back refuses such a state. It stands in for "a state this binary
+//! cannot checkpoint", whatever the cause. The event also carries `details`, so
+//! a restart shows the state was rebuilt from the write-ahead log.
 
 use super::*;
 
 /// Persist blocks `from..=to` on `blockchain` through `storage`, one reward
 /// transition each. At `audit_at` the block also records an audit event with
-/// details, which the state then carries from that height on.
+/// details and the unreadable-checkpoint marker, which the state then carries
+/// from that height on.
 async fn extend_chain(
     storage: &mut Storage,
     blockchain: &mut Blockchain,
@@ -25,7 +27,7 @@ async fn extend_chain(
             reason: "block".to_string(),
         }];
         if audit_at == Some(height) {
-            transitions.push(json_bearing_transition());
+            transitions.push(unreadable_marker_transition());
         }
         for transition in &transitions {
             blockchain
@@ -54,20 +56,20 @@ fn details_survived(state: &State) -> bool {
 /// The premise: this state cannot be checkpointed, and the reason given for it
 /// carries none of the state's content.
 #[test]
-fn a_state_with_audit_details_does_not_survive_the_checkpoint_codec() {
+fn a_marked_state_does_not_pass_the_checkpoint_read_back() {
     let mut blockchain = Blockchain::default();
     blockchain
-        .apply_state_transition(json_bearing_transition())
+        .apply_state_transition(unreadable_marker_transition())
         .expect("audit event applies");
     let reason = encode_verified_checkpoint(&blockchain.state, 5)
-        .expect_err("a state with audit details must not pass the checkpoint read-back");
+        .expect_err("a marked state must not pass the checkpoint read-back");
     assert!(
         !reason.contains("station-42") && !reason.contains("wal-regression"),
         "the reason must not quote state content: {reason}"
     );
 
     let plain = Blockchain::default();
-    encode_verified_checkpoint(&plain.state, 5).expect("a state without details reads back");
+    encode_verified_checkpoint(&plain.state, 5).expect("an unmarked state reads back");
 }
 
 /// At a checkpoint height, a state that cannot be checkpointed must not stop
@@ -243,4 +245,23 @@ async fn a_readable_migrated_checkpoint_is_written() {
     assert_eq!(written, vec![(5, 14)]);
     assert_eq!(stored_checkpoint_row(&storage, 5), stored);
     let _ = std::fs::remove_file(&path);
+}
+
+/// An audit event with details and the unreadable-checkpoint marker as its
+/// subject.
+fn unreadable_marker_transition() -> StateTransition {
+    StateTransition::RecordAuditEvent {
+        event: AuditEventRecord {
+            event_id: 0,
+            block_height: 1,
+            timestamp: 1_717_171_717,
+            kind: AuditEventKind::GovernanceProposalExecuted,
+            subject_id: Some(FORCED_UNREADABLE_CHECKPOINT_SUBJECT.to_string()),
+            actor_id: Some("operator-1".to_string()),
+            details: Some(serde_json::json!({
+                "source": "wal-regression",
+                "nested": { "station_id": "station-42", "temperatures": [21.25, 22.5] }
+            })),
+        },
+    }
 }
