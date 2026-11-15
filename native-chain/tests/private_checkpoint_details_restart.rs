@@ -13,6 +13,11 @@
 //! `forecast_late_score` state also takes the full current layout, so it is
 //! checked together with audit details on both write paths.
 //!
+//! The station-submitter cases do the same for format 19 (#182): a non-empty
+//! `station_submitters` state takes the full current layout, which returns
+//! before any truncate-and-read-back, so audit details there must be written
+//! inside the positional codec scope too.
+//!
 //! Own process: the feature schedule overlay is process-wide.
 
 use std::path::PathBuf;
@@ -20,11 +25,12 @@ use std::path::PathBuf;
 use wrfcoin_native_chain::storage::Storage;
 use wrfcoin_shared_protocol::blockchain::block::Block;
 use wrfcoin_shared_protocol::blockchain::chain::Blockchain;
+use wrfcoin_shared_protocol::blockchain::station_owner::StationSubmitter;
 use wrfcoin_shared_protocol::blockchain::state::{
     AuditEventKind, AuditEventRecord, State, StateTransition,
 };
 use wrfcoin_shared_protocol::blockchain::transaction::{
-    Transaction, TransactionInput, TransactionOutput, TransactionType,
+    SubmitterClass, Transaction, TransactionInput, TransactionOutput, TransactionType,
 };
 use wrfcoin_shared_protocol::common::types::{Address, Balance};
 use wrfcoin_shared_protocol::crypto::chain_binding::{
@@ -124,6 +130,17 @@ fn add_pending_forecast(state: &mut State) {
     state.recalculate_state_root();
 }
 
+/// Put one approved submitter key in the station submitter state, as an
+/// owner approval does once `station_submitter_key` is in force, and re-root
+/// the state. Non-empty = the checkpoint is format 19, the full current layout.
+fn add_station_submitter(state: &mut State) {
+    state.station_submitters.keys.insert(
+        "station-1".into(),
+        StationSubmitter { pubkey: "ab".repeat(32), class: SubmitterClass::Relay, set_at_height: CHECKPOINT },
+    );
+    state.recalculate_state_root();
+}
+
 fn db_path(name: &str) -> PathBuf {
     let path = std::env::temp_dir()
         .join(format!("private-ckpt-details-{name}-{}.redb", std::process::id()));
@@ -151,6 +168,18 @@ async fn run_chain_with(
     with_details: bool,
     with_forecast: bool,
 ) -> Built {
+    run_chain_full(name, with_advisory, with_details, with_forecast, false).await
+}
+
+/// [`run_chain_with`], optionally with an approved submitter key in the
+/// station submitter state at `CHECKPOINT` (format 19: the full current layout).
+async fn run_chain_full(
+    name: &str,
+    with_advisory: bool,
+    with_details: bool,
+    with_forecast: bool,
+    with_submitter: bool,
+) -> Built {
     enable_advisory_governance();
     let path = db_path(name);
     let mut storage = Storage::open(&path, CHECKPOINT).unwrap();
@@ -170,6 +199,9 @@ async fn run_chain_with(
         if with_forecast && height == CHECKPOINT {
             add_pending_forecast(&mut blockchain.state);
         }
+        if with_submitter && height == CHECKPOINT {
+            add_station_submitter(&mut blockchain.state);
+        }
         let mut block = Block::new(3, blockchain.tip, vec![], 1, height);
         let hash = block.calculate_hash();
         block.set_hash(hash);
@@ -185,6 +217,7 @@ async fn run_chain_with(
     }
     assert_eq!(blockchain.state.advisory_proposals.len(), usize::from(with_advisory));
     assert_eq!(!blockchain.state.forecast_late_score.is_empty(), with_forecast);
+    assert_eq!(!blockchain.state.station_submitters.is_empty(), with_submitter);
     assert_eq!(blockchain.state.audit_events().iter().filter(|e| e.details.is_some()).count(), usize::from(with_details));
     Built { path, state: blockchain.state }
 }
@@ -200,6 +233,7 @@ fn assert_restart_loads(name: &str, built: &Built) {
     assert_eq!(checkpointed.audit_events(), built.state.audit_events(), "{name}: audit log");
     assert_eq!(checkpointed.advisory_proposals, built.state.advisory_proposals, "{name}");
     assert_eq!(checkpointed.forecast_late_score, built.state.forecast_late_score, "{name}: forecast state");
+    assert_eq!(checkpointed.station_submitters, built.state.station_submitters, "{name}: submitter state");
 
     let restarted = storage
         .load_state()
@@ -210,6 +244,7 @@ fn assert_restart_loads(name: &str, built: &Built) {
     assert_eq!(restarted.state.audit_events(), built.state.audit_events(), "{name}: audit log");
     assert_eq!(restarted.state.advisory_proposals, built.state.advisory_proposals, "{name}");
     assert_eq!(restarted.state.forecast_late_score, built.state.forecast_late_score, "{name}: forecast state");
+    assert_eq!(restarted.state.station_submitters, built.state.station_submitters, "{name}: submitter state");
     let _ = std::fs::remove_file(&built.path);
 }
 
@@ -304,5 +339,56 @@ async fn a_shutdown_checkpoint_with_forecast_state_and_audit_details_reads_back(
     assert_eq!(height, 7);
     assert_eq!(loaded.audit_events(), state.audit_events());
     assert_eq!(loaded.forecast_late_score, state.forecast_late_score);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Format 19 with everything: an approved submitter key, an advisory proposal
+/// and audit details. The case the r4.3 cut (main with #182) needs.
+#[tokio::test]
+async fn a_node_with_a_submitter_key_an_advisory_proposal_and_audit_details_restarts() {
+    let built = run_chain_full("submitter-advisory-details", true, true, false, true).await;
+    assert_restart_loads("submitter-advisory-details", &built);
+}
+
+/// Format 19: an approved submitter key with audit details.
+#[tokio::test]
+async fn a_node_with_a_submitter_key_and_audit_details_restarts_from_its_checkpoint() {
+    let built = run_chain_full("submitter-and-details", false, true, false, true).await;
+    assert_restart_loads("submitter-and-details", &built);
+}
+
+/// Control: a submitter key alone.
+#[tokio::test]
+async fn a_node_with_a_submitter_key_alone_restarts_from_its_checkpoint() {
+    let built = run_chain_full("submitter-only", false, false, false, true).await;
+    assert_restart_loads("submitter-only", &built);
+}
+
+/// The shutdown checkpoint with a submitter key, an advisory proposal and
+/// audit details.
+#[tokio::test]
+async fn a_shutdown_checkpoint_with_a_submitter_key_and_audit_details_reads_back() {
+    enable_advisory_governance();
+    let mut state = State::new();
+    state.create_account(address_of(&key(0x11)), Balance::new(10_000 * WRF));
+    let transitions = advisory_proposal_transitions(&state);
+    state.apply_transitions_batch(transitions).unwrap();
+    state.apply_transition(audit_event_with_details()).unwrap();
+    add_station_submitter(&mut state);
+    assert!(!state.station_submitters.is_empty(), "vacuity guard: format 19 layout");
+
+    let path = db_path("shutdown-submitter");
+    let storage = Storage::open(&path, 1_000_000).unwrap();
+    storage.force_checkpoint(&state, 7).await.expect("the shutdown checkpoint is written");
+    drop(storage);
+    let storage = Storage::open(&path, 1_000_000).unwrap();
+    let (height, loaded) = storage
+        .load_checkpoint_at_or_before(7)
+        .expect("the shutdown checkpoint reads back")
+        .expect("and is present");
+    assert_eq!(height, 7);
+    assert_eq!(loaded.audit_events(), state.audit_events());
+    assert_eq!(loaded.advisory_proposals, state.advisory_proposals);
+    assert_eq!(loaded.station_submitters, state.station_submitters);
     let _ = std::fs::remove_file(&path);
 }
