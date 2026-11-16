@@ -268,12 +268,35 @@ impl Mempool {
     /// every transaction built without a sender, so under the address key a
     /// full zero bucket would refuse attestations. Only an attestation signed
     /// by a registered oracle key is ever stored, so the oracle id cannot be
-    /// used to open extra buckets.
+    /// used to open extra buckets. Its cap is
+    /// `mempool_max_attestations_per_oracle` (see [`Self::sender_cap`]).
+    ///
+    /// A contribution or forecast reveal is keyed on its commit id. A reveal
+    /// carries no signature, so its sender address is whatever the submitter
+    /// wrote (the zero address for a station id that is not an address).
+    /// Counting it there would let anyone fill that sender's bucket, including
+    /// the zero bucket every station's reveal shares, with reveals of their
+    /// own making. The pool already holds at most one reveal per commit id
+    /// (its replay key), so this key adds no slots an attacker could not get
+    /// by writing a different sender address; the pool's byte and count caps
+    /// still bound reveals in total.
     fn sender_key(tx: &Transaction) -> String {
         if let Some(attestation) = tx.parse_oracle_attestation_payload() {
             return format!("oracle-attestation:{}", attestation.oracle_id);
         }
+        if let Some(reveal) = tx.parse_reveal_payload() {
+            return format!("reveal:{}", reveal.commit_id);
+        }
         tx.sender_address.to_hex()
+    }
+
+    /// The admission cap for the bucket [`Self::sender_key`] puts `tx` in.
+    fn sender_cap(&self, tx: &Transaction) -> usize {
+        if tx.tx_type == TransactionType::OracleAttestation {
+            self.config.mempool_max_attestations_per_oracle
+        } else {
+            self.config.mempool_max_txs_per_sender
+        }
     }
 
     /// The mempool's **single** definition of "fee rate": milli-units of fee per
@@ -677,13 +700,18 @@ impl Mempool {
         // the mempool. Checked before any mutation; the counter is incremented
         // only after the transaction is actually stored, and decremented on
         // every removal path, so a rejected tx never leaks a slot.
+        //
+        // This check only reads the count. For an attestation the key is the
+        // payload's oracle id, which is not verified yet; the signature and
+        // registered-oracle checks below run before the transaction is stored
+        // and counted, so a forged attestation naming an oracle is refused
+        // without taking one of that oracle's slots.
         let sender_key = Self::sender_key(&tx);
-        if self.per_sender_count.get(&sender_key).copied().unwrap_or(0)
-            >= self.config.mempool_max_txs_per_sender
-        {
+        let sender_cap = self.sender_cap(&tx);
+        if self.per_sender_count.get(&sender_key).copied().unwrap_or(0) >= sender_cap {
             return Err(anyhow!(
                 "transaction rejected: sender has reached the mempool per-sender limit ({})",
-                self.config.mempool_max_txs_per_sender
+                sender_cap
             ));
         }
 
@@ -2726,11 +2754,12 @@ mod tests {
     /// Oracle attestations are counted per oracle, not under the zero sender
     /// address they share with every other transaction built without one. A
     /// full zero-sender bucket must not keep a registered oracle's attestation
-    /// out, and each oracle is still bounded by the same cap.
+    /// out, and each oracle is still bounded by its own cap.
     #[test]
     fn oracle_attestation_is_admitted_when_the_zero_sender_bucket_is_full() {
         let config = Config {
             mempool_max_txs_per_sender: 2,
+            mempool_max_attestations_per_oracle: 2,
             ..Config::default()
         };
         let mut mp = Mempool::new(&config);
@@ -2763,6 +2792,219 @@ mod tests {
             err.to_string().contains("per-sender limit"),
             "unexpected error: {err}"
         );
+    }
+
+    /// A registered oracle's signed attestation for `commit`, with its registry
+    /// entry added to `registry`.
+    fn registered_attestation(
+        registry: &mut SigningKeyRegistry, seed: u64, commit: &str,
+    ) -> Transaction {
+        let (tx, oracle_id) = signed_oracle_attestation(seed, commit, &format!("{seed}-{commit}"));
+        registry
+            .ensure_legacy_identity_key(&oracle_id, SigningRole::Oracle, 0)
+            .expect("register the oracle signing key");
+        tx
+    }
+
+    /// Four seated oracles each fill their own attestation cap. None of them
+    /// uses another's slots, a full oracle does not refuse the next one, the
+    /// cap is the per-oracle one (not the smaller per-sender one), and the
+    /// full zero-sender bucket keeps none of them out.
+    #[test]
+    fn four_oracles_each_fill_their_own_attestation_cap() {
+        const CAP: usize = 5;
+        let config = Config {
+            mempool_max_txs_per_sender: 1,
+            mempool_max_attestations_per_oracle: CAP,
+            ..Config::default()
+        };
+        let mut mp = Mempool::new(&config);
+        mp.add_transaction(build_regular_tx_with_fee(10, "zero-fill"))
+            .expect("zero-sender tx admitted");
+        mp.add_transaction(build_regular_tx_with_fee(10, "zero-fill-2"))
+            .expect_err("vacuity guard: the zero-sender bucket is full");
+
+        let mut registry = SigningKeyRegistry::default();
+        let seeds = [7201_u64, 7202, 7203, 7204];
+        // Oracle 0 fills its cap first, then the others fill theirs
+        // interleaved: a full oracle never refuses another one.
+        for i in 0..CAP {
+            let tx = registered_attestation(&mut registry, seeds[0], &format!("first-{i}"));
+            mp.add_transaction_with_signing_keys(tx, Some(&registry))
+                .expect("oracle 0 attestation within its cap");
+        }
+        let over = registered_attestation(&mut registry, seeds[0], "first-over");
+        let err = mp
+            .add_transaction_with_signing_keys(over, Some(&registry))
+            .expect_err("oracle 0 is bounded by its own cap");
+        assert!(err.to_string().contains(&format!("per-sender limit ({CAP})")), "unexpected error: {err}");
+
+        for i in 0..CAP {
+            for &seed in &seeds[1..] {
+                let tx = registered_attestation(&mut registry, seed, &format!("c-{i}"));
+                mp.add_transaction_with_signing_keys(tx, Some(&registry))
+                    .expect("another oracle is not starved by a full oracle");
+            }
+        }
+        for &seed in &seeds[1..] {
+            let tx = registered_attestation(&mut registry, seed, "over");
+            mp.add_transaction_with_signing_keys(tx, Some(&registry))
+                .expect_err("each oracle is bounded at its own cap");
+        }
+        assert_eq!(mp.size(), 1 + 4 * CAP);
+        for &seed in &seeds {
+            let (_, oracle_id) = signed_oracle_attestation(seed, "id", "id");
+            assert_eq!(
+                mp.per_sender_count.get(&format!("oracle-attestation:{oracle_id}")).copied(),
+                Some(CAP),
+                "each oracle holds exactly its own cap"
+            );
+        }
+    }
+
+    /// Unsigned, forged, unregistered and registry-less attestations naming a
+    /// real oracle are refused without taking any of that oracle's slots: the
+    /// oracle can still fill its whole cap afterwards.
+    #[test]
+    fn junk_attestations_are_refused_without_consuming_capacity() {
+        const CAP: usize = 2;
+        let config = Config {
+            mempool_max_txs_per_sender: 1,
+            mempool_max_attestations_per_oracle: CAP,
+            ..Config::default()
+        };
+        let mut mp = Mempool::new(&config);
+        let mut registry = SigningKeyRegistry::default();
+        let victim_seed = 7301;
+        let (_, victim_id) = signed_oracle_attestation(victim_seed, "x", "x");
+        registry
+            .ensure_legacy_identity_key(&victim_id, SigningRole::Oracle, 0)
+            .expect("register the victim oracle");
+
+        let attestation_json = |oracle_id: &str, commit: &str, signature: Option<String>| {
+            let mut v = serde_json::json!({
+                "commit_id": format!("commit-{commit}"),
+                "oracle_id": oracle_id,
+                "approved": true,
+                "confidence": 0.9,
+                "timestamp": 1_700_000_000_i64,
+            });
+            if let Some(sig) = signature {
+                v["signature"] = serde_json::Value::String(sig);
+            }
+            v.to_string()
+        };
+
+        // An attacker key, not registered for any role.
+        let mut rng = StdRng::seed_from_u64(7399);
+        let attacker = PrivateKey::generate(&mut rng);
+        let attacker_id = PublicKey::from_private_key(&attacker).to_string();
+        let attacker_sign = |oracle_id: &str, commit: &str| {
+            let payload = OracleAttestationPayload {
+                commit_id: format!("commit-{commit}"),
+                oracle_id: oracle_id.to_string(),
+                approved: true,
+                signature: None,
+                confidence: Some(0.9),
+                timestamp: 1_700_000_000_i64,
+                nonce: None,
+            };
+            attacker.sign(payload.signing_message().as_bytes()).to_string()
+        };
+
+        for i in 0..(4 * CAP) {
+            // Unsigned, naming the victim oracle.
+            let unsigned = build_launch_tx(
+                TransactionType::OracleAttestation,
+                attestation_json(&victim_id, &format!("unsigned-{i}"), None),
+                &format!("unsigned-{i}"),
+            );
+            mp.add_transaction_with_signing_keys(unsigned, Some(&registry))
+                .expect_err("an unsigned attestation is refused");
+            // All-zero signature, naming the victim oracle.
+            let zero = build_launch_tx(
+                TransactionType::OracleAttestation,
+                attestation_json(&victim_id, &format!("zero-{i}"), Some("0".repeat(128))),
+                &format!("zero-{i}"),
+            );
+            mp.add_transaction_with_signing_keys(zero, Some(&registry))
+                .expect_err("an all-zero signature is refused");
+            // Signed by the attacker, naming the victim oracle.
+            let forged = build_launch_tx(
+                TransactionType::OracleAttestation,
+                attestation_json(&victim_id, &format!("forged-{i}"), Some(attacker_sign(&victim_id, &format!("forged-{i}")))),
+                &format!("forged-{i}"),
+            );
+            mp.add_transaction_with_signing_keys(forged, Some(&registry))
+                .expect_err("an attestation the victim did not sign is refused");
+            // Self-signed by an unregistered (unseated) oracle.
+            let unseated = build_launch_tx(
+                TransactionType::OracleAttestation,
+                attestation_json(&attacker_id, &format!("unseated-{i}"), Some(attacker_sign(&attacker_id, &format!("unseated-{i}")))),
+                &format!("unseated-{i}"),
+            );
+            mp.add_transaction_with_signing_keys(unseated, Some(&registry))
+                .expect_err("an unregistered oracle's attestation is refused");
+            // A real attestation from a path without the registry.
+            let (no_registry, _) = signed_oracle_attestation(victim_seed, &format!("noreg-{i}"), &format!("noreg-{i}"));
+            mp.add_transaction(no_registry)
+                .expect_err("without the registry no attestation is admitted");
+        }
+        assert_eq!(mp.size(), 0, "no junk attestation was stored");
+        assert!(mp.per_sender_count.is_empty(), "no junk attestation took a slot");
+
+        for i in 0..CAP {
+            let tx = registered_attestation(&mut registry, victim_seed, &format!("real-{i}"));
+            mp.add_transaction_with_signing_keys(tx, Some(&registry))
+                .expect("the victim oracle still has its whole cap");
+        }
+    }
+
+    /// Reveals are unsigned, so their sender address is the submitter's
+    /// choice. Junk reveals written with the zero sender, or with a victim's
+    /// address, must not fill that sender's bucket: a station's real reveal
+    /// and the victim's own transactions are still admitted.
+    #[test]
+    fn junk_reveals_do_not_fill_a_sender_bucket() {
+        let config = Config {
+            mempool_max_txs_per_sender: 2,
+            ..Config::default()
+        };
+        let mut mp = Mempool::new(&config);
+        let victim = Address([9u8; 20]);
+        for i in 0..8 {
+            for tx_type in [TransactionType::ContributionReveal, TransactionType::ForecastReveal] {
+                let tag = format!("junk-{tx_type:?}-{i}");
+                let mut zero = build_launch_tx(tx_type, build_valid_payload(tx_type, 0, &tag), &tag);
+                assert_eq!(zero.sender_address, Address([0u8; 20]));
+                zero.set_id();
+                mp.add_transaction(zero).expect("a well-formed reveal is admitted");
+                let tag = format!("victim-{tx_type:?}-{i}");
+                let mut aimed = build_launch_tx(tx_type, build_valid_payload(tx_type, 0, &tag), &tag);
+                aimed.sender_address = victim;
+                aimed.set_id();
+                mp.add_transaction(aimed).expect("a well-formed reveal is admitted");
+            }
+        }
+        let real = build_launch_tx(
+            TransactionType::ContributionReveal,
+            build_valid_payload(TransactionType::ContributionReveal, 0, "real-station"),
+            "real-station",
+        );
+        mp.add_transaction(real).expect("a station's real reveal is not refused by the zero bucket");
+        for tag in ["victim-own-1", "victim-own-2"] {
+            let mut own = build_regular_tx_with_fee(10, tag);
+            own.sender_address = victim;
+            own.set_id();
+            mp.add_transaction(own).expect("the victim's own transactions keep their slots");
+        }
+        // The same reveal (same commit id) is still admitted once.
+        let tag = "dup-reveal";
+        let payload = build_valid_payload(TransactionType::ContributionReveal, 0, tag);
+        mp.add_transaction(build_launch_tx(TransactionType::ContributionReveal, payload.clone(), tag))
+            .expect("first copy admitted");
+        mp.add_transaction(build_launch_tx(TransactionType::ContributionReveal, payload, "dup-reveal-2"))
+            .expect_err("a second reveal for the same commit is refused by its replay key");
     }
 
     /// Removing a transaction frees its sender's slot (#2039 — the count is

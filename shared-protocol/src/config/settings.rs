@@ -99,6 +99,15 @@ pub struct Config {
     #[serde(default = "default_mempool_max_txs_per_sender")]
     pub mempool_max_txs_per_sender: usize,
 
+    /// Maximum number of pending oracle attestations one oracle may hold in
+    /// the mempool. Attestations are counted per verified oracle id instead
+    /// of under `mempool_max_txs_per_sender`: a registered oracle signs every
+    /// one, and attestations for a reveal still short of quorum stay pending
+    /// until the reveal is mined or they age out, so an active oracle can
+    /// legitimately hold more than a per-account cap allows. Default: 1024.
+    #[serde(default = "default_mempool_max_attestations_per_oracle")]
+    pub mempool_max_attestations_per_oracle: usize,
+
     /// DA challenge producer interval in seconds. Set to 0 to disable.
     #[serde(default = "default_da_challenge_interval_secs")]
     pub da_challenge_interval_secs: u64,
@@ -155,6 +164,10 @@ fn default_mempool_max_txs_per_sender() -> usize {
     1024
 }
 
+fn default_mempool_max_attestations_per_oracle() -> usize {
+    1024
+}
+
 fn default_da_challenge_interval_secs() -> u64 {
     60
 }
@@ -200,6 +213,7 @@ impl Default for Config {
             mempool_min_fee_rate: default_mempool_min_fee_rate(),
             mempool_verify_fee_per_unit: 0,
             mempool_max_txs_per_sender: default_mempool_max_txs_per_sender(),
+            mempool_max_attestations_per_oracle: default_mempool_max_attestations_per_oracle(),
             da_challenge_interval_secs: default_da_challenge_interval_secs(),
             da_challenge_peer_count: default_da_challenge_peer_count(),
             da_challenge_timeout_secs: default_da_challenge_timeout_secs(),
