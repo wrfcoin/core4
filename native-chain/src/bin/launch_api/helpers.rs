@@ -1284,10 +1284,23 @@ pub async fn enqueue_protocol_transaction_with_nonce_and_fee(
     };
 
     {
-        let canonical_height = state.blockchain.read().await.height;
+        // Read from the chain before the pool lock, as every other ingress does:
+        // the height, and for a reveal whether its commit is on chain.
+        let (canonical_height, reveal_commit_on_chain) = {
+            let chain = state.blockchain.read().await;
+            let on_chain = tx
+                .parse_reveal_payload()
+                .is_some_and(|reveal| chain.state.pending_commits.contains_key(&reveal.commit_id));
+            (chain.height, on_chain)
+        };
         let mut mempool = state.mempool.write().await;
         mempool
-            .add_transaction_with_signing_keys_at_height(tx.clone(), signing_keys.as_ref(), Some(canonical_height))
+            .add_transaction_with_chain_commits(
+                tx.clone(),
+                signing_keys.as_ref(),
+                Some(canonical_height),
+                &|_| reveal_commit_on_chain,
+            )
             .map_err(|err| {
                 state
                     .failed_transactions_total

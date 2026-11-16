@@ -108,6 +108,27 @@ pub struct Config {
     #[serde(default = "default_mempool_max_attestations_per_oracle")]
     pub mempool_max_attestations_per_oracle: usize,
 
+    /// Pool-wide bound on pending transactions whose sender no signature
+    /// proves (most legacy types). They have no per-sender bucket, since any
+    /// sender address they carry could be someone else's. Default: 20000
+    /// transactions and 16 MiB, leaving most of the pool to signed traffic.
+    #[serde(default = "default_mempool_max_unauthenticated_txs")]
+    pub mempool_max_unauthenticated_txs: usize,
+    #[serde(default = "default_mempool_max_unauthenticated_bytes")]
+    pub mempool_max_unauthenticated_bytes: usize,
+
+    /// Pool-wide bound on pending contribution and forecast reveals. A reveal
+    /// is unsigned; on the node's ingress it is admitted only for a known
+    /// commit, and this bounds reveals on every other path too. Default 10000.
+    #[serde(default = "default_mempool_max_pending_reveals")]
+    pub mempool_max_pending_reveals: usize,
+
+    /// Total pending-transaction count bound (#2700). Default
+    /// `MEMPOOL_CAPACITY` (50000). At the bound a transaction is admitted only
+    /// by evicting a cheaper or unauthenticated entry.
+    #[serde(default = "default_mempool_max_txs")]
+    pub mempool_max_txs: usize,
+
     /// DA challenge producer interval in seconds. Set to 0 to disable.
     #[serde(default = "default_da_challenge_interval_secs")]
     pub da_challenge_interval_secs: u64,
@@ -168,6 +189,22 @@ fn default_mempool_max_attestations_per_oracle() -> usize {
     1024
 }
 
+fn default_mempool_max_unauthenticated_txs() -> usize {
+    20_000
+}
+
+fn default_mempool_max_unauthenticated_bytes() -> usize {
+    16 * 1024 * 1024
+}
+
+fn default_mempool_max_pending_reveals() -> usize {
+    10_000
+}
+
+fn default_mempool_max_txs() -> usize {
+    crate::common::constants::MEMPOOL_CAPACITY
+}
+
 fn default_da_challenge_interval_secs() -> u64 {
     60
 }
@@ -214,6 +251,10 @@ impl Default for Config {
             mempool_verify_fee_per_unit: 0,
             mempool_max_txs_per_sender: default_mempool_max_txs_per_sender(),
             mempool_max_attestations_per_oracle: default_mempool_max_attestations_per_oracle(),
+            mempool_max_unauthenticated_txs: default_mempool_max_unauthenticated_txs(),
+            mempool_max_unauthenticated_bytes: default_mempool_max_unauthenticated_bytes(),
+            mempool_max_pending_reveals: default_mempool_max_pending_reveals(),
+            mempool_max_txs: default_mempool_max_txs(),
             da_challenge_interval_secs: default_da_challenge_interval_secs(),
             da_challenge_peer_count: default_da_challenge_peer_count(),
             da_challenge_timeout_secs: default_da_challenge_timeout_secs(),

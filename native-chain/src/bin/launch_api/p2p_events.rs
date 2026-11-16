@@ -2411,15 +2411,15 @@ async fn run_p2p_event_loop_inner(
                     }
                 }
                 // Released before the pool lock, as every other ingress does.
-                let (signing_keys, height, admissible) = {
+                let (signing_keys, height, admissible, chain_commits) = {
                     let chain = blockchain.read().await;
-                    let admissible = admissible_gossip_txs(&chain.state, chain.height, decoded);
-                    (chain.state.signing_keys.clone(), chain.height, admissible)
+                    let (admissible, chain_commits) = gossip_batch(&chain.state, chain.height, decoded);
+                    (chain.state.signing_keys.clone(), chain.height, admissible, chain_commits)
                 };
                 let mut mp = mempool.write().await;
                 for tx in admissible {
                     // Mempool naturally rejects duplicates.
-                    let _ = ingest_gossiped_transaction_at_height(&mut mp, tx, &signing_keys, Some(height));
+                    let _ = ingest_gossiped_transaction_with_chain_commits(&mut mp, tx, &signing_keys, Some(height), &|id| chain_commits.contains(id));
                 }
             },
 
@@ -3393,13 +3393,64 @@ pub(crate) fn ingest_gossiped_transaction(
     ingest_gossiped_transaction_at_height(mempool, tx, signing_keys, None)
 }
 
+/// A gossip batch ready for the pool: the admissible transactions, commits
+/// before reveals (so a reveal batched with its commit is admitted), and the
+/// commit ids of its reveals that are on chain. Read under one chain lock.
+pub(crate) fn gossip_batch(
+    state: &wrfcoin_native_chain::blockchain::state::State,
+    height: u64,
+    decoded: Vec<Transaction>,
+) -> (Vec<Transaction>, std::collections::HashSet<String>) {
+    let mut admissible = admissible_gossip_txs(state, height, decoded);
+    admissible.sort_by_key(|tx| tx.parse_reveal_payload().is_some());
+    let chain_commits = reveal_commits_on_chain(state, &admissible);
+    (admissible, chain_commits)
+}
+
+/// The commit ids of the reveals in `txs` that are on chain, read under the
+/// same chain lock as the rest of the gossip batch's checks.
+pub(crate) fn reveal_commits_on_chain(
+    state: &wrfcoin_native_chain::blockchain::state::State,
+    txs: &[Transaction],
+) -> std::collections::HashSet<String> {
+    txs.iter()
+        .filter_map(|tx| tx.parse_reveal_payload())
+        .map(|reveal| reveal.commit_id)
+        .filter(|id| state.pending_commits.contains_key(id))
+        .collect()
+}
+
 /// The height is obtained from the same canonical chain read as signing keys.
 /// Unknown height remains fail-closed; peers cannot select the activation gate.
+/// No reveal-commit check; the live ingress uses
+/// [`ingest_gossiped_transaction_with_chain_commits`].
 pub(crate) fn ingest_gossiped_transaction_at_height(
     mempool: &mut Mempool,
     tx: Transaction,
     signing_keys: &wrfcoin_native_chain::security::key_registry::SigningKeyRegistry,
     current_height: Option<u64>,
+) -> GossipIngest {
+    ingest_gossiped_transaction_checked(mempool, tx, signing_keys, current_height, None)
+}
+
+/// As [`ingest_gossiped_transaction_at_height`], and a reveal is admitted only
+/// when its commit is on chain (`commit_on_chain`) or pending in the pool.
+pub(crate) fn ingest_gossiped_transaction_with_chain_commits(
+    mempool: &mut Mempool,
+    tx: Transaction,
+    signing_keys: &wrfcoin_native_chain::security::key_registry::SigningKeyRegistry,
+    current_height: Option<u64>,
+    commit_on_chain: &dyn Fn(&str) -> bool,
+) -> GossipIngest {
+    ingest_gossiped_transaction_checked(mempool, tx, signing_keys, current_height, Some(commit_on_chain))
+}
+
+fn ingest_gossiped_transaction_checked(
+    mempool: &mut Mempool,
+    tx: Transaction,
+    signing_keys: &wrfcoin_native_chain::security::key_registry::SigningKeyRegistry,
+    current_height: Option<u64>,
+    commit_on_chain: Option<&dyn Fn(&str) -> bool>,
 ) -> GossipIngest {
     // Node admission policy (no consensus effect): station registrations are
     // admitted only through the operator-only registrations route, which
@@ -3435,12 +3486,118 @@ pub(crate) fn ingest_gossiped_transaction_at_height(
         }
         return GossipIngest::RefusedByPolicy("station_owner_tx_gossip");
     }
-    match mempool.add_transaction_with_signing_keys_at_height(tx, Some(signing_keys), current_height) {
+    let admitted = match commit_on_chain {
+        Some(commit_on_chain) => mempool.add_transaction_with_chain_commits(
+            tx,
+            Some(signing_keys),
+            current_height,
+            commit_on_chain,
+        ),
+        None => mempool.add_transaction_with_signing_keys_at_height(tx, Some(signing_keys), current_height),
+    };
+    match admitted {
         Ok(()) => GossipIngest::Admitted,
         Err(e) => {
             log::debug!("P2P transaction rejected by mempool: {e}");
             GossipIngest::Rejected
         },
+    }
+}
+
+#[cfg(test)]
+mod reveal_commit_gossip_tests {
+    use super::*;
+    use wrfcoin_native_chain::blockchain::state::State;
+    use wrfcoin_native_chain::config::settings::Config;
+    use wrfcoin_native_chain::security::key_registry::SigningKeyRegistry;
+    use wrfcoin_shared_protocol::blockchain::transaction::{CommitPayload, TransactionInput, TransactionOutput};
+    use wrfcoin_shared_protocol::contributions::commit_reveal::CommitRecord;
+    use wrfcoin_shared_protocol::crypto::hash::hash_string;
+    use wrfcoin_shared_protocol::crypto::signature::PrivateKey;
+
+    fn launch_tx(tx_type: TransactionType, data: String, tag: &str) -> Transaction {
+        let mut tx = Transaction::new(
+            vec![TransactionInput { txid: hash_string(tag), vout: 0, signature: None, public_key: None, coinbase_data: None }],
+            vec![TransactionOutput { amount: 1, address: format!("wrf-{tag}"), script: "OP_TRUE".to_string(), nft_data: None }],
+        );
+        tx.tx_type = tx_type;
+        tx.data = Some(data);
+        tx.set_id();
+        tx
+    }
+
+    /// A reveal and its commit id.
+    fn reveal(tag: &str) -> (Transaction, String) {
+        let station_id = format!("station-{tag}");
+        let nonce = format!("nonce-{tag}");
+        let data = serde_json::json!({ "t": tag });
+        let commit_id = Transaction::compute_commit_id(&data, &nonce, &station_id, 1_700_000_000, "contribution");
+        let payload = serde_json::json!({
+            "commit_id": commit_id, "station_id": station_id, "timestamp": 1_700_000_000_i64,
+            "contribution_type": "contribution", "data": data, "nonce": nonce,
+        });
+        (launch_tx(TransactionType::ContributionReveal, payload.to_string(), tag), commit_id)
+    }
+
+    fn commit(commit_id: &str, tag: &str) -> Transaction {
+        use rand::SeedableRng;
+        let key = PrivateKey::generate(&mut rand::rngs::StdRng::seed_from_u64(61));
+        let mut payload = CommitPayload {
+            commit_id: commit_id.to_string(),
+            station_id: "station-gossip".to_string(),
+            timestamp: 1_700_000_000,
+            contribution_type: "contribution".to_string(),
+            auth_pubkey: None,
+            auth_signature: None,
+        };
+        payload.sign_authorization(&key);
+        launch_tx(TransactionType::ContributionCommit, serde_json::to_string(&payload).unwrap(), tag)
+    }
+
+    fn ingest_batch(state: &State, mp: &mut Mempool, batch: Vec<Transaction>) -> Vec<GossipIngest> {
+        let keys = SigningKeyRegistry::default();
+        let (admissible, chain_commits) = gossip_batch(state, 1, batch);
+        admissible
+            .into_iter()
+            .map(|tx| {
+                ingest_gossiped_transaction_with_chain_commits(mp, tx, &keys, Some(1), &|id| chain_commits.contains(id))
+            })
+            .collect()
+    }
+
+    /// Gossiped reveals: refused for an unknown commit, admitted for a commit
+    /// on chain, and admitted when the batch carries the commit even if the
+    /// reveal comes first in it.
+    #[test]
+    fn gossiped_reveal_needs_a_known_commit() {
+        let mut state = State::new();
+        let (on_chain, on_chain_id) = reveal("on-chain");
+        state.pending_commits.insert(
+            on_chain_id.clone(),
+            CommitRecord {
+                commit_id: on_chain_id.clone(),
+                station_id: "station-on-chain".to_string(),
+                contribution_type: "contribution".to_string(),
+                provenance_class: Default::default(),
+                committed_at: 1,
+                commit_expires_at: 100,
+                reveal_expires_at: 100,
+            },
+        );
+        let (unknown, _) = reveal("unknown");
+        let (batched, batched_id) = reveal("batched");
+        let batched_commit = commit(&batched_id, "batched-commit");
+
+        let mut mp = Mempool::new(&Config::default());
+        assert_eq!(ingest_batch(&state, &mut mp, vec![unknown]), vec![GossipIngest::Rejected]);
+        assert_eq!(mp.size(), 0, "a reveal for an unknown commit is not stored");
+        assert_eq!(ingest_batch(&state, &mut mp, vec![on_chain]), vec![GossipIngest::Admitted]);
+        assert_eq!(
+            ingest_batch(&state, &mut mp, vec![batched, batched_commit]),
+            vec![GossipIngest::Admitted, GossipIngest::Admitted],
+            "the commit is ingested first, so its reveal in the same batch is admitted"
+        );
+        assert_eq!(mp.size(), 3);
     }
 }
 
@@ -8117,7 +8274,7 @@ mod tests {
         use wrfcoin_shared_protocol::consensus::node_share_contracts::NodeBondAction;
         let source = include_str!("p2p_events.rs");
         let ingress = source.split("P2pEvent::NewTransactions(tx_bytes_vec) => {").nth(1).unwrap().split("P2pEvent::PeerConnected").next().unwrap();
-        assert!(ingress.contains("ingest_gossiped_transaction_at_height(&mut mp, tx, &signing_keys, Some(height))"), "actual P2P ingress must pass canonical height to the exercised helper");
+        assert!(ingress.contains("ingest_gossiped_transaction_with_chain_commits(&mut mp, tx, &signing_keys, Some(height),"), "actual P2P ingress must pass canonical height to the exercised helper");
         let _state = f::state();
         let tx = f::transaction(&f::auth(10, 1, 0, NodeBondAction::Deposit, 1), 1_000_000);
         let keys = wrfcoin_native_chain::security::key_registry::SigningKeyRegistry::default();

@@ -20,6 +20,18 @@ use std::time::{Duration, Instant};
 const MAX_COMMIT_REVEAL_PAYLOAD_BYTES: usize = 64 * 1024;
 const MAX_ORACLE_ATTESTATION_PAYLOAD_BYTES: usize = 32 * 1024;
 
+/// The admission bound a pending transaction counts against. See
+/// `Mempool::admission_bucket`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AdmissionBucket {
+    /// An identity admission verified by signature; capped per identity.
+    Signed(String),
+    /// A reveal, keyed on its commit id.
+    Reveal(String),
+    /// Nothing proves who sent it; pool-wide cap.
+    Unauthenticated,
+}
+
 fn is_all_zero_signature_hex(signature_hex: &str) -> bool {
     Signature::from_hex(signature_hex)
         .map(|signature| signature.as_bytes().iter().all(|byte| *byte == 0))
@@ -112,6 +124,16 @@ pub struct Mempool {
     /// enforce `config.mempool_max_txs_per_sender` at admission so one funded
     /// key cannot monopolize the pool.
     per_sender_count: FxHashMap<String, usize>,
+
+    /// Pending transactions no signature attributes to anyone
+    /// ([`AdmissionBucket::Unauthenticated`]), and their bytes. Bounded by
+    /// `mempool_max_unauthenticated_txs` / `_bytes`.
+    unauthenticated_count: usize,
+    unauthenticated_bytes: usize,
+
+    /// Pending contribution/forecast reveals. Bounded by
+    /// `mempool_max_pending_reveals`.
+    pending_reveals: usize,
 
     /// #2168 user-operation lane: account-abstraction operations, held
     /// SEPARATELY from `transactions` and bounded independently.
@@ -254,48 +276,179 @@ impl Mempool {
             protocol_replay_keys: FxHashSet::default(),
             node_pending: BTreeMap::new(),
             per_sender_count: FxHashMap::default(),
+            unauthenticated_count: 0,
+            unauthenticated_bytes: 0,
+            pending_reveals: 0,
             partition_mode: PartitionMode::default(),
         }
     }
 
-    /// Sender key for the per-sender admission cap (#2039). Uses the hex sender
-    /// address; a single, central definition so admission and every removal
-    /// path agree on the key.
+    /// Which admission bound covers `tx` (#2039 per-sender cap and the
+    /// unauthenticated cap). A pure function of the transaction, so admission
+    /// and every removal path agree.
     ///
-    /// An oracle attestation is keyed on the oracle id in its payload instead.
-    /// Its sender address is the zero address whenever the oracle id is a
-    /// 64-hex key rather than an address, and the zero address is shared by
-    /// every transaction built without a sender, so under the address key a
-    /// full zero bucket would refuse attestations. Only an attestation signed
-    /// by a registered oracle key is ever stored, so the oracle id cannot be
-    /// used to open extra buckets. Its cap is
-    /// `mempool_max_attestations_per_oracle` (see [`Self::sender_cap`]).
+    /// The per-sender cap only means something for an identity the submitter
+    /// has to prove. A transaction's `sender_address` is an unsigned field for
+    /// most types, so counting those under it let anyone fill another
+    /// account's bucket (or the zero bucket every station shares) with
+    /// transactions of their own making. So:
     ///
-    /// A contribution or forecast reveal is keyed on its commit id. A reveal
-    /// carries no signature, so its sender address is whatever the submitter
-    /// wrote (the zero address for a station id that is not an address).
-    /// Counting it there would let anyone fill that sender's bucket, including
-    /// the zero bucket every station's reveal shares, with reveals of their
-    /// own making. The pool already holds at most one reveal per commit id
-    /// (its replay key), so this key adds no slots an attacker could not get
-    /// by writing a different sender address; the pool's byte and count caps
-    /// still bound reveals in total.
-    fn sender_key(tx: &Transaction) -> String {
-        if let Some(attestation) = tx.parse_oracle_attestation_payload() {
-            return format!("oracle-attestation:{}", attestation.oracle_id);
+    /// - [`AdmissionBucket::Signed`]: the identity a signature check in
+    ///   admission verified before the transaction is stored. Each arm below
+    ///   names that check. Capped per identity.
+    /// - [`AdmissionBucket::Reveal`]: a reveal, keyed on its commit id. The
+    ///   pool holds one reveal per commit id (its replay key) and, on the
+    ///   production paths, only for a commit that is on chain or pending here
+    ///   (see [`Self::add_transaction_with_chain_commits`]), so reveals are
+    ///   bounded by signed commits.
+    /// - [`AdmissionBucket::Unauthenticated`]: nothing proves who sent it. No
+    ///   per-sender bucket; bounded by the pool-wide
+    ///   `mempool_max_unauthenticated_txs` / `_bytes` caps instead, so these
+    ///   cannot crowd out signed transactions either.
+    fn admission_bucket(tx: &Transaction) -> AdmissionBucket {
+        use AdmissionBucket::{Reveal, Signed, Unauthenticated};
+        match tx.tx_type {
+            // `validate_launch_payload_and_replay_key`: registered Oracle key.
+            TransactionType::OracleAttestation => tx
+                .parse_oracle_attestation_payload()
+                .map_or(Unauthenticated, |a| Signed(format!("oracle-attestation:{}", a.oracle_id))),
+            // Every signer is a registered oracle key (ForecastScore block).
+            TransactionType::ForecastScore => {
+                crate::consensus::forecast_late_score::ForecastScorePayload::parse(tx)
+                    .and_then(|p| p.signatures.first().map(|s| s.oracle.clone()))
+                    .map_or(Unauthenticated, |oracle| Signed(format!("oracle-attestation:{oracle}")))
+            },
+            // `verify_commit_authorization`: signed by `auth_pubkey`.
+            TransactionType::ContributionCommit | TransactionType::ForecastCommit => tx
+                .parse_commit_payload()
+                .and_then(|p| p.auth_pubkey)
+                .map_or(Unauthenticated, |key| Signed(format!("commit-key:{key}"))),
+            TransactionType::ContributionReveal | TransactionType::ForecastReveal => tx
+                .parse_reveal_payload()
+                .map_or(Unauthenticated, |r| Reveal(format!("reveal:{}", r.commit_id))),
+            // `verify_transparent_transfer_authorization_for_admission`: bound
+            // to `from`. Otherwise `verify_input_signatures`: every input is
+            // signed by its `public_key`.
+            TransactionType::Transfer if !tx.is_coinbase() => {
+                if let Some(p) = tx.parse_transparent_transfer_payload() {
+                    Signed(format!("account:{}", p.from))
+                } else {
+                    tx.inputs
+                        .first()
+                        .and_then(|i| i.public_key.clone())
+                        .map_or(Unauthenticated, |key| Signed(format!("input-key:{key}")))
+                }
+            },
+            // `verify_stake_authorization`: bound to `account`.
+            TransactionType::Stake | TransactionType::Unstake => tx
+                .parse_stake_auth_payload()
+                .map_or(Unauthenticated, |p| Signed(format!("account:{}", p.account))),
+            // `owner_signature_valid`: the owner key's address is `account`.
+            TransactionType::SecurityKeyAction => tx
+                .parse_security_key_action_payload()
+                .map_or(Unauthenticated, |p| Signed(format!("account:{}", p.account.trim()))),
+            // `verify_stateless`: a Register is signed by the owner key, whose
+            // address is `owner`. A Revoke's signature is checked only at
+            // apply, so it is not proof here.
+            TransactionType::SessionKeyAction => {
+                match crate::accounts::session_keys::SessionKeyActionPayload::parse(tx) {
+                    Some(crate::accounts::session_keys::SessionKeyAction::Register { owner, .. }) => {
+                        Signed(format!("account:{}", owner.to_hex()))
+                    },
+                    _ => Unauthenticated,
+                }
+            },
+            // `SignedSendAllowlistAction::verify` / `SignedAdvisoryAction::verify`:
+            // the signing key's (or passkey's) address is `account`, and
+            // `parse` requires `account == sender_address`.
+            TransactionType::SendAllowlist => {
+                crate::accounts::send_allowlist::SignedSendAllowlistAction::parse(tx)
+                    .map_or(Unauthenticated, |p| Signed(format!("account:{}", p.account.to_hex())))
+            },
+            TransactionType::AdvisoryGovernance => {
+                crate::governance::advisory::SignedAdvisoryAction::parse(tx)
+                    .map_or(Unauthenticated, |p| Signed(format!("account:{}", p.account.to_hex())))
+            },
+            // Node intents: the owner's signature covers `sender_address`
+            // (`node_admission`; verified in the Node* blocks).
+            kind if node_admission::is_node_keyed(kind) => {
+                Signed(format!("node:{}", tx.sender_address.to_hex()))
+            },
+            // Verified against this node's schedule-extension authority.
+            TransactionType::FeatureScheduleExtension => Signed("schedule-extension-authority".to_string()),
+            _ => Unauthenticated,
         }
-        if let Some(reveal) = tx.parse_reveal_payload() {
-            return format!("reveal:{}", reveal.commit_id);
-        }
-        tx.sender_address.to_hex()
     }
 
-    /// The admission cap for the bucket [`Self::sender_key`] puts `tx` in.
-    fn sender_cap(&self, tx: &Transaction) -> usize {
-        if tx.tx_type == TransactionType::OracleAttestation {
-            self.config.mempool_max_attestations_per_oracle
+    /// The per-key cap for a [`AdmissionBucket::Signed`] or
+    /// [`AdmissionBucket::Reveal`] key, and what the refusal calls it. Decided
+    /// by the key [`Self::admission_bucket`] built from the parsed payload, so
+    /// a transaction typed as an attestation whose payload does not parse is
+    /// never given the per-oracle cap.
+    fn bucket_cap(&self, key: &str) -> (usize, &'static str) {
+        if key.starts_with("oracle-attestation:") {
+            (self.config.mempool_max_attestations_per_oracle, "per-oracle")
         } else {
-            self.config.mempool_max_txs_per_sender
+            (self.config.mempool_max_txs_per_sender, "per-sender")
+        }
+    }
+
+    /// Whether `tx` counts as unauthenticated for eviction at the count bound.
+    fn is_unattributed(tx: &Transaction) -> bool {
+        !matches!(Self::admission_bucket(tx), AdmissionBucket::Signed(_))
+    }
+
+    /// Read-only plan for the total-count bound (#2700): at the bound, one
+    /// pending entry is evicted for `tx` when it pays a lower fee rate, or the
+    /// same fee rate while unattributed (unauthenticated or a reveal) and `tx`
+    /// is signed. Otherwise `tx` is refused. Without this, a flood of cheap
+    /// entries could fill the pool and lock every later transaction out until
+    /// they expire. High-priority entries and `tx`'s own in-pool ancestors are
+    /// never chosen. The scan is bounded, cheapest first.
+    fn plan_count_eviction(&self, tx: &Transaction, tx_size: usize) -> Result<Option<Hash>> {
+        if self.transactions.len() < self.config.mempool_max_txs {
+            return Ok(None);
+        }
+        const SCAN_LIMIT: usize = 1024;
+        let incoming_rate = Self::fee_rate_milli(tx.fee, tx_size);
+        let incoming_signed = !Self::is_unattributed(tx);
+        for (Reverse(rate), _, tx_id) in self.fee_order.keys().rev().take(SCAN_LIMIT) {
+            if *rate > incoming_rate {
+                break;
+            }
+            if tx.inputs.iter().any(|input| input.txid == *tx_id) {
+                continue;
+            }
+            if let Some(TxPriority::High) = self.priorities.get(tx_id) {
+                continue;
+            }
+            let Some(entry) = self.transactions.get(tx_id) else {
+                continue;
+            };
+            if *rate < incoming_rate || (incoming_signed && Self::is_unattributed(entry)) {
+                return Ok(Some(*tx_id));
+            }
+        }
+        Err(anyhow!(
+            "transaction rejected: mempool is at capacity ({} transactions)",
+            self.config.mempool_max_txs
+        ))
+    }
+
+    /// Record an admitted transaction in its admission bound.
+    fn note_admitted(&mut self, tx: &Transaction, tx_size: usize) {
+        match Self::admission_bucket(tx) {
+            AdmissionBucket::Signed(key) => {
+                *self.per_sender_count.entry(key).or_insert(0) += 1;
+            },
+            AdmissionBucket::Reveal(key) => {
+                *self.per_sender_count.entry(key).or_insert(0) += 1;
+                self.pending_reveals += 1;
+            },
+            AdmissionBucket::Unauthenticated => {
+                self.unauthenticated_count += 1;
+                self.unauthenticated_bytes = self.unauthenticated_bytes.saturating_add(tx_size);
+            },
         }
     }
 
@@ -320,15 +473,26 @@ impl Mempool {
         fee.saturating_mul(FEE_RATE_MILLI_SCALE) / (tx_size as u64).max(1)
     }
 
-    /// Decrement a sender's unconfirmed-tx count (#2039), removing the entry at
-    /// zero so the map does not grow unbounded. Called from every removal path
-    /// in lock-step with `transactions.remove` to keep the count exact.
-    fn decr_sender(&mut self, sender_key: &str) {
-        if let Some(count) = self.per_sender_count.get_mut(sender_key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.per_sender_count.remove(sender_key);
-            }
+    /// Release a removed transaction's admission slot (#2039), removing a
+    /// per-key entry at zero so the map does not grow unbounded. Called from
+    /// every removal path in lock-step with `transactions.remove`.
+    fn note_removed(&mut self, tx: &Transaction) {
+        match Self::admission_bucket(tx) {
+            AdmissionBucket::Signed(key) | AdmissionBucket::Reveal(key) => {
+                if matches!(Self::admission_bucket(tx), AdmissionBucket::Reveal(_)) {
+                    self.pending_reveals = self.pending_reveals.saturating_sub(1);
+                }
+                if let Some(count) = self.per_sender_count.get_mut(&key) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.per_sender_count.remove(&key);
+                    }
+                }
+            },
+            AdmissionBucket::Unauthenticated => {
+                self.unauthenticated_count = self.unauthenticated_count.saturating_sub(1);
+                self.unauthenticated_bytes = self.unauthenticated_bytes.saturating_sub(tx.size());
+            },
         }
     }
 
@@ -407,8 +571,40 @@ impl Mempool {
 
     /// Node bond admission needs a canonical height; legacy callers retain
     /// exactly their existing admission behavior and refuse Node intents.
+    ///
+    /// Does not check that a reveal's commit is known (no chain view); the
+    /// node's submit route and gossip ingress use
+    /// [`Self::add_transaction_with_chain_commits`].
     pub fn add_transaction_with_signing_keys_at_height(
         &mut self, tx: Transaction, signing_keys: Option<&SigningKeyRegistry>, current_height: Option<u64>,
+    ) -> Result<()> {
+        self.add_transaction_checked(tx, signing_keys, current_height, None)
+    }
+
+    /// Admission for the node's own ingress (submit route, gossip): as
+    /// [`Self::add_transaction_with_signing_keys_at_height`], and a contribution
+    /// or forecast reveal is refused unless its commit is known, either on
+    /// chain (`commit_on_chain`, the canonical state's pending commits) or
+    /// pending in this pool. A pending commit counts, because a reveal can
+    /// arrive while its commit still waits to be mined. Checked before
+    /// anything else is computed, stored or counted.
+    ///
+    /// Node policy only: block validity applies its own commit checks.
+    pub fn add_transaction_with_chain_commits(
+        &mut self, tx: Transaction, signing_keys: Option<&SigningKeyRegistry>, current_height: Option<u64>,
+        commit_on_chain: &dyn Fn(&str) -> bool,
+    ) -> Result<()> {
+        self.add_transaction_checked(tx, signing_keys, current_height, Some(commit_on_chain))
+    }
+
+    /// Whether a commit id is pending in this pool (its commit replay key).
+    pub fn has_pending_commit(&self, commit_id: &str) -> bool {
+        self.protocol_replay_keys.contains(&format!("commit:{commit_id}"))
+    }
+
+    fn add_transaction_checked(
+        &mut self, tx: Transaction, signing_keys: Option<&SigningKeyRegistry>, current_height: Option<u64>,
+        commit_on_chain: Option<&dyn Fn(&str) -> bool>,
     ) -> Result<()> {
         // Partition-mode gate (#1217). A node in a minority partition
         // must refuse new writes because any block it produces with
@@ -437,6 +633,16 @@ impl Mempool {
         // Basic validation
         if !tx.validate_structure() {
             return Err(anyhow!("Invalid transaction structure"));
+        }
+        // A reveal for a commit nobody made is refused before any other work.
+        if let Some(commit_on_chain) = commit_on_chain {
+            if let Some(reveal) = tx.parse_reveal_payload() {
+                if !self.has_pending_commit(&reveal.commit_id) && !commit_on_chain(&reveal.commit_id) {
+                    return Err(anyhow!(
+                        "SP_REVEAL_COMMIT_UNKNOWN: reveal rejected: its commit is neither on chain nor pending"
+                    ));
+                }
+            }
         }
         let node_key = node_admission::key(&tx);
         if node_key.is_some() {
@@ -689,11 +895,12 @@ impl Mempool {
         //
         // Checked before any mutation, alongside the other admission caps, so a
         // rejected transaction leaves no trace in the pool.
-        if self.transactions.len() >= MEMPOOL_CAPACITY {
-            return Err(anyhow!(
-                "transaction rejected: mempool is at capacity ({MEMPOOL_CAPACITY} transactions)"
-            ));
-        }
+        //
+        // At the bound, admission evicts one cheaper (or, at the same fee
+        // rate, unattributed) entry instead of refusing; see
+        // `plan_count_eviction`. Planned here, applied with the byte-capacity
+        // evictions once every fallible step has passed.
+        let count_victim = self.plan_count_eviction(&tx, tx_size)?;
 
         // #2039: per-sender admission cap. Bounds how much of the pool a single
         // (spoofable) sender key can occupy so one funded key cannot monopolize
@@ -701,18 +908,40 @@ impl Mempool {
         // only after the transaction is actually stored, and decremented on
         // every removal path, so a rejected tx never leaks a slot.
         //
-        // This check only reads the count. For an attestation the key is the
-        // payload's oracle id, which is not verified yet; the signature and
-        // registered-oracle checks below run before the transaction is stored
-        // and counted, so a forged attestation naming an oracle is refused
-        // without taking one of that oracle's slots.
-        let sender_key = Self::sender_key(&tx);
-        let sender_cap = self.sender_cap(&tx);
-        if self.per_sender_count.get(&sender_key).copied().unwrap_or(0) >= sender_cap {
-            return Err(anyhow!(
-                "transaction rejected: sender has reached the mempool per-sender limit ({})",
-                sender_cap
-            ));
+        // These checks only read the counts. For a signed type the key is the
+        // payload's claimed identity, not verified yet; the signature checks
+        // below run before the transaction is stored and counted, so a forged
+        // transaction naming someone is refused without taking their slot.
+        match Self::admission_bucket(&tx) {
+            AdmissionBucket::Signed(key) | AdmissionBucket::Reveal(key) => {
+                let (cap, kind) = self.bucket_cap(&key);
+                if self.per_sender_count.get(&key).copied().unwrap_or(0) >= cap {
+                    return Err(anyhow!(
+                        "transaction rejected: sender has reached the mempool {kind} limit ({cap})"
+                    ));
+                }
+                if key.starts_with("reveal:")
+                    && self.pending_reveals >= self.config.mempool_max_pending_reveals
+                {
+                    return Err(anyhow!(
+                        "transaction rejected: the mempool's pending-reveal limit is reached ({})",
+                        self.config.mempool_max_pending_reveals
+                    ));
+                }
+            },
+            AdmissionBucket::Unauthenticated => {
+                if self.unauthenticated_count >= self.config.mempool_max_unauthenticated_txs
+                    || self.unauthenticated_bytes.saturating_add(tx_size)
+                        > self.config.mempool_max_unauthenticated_bytes
+                {
+                    return Err(anyhow!(
+                        "transaction rejected: the mempool's unauthenticated-transaction limit is reached \
+                         ({} transactions, {} bytes)",
+                        self.config.mempool_max_unauthenticated_txs,
+                        self.config.mempool_max_unauthenticated_bytes
+                    ));
+                }
+            },
         }
 
         // Forecast late score: refused until the feature is in force at the
@@ -919,11 +1148,16 @@ impl Mempool {
         // read-only PLAN and an infallible APPLY so an Err leaves every pool
         // index byte-identical (#2555) — no staged clone of the pool, no
         // journal: nothing is mutated until nothing can fail.
-        if self.current_size + tx_size > self.max_size {
+        let count_victim_size =
+            count_victim.and_then(|id| self.transactions.get(&id)).map_or(0, |entry| entry.size());
+        if self.current_size.saturating_sub(count_victim_size) + tx_size > self.max_size {
             let victims = self.plan_capacity_evictions(&tx, tx_size)?;
             for victim in &victims {
                 self.remove_transaction(victim);
             }
+        }
+        if let Some(victim) = count_victim {
+            self.remove_transaction(&victim);
         }
         if let Some(copy) = replaced_node_copy {
             self.remove_transaction(&copy);
@@ -965,11 +1199,12 @@ impl Mempool {
         let abs_fee = tx.fee;
 
         // Store transaction — Arc avoids deep clone on every retrieval
-        self.transactions.insert(tx_id, Arc::new(tx));
+        let stored = Arc::new(tx);
+        self.transactions.insert(tx_id, Arc::clone(&stored));
         self.timestamps.insert(tx_id, Instant::now());
         self.current_size += tx_size;
-        // #2039: count this sender's slot (decremented on every removal path).
-        *self.per_sender_count.entry(sender_key).or_insert(0) += 1;
+        // #2039: count this transaction's slot (released on every removal path).
+        self.note_admitted(&stored, tx_size);
         if let Some(key) = protocol_replay_key {
             self.protocol_replay_keys.insert(key);
         }
@@ -1050,7 +1285,7 @@ impl Mempool {
             // Update mempool size
             self.current_size = self.current_size.saturating_sub(tx.size());
             // #2039: keep the per-sender count exact on removal.
-            self.decr_sender(&Self::sender_key(&tx));
+            self.note_removed(&tx);
             self.forget_node_key(&tx);
 
             // Remove from fee-rate ordered index (O(log n))
@@ -1357,7 +1592,7 @@ impl Mempool {
             if let Some(tx) = self.transactions.remove(tx_id) {
                 self.current_size = self.current_size.saturating_sub(tx.size());
                 // #2039: keep the per-sender count exact on removal.
-                self.decr_sender(&Self::sender_key(&tx));
+                self.note_removed(&tx);
                 self.forget_node_key(&tx);
 
                 // Remove from fee-rate index.
@@ -1422,7 +1657,7 @@ impl Mempool {
             if let Some(tx) = self.transactions.remove(tx_id) {
                 self.current_size = self.current_size.saturating_sub(tx.size());
                 // #2039: keep the per-sender count exact on removal.
-                self.decr_sender(&Self::sender_key(&tx));
+                self.note_removed(&tx);
                 self.forget_node_key(&tx);
                 if let Some((fee_rate, abs_fee)) = self.tx_fee_rates.remove(tx_id) {
                     self.fee_order.remove(&(Reverse(fee_rate), Reverse(abs_fee), *tx_id));
@@ -1483,6 +1718,9 @@ impl Mempool {
         // operator cleared an already-empty mempool, with no transactions left
         // to explain the rejection.
         self.per_sender_count.clear();
+        self.unauthenticated_count = 0;
+        self.unauthenticated_bytes = 0;
+        self.pending_reveals = 0;
         log::warn!("Operator mempool clear: removed all {} pending transactions", count);
         count
     }
@@ -2247,6 +2485,24 @@ mod tests {
         tx
     }
 
+    /// A contribution commit signed by the key seeded with `seed`; distinct
+    /// `tag`s give distinct commits from the same signer.
+    fn signed_commit(seed: u64, tag: &str) -> Transaction {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let private_key = PrivateKey::generate(&mut rng);
+        let mut payload = CommitPayload {
+            commit_id: format!("commit-{seed}-{tag}"),
+            station_id: format!("station-{seed}"),
+            timestamp: 1_700_000_000_i64,
+            contribution_type: "contribution".to_string(),
+            auth_pubkey: None,
+            auth_signature: None,
+        };
+        payload.sign_authorization(&private_key);
+        let json = serde_json::to_string(&payload).expect("CommitPayload serialization failed");
+        build_launch_tx(TransactionType::ContributionCommit, json, &format!("{seed}-{tag}"))
+    }
+
     #[test]
     fn fee_rate_ordering_highest_first() {
         let mut mempool = Mempool::new(&Config::default());
@@ -2720,7 +2976,7 @@ mod tests {
             .expect("zero-fee tx must be admitted with the floor disabled by default");
     }
 
-    /// The per-sender cap bounds one sender; a different sender is unaffected.
+    /// The per-sender cap bounds one signer; a different signer is unaffected.
     #[test]
     fn mempool_per_sender_cap_enforced() {
         let config = Config {
@@ -2729,26 +2985,69 @@ mod tests {
         };
         let mut mp = Mempool::new(&config);
 
-        // build_regular_tx_with_fee leaves the default (zero) sender_address, so
-        // these three share one sender key.
-        mp.add_transaction(build_regular_tx_with_fee(10, "cap-a"))
-            .expect("1st from sender admitted");
-        mp.add_transaction(build_regular_tx_with_fee(10, "cap-b"))
-            .expect("2nd from sender admitted");
+        mp.add_transaction(signed_commit(11, "cap-a")).expect("1st from signer admitted");
+        mp.add_transaction(signed_commit(11, "cap-b")).expect("2nd from signer admitted");
         let err = mp
-            .add_transaction(build_regular_tx_with_fee(10, "cap-c"))
-            .expect_err("3rd from the same sender must be rejected");
+            .add_transaction(signed_commit(11, "cap-c"))
+            .expect_err("3rd from the same signer must be rejected");
         assert!(
             err.to_string().contains("per-sender limit"),
             "unexpected error: {err}"
         );
 
-        // A different sender is unaffected by the first sender's cap.
-        let mut other = build_regular_tx_with_fee(10, "cap-other");
-        other.sender_address = Address([7u8; 20]);
-        other.set_id();
-        mp.add_transaction(other)
-            .expect("a different sender must still be admitted");
+        // A different signer is unaffected by the first signer's cap.
+        mp.add_transaction(signed_commit(12, "cap-other"))
+            .expect("a different signer must still be admitted");
+    }
+
+    /// Transactions no signature attributes to anyone have no per-sender
+    /// bucket; they share the pool-wide unauthenticated cap, by count and by
+    /// bytes, and a removal frees its slot.
+    #[test]
+    fn unauthenticated_transactions_are_bounded_pool_wide() {
+        let config = Config {
+            mempool_max_txs_per_sender: 1,
+            mempool_max_unauthenticated_txs: 3,
+            ..Config::default()
+        };
+        let mut mp = Mempool::new(&config);
+        let first = build_regular_tx_with_fee(10, "un-a");
+        let first_id = first.id.unwrap();
+        mp.add_transaction(first).expect("unauthenticated tx 1 (the per-sender cap of 1 does not apply)");
+        mp.add_transaction(build_regular_tx_with_fee(10, "un-b")).expect("unauthenticated tx 2");
+        let mut other_sender = build_regular_tx_with_fee(10, "un-c");
+        other_sender.sender_address = Address([5u8; 20]);
+        other_sender.set_id();
+        mp.add_transaction(other_sender).expect("unauthenticated tx 3");
+        let mut fresh_sender = build_regular_tx_with_fee(10, "un-d");
+        fresh_sender.sender_address = Address([6u8; 20]);
+        fresh_sender.set_id();
+        let err = mp
+            .add_transaction(fresh_sender.clone())
+            .expect_err("the pool-wide cap holds whatever sender address is written");
+        assert!(err.to_string().contains("unauthenticated-transaction limit"), "unexpected error: {err}");
+        // Signed traffic is not held back by a full unauthenticated cap.
+        mp.add_transaction(signed_commit(13, "signed-while-full"))
+            .expect("a signed transaction is admitted while the unauthenticated cap is full");
+        assert!(mp.remove_transaction(&first_id));
+        mp.add_transaction(fresh_sender).expect("a removal frees an unauthenticated slot");
+        assert_eq!(mp.unauthenticated_count, 3);
+        assert_eq!(mp.clear_all(), 4);
+        assert_eq!((mp.unauthenticated_count, mp.unauthenticated_bytes), (0, 0));
+
+        // The byte bound: room for exactly two of these.
+        let probe = build_regular_tx_with_fee(10, "by-a");
+        let config = Config {
+            mempool_max_unauthenticated_bytes: probe.size() * 2 + probe.size() / 2,
+            ..Config::default()
+        };
+        let mut mp = Mempool::new(&config);
+        mp.add_transaction(probe).expect("1st within the byte bound");
+        mp.add_transaction(build_regular_tx_with_fee(10, "by-b")).expect("2nd within the byte bound");
+        let err = mp
+            .add_transaction(build_regular_tx_with_fee(10, "by-c"))
+            .expect_err("3rd exceeds the unauthenticated byte bound");
+        assert!(err.to_string().contains("unauthenticated-transaction limit"), "unexpected error: {err}");
     }
 
     /// Oracle attestations are counted per oracle, not under the zero sender
@@ -2760,6 +3059,7 @@ mod tests {
         let config = Config {
             mempool_max_txs_per_sender: 2,
             mempool_max_attestations_per_oracle: 2,
+            mempool_max_unauthenticated_txs: 2,
             ..Config::default()
         };
         let mut mp = Mempool::new(&config);
@@ -2768,7 +3068,7 @@ mod tests {
         mp.add_transaction(build_regular_tx_with_fee(10, "fill-b"))
             .expect("2nd zero-sender tx admitted");
         mp.add_transaction(build_regular_tx_with_fee(10, "fill-c"))
-            .expect_err("vacuity guard: the zero-sender bucket is full");
+            .expect_err("vacuity guard: zero-sender (unauthenticated) transactions are at their cap");
 
         let mut registry = SigningKeyRegistry::default();
         let mut attest = |commit: &str| {
@@ -2787,9 +3087,9 @@ mod tests {
         attest("crowd-1")
             .expect("a registered oracle's attestation is admitted while the zero-sender bucket is full");
         attest("crowd-2").expect("the oracle's 2nd attestation is admitted");
-        let err = attest("crowd-3").expect_err("one oracle is still bounded by the per-sender cap");
+        let err = attest("crowd-3").expect_err("one oracle is still bounded by its per-oracle cap");
         assert!(
-            err.to_string().contains("per-sender limit"),
+            err.to_string().contains("per-oracle limit (2)"),
             "unexpected error: {err}"
         );
     }
@@ -2816,13 +3116,14 @@ mod tests {
         let config = Config {
             mempool_max_txs_per_sender: 1,
             mempool_max_attestations_per_oracle: CAP,
+            mempool_max_unauthenticated_txs: 1,
             ..Config::default()
         };
         let mut mp = Mempool::new(&config);
         mp.add_transaction(build_regular_tx_with_fee(10, "zero-fill"))
             .expect("zero-sender tx admitted");
         mp.add_transaction(build_regular_tx_with_fee(10, "zero-fill-2"))
-            .expect_err("vacuity guard: the zero-sender bucket is full");
+            .expect_err("vacuity guard: zero-sender transactions are at their cap");
 
         let mut registry = SigningKeyRegistry::default();
         let seeds = [7201_u64, 7202, 7203, 7204];
@@ -2837,7 +3138,7 @@ mod tests {
         let err = mp
             .add_transaction_with_signing_keys(over, Some(&registry))
             .expect_err("oracle 0 is bounded by its own cap");
-        assert!(err.to_string().contains(&format!("per-sender limit ({CAP})")), "unexpected error: {err}");
+        assert!(err.to_string().contains(&format!("per-oracle limit ({CAP})")), "unexpected error: {err}");
 
         for i in 0..CAP {
             for &seed in &seeds[1..] {
@@ -3007,6 +3308,220 @@ mod tests {
             .expect_err("a second reveal for the same commit is refused by its replay key");
     }
 
+    /// A transaction's `sender_address` is unsigned for most types. Before
+    /// this change the per-sender cap counted under it, so anyone could fill a
+    /// victim's bucket with their own unsigned transactions (and reveals) and
+    /// the victim's real, signed transactions were refused. Now unsigned
+    /// transactions do not count there, and a signed transaction counts under
+    /// the identity its signature proves, which a forger cannot claim.
+    #[test]
+    fn unsigned_transactions_cannot_fill_a_victims_bucket() {
+        let config = Config {
+            mempool_max_txs_per_sender: 2,
+            ..Config::default()
+        };
+        let mut mp = Mempool::new(&config);
+        let victim_seed = 41;
+        let victim_key = PrivateKey::generate(&mut StdRng::seed_from_u64(victim_seed));
+        let victim = Address::from_public_key(&PublicKey::from_private_key(&victim_key));
+
+        for i in 0..8 {
+            let mut junk = build_regular_tx_with_fee(10, &format!("aim-{i}"));
+            junk.sender_address = victim;
+            junk.set_id();
+            mp.add_transaction(junk).expect("an unsigned tx is admitted (pool-wide cap only)");
+            let tag = format!("aim-reveal-{i}");
+            let mut reveal = build_launch_tx(
+                TransactionType::ContributionReveal,
+                build_valid_payload(TransactionType::ContributionReveal, 0, &tag),
+                &tag,
+            );
+            reveal.sender_address = victim;
+            reveal.set_id();
+            mp.add_transaction(reveal).expect("a well-formed reveal is admitted");
+        }
+
+        // A forged commit claiming the victim's key: refused, no slot taken.
+        let mut forged: CommitPayload =
+            serde_json::from_str(signed_commit(victim_seed, "forged").data.as_deref().unwrap()).unwrap();
+        forged.commit_id = "commit-forged-other".to_string();
+        let mut forged_tx = build_launch_tx(
+            TransactionType::ContributionCommit,
+            serde_json::to_string(&forged).unwrap(),
+            "forged",
+        );
+        forged_tx.sender_address = victim;
+        forged_tx.set_id();
+        mp.add_transaction(forged_tx).expect_err("a commit the victim's key did not sign is refused");
+
+        for tag in ["own-1", "own-2"] {
+            let mut own = signed_commit(victim_seed, tag);
+            own.sender_address = victim;
+            own.set_id();
+            mp.add_transaction(own).expect("the victim's own signed commits keep their slots");
+        }
+        let mut third = signed_commit(victim_seed, "own-3");
+        third.sender_address = victim;
+        third.set_id();
+        mp.add_transaction(third).expect_err("the victim is still bounded by the per-sender cap");
+    }
+
+    /// A reveal whose commit is neither on chain nor pending is refused before
+    /// it is stored or counted; one whose commit is pending in the pool, or on
+    /// chain, is admitted. Applies to contribution and forecast reveals.
+    #[test]
+    fn reveal_needs_a_known_commit() {
+        for (reveal_type, commit_type, contribution_type) in [
+            (TransactionType::ContributionReveal, TransactionType::ContributionCommit, "contribution"),
+            (TransactionType::ForecastReveal, TransactionType::ForecastCommit, "forecast"),
+        ] {
+            let mut mp = Mempool::new(&Config::default());
+            let reveal_for = |tag: &str| {
+                let payload = build_valid_payload(reveal_type, 0, tag);
+                let commit_id = serde_json::from_str::<serde_json::Value>(&payload).unwrap()["commit_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                (build_launch_tx(reveal_type, payload, tag), commit_id)
+            };
+            let commit_for = |commit_id: &str, tag: &str| {
+                let private_key = PrivateKey::generate(&mut StdRng::seed_from_u64(51));
+                let mut payload = CommitPayload {
+                    commit_id: commit_id.to_string(),
+                    station_id: "station-x".to_string(),
+                    timestamp: 1_700_000_000_i64,
+                    contribution_type: contribution_type.to_string(),
+                    auth_pubkey: None,
+                    auth_signature: None,
+                };
+                payload.sign_authorization(&private_key);
+                build_launch_tx(commit_type, serde_json::to_string(&payload).unwrap(), tag)
+            };
+            let nowhere = |_: &str| false;
+
+            // Unknown commit: refused, nothing stored or counted.
+            let (junk, _) = reveal_for("unknown");
+            let err = mp
+                .add_transaction_with_chain_commits(junk, None, None, &nowhere)
+                .expect_err("a reveal for an unknown commit is refused");
+            assert!(err.to_string().contains("SP_REVEAL_COMMIT_UNKNOWN"), "unexpected error: {err}");
+            assert_eq!(mp.size(), 0);
+            assert!(mp.per_sender_count.is_empty() && mp.protocol_replay_keys.is_empty());
+
+            // Commit on chain: admitted.
+            let (on_chain, on_chain_id) = reveal_for("on-chain");
+            mp.add_transaction_with_chain_commits(on_chain, None, None, &|id| id == on_chain_id)
+                .expect("a reveal for a commit on chain is admitted");
+
+            // Commit still pending in this pool: admitted (the commit/reveal race).
+            let (pending, pending_id) = reveal_for("pending");
+            let commit = commit_for(&pending_id, "pending-commit");
+            mp.add_transaction(commit).expect("commit admitted");
+            mp.add_transaction_with_chain_commits(pending, None, None, &nowhere)
+                .expect("a reveal for a commit pending in the pool is admitted");
+
+            // A pending commit that left the pool no longer vouches for a reveal.
+            let (late, late_id) = reveal_for("late");
+            let late_commit = commit_for(&late_id, "late-commit");
+            let late_commit_id = late_commit.id.unwrap();
+            mp.add_transaction(late_commit).expect("commit admitted");
+            assert!(mp.remove_transaction(&late_commit_id));
+            mp.add_transaction_with_chain_commits(late, None, None, &nowhere)
+                .expect_err("its commit is gone from the pool and not on chain");
+            assert_eq!(mp.size(), 3, "{reveal_type:?}: on-chain reveal, pending commit and its reveal");
+        }
+    }
+
+    /// Scaled-down version of the 50k lock-out: cheap junk of every kind that
+    /// needs no key (unsigned transactions, reveals on a path without a chain
+    /// view, reveals for unknown commits) cannot fill the pool, and once
+    /// signed junk does fill it, a signed transfer paying a fee, or a signed
+    /// transaction at the same fee as unattributed junk, still gets in by
+    /// evicting one.
+    #[test]
+    fn junk_cannot_lock_a_signed_transaction_out_of_a_full_pool() {
+        let config = Config {
+            mempool_max_txs: 12,
+            mempool_max_unauthenticated_txs: 4,
+            mempool_max_pending_reveals: 3,
+            ..Config::default()
+        };
+        let mut mp = Mempool::new(&config);
+        for i in 0..20 {
+            let _ = mp.add_transaction(build_regular_tx_with_fee(0, &format!("junk-{i}")));
+            let tag = format!("junk-reveal-{i}");
+            let reveal = build_launch_tx(
+                TransactionType::ContributionReveal,
+                build_valid_payload(TransactionType::ContributionReveal, 0, &tag),
+                &tag,
+            );
+            let _ = mp.add_transaction_with_chain_commits(reveal.clone(), None, None, &|_| false);
+            let _ = mp.add_transaction(reveal);
+        }
+        assert_eq!(mp.unauthenticated_count, 4, "unsigned junk stops at its cap");
+        assert_eq!(mp.pending_reveals, 3, "reveals stop at their cap");
+        assert_eq!(mp.size(), 7, "unattributed junk cannot fill the pool");
+
+        // Signed junk from fresh keys (each its own identity) fills the rest.
+        for i in 0..5 {
+            mp.add_transaction(signed_commit(100 + i, "fill")).expect("signed junk admitted below the bound");
+        }
+        assert_eq!(mp.size(), 12);
+        // A same-fee signed tx displaces an unattributed entry; this keeps
+        // working until only signed entries are left, then it is refused.
+        let mut signed_admitted = 0;
+        loop {
+            match mp.add_transaction(signed_commit(300 + signed_admitted, "same-fee")) {
+                Ok(()) => signed_admitted += 1,
+                Err(e) => {
+                    assert!(e.to_string().contains("at capacity"), "unexpected error: {e}");
+                    break;
+                },
+            }
+            assert!(signed_admitted < 100, "eviction must stop once only signed entries remain");
+        }
+        assert_eq!(signed_admitted, 7, "one signed admission per unattributed entry");
+        assert_eq!(mp.size(), 12);
+        assert_eq!((mp.unauthenticated_count, mp.pending_reveals), (0, 0), "every unattributed entry was displaced");
+
+        // A signed transaction paying a fee still gets in at the bound.
+        let mut paying = signed_commit(400, "paying");
+        paying.fee = 1_000;
+        paying.set_id();
+        let paying_id = paying.id.unwrap();
+        mp.add_transaction(paying).expect("a fee-paying signed tx evicts a zero-fee entry");
+        assert!(mp.transactions.contains_key(&paying_id));
+        assert_eq!(mp.size(), 12);
+
+        // Unattributed junk at the bound is refused, never evicting signed entries.
+        mp.add_transaction(build_regular_tx_with_fee(0, "late-junk"))
+            .expect_err("unattributed junk does not displace signed entries at the same fee");
+    }
+
+    /// The full-size lock-out with default limits: 50k junk reveals, each with
+    /// its own self-consistent commit id and its own sender address, used to
+    /// fill the whole pool so a signed transaction was refused for up to 4 h.
+    #[test]
+    fn junk_reveals_at_full_scale_do_not_lock_out_a_signed_commit() {
+        let mut mp = Mempool::new(&Config::default());
+        for i in 0..MEMPOOL_CAPACITY {
+            let tag = format!("flood-{i}");
+            let mut reveal = build_launch_tx(
+                TransactionType::ContributionReveal,
+                build_valid_payload(TransactionType::ContributionReveal, 0, &tag),
+                &tag,
+            );
+            let mut sender = [0u8; 20];
+            sender[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            reveal.sender_address = Address(sender);
+            reveal.set_id();
+            let _ = mp.add_transaction(reveal);
+        }
+        assert!(mp.size() < MEMPOOL_CAPACITY, "junk reveals cannot fill the pool");
+        mp.add_transaction(signed_commit(500, "after-flood"))
+            .expect("a signed transaction is admitted after a junk-reveal flood");
+    }
+
     /// Removing a transaction frees its sender's slot (#2039 — the count is
     /// decremented on every removal path, so it does not leak).
     #[test]
@@ -3017,14 +3532,14 @@ mod tests {
         };
         let mut mp = Mempool::new(&config);
 
-        let first = build_regular_tx_with_fee(10, "free-1");
+        let first = signed_commit(21, "free-1");
         let first_id = first.id.unwrap();
         mp.add_transaction(first).expect("1st admitted");
-        mp.add_transaction(build_regular_tx_with_fee(10, "free-2"))
+        mp.add_transaction(signed_commit(21, "free-2"))
             .expect_err("2nd rejected while at cap");
 
         assert!(mp.remove_transaction(&first_id), "first tx must be removed");
-        mp.add_transaction(build_regular_tx_with_fee(10, "free-3"))
+        mp.add_transaction(signed_commit(21, "free-3"))
             .expect("slot freed after removal → must be admitted");
     }
 
@@ -3042,9 +3557,9 @@ mod tests {
         };
         let mut mp = Mempool::new(&config);
 
-        mp.add_transaction(build_regular_tx_with_fee(10, "clr-1"))
+        mp.add_transaction(signed_commit(31, "clr-1"))
             .expect("1st admitted");
-        mp.add_transaction(build_regular_tx_with_fee(10, "clr-2"))
+        mp.add_transaction(signed_commit(31, "clr-2"))
             .expect_err("2nd rejected while the sender is at its cap");
 
         // Operator clears the mempool.
@@ -3052,7 +3567,7 @@ mod tests {
 
         // The sender must be admissible again — an empty pool cannot legitimately
         // reject on a per-sender cap. Before #2061 this stayed rejected.
-        mp.add_transaction(build_regular_tx_with_fee(10, "clr-3"))
+        mp.add_transaction(signed_commit(31, "clr-3"))
             .expect("after clear_all the sender's slot must be freed");
     }
 
@@ -3607,6 +4122,8 @@ mod tests {
         let mut config = Config::default();
         config.mempool_max_size_bytes = usize::MAX;
         config.mempool_max_txs_per_sender = usize::MAX;
+        config.mempool_max_unauthenticated_txs = usize::MAX;
+        config.mempool_max_unauthenticated_bytes = usize::MAX;
         config.mempool_min_fee_rate = 0;
         let mut mempool = Mempool::new(&config);
 
@@ -3622,8 +4139,13 @@ mod tests {
             "the pool must hold exactly the ceiling before the next admission"
         );
 
-        // The 50_001st. This is the assertion the ceiling exists for.
-        let overflow = build_tx_spending_outpoint("cap-overflow", "cap-overflow");
+        // The 50_001st, paying less than anything pending. This is the
+        // assertion the ceiling exists for. (At the ceiling a transaction is
+        // admitted only by evicting a cheaper or unattributed entry; this one
+        // is the cheapest and, like every entry here, unattributed.)
+        let mut overflow = build_tx_spending_outpoint("cap-overflow", "cap-overflow");
+        overflow.fee = 0;
+        overflow.set_id();
         let err = mempool
             .add_transaction(overflow)
             .expect_err("a transaction past MEMPOOL_CAPACITY must be rejected");
@@ -3640,6 +4162,14 @@ mod tests {
             MEMPOOL_CAPACITY,
             "a rejected admission must not change occupancy"
         );
+        // One paying more than the cheapest pending entry evicts exactly one.
+        let mut richer = build_tx_spending_outpoint("cap-richer", "cap-richer");
+        richer.fee = 1_000_000;
+        richer.set_id();
+        let richer_id = richer.id.unwrap();
+        mempool.add_transaction(richer).expect("a richer transaction evicts the cheapest at the ceiling");
+        assert!(mempool.transactions.contains_key(&richer_id));
+        assert_eq!(mempool.size(), MEMPOOL_CAPACITY, "the ceiling still holds");
     }
 
     /// #2700 — pin the **operative** transaction-size limit so it cannot drift.
