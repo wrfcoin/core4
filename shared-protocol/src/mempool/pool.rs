@@ -131,9 +131,16 @@ pub struct Mempool {
     unauthenticated_count: usize,
     unauthenticated_bytes: usize,
 
-    /// Pending contribution/forecast reveals. Bounded by
-    /// `mempool_max_pending_reveals`.
+    /// Pending contribution/forecast reveals whose commit was not on chain at
+    /// admission. Bounded by `mempool_max_pending_reveals`.
     pending_reveals: usize,
+
+    /// Pending reveals whose commit was on chain at admission. Exempt from the
+    /// pending-reveal cap and never evicted by a same-fee tie, so cheap
+    /// commit/reveal pairs that fill the cap cannot keep an honest reveal
+    /// (relayed after its commit is mined) out within its reveal window. They
+    /// are bounded by the commits the chain has accepted.
+    chain_backed_reveals: FxHashSet<Hash>,
 
     /// #2168 user-operation lane: account-abstraction operations, held
     /// SEPARATELY from `transactions` and bounded independently.
@@ -279,6 +286,7 @@ impl Mempool {
             unauthenticated_count: 0,
             unauthenticated_bytes: 0,
             pending_reveals: 0,
+            chain_backed_reveals: FxHashSet::default(),
             partition_mode: PartitionMode::default(),
         }
     }
@@ -304,7 +312,17 @@ impl Mempool {
     /// - [`AdmissionBucket::Unauthenticated`]: nothing proves who sent it. No
     ///   per-sender bucket; bounded by the pool-wide
     ///   `mempool_max_unauthenticated_txs` / `_bytes` caps instead, so these
-    ///   cannot crowd out signed transactions either.
+    ///   cannot crowd out signed transactions either. Trade-off: that lane is
+    ///   shared, so anyone can fill it and lock other unauthenticated
+    ///   submissions out of this node until entries are mined, evicted or
+    ///   expire (4 h). Without a signature there is no identity to be fair
+    ///   between; the lane's cap keeps the lock-out from reaching signed
+    ///   transactions or reveals.
+    ///
+    /// Note that most "signed" identities are self-certifying: a fresh key is
+    /// free and admission checks no balance or registration, so a per-identity
+    /// cap bounds one key, not one person. Only registry- or authority-backed
+    /// identities (see [`Self::is_registered_signer`]) cost anything.
     fn admission_bucket(tx: &Transaction) -> AdmissionBucket {
         use AdmissionBucket::{Reveal, Signed, Unauthenticated};
         match tx.tx_type {
@@ -393,25 +411,45 @@ impl Mempool {
         }
     }
 
-    /// Whether `tx` counts as unauthenticated for eviction at the count bound.
-    fn is_unattributed(tx: &Transaction) -> bool {
-        !matches!(Self::admission_bucket(tx), AdmissionBucket::Signed(_))
+    /// Whether `tx` is signed by an identity a registry or authority vouches
+    /// for (a registered oracle key, this node's schedule-extension
+    /// authority), as opposed to a self-certifying key anyone can mint.
+    fn is_registered_signer(tx: &Transaction) -> bool {
+        matches!(
+            Self::admission_bucket(tx),
+            AdmissionBucket::Signed(key)
+                if key.starts_with("oracle-attestation:") || key == "schedule-extension-authority"
+        )
+    }
+
+    /// Whether a pending entry may be evicted by a same-fee-rate transaction
+    /// from a registered signer: an unauthenticated entry, or a reveal whose
+    /// commit was only pool-pending when it was admitted. A reveal whose
+    /// commit was on chain is never evicted by a tie.
+    fn tie_evictable(&self, tx_id: &Hash, tx: &Transaction) -> bool {
+        match Self::admission_bucket(tx) {
+            AdmissionBucket::Unauthenticated => true,
+            AdmissionBucket::Reveal(_) => !self.chain_backed_reveals.contains(tx_id),
+            AdmissionBucket::Signed(_) => false,
+        }
     }
 
     /// Read-only plan for the total-count bound (#2700): at the bound, one
-    /// pending entry is evicted for `tx` when it pays a lower fee rate, or the
-    /// same fee rate while unattributed (unauthenticated or a reveal) and `tx`
-    /// is signed. Otherwise `tx` is refused. Without this, a flood of cheap
-    /// entries could fill the pool and lock every later transaction out until
-    /// they expire. High-priority entries and `tx`'s own in-pool ancestors are
-    /// never chosen. The scan is bounded, cheapest first.
+    /// pending entry is evicted for `tx` when it pays a lower fee rate, or, at
+    /// the same fee rate, when `tx` is from a registered signer and the entry
+    /// is [tie-evictable](Self::tie_evictable). Otherwise `tx` is refused.
+    /// Without this, a flood of cheap entries could fill the pool and lock
+    /// every later transaction out until they expire. Self-certifying keys
+    /// (commit keys, input keys, fresh accounts) get no tie-break: they are
+    /// free to mint. High-priority entries and `tx`'s own in-pool ancestors
+    /// are never chosen. The scan is bounded, cheapest first.
     fn plan_count_eviction(&self, tx: &Transaction, tx_size: usize) -> Result<Option<Hash>> {
         if self.transactions.len() < self.config.mempool_max_txs {
             return Ok(None);
         }
         const SCAN_LIMIT: usize = 1024;
         let incoming_rate = Self::fee_rate_milli(tx.fee, tx_size);
-        let incoming_signed = !Self::is_unattributed(tx);
+        let incoming_registered = Self::is_registered_signer(tx);
         for (Reverse(rate), _, tx_id) in self.fee_order.keys().rev().take(SCAN_LIMIT) {
             if *rate > incoming_rate {
                 break;
@@ -425,7 +463,7 @@ impl Mempool {
             let Some(entry) = self.transactions.get(tx_id) else {
                 continue;
             };
-            if *rate < incoming_rate || (incoming_signed && Self::is_unattributed(entry)) {
+            if *rate < incoming_rate || (incoming_registered && self.tie_evictable(tx_id, entry)) {
                 return Ok(Some(*tx_id));
             }
         }
@@ -435,15 +473,21 @@ impl Mempool {
         ))
     }
 
-    /// Record an admitted transaction in its admission bound.
-    fn note_admitted(&mut self, tx: &Transaction, tx_size: usize) {
+    /// Record an admitted transaction in its admission bound. A reveal whose
+    /// commit is on chain (`chain_backed`) is tracked by id and does not count
+    /// against `mempool_max_pending_reveals`.
+    fn note_admitted(&mut self, tx_id: Hash, tx: &Transaction, tx_size: usize, chain_backed: bool) {
         match Self::admission_bucket(tx) {
             AdmissionBucket::Signed(key) => {
                 *self.per_sender_count.entry(key).or_insert(0) += 1;
             },
             AdmissionBucket::Reveal(key) => {
                 *self.per_sender_count.entry(key).or_insert(0) += 1;
-                self.pending_reveals += 1;
+                if chain_backed {
+                    self.chain_backed_reveals.insert(tx_id);
+                } else {
+                    self.pending_reveals += 1;
+                }
             },
             AdmissionBucket::Unauthenticated => {
                 self.unauthenticated_count += 1;
@@ -477,11 +521,15 @@ impl Mempool {
     /// per-key entry at zero so the map does not grow unbounded. Called from
     /// every removal path in lock-step with `transactions.remove`.
     fn note_removed(&mut self, tx: &Transaction) {
-        match Self::admission_bucket(tx) {
+        let bucket = Self::admission_bucket(tx);
+        if let AdmissionBucket::Reveal(_) = &bucket {
+            let chain_backed = tx.id.is_some_and(|id| self.chain_backed_reveals.remove(&id));
+            if !chain_backed {
+                self.pending_reveals = self.pending_reveals.saturating_sub(1);
+            }
+        }
+        match bucket {
             AdmissionBucket::Signed(key) | AdmissionBucket::Reveal(key) => {
-                if matches!(Self::admission_bucket(tx), AdmissionBucket::Reveal(_)) {
-                    self.pending_reveals = self.pending_reveals.saturating_sub(1);
-                }
                 if let Some(count) = self.per_sender_count.get_mut(&key) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
@@ -635,9 +683,13 @@ impl Mempool {
             return Err(anyhow!("Invalid transaction structure"));
         }
         // A reveal for a commit nobody made is refused before any other work.
+        // `reveal_chain_backed`: its commit is on chain (only known on the
+        // node's ingress, which passes `commit_on_chain`).
+        let mut reveal_chain_backed = false;
         if let Some(commit_on_chain) = commit_on_chain {
             if let Some(reveal) = tx.parse_reveal_payload() {
-                if !self.has_pending_commit(&reveal.commit_id) && !commit_on_chain(&reveal.commit_id) {
+                reveal_chain_backed = commit_on_chain(&reveal.commit_id);
+                if !reveal_chain_backed && !self.has_pending_commit(&reveal.commit_id) {
                     return Err(anyhow!(
                         "SP_REVEAL_COMMIT_UNKNOWN: reveal rejected: its commit is neither on chain nor pending"
                     ));
@@ -921,6 +973,7 @@ impl Mempool {
                     ));
                 }
                 if key.starts_with("reveal:")
+                    && !reveal_chain_backed
                     && self.pending_reveals >= self.config.mempool_max_pending_reveals
                 {
                     return Err(anyhow!(
@@ -1204,7 +1257,7 @@ impl Mempool {
         self.timestamps.insert(tx_id, Instant::now());
         self.current_size += tx_size;
         // #2039: count this transaction's slot (released on every removal path).
-        self.note_admitted(&stored, tx_size);
+        self.note_admitted(tx_id, &stored, tx_size, reveal_chain_backed);
         if let Some(key) = protocol_replay_key {
             self.protocol_replay_keys.insert(key);
         }
@@ -1721,6 +1774,7 @@ impl Mempool {
         self.unauthenticated_count = 0;
         self.unauthenticated_bytes = 0;
         self.pending_reveals = 0;
+        self.chain_backed_reveals.clear();
         log::warn!("Operator mempool clear: removed all {} pending transactions", count);
         count
     }
@@ -3432,12 +3486,37 @@ mod tests {
         }
     }
 
+    /// A reveal for `commit_id`-to-be: returns the reveal and its commit id.
+    fn reveal_and_commit_id(tag: &str) -> (Transaction, String) {
+        let payload = build_valid_payload(TransactionType::ContributionReveal, 0, tag);
+        let commit_id = serde_json::from_str::<serde_json::Value>(&payload).unwrap()["commit_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (build_launch_tx(TransactionType::ContributionReveal, payload, tag), commit_id)
+    }
+
+    /// A self-certifying commit for `commit_id`, signed by a key seeded with `seed`.
+    fn commit_with_id(seed: u64, commit_id: &str, tag: &str) -> Transaction {
+        let private_key = PrivateKey::generate(&mut StdRng::seed_from_u64(seed));
+        let mut payload = CommitPayload {
+            commit_id: commit_id.to_string(),
+            station_id: format!("unregistered-{seed}"),
+            timestamp: 1_700_000_000_i64,
+            contribution_type: "contribution".to_string(),
+            auth_pubkey: None,
+            auth_signature: None,
+        };
+        payload.sign_authorization(&private_key);
+        build_launch_tx(TransactionType::ContributionCommit, serde_json::to_string(&payload).unwrap(), tag)
+    }
+
     /// Scaled-down version of the 50k lock-out: cheap junk of every kind that
     /// needs no key (unsigned transactions, reveals on a path without a chain
-    /// view, reveals for unknown commits) cannot fill the pool, and once
-    /// signed junk does fill it, a signed transfer paying a fee, or a signed
-    /// transaction at the same fee as unattributed junk, still gets in by
-    /// evicting one.
+    /// view, reveals for unknown commits) cannot fill the pool. Once
+    /// self-certifying signed junk does fill it, a fee-paying transaction and
+    /// a registered oracle's same-fee attestation still get in by evicting;
+    /// a fresh key's same-fee commit gets no tie-break.
     #[test]
     fn junk_cannot_lock_a_signed_transaction_out_of_a_full_pool() {
         let config = Config {
@@ -3449,12 +3528,7 @@ mod tests {
         let mut mp = Mempool::new(&config);
         for i in 0..20 {
             let _ = mp.add_transaction(build_regular_tx_with_fee(0, &format!("junk-{i}")));
-            let tag = format!("junk-reveal-{i}");
-            let reveal = build_launch_tx(
-                TransactionType::ContributionReveal,
-                build_valid_payload(TransactionType::ContributionReveal, 0, &tag),
-                &tag,
-            );
+            let (reveal, _) = reveal_and_commit_id(&format!("junk-reveal-{i}"));
             let _ = mp.add_transaction_with_chain_commits(reveal.clone(), None, None, &|_| false);
             let _ = mp.add_transaction(reveal);
         }
@@ -3467,35 +3541,92 @@ mod tests {
             mp.add_transaction(signed_commit(100 + i, "fill")).expect("signed junk admitted below the bound");
         }
         assert_eq!(mp.size(), 12);
-        // A same-fee signed tx displaces an unattributed entry; this keeps
-        // working until only signed entries are left, then it is refused.
-        let mut signed_admitted = 0;
-        loop {
-            match mp.add_transaction(signed_commit(300 + signed_admitted, "same-fee")) {
-                Ok(()) => signed_admitted += 1,
-                Err(e) => {
-                    assert!(e.to_string().contains("at capacity"), "unexpected error: {e}");
-                    break;
-                },
-            }
-            assert!(signed_admitted < 100, "eviction must stop once only signed entries remain");
-        }
-        assert_eq!(signed_admitted, 7, "one signed admission per unattributed entry");
-        assert_eq!(mp.size(), 12);
-        assert_eq!((mp.unauthenticated_count, mp.pending_reveals), (0, 0), "every unattributed entry was displaced");
+        let err = mp
+            .add_transaction(signed_commit(200, "same-fee"))
+            .expect_err("a fresh key gets no tie-break at the bound");
+        assert!(err.to_string().contains("at capacity"), "unexpected error: {err}");
 
-        // A signed transaction paying a fee still gets in at the bound.
+        // A registered oracle's attestation at the same (zero) fee evicts an
+        // unattributed entry.
+        let mut registry = SigningKeyRegistry::default();
+        for i in 0..7 {
+            let tx = registered_attestation(&mut registry, 7501, &format!("tie-{i}"));
+            mp.add_transaction_with_signing_keys(tx, Some(&registry))
+                .expect("a registered signer displaces an unattributed entry at the same fee");
+        }
+        assert_eq!((mp.unauthenticated_count, mp.pending_reveals), (0, 0), "every unattributed entry was displaced");
+        let tx = registered_attestation(&mut registry, 7501, "tie-over");
+        mp.add_transaction_with_signing_keys(tx, Some(&registry))
+            .expect_err("signed entries are not displaced by a tie");
+        assert_eq!(mp.size(), 12);
+
+        // A transaction paying a fee still gets in at the bound.
         let mut paying = signed_commit(400, "paying");
         paying.fee = 1_000;
         paying.set_id();
         let paying_id = paying.id.unwrap();
-        mp.add_transaction(paying).expect("a fee-paying signed tx evicts a zero-fee entry");
+        mp.add_transaction(paying).expect("a fee-paying tx evicts a zero-fee entry");
         assert!(mp.transactions.contains_key(&paying_id));
         assert_eq!(mp.size(), 12);
 
-        // Unattributed junk at the bound is refused, never evicting signed entries.
         mp.add_transaction(build_regular_tx_with_fee(0, "late-junk"))
-            .expect_err("unattributed junk does not displace signed entries at the same fee");
+            .expect_err("unattributed junk does not displace anything at the same fee");
+    }
+
+    /// Cheap commit/reveal pairs (fresh keys, unregistered stations) can fill
+    /// the pending-reveal cap, but an honest reveal relayed after its commit is
+    /// mined is still admitted, and it is not displaced by a same-fee tie at
+    /// the count bound; a reveal whose commit was only pool-pending is.
+    #[test]
+    fn a_reveal_for_a_commit_on_chain_is_not_locked_out() {
+        let config = Config {
+            mempool_max_pending_reveals: 2,
+            mempool_max_txs: 6,
+            ..Config::default()
+        };
+        let mut mp = Mempool::new(&config);
+        let nowhere = |_: &str| false;
+        let mut pool_only_reveals = Vec::new();
+        for i in 0..2 {
+            let (reveal, commit_id) = reveal_and_commit_id(&format!("cheap-{i}"));
+            mp.add_transaction(commit_with_id(600 + i, &commit_id, &format!("cheap-commit-{i}")))
+                .expect("a self-certifying commit is admitted");
+            pool_only_reveals.push(reveal.id.unwrap());
+            mp.add_transaction_with_chain_commits(reveal, None, None, &nowhere)
+                .expect("a reveal for a pool-pending commit is admitted");
+        }
+        let (third, third_id) = reveal_and_commit_id("cheap-2");
+        mp.add_transaction(commit_with_id(602, &third_id, "cheap-commit-2")).expect("commit");
+        let err = mp
+            .add_transaction_with_chain_commits(third, None, None, &nowhere)
+            .expect_err("the pending-reveal cap is full");
+        assert!(err.to_string().contains("pending-reveal limit"), "unexpected error: {err}");
+        assert_eq!(mp.size(), 5);
+
+        let (honest, honest_commit) = reveal_and_commit_id("honest");
+        let honest_id = honest.id.unwrap();
+        mp.add_transaction_with_chain_commits(honest, None, None, &|id| id == honest_commit)
+            .expect("a reveal whose commit is on chain is admitted at a full reveal cap");
+        assert_eq!(mp.pending_reveals, 2, "the chain-backed reveal does not count against the cap");
+        assert_eq!(mp.size(), 6, "the pool is at its count bound");
+
+        // At the bound, a registered oracle's same-fee attestation displaces a
+        // pool-only reveal, never the chain-backed one.
+        let mut registry = SigningKeyRegistry::default();
+        for i in 0..2 {
+            let tx = registered_attestation(&mut registry, 7601, &format!("tie-{i}"));
+            mp.add_transaction_with_signing_keys(tx, Some(&registry)).expect("displaces a pool-only reveal");
+        }
+        assert!(pool_only_reveals.iter().all(|id| !mp.transactions.contains_key(id)));
+        assert!(mp.transactions.contains_key(&honest_id), "the chain-backed reveal stays");
+        let tx = registered_attestation(&mut registry, 7601, "tie-over");
+        mp.add_transaction_with_signing_keys(tx, Some(&registry))
+            .expect_err("nothing tie-evictable is left");
+        assert!(mp.transactions.contains_key(&honest_id));
+
+        assert!(mp.remove_transaction(&honest_id));
+        assert!(mp.chain_backed_reveals.is_empty(), "removal clears the chain-backed mark");
+        assert_eq!(mp.pending_reveals, 0);
     }
 
     /// The full-size lock-out with default limits: 50k junk reveals, each with

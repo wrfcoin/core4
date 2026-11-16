@@ -2413,7 +2413,8 @@ async fn run_p2p_event_loop_inner(
                 // Released before the pool lock, as every other ingress does.
                 let (signing_keys, height, admissible, chain_commits) = {
                     let chain = blockchain.read().await;
-                    let (admissible, chain_commits) = gossip_batch(&chain.state, chain.height, decoded);
+                    let admissible = admissible_gossip_txs(&chain.state, chain.height, decoded);
+                    let (admissible, chain_commits) = order_gossip_batch(&chain.state, admissible);
                     (chain.state.signing_keys.clone(), chain.height, admissible, chain_commits)
                 };
                 let mut mp = mempool.write().await;
@@ -3264,6 +3265,12 @@ static GOSSIP_STATION_REGISTRATIONS_DECLINED: std::sync::atomic::AtomicU64 =
 static GOSSIP_STATION_OWNER_TXS_DECLINED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Gossiped reveals refused because their commit was neither on chain nor
+/// pending here (SP_REVEAL_COMMIT_UNKNOWN). Most are junk; a steady count of
+/// real ones would mean the commit/reveal race below is biting on testnet.
+pub(crate) static GOSSIP_REVEALS_COMMIT_UNKNOWN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Log the first this-many declines individually.
 const DECLINED_LOG_FIRST: u64 = 10;
 
@@ -3393,15 +3400,14 @@ pub(crate) fn ingest_gossiped_transaction(
     ingest_gossiped_transaction_at_height(mempool, tx, signing_keys, None)
 }
 
-/// A gossip batch ready for the pool: the admissible transactions, commits
-/// before reveals (so a reveal batched with its commit is admitted), and the
-/// commit ids of its reveals that are on chain. Read under one chain lock.
-pub(crate) fn gossip_batch(
+/// The admissible part of a gossip batch, ready for the pool: commits before
+/// reveals (so a reveal batched with its commit is admitted), and the commit
+/// ids of its reveals that are on chain. Read under the same chain lock as
+/// `admissible_gossip_txs`.
+pub(crate) fn order_gossip_batch(
     state: &wrfcoin_native_chain::blockchain::state::State,
-    height: u64,
-    decoded: Vec<Transaction>,
+    mut admissible: Vec<Transaction>,
 ) -> (Vec<Transaction>, std::collections::HashSet<String>) {
-    let mut admissible = admissible_gossip_txs(state, height, decoded);
     admissible.sort_by_key(|tx| tx.parse_reveal_payload().is_some());
     let chain_commits = reveal_commits_on_chain(state, &admissible);
     (admissible, chain_commits)
@@ -3498,6 +3504,16 @@ fn ingest_gossiped_transaction_checked(
     match admitted {
         Ok(()) => GossipIngest::Admitted,
         Err(e) => {
+            if e.to_string().starts_with("SP_REVEAL_COMMIT_UNKNOWN") {
+                let total = GOSSIP_REVEALS_COMMIT_UNKNOWN.fetch_add(1, Ordering::Relaxed) + 1;
+                // Rate-limited like the other gossip declines; the counter is exact.
+                if should_log_declined_registration(total) {
+                    log::info!(
+                        "P2P reveal not admitted: its commit is neither on chain nor pending here \
+                         (refused so far: {total})"
+                    );
+                }
+            }
             log::debug!("P2P transaction rejected by mempool: {e}");
             GossipIngest::Rejected
         },
@@ -3556,7 +3572,7 @@ mod reveal_commit_gossip_tests {
 
     fn ingest_batch(state: &State, mp: &mut Mempool, batch: Vec<Transaction>) -> Vec<GossipIngest> {
         let keys = SigningKeyRegistry::default();
-        let (admissible, chain_commits) = gossip_batch(state, 1, batch);
+        let (admissible, chain_commits) = order_gossip_batch(state, admissible_gossip_txs(state, 1, batch));
         admissible
             .into_iter()
             .map(|tx| {
@@ -3589,7 +3605,9 @@ mod reveal_commit_gossip_tests {
         let batched_commit = commit(&batched_id, "batched-commit");
 
         let mut mp = Mempool::new(&Config::default());
+        let refused_before = GOSSIP_REVEALS_COMMIT_UNKNOWN.load(Ordering::Relaxed);
         assert_eq!(ingest_batch(&state, &mut mp, vec![unknown]), vec![GossipIngest::Rejected]);
+        assert!(GOSSIP_REVEALS_COMMIT_UNKNOWN.load(Ordering::Relaxed) > refused_before, "the refusal is counted");
         assert_eq!(mp.size(), 0, "a reveal for an unknown commit is not stored");
         assert_eq!(ingest_batch(&state, &mut mp, vec![on_chain]), vec![GossipIngest::Admitted]);
         assert_eq!(
@@ -17352,14 +17370,25 @@ mod station_registration_admission_tests {
                 let source = std::fs::read_to_string(&path).unwrap(); // key-file-exempt: reads Rust source for a guard test
                 let body = source.find("\n#[cfg(test)]\nmod ").map_or(source.as_str(), |cut| &source[..cut]);
                 let rel = path.strip_prefix(&root).unwrap().display().to_string();
-                for (at, _) in body.match_indices("add_transaction_with_signing_keys_at_height(") {
-                    let args: String = body[at..].chars().skip(44).take(120).collect();
-                    let keys_arg = args.split(',').nth(1).unwrap_or("").trim().to_string();
-                    found.push((rel.clone(), keys_arg));
+                for entry_point in [
+                    "add_transaction_with_signing_keys_at_height(",
+                    "add_transaction_with_chain_commits(",
+                ] {
+                    for (at, _) in body.match_indices(entry_point) {
+                        if body[..at].ends_with("fn ") {
+                            continue;
+                        }
+                        let args: String = body[at..].chars().skip(entry_point.len()).take(160).collect();
+                        let keys_arg = args.split(',').nth(1).unwrap_or("").trim().to_string();
+                        found.push((rel.clone(), keys_arg));
+                    }
                 }
                 // The gossip ingest passes a real registry, so each of its callers
                 // must run `admissible_gossip_txs` first. Pin them.
-                for (at, _) in body.match_indices("ingest_gossiped_transaction_at_height(") {
+                for (at, _) in body
+                    .match_indices("ingest_gossiped_transaction_at_height(")
+                    .chain(body.match_indices("ingest_gossiped_transaction_with_chain_commits("))
+                {
                     if body[..at].ends_with("fn ") {
                         continue;
                     }
@@ -17379,7 +17408,7 @@ mod station_registration_admission_tests {
             ingest_calls,
             vec![(
                 "p2p_events.rs".to_string(),
-                "let _ = ingest_gossiped_transaction_at_height(&mut mp, tx, &signing_keys, Some(height));".to_string()
+                "let _ = ingest_gossiped_transaction_with_chain_commits(&mut mp, tx, &signing_keys, Some(height), &|id| chain_commits.contains(id));".to_string()
             )],
             "the only non-test gossip ingest caller is the live NewTransactions arm"
         );
@@ -17389,7 +17418,7 @@ mod station_registration_admission_tests {
             let arm = &arm[..arm.find("P2pEvent::PeerConnected(").unwrap()];
             let filtered = arm.find("let admissible = admissible_gossip_txs(&chain.state, chain.height, decoded);").unwrap();
             let looped = arm.find("for tx in admissible {").unwrap();
-            let ingested = arm.find("ingest_gossiped_transaction_at_height(").unwrap();
+            let ingested = arm.find("ingest_gossiped_transaction_with_chain_commits(").unwrap();
             assert!(filtered < looped && looped < ingested, "the live arm ingests only what admissible_gossip_txs kept");
         }
         found.sort();
