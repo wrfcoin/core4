@@ -5129,6 +5129,139 @@ mod tests {
         );
     }
 
+    /// Reorg after a checkpoint ABOVE the fork point (activation-crossing run,
+    /// 2026-11-21). The node checkpoints at its side tip, the way a clean
+    /// shutdown on a minority branch does, and only then sees the longer
+    /// branch. The fork-point state must still be rebuilt from durable storage
+    /// (not from the genesis anchor), the longer branch must be installed, and
+    /// a restart must reconstruct the same state root.
+    #[tokio::test]
+    #[serial_test::serial(upgrade_deadline)]
+    async fn reorg_after_a_checkpoint_above_the_fork_point_rebuilds_the_fork_state() {
+        let storage = test_storage();
+        storage
+            .read()
+            .await
+            .persist_genesis_state(&Blockchain::default().state)
+            .await
+            .expect("genesis anchor");
+        let (common_chain, common_blocks) =
+            committed_fixture_blocks(Blockchain::default(), 1, 0x41).await;
+        let (_, local_blocks) = committed_fixture_blocks(common_chain.clone(), 1, 0x41).await;
+        let (_, fork) = committed_fixture_blocks(common_chain, 2, 0x42).await;
+
+        let chain = Arc::new(RwLock::new(Blockchain::default()));
+        feed_committed_block_at_v2(common_blocks[0].clone(), &chain, &storage).await;
+        feed_committed_block_at_v2(local_blocks[0].clone(), &chain, &storage).await;
+        assert_eq!(chain.read().await.height, 2, "fixture control: local side tip at 2");
+        // The shutdown checkpoint at the side tip, above the fork point (1).
+        let side_state = chain.read().await.state.clone();
+        storage
+            .read()
+            .await
+            .force_checkpoint(&side_state, 2)
+            .await
+            .expect("side-tip checkpoint");
+
+        let (client, _commands) = P2pClient::for_testing_with_commands(libp2p::PeerId::random());
+        let outcome = super::try_reorg_inner(
+            SigningProtocolVersion::V2,
+            fork.clone(),
+            &chain,
+            &storage,
+            &test_consensus(),
+            Some(&client),
+            std::convert::identity,
+        )
+        .await;
+        assert_eq!(outcome, super::ReorgOutcome::Reorged, "the longer branch must be installed");
+        let live = chain_mark(&chain).await;
+        assert_eq!(live.height, 3);
+        assert_eq!(live.tip, fork[1].hash.expect("fork tip hash"));
+
+        let restarted = storage.read().await.load_state().unwrap().expect("durable chain");
+        assert_eq!(restarted.height, 3);
+        assert_eq!(restarted.tip, live.tip);
+        assert_eq!(
+            restarted.state.state_root.to_string(),
+            live.state_root,
+            "a restart after the reorg must rebuild the live state root"
+        );
+    }
+
+    /// A database whose write-ahead log no longer covers the fork point (the
+    /// layout an older binary leaves: one checkpoint above the fork, the log
+    /// below it pruned) must refuse the reorg as retryable and leave the
+    /// live chain and durable storage untouched, never rebuild the fork point
+    /// from the genesis anchor.
+    #[tokio::test]
+    #[serial_test::serial(upgrade_deadline)]
+    async fn reorg_refuses_when_the_wal_does_not_cover_the_fork_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.redb");
+        let storage = Arc::new(RwLock::new(
+            Storage::open(&path, DEFAULT_CHECKPOINT_INTERVAL).unwrap(),
+        ));
+        storage
+            .read()
+            .await
+            .persist_genesis_state(&Blockchain::default().state)
+            .await
+            .expect("genesis anchor");
+        let (common_chain, common_blocks) =
+            committed_fixture_blocks(Blockchain::default(), 1, 0x41).await;
+        let (_, local_blocks) = committed_fixture_blocks(common_chain.clone(), 1, 0x41).await;
+        let (_, fork) = committed_fixture_blocks(common_chain, 2, 0x42).await;
+
+        let chain = Arc::new(RwLock::new(Blockchain::default()));
+        feed_committed_block_at_v2(common_blocks[0].clone(), &chain, &storage).await;
+        feed_committed_block_at_v2(local_blocks[0].clone(), &chain, &storage).await;
+        let side_state = chain.read().await.state.clone();
+        storage
+            .read()
+            .await
+            .force_checkpoint(&side_state, 2)
+            .await
+            .expect("side-tip checkpoint");
+        // The older binary's layout: that checkpoint pruned the whole log below it.
+        drop(storage);
+        {
+            let db = redb::Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let wal_table: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("wal");
+                let mut wal = txn.open_table(wal_table).unwrap();
+                wal.retain(|_, _| false).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let storage = Arc::new(RwLock::new(
+            Storage::open(&path, DEFAULT_CHECKPOINT_INTERVAL).unwrap(),
+        ));
+        let before = chain_mark(&chain).await;
+        let durable_before = storage.read().await.load_state().unwrap().unwrap();
+
+        let (client, mut commands) =
+            P2pClient::for_testing_with_commands(libp2p::PeerId::random());
+        let outcome = super::try_reorg_inner(
+            SigningProtocolVersion::V2,
+            fork,
+            &chain,
+            &storage,
+            &test_consensus(),
+            Some(&client),
+            std::convert::identity,
+        )
+        .await;
+        assert_eq!(outcome, super::ReorgOutcome::Transient);
+        assert_eq!(chain_mark(&chain).await, before, "refused reorg changed the live chain");
+        assert!(commands.try_recv().is_err(), "refused reorg published to peers");
+        let durable_after = storage.read().await.load_state().unwrap().unwrap();
+        assert_eq!(durable_after.height, durable_before.height);
+        assert_eq!(durable_after.tip, durable_before.tip);
+        assert_eq!(durable_after.state.state_root, durable_before.state.state_root);
+    }
+
     /// End to end: a follower on the losing side of a one-block fork backtracks,
     /// the competing ancestor reaches the fork buffer, and the existing reorg
     /// path (apply_p2p_block -> detect_fork_from_buffer -> try_reorg_inner)
