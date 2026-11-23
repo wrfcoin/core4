@@ -99,11 +99,12 @@ async fn an_uncheckpointable_state_still_persists_its_block_and_keeps_the_previo
         );
         // The figures the log line and the gauge are fed from, read from this
         // database: checkpoint 5 is the last good one, and the log holds every
-        // transition since (blocks 6..=12, plus the audit event at 7).
+        // transition since (blocks 6..=12, plus the audit event at 7) and the
+        // reorg window below it (blocks 1..=5).
         let backlog = checkpoint_backlog(&storage.db, storage.encryption.as_ref())
             .expect("backlog figures are readable");
         assert_eq!(backlog.last_good_height, 5);
-        assert_eq!(backlog.wal_entries, 8);
+        assert_eq!(backlog.wal_entries, 8 + 5);
     }
 
     let storage = Storage::open(&path, 5).unwrap();

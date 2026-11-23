@@ -1700,12 +1700,29 @@ where
     // state (oracle set, quorum) instead of the current tip state (#972).
     let fork_state = {
         let st = storage.read().await;
-        let (cp_height, mut state) = match st.load_checkpoint_at_or_before(plan.fork_height) {
+        // `load_fork_point_base` returns a checkpoint only when the WAL is
+        // complete from it up to the fork point. Before, a checkpoint above the
+        // fork point left only the genesis anchor and an empty WAL here, and the
+        // fork point was silently rebuilt as genesis state (activation-crossing
+        // run, 2026-11-21).
+        let (cp_height, mut state) = match st.load_fork_point_base(plan.fork_height) {
             Ok(Some(pair)) => pair,
             Ok(None) => {
-                log::warn!(
+                log::error!(
                     "Reorg aborted: no checkpoint at or before fork height {}",
                     plan.fork_height
+                );
+                return ReorgOutcome::Transient;
+            },
+            Err(e @ wrfcoin_native_chain::storage::StorageError::ForkPointNotCovered { .. }) => {
+                log::error!(
+                    "Reorg aborted: {e}. This node cannot rebuild the fork-point state from its \
+                     own database, so it will stay on its current branch (local height {}) while \
+                     peers offer a longer one (tip height {}). Nothing was changed. Recovery: \
+                     stop the node, move its data directory aside and resync, from a join \
+                     snapshot or from genesis.",
+                    chain.height,
+                    plan.blocks_to_apply.last().map_or(0, |b| b.height),
                 );
                 return ReorgOutcome::Transient;
             },
@@ -5232,6 +5249,10 @@ mod tests {
                 let wal_table: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("wal");
                 let mut wal = txn.open_table(wal_table).unwrap();
                 wal.retain(|_, _| false).unwrap();
+                // ... and never wrote the log-coverage META key.
+                let meta_table: redb::TableDefinition<&str, &[u8]> =
+                    redb::TableDefinition::new("meta");
+                txn.open_table(meta_table).unwrap().remove("wal_complete_above").unwrap();
             }
             txn.commit().unwrap();
         }

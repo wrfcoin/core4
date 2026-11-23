@@ -6,7 +6,7 @@
 #![allow(clippy::result_large_err)]
 
 use crate::blockchain::block::Block;
-use crate::blockchain::chain::{Blockchain, configured_max_in_memory_blocks};
+use crate::blockchain::chain::{Blockchain, MAX_REORG_DEPTH, configured_max_in_memory_blocks};
 use crate::blockchain::state::{State, StateTransition};
 use crate::crypto::hash::Hash;
 use crate::storage_encryption::StorageEncryption;
@@ -45,6 +45,19 @@ const META_PERMISSIONLESS_REPLAY: &str = "permissionless_replay_seen";
 /// before anything is applied. Deliberately a META key rather than an
 /// envelope field: additive, no checkpoint-format bump, no #3091 conflict.
 const META_PROTOCOL_VERSION: &str = "protocol_version";
+/// Height at or below which the write-ahead log may have been pruned, so the
+/// log is complete only ABOVE it: 16 bytes, `floor` then the
+/// `META_LAST_CHECKPOINT` value it was written with, both u64 little-endian.
+/// A reorg rebuilds its fork point from a checkpoint at or below the fork plus
+/// this log, so a checkpoint below the floor cannot be the base.
+///
+/// Additive META key (no checkpoint-format change), the same way as
+/// `META_PROTOCOL_VERSION`. It is trusted only while `META_LAST_CHECKPOINT`
+/// still equals the value stored with it; otherwise (a database written by a
+/// binary that did not keep it, or changed by one since) the floor is taken to
+/// be the lowest non-anchor checkpoint, which every writer, old and new,
+/// leaves with a complete log above it.
+const META_WAL_COMPLETE_ABOVE: &str = "wal_complete_above";
 const WAL_V2_MAGIC: &[u8] = b"wrfwal2\0";
 
 /// Default number of blocks between full state checkpoints.
@@ -197,7 +210,25 @@ pub enum StorageError {
     /// with the already-persisted `META_BFT_LAST_VOTED` watermark.
     #[error("BFT anti-equivocation vote guard refused: {0}")]
     BftVoteRegressionOrConflict(String),
+    /// The state at a reorg fork point cannot be rebuilt from this database:
+    /// the newest checkpoint at or below the fork is below the height above
+    /// which the write-ahead log is complete. Rebuilding anyway would replay a
+    /// log with a gap (before this check: genesis state with an empty log).
+    #[error(
+        "{REORG_FORK_POINT_NOT_COVERED_CODE}: cannot rebuild the state at fork height \
+         {fork_height}: the newest checkpoint at or below it is at height \
+         {checkpoint_height}, but the write-ahead log is complete only above height \
+         {covered_from}"
+    )]
+    ForkPointNotCovered {
+        fork_height: u64,
+        checkpoint_height: u64,
+        covered_from: u64,
+    },
 }
+
+/// Log code of [`StorageError::ForkPointNotCovered`].
+pub const REORG_FORK_POINT_NOT_COVERED_CODE: &str = "NC_REORG_FORK_POINT_NOT_COVERED";
 
 /// The refusal a snapshot ingest gives on a node that is not fresh (#3288 3b).
 ///
@@ -1615,6 +1646,37 @@ impl Storage {
         }
     }
 
+    /// The base to rebuild the state at reorg fork point `fork_height` from:
+    /// the newest checkpoint at or below it, returned only when the
+    /// write-ahead log is complete from that checkpoint up, so that
+    /// `load_wal_transitions_range(checkpoint + 1, fork_height)` is the whole
+    /// gap. Refuses with [`StorageError::ForkPointNotCovered`] otherwise,
+    /// instead of handing back an older base (the genesis anchor) whose log has
+    /// been pruned. `Ok(None)`: no checkpoint at or below the fork at all.
+    pub fn load_fork_point_base(
+        &self,
+        fork_height: u64,
+    ) -> Result<Option<(u64, State)>, StorageError> {
+        let covered_from = {
+            let read_txn = self.db.begin_read()?;
+            wal_complete_above(
+                &read_txn.open_table(META_TABLE)?,
+                &read_txn.open_table(CHECKPOINTS_TABLE)?,
+                self.encryption.as_ref(),
+            )?
+        };
+        match self.load_checkpoint_at_or_before(fork_height)? {
+            Some((checkpoint_height, _)) if checkpoint_height < covered_from => {
+                Err(StorageError::ForkPointNotCovered {
+                    fork_height,
+                    checkpoint_height,
+                    covered_from,
+                })
+            },
+            other => Ok(other),
+        }
+    }
+
     /// Load the lowest-height block persisted in the block archive, if any.
     ///
     /// Used to resolve the genesis/chain-identity block (#1714): this chain's
@@ -2052,6 +2114,9 @@ fn rollback_in_transaction(
         // so a crash-restart after a reorg doesn't replay from a stale anchor
         // (#1854).
         let mut checkpoints = write_txn.open_table(CHECKPOINTS_TABLE)?;
+        // Read before anything below changes META_LAST_CHECKPOINT or the
+        // checkpoints it is checked against; rollback never prunes below it.
+        let wal_floor = wal_complete_above(&meta, &checkpoints, encryption)?;
         let mut stale_checkpoints = Vec::new();
         let mut new_last_checkpoint = 0u64;
         for entry_result in checkpoints.iter()? {
@@ -2069,7 +2134,133 @@ fn rollback_in_transaction(
         let encrypted_checkpoint_height =
             encrypt_value(encryption, &new_last_checkpoint.to_le_bytes())?;
         meta.insert(META_LAST_CHECKPOINT, encrypted_checkpoint_height.as_slice())?;
+        write_wal_complete_above(&mut meta, encryption, wal_floor, new_last_checkpoint)?;
     }
+    Ok(())
+}
+
+/// See [`META_WAL_COMPLETE_ABOVE`]: the height above which the write-ahead log
+/// is complete.
+fn wal_complete_above(
+    meta: &impl ReadableTable<&'static str, &'static [u8]>,
+    checkpoints: &impl ReadableTable<u64, &'static [u8]>,
+    encryption: Option<&StorageEncryption>,
+) -> Result<u64, StorageError> {
+    let last_checkpoint = meta
+        .get(META_LAST_CHECKPOINT)?
+        .map(|v| decrypt_value(encryption, v.value()))
+        .transpose()?
+        .map(|bytes| decode_u64_meta(&bytes, META_LAST_CHECKPOINT))
+        .transpose()?
+        .unwrap_or(0);
+    if let Some(stored) = meta.get(META_WAL_COMPLETE_ABOVE)? {
+        let bytes = decrypt_value(encryption, stored.value())?;
+        if bytes.len() != 16 {
+            return Err(StorageCorruptionError::MetaLengthInvalid {
+                key: META_WAL_COMPLETE_ABOVE.to_string(),
+                expected: 16,
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        let floor = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+        let written_with = u64::from_le_bytes(bytes[8..].try_into().expect("8 bytes"));
+        if written_with == last_checkpoint {
+            return Ok(floor);
+        }
+    }
+    // Not recorded, or written before another binary changed the checkpoints.
+    for entry in checkpoints.iter()? {
+        let height = entry.map_err(StorageError::RedbStorage)?.0.value();
+        if height != GENESIS_ANCHOR_HEIGHT {
+            return Ok(height);
+        }
+    }
+    Ok(0)
+}
+
+fn write_wal_complete_above(
+    meta: &mut redb::Table<&'static str, &'static [u8]>,
+    encryption: Option<&StorageEncryption>,
+    floor: u64,
+    last_checkpoint: u64,
+) -> Result<(), StorageError> {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&floor.to_le_bytes());
+    bytes[8..].copy_from_slice(&last_checkpoint.to_le_bytes());
+    let encrypted = encrypt_value(encryption, &bytes)?;
+    meta.insert(META_WAL_COMPLETE_ABOVE, encrypted.as_slice())?;
+    Ok(())
+}
+
+/// Record a new checkpoint at `height` and prune what the reorg window no
+/// longer needs, in the caller's write transaction.
+///
+/// A reorg may fork anywhere from `tip - MAX_REORG_DEPTH` up, and rebuilds the
+/// fork point from a checkpoint at or below it plus the write-ahead log above
+/// that checkpoint ([`Storage::load_fork_point_base`]). So this keeps, besides
+/// the genesis anchor and the new checkpoint, the newest existing checkpoint
+/// at or below `height - MAX_REORG_DEPTH` (the base) and every checkpoint above
+/// it, and the whole log above the base. Only checkpoints below the base and
+/// log entries at or below it are removed. With no checkpoint that low yet,
+/// nothing is removed.
+///
+/// Before (activation-crossing run, 2026-11-21) this kept only the new
+/// checkpoint and removed the whole log at or below it, so a reorg whose fork
+/// point was below the newest checkpoint rebuilt from the genesis anchor and an
+/// empty log. Restart is unchanged: `load_state` replays from
+/// `META_LAST_CHECKPOINT` and skips log entries at or below it.
+fn record_checkpoint_and_prune(
+    write_txn: &redb::WriteTransaction,
+    encryption: Option<&StorageEncryption>,
+    height: u64,
+    encrypted_state: &[u8],
+) -> Result<(), StorageError> {
+    let mut checkpoints = write_txn.open_table(CHECKPOINTS_TABLE)?;
+    let mut meta = write_txn.open_table(META_TABLE)?;
+    let previous_floor = wal_complete_above(&meta, &checkpoints, encryption)?;
+
+    checkpoints.insert(height, encrypted_state)?;
+    let encrypted_checkpoint_height = encrypt_value(encryption, &height.to_le_bytes())?;
+    meta.insert(META_LAST_CHECKPOINT, encrypted_checkpoint_height.as_slice())?;
+
+    let window_floor = height.saturating_sub(MAX_REORG_DEPTH);
+    let mut existing = Vec::new();
+    for entry in checkpoints.iter()? {
+        existing.push(entry.map_err(StorageError::RedbStorage)?.0.value());
+    }
+    let base = existing
+        .iter()
+        .copied()
+        .filter(|h| *h != GENESIS_ANCHOR_HEIGHT && *h <= window_floor)
+        .max();
+    let mut floor = previous_floor;
+    if let Some(base) = base {
+        // Never the genesis anchor (#2501): it is the only reconstruction path
+        // for genesis-only state.
+        for h in existing {
+            if h != GENESIS_ANCHOR_HEIGHT && h < base {
+                checkpoints.remove(h)?;
+            }
+        }
+        let mut wal = write_txn.open_table(WAL_TABLE)?;
+        let mut to_remove = Vec::new();
+        for entry_result in wal.iter()? {
+            let (key, value) = entry_result.map_err(StorageError::RedbStorage)?;
+            let seq = key.value();
+            let raw = decrypt_value(encryption, value.value())?;
+            if let Ok((_crc, payload)) = decode_wal_prefix(&raw, seq) {
+                if decode_wal_entry(payload, seq)?.block_height <= base {
+                    to_remove.push(seq);
+                }
+            }
+        }
+        for seq in to_remove {
+            wal.remove(seq)?;
+        }
+        floor = floor.max(base);
+    }
+    write_wal_complete_above(&mut meta, encryption, floor, height)?;
     Ok(())
 }
 
@@ -2402,7 +2593,8 @@ fn persist_genesis_state_sync(
 }
 
 /// Synchronous shutdown-checkpoint: write a full State checkpoint at the given
-/// height, prune WAL entries at-or-below, and remove old checkpoints.
+/// height and prune what the reorg window no longer needs
+/// ([`record_checkpoint_and_prune`]).
 fn force_checkpoint_sync(
     db: &Database,
     encryption: Option<&StorageEncryption>,
@@ -2428,50 +2620,8 @@ fn force_checkpoint_sync(
     };
 
     let write_txn = db.begin_write()?;
-    {
-        let mut checkpoints = write_txn.open_table(CHECKPOINTS_TABLE)?;
-        let encrypted_state = encrypt_value(encryption, state_bytes.as_slice())?;
-        checkpoints.insert(height, encrypted_state.as_slice())?;
-
-        let mut meta = write_txn.open_table(META_TABLE)?;
-        let encrypted_checkpoint_height = encrypt_value(encryption, &height.to_le_bytes())?;
-        meta.insert(META_LAST_CHECKPOINT, encrypted_checkpoint_height.as_slice())?;
-
-        // Prune WAL entries at or below this height.
-        let mut wal = write_txn.open_table(WAL_TABLE)?;
-        let mut to_remove = Vec::new();
-        for entry_result in wal.iter()? {
-            let (key, value) = entry_result.map_err(StorageError::RedbStorage)?;
-            let seq = key.value();
-            let raw = decrypt_value(encryption, value.value())?;
-            if let Ok((_crc, payload)) = decode_wal_prefix(&raw, seq) {
-                let entry = decode_wal_entry(payload, seq)?;
-                if entry.block_height <= height {
-                    to_remove.push(seq);
-                }
-            }
-        }
-        for seq in to_remove {
-            wal.remove(seq)?;
-        }
-
-        // Remove old checkpoints (keep only the new one), EXCEPT the height-0
-        // genesis anchor: it is the only reconstruction path for genesis-only
-        // state, so pruning it here would silently restore #2501 at the first
-        // shutdown checkpoint — and because this same transaction prunes the
-        // WAL, the loss would not surface until a much later restart.
-        let mut old_checkpoints = Vec::new();
-        for entry_result in checkpoints.iter()? {
-            let (key, _) = entry_result.map_err(StorageError::RedbStorage)?;
-            let h = key.value();
-            if h != GENESIS_ANCHOR_HEIGHT && h < height {
-                old_checkpoints.push(h);
-            }
-        }
-        for h in old_checkpoints {
-            checkpoints.remove(h)?;
-        }
-    }
+    let encrypted_state = encrypt_value(encryption, state_bytes.as_slice())?;
+    record_checkpoint_and_prune(&write_txn, encryption, height, &encrypted_state)?;
     write_txn.commit()?;
     sample_wal_entries_retained(db, encryption);
 
@@ -2665,42 +2815,7 @@ fn persist_block_in_transaction(
         // (`encode_verified_checkpoint`, in every build, not only debug).
 
         let encrypted_state = encrypt_value(encryption, state_bytes)?;
-
-        {
-            let mut checkpoints = write_txn.open_table(CHECKPOINTS_TABLE)?;
-            checkpoints.insert(block.height, encrypted_state.as_slice())?;
-
-            let mut meta = write_txn.open_table(META_TABLE)?;
-            let encrypted_checkpoint_height =
-                encrypt_value(encryption, &block.height.to_le_bytes())?;
-            meta.insert(META_LAST_CHECKPOINT, encrypted_checkpoint_height.as_slice())?;
-
-            // Prune WAL entries for blocks at or before the checkpoint.
-            // All WAL entries at checkpoint time belong to blocks ≤ current height
-            // by construction, so key-only iteration is sufficient.
-            let mut wal = write_txn.open_table(WAL_TABLE)?;
-            let to_remove: Vec<u64> = wal
-                .iter()?
-                .map(|r| r.map(|(k, _)| k.value()).map_err(StorageError::RedbStorage))
-                .collect::<Result<Vec<_>, _>>()?;
-            for seq in to_remove {
-                wal.remove(seq)?;
-            }
-
-            // Remove old checkpoints (keep only the latest), EXCEPT the height-0
-            // genesis anchor — see the matching note in `force_checkpoint_sync`.
-            let mut old_checkpoints = Vec::new();
-            for entry_result in checkpoints.iter()? {
-                let (key, _value) = entry_result.map_err(StorageError::RedbStorage)?;
-                let h = key.value();
-                if h != GENESIS_ANCHOR_HEIGHT && h < block.height {
-                    old_checkpoints.push(h);
-                }
-            }
-            for h in old_checkpoints {
-                checkpoints.remove(h)?;
-            }
-        }
+        record_checkpoint_and_prune(write_txn, encryption, block.height, &encrypted_state)?;
     }
 
     Ok(())
@@ -2854,6 +2969,7 @@ mod tests {
 
     mod checkpoint_safety_net_tests;
     mod audit_details_codec_tests;
+    mod reorg_window_retention_tests;
     use crate::blockchain::block::Block;
     use crate::blockchain::chain::Blockchain;
     use crate::blockchain::state::{
@@ -2925,6 +3041,32 @@ mod tests {
 
     fn temp_db_path() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("wrfcoin-storage-test-{}.redb", fastrand::u64(..)))
+    }
+
+    /// `(sequence, block_height)` of every WAL entry in the database at `path`,
+    /// in sequence order. A checkpoint keeps the log of the reorg window below
+    /// it (`record_checkpoint_and_prune`), so tests about the replay tail
+    /// select the entries above the checkpoint by height, not by count.
+    fn wal_entry_heights(path: &std::path::Path) -> Vec<(u64, u64)> {
+        let db = Database::create(path).unwrap();
+        let read_txn = db.begin_read().unwrap();
+        let wal = read_txn.open_table(WAL_TABLE).unwrap();
+        wal.iter()
+            .unwrap()
+            .map(|entry| {
+                let (key, value) = entry.unwrap();
+                let (_, payload) = decode_wal_prefix(value.value(), key.value()).unwrap();
+                (key.value(), decode_wal_entry(payload, key.value()).unwrap().block_height)
+            })
+            .collect()
+    }
+
+    fn wal_heights_above(path: &std::path::Path, checkpoint: u64) -> Vec<u64> {
+        wal_entry_heights(path)
+            .into_iter()
+            .map(|(_, h)| h)
+            .filter(|h| *h > checkpoint)
+            .collect()
     }
 
     fn addr(b: u8) -> Address {
@@ -3243,18 +3385,15 @@ mod tests {
             }
         }
 
-        // Verify WAL entries are pruned after the successful checkpoint at height 5.
-        // Only the entry at height 6 should remain.
-        {
-            let db = Database::create(&path).unwrap();
-            let read_txn = db.begin_read().unwrap();
-            let wal = read_txn.open_table(WAL_TABLE).unwrap();
-            assert_eq!(
-                wal.len().unwrap(),
-                1,
-                "Only 1 WAL entry (height 6) should remain after checkpoint at height 5"
-            );
-        }
+        // Only the entry at height 6 is above the checkpoint at height 5 (the
+        // replay tail). The entries 1..=5 are kept: they are inside the reorg
+        // window, and `reorg_window_retention_tests` checks the pruning below it.
+        assert_eq!(wal_heights_above(&path, 5), vec![6], "replay tail above checkpoint 5");
+        assert_eq!(
+            wal_entry_heights(&path).into_iter().map(|(_, h)| h).collect::<Vec<_>>(),
+            (1..=6).collect::<Vec<u64>>(),
+            "the log below checkpoint 5 is inside the reorg window and kept"
+        );
 
         // Verify full state recovery via load_state (checkpoint + WAL replay of height 6).
         {
@@ -4710,9 +4849,8 @@ mod tests {
             }
         }
 
-        // Reopen and query checkpoints.
-        // Note: persist_block_sync keeps only the latest checkpoint,
-        // so only the checkpoint at height 10 should survive.
+        // Reopen and query checkpoints. Both checkpoints (5 and 10) are inside
+        // the reorg window, so both are kept.
         {
             let storage = Storage::open(&path, 5).unwrap();
 
@@ -4731,15 +4869,18 @@ mod tests {
                 cp_height * 10,
             );
 
-            // Query before the checkpoint should return None.
-            let cp_before = storage
-                .load_checkpoint_at_or_before(cp_height.saturating_sub(1))
-                .unwrap();
-            assert!(
-                cp_before.is_none(),
-                "No checkpoint should exist before height {}",
-                cp_height
-            );
+            assert_eq!(cp_height, 10, "the nearest checkpoint at or below 12");
+
+            // Below it, the older checkpoint in the reorg window is the nearest.
+            let (older, older_state) = storage
+                .load_checkpoint_at_or_before(cp_height - 1)
+                .unwrap()
+                .expect("the checkpoint at 5 is kept inside the reorg window");
+            assert_eq!(older, 5);
+            assert_eq!(older_state.get_account(&addr(21)).unwrap().balance, Balance(50));
+
+            // Below every checkpoint there is none.
+            assert!(storage.load_checkpoint_at_or_before(4).unwrap().is_none());
         }
 
         let _ = std::fs::remove_file(&path);
@@ -4992,14 +5133,13 @@ mod tests {
                 "META_LAST_CHECKPOINT must be set after successful checkpoint"
             );
 
-            // WAL should be empty — all entries pruned after checkpoint.
-            let wal = read_txn.open_table(WAL_TABLE).unwrap();
-            assert_eq!(
-                wal.len().unwrap(),
-                0,
-                "WAL entries must be pruned after successful checkpoint"
-            );
         }
+        // Nothing is above the checkpoint: no replay tail. The entries below it
+        // are inside the reorg window and kept (`reorg_window_retention_tests`).
+        assert!(
+            wal_heights_above(&path, interval).is_empty(),
+            "no WAL entry may be above the checkpoint"
+        );
 
         // State is recoverable from checkpoint (no WAL replay needed).
         {
@@ -5062,17 +5202,13 @@ mod tests {
             }
         }
 
-        // WAL should be empty — checkpoint at height 4 pruned all entries.
-        {
-            let db = Database::create(&path).unwrap();
-            let read_txn = db.begin_read().unwrap();
-            let wal = read_txn.open_table(WAL_TABLE).unwrap();
-            assert_eq!(
-                wal.len().unwrap(),
-                0,
-                "WAL entries must be pruned after successful checkpoint"
-            );
-        }
+        // Nothing is above the checkpoint at height 4; the log below it is
+        // inside the reorg window and kept (`reorg_window_retention_tests`
+        // checks the pruning below the window).
+        assert!(
+            wal_heights_above(&path, interval).is_empty(),
+            "no WAL entry may be above the checkpoint"
+        );
 
         // State is fully recoverable from checkpoint.
         {
@@ -5851,17 +5987,13 @@ mod tests {
             // Storage drops here — simulates abrupt kill after block 7.
         }
 
-        // Sanity-check: exactly 2 WAL entries should remain (heights 6 and 7).
-        {
-            let db = redb::Database::create(&path).unwrap();
-            let read_txn = db.begin_read().unwrap();
-            let wal = read_txn.open_table(WAL_TABLE).unwrap();
-            assert_eq!(
-                wal.len().unwrap(),
-                (TOTAL_BLOCKS - CHECKPOINT_AT) as u64,
-                "WAL must contain only post-checkpoint entries"
-            );
-        }
+        // Sanity-check: exactly 2 WAL entries above the checkpoint (heights 6
+        // and 7). The log below it is inside the reorg window and kept.
+        assert_eq!(
+            wal_heights_above(&path, CHECKPOINT_AT),
+            (CHECKPOINT_AT + 1..=TOTAL_BLOCKS).collect::<Vec<u64>>(),
+            "the replay tail must be exactly the post-checkpoint entries"
+        );
 
         // Phase 2: first restart — checkpoint load + WAL replay.
         {
@@ -6669,8 +6801,9 @@ mod tests {
     /// checkpoint anchor does not suppress CRC verification for subsequent
     /// WAL replay.
     ///
-    /// Setup: 5 blocks, checkpoint interval=3 fires at height 3 (pruning WAL
-    /// entries 1–3). WAL entries 4 and 5 survive. Corrupting entry 5 must
+    /// Setup: 5 blocks, checkpoint interval=3 fires at height 3 (WAL entries
+    /// 1–3 are kept for the reorg window, not replayed). WAL entries 4 and 5
+    /// are the replay tail. Corrupting entry 5 must
     /// fail the reload even though the checkpoint at height 3 is intact.
     #[tokio::test]
     async fn wal_post_checkpoint_crc_corruption_fails_closed() {
@@ -6713,22 +6846,15 @@ mod tests {
             }
         }
 
-        // Verify post-checkpoint state: 2 WAL entries (blocks 4 and 5) survive.
+        // Verify post-checkpoint state: 2 WAL entries (blocks 4 and 5) above
+        // the checkpoint. The log below it is inside the reorg window and kept.
         let (seq_4, seq_5) = {
-            let db = redb::Database::create(&path).unwrap();
-            let read_txn = db.begin_read().unwrap();
-            let wal = read_txn.open_table(WAL_TABLE).unwrap();
-            assert_eq!(
-                wal.len().unwrap(),
-                (TOTAL_BLOCKS - CHECKPOINT_AT) as u64,
-                "only post-checkpoint WAL entries (blocks 4 and 5) must survive"
-            );
-            let seqs: Vec<u64> = wal
-                .iter()
-                .unwrap()
-                .map(|r| r.unwrap().0.value())
+            let seqs: Vec<u64> = wal_entry_heights(&path)
+                .into_iter()
+                .filter(|(_, h)| *h > CHECKPOINT_AT)
+                .map(|(seq, _)| seq)
                 .collect();
-            assert_eq!(seqs.len(), 2, "must have exactly 2 surviving sequences");
+            assert_eq!(seqs.len(), 2, "must have exactly 2 post-checkpoint sequences");
             (seqs[0], seqs[1])
         };
 
