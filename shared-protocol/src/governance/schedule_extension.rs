@@ -440,6 +440,12 @@ pub enum ScheduleExtensionError {
     /// extension schedules `station_submitter_key` too late for an already
     /// scheduled limit).
     DeviceSubmissionLimitTooEarly { activation_height: u64, submitter_key_activation: Option<u64> },
+    /// ADMISSION POLICY, not validity: `late_data_pay` named less than
+    /// `LATE_DATA_PAY_DEVICE_LIMIT_LEAD_BLOCKS` blocks after
+    /// `device_submission_limit`, or without it scheduled at all (also when an
+    /// extension schedules `device_submission_limit` too late for an already
+    /// scheduled `late_data_pay`).
+    LateDataPayTooEarly { activation_height: u64, device_limit_activation: Option<u64> },
     /// SIGNING policy: a name held by [`HELD_FEATURE_PREFIXES`] is refused by
     /// every library signer that takes no faucet proof of possession
     /// ([`sign_feature_schedule_extension`] and `…_with_key`); it is signed
@@ -594,6 +600,14 @@ impl std::fmt::Display for ScheduleExtensionError {
                  least {} blocks after station_submitter_key ({})",
                 crate::crypto::chain_binding::DEVICE_SUBMISSION_LIMIT_SUBMITTER_KEY_LEAD_BLOCKS,
                 submitter_key_activation
+                    .map_or_else(|| "not scheduled".to_string(), |h| format!("activates at {h}")),
+            ),
+            Self::LateDataPayTooEarly { activation_height, device_limit_activation } => write!(
+                f,
+                "late_data_pay at height {activation_height} is too early: it must activate at \
+                 least {} blocks after device_submission_limit ({})",
+                crate::crypto::chain_binding::LATE_DATA_PAY_DEVICE_LIMIT_LEAD_BLOCKS,
+                device_limit_activation
                     .map_or_else(|| "not scheduled".to_string(), |h| format!("activates at {h}")),
             ),
             Self::FeatureHeld { feature, until } => write!(
@@ -1122,6 +1136,11 @@ pub fn check_admission_policy(
         schedule.activation_height(ConsensusFeature::StationSubmitterKey.name()),
         schedule.activation_height(ConsensusFeature::DeviceSubmissionLimit.name()),
     )?;
+    check_late_data_pay_dependency(
+        extension,
+        schedule.activation_height(ConsensusFeature::DeviceSubmissionLimit.name()),
+        schedule.activation_height(ConsensusFeature::LateDataPay.name()),
+    )?;
     if !extension.version_steps.is_empty() {
         return Err(ScheduleExtensionError::VersionStepsNotSupported);
     }
@@ -1203,6 +1222,50 @@ pub fn check_device_submission_limit_dependency(
         Err(ScheduleExtensionError::DeviceSubmissionLimitTooEarly {
             activation_height,
             submitter_key_activation,
+        })
+    }
+}
+
+/// `late_data_pay` cuts a reveal's pay by the age of its committed
+/// timestamp, which is trusted only once `device_submission_limit` restricts
+/// commits to the owner key or the station's approved submitter key, so an
+/// extension naming it is admitted only when `device_submission_limit`
+/// activates at least `LATE_DATA_PAY_DEVICE_LIMIT_LEAD_BLOCKS` blocks earlier
+/// (already scheduled, or in the same extension). An extension naming only
+/// `device_submission_limit` is checked against an already scheduled
+/// `late_data_pay` the same way. ADMISSION POLICY: a block already carrying
+/// such an extension stays valid, and the curve reads only its own flag.
+pub fn check_late_data_pay_dependency(
+    extension: &FeatureScheduleExtension,
+    scheduled_device_limit: Option<u64>,
+    scheduled_late_data_pay: Option<u64>,
+) -> Result<(), ScheduleExtensionError> {
+    let height_of = |feature: ConsensusFeature| {
+        extension
+            .entries
+            .iter()
+            .find(|entry| entry.feature == feature.name())
+            .map(|entry| entry.activation_height)
+    };
+    let named_pay = height_of(ConsensusFeature::LateDataPay);
+    let named_limit = height_of(ConsensusFeature::DeviceSubmissionLimit);
+    let (activation_height, device_limit_activation) = match (named_pay, named_limit) {
+        (Some(pay), limit) => (pay, scheduled_device_limit.or(limit)),
+        (None, Some(limit)) => match scheduled_late_data_pay {
+            Some(pay) => (pay, Some(limit)),
+            None => return Ok(()),
+        },
+        (None, None) => return Ok(()),
+    };
+    if crate::crypto::chain_binding::late_data_pay_schedule_allowed(
+        activation_height,
+        device_limit_activation,
+    ) {
+        Ok(())
+    } else {
+        Err(ScheduleExtensionError::LateDataPayTooEarly {
+            activation_height,
+            device_limit_activation,
         })
     }
 }

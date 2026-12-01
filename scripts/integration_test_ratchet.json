@@ -1122,6 +1122,10 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "late_data_pay_lead_rule"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "send_allowlist_interactions"
     },
     {

@@ -68,8 +68,8 @@ fn v2_is_schedulable_on_every_chain_but_unscheduled() {
     for height in [0, 1, LEAD, LEAD + 1, u64::MAX] {
         assert!(!forecast_late_score_active(height));
     }
-    // Late-data pay stays held.
-    assert!(!ConsensusFeature::LateDataPay.schedulable(None));
+    // Late-data pay is schedulable under its own device-limit lead rule.
+    assert!(ConsensusFeature::LateDataPay.schedulable(None));
 }
 
 #[test]
