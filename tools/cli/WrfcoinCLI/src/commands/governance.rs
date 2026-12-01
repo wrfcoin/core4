@@ -175,6 +175,11 @@ pub enum ScheduleExtensionCommands {
         #[clap(long)]
         station_submitter_key_activation_height: Option<u64>,
 
+        /// Confirmed device_submission_limit activation height on the extension's chain.
+        /// Offline admission context for a standalone late_data_pay extension.
+        #[clap(long)]
+        device_submission_limit_activation_height: Option<u64>,
+
         /// Faucet-key proof of possession (`wrfcoin governance faucet-pop
         /// sign`). Required to sign a `faucet_sink_binding*` extension
         /// (#3361 F3); refused for any other.
@@ -587,6 +592,7 @@ fn handle_schedule_extension_with_bindings(
             out,
             carrying_height,
             station_submitter_key_activation_height,
+            device_submission_limit_activation_height,
             faucet_pop,
         } => {
             let mut signed = read_extension_input(extension)?;
@@ -617,20 +623,42 @@ fn handle_schedule_extension_with_bindings(
                     Some(&signed.extension.genesis_hash),
                 )
             };
-            let admission = if let Some(height) = station_submitter_key_activation_height {
+            // A prior activation the offline tool cannot read from a node:
+            // (the feature it names, its height, the one feature a standalone
+            // extension must then schedule).
+            let prior = match (
+                station_submitter_key_activation_height,
+                device_submission_limit_activation_height,
+            ) {
+                (Some(_), Some(_)) => bail!(
+                    "give at most one prior activation height \
+                     (station_submitter_key or device_submission_limit)"
+                ),
+                (Some(height), None) => Some((
+                    ConsensusFeature::StationSubmitterKey,
+                    *height,
+                    ConsensusFeature::DeviceSubmissionLimit,
+                )),
+                (None, Some(height)) => Some((
+                    ConsensusFeature::DeviceSubmissionLimit,
+                    *height,
+                    ConsensusFeature::LateDataPay,
+                )),
+                (None, None) => None,
+            };
+            let admission = if let Some((prior_feature, height, standalone)) = prior {
                 if !matches!(signed.extension.entries.as_slice(), [entry]
-                    if entry.feature == ConsensusFeature::DeviceSubmissionLimit.name())
+                    if entry.feature == standalone.name())
                 {
                     bail!(
-                        "prior station_submitter_key height requires a standalone device_submission_limit extension"
+                        "prior {} height requires a standalone {} extension",
+                        prior_feature.name(),
+                        standalone.name()
                     );
                 }
                 // The offline CLI runs one command per process with an empty overlay.
                 // Supply the prior entry only during admission, including on refusal.
-                refresh_feature_schedule_extensions(vec![(
-                    ConsensusFeature::StationSubmitterKey.name().into(),
-                    *height,
-                )]);
+                refresh_feature_schedule_extensions(vec![(prior_feature.name().into(), height)]);
                 let result = check_admission();
                 refresh_feature_schedule_extensions(Vec::new());
                 result
@@ -1062,6 +1090,7 @@ mod tests {
             out: signed.clone(),
             carrying_height: Some(21_300),
             station_submitter_key_activation_height: None,
+            device_submission_limit_activation_height: None,
             faucet_pop: None,
         })
         .expect("sign");
@@ -1074,6 +1103,7 @@ mod tests {
             out: signed.clone(),
             carrying_height: None,
             station_submitter_key_activation_height: None,
+            device_submission_limit_activation_height: None,
             faucet_pop: None,
         })
         .expect("second signature");
@@ -1084,6 +1114,7 @@ mod tests {
             out: signed.clone(),
             carrying_height: None,
             station_submitter_key_activation_height: None,
+            device_submission_limit_activation_height: None,
             faucet_pop: None,
         })
         .expect_err("same signer twice");
@@ -1105,6 +1136,7 @@ mod tests {
 
     #[test]
     fn prior_submitter_activation_is_only_used_for_offline_admission() {
+        let _overlay = PRIOR_OVERLAY.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("prior-submitter-activation");
         let (key, public_key) = write_key(&dir, 21);
         let signed = dir.join("signed.json");
@@ -1119,6 +1151,7 @@ mod tests {
                 out: signed.clone(),
                 carrying_height: Some(height - 3_000),
                 station_submitter_key_activation_height: prior,
+                device_submission_limit_activation_height: None,
                 faucet_pop: None,
             })
             .map(|_| extension)
@@ -1152,6 +1185,71 @@ mod tests {
         assert_eq!(verdict["verdict"], json!("valid"));
     }
 
+    /// The prior-activation tests each install the process-wide schedule
+    /// overlay for one admission check; run them one at a time.
+    static PRIOR_OVERLAY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn prior_device_limit_activation_is_only_used_for_offline_admission() {
+        let _overlay = PRIOR_OVERLAY.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("prior-device-limit-activation");
+        let (key, public_key) = write_key(&dir, 22);
+        let signed = dir.join("signed.json");
+        let sign = |features: &[(&str, u64)], prior_keys: Option<u64>, prior_limit: Option<u64>| {
+            let height = features[0].1;
+            let path = write_extension(&dir, features);
+            let mut extension: FeatureScheduleExtension = read_json(&path, "extension").unwrap();
+            extension.sequence = 7;
+            fs::write(&path, serde_json::to_vec(&extension).unwrap()).unwrap();
+            handle_schedule_extension(&ScheduleExtensionCommands::Sign {
+                extension: path,
+                governance_key: key.clone(),
+                out: signed.clone(),
+                carrying_height: Some(height - 3_000),
+                station_submitter_key_activation_height: prior_keys,
+                device_submission_limit_activation_height: prior_limit,
+                faucet_pop: None,
+            })
+            .map(|_| extension)
+        };
+
+        let err = sign(&[("late_data_pay", 46_999)], None, Some(45_000)).unwrap_err().to_string();
+        assert!(
+            err.contains("at least 2000 blocks after device_submission_limit (activates at 45000)"),
+            "{err}"
+        );
+        assert!(!signed.exists());
+        let err = sign(&[("late_data_pay", 50_000)], None, None).unwrap_err().to_string();
+        assert!(err.contains("device_submission_limit (not scheduled)"), "{err}");
+        assert!(!signed.exists());
+        // The prior height is only for a standalone late_data_pay extension.
+        let err = sign(&[("transfer_fee_burn", 50_000)], None, Some(45_000)).unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "prior device_submission_limit height requires a standalone late_data_pay extension"
+            ),
+            "{err}"
+        );
+        let err =
+            sign(&[("late_data_pay", 50_000)], Some(38_000), Some(45_000)).unwrap_err().to_string();
+        assert!(err.contains("at most one prior activation height"), "{err}");
+        assert!(!signed.exists());
+
+        let expected = sign(&[("late_data_pay", 47_000)], None, Some(45_000)).unwrap();
+        let artifact: SignedFeatureScheduleExtension = read_json(&signed, "signed").unwrap();
+        assert_eq!(artifact.extension.preimage(), expected.preimage());
+        let verdict = handle_schedule_extension(&ScheduleExtensionCommands::Verify {
+            signed,
+            genesis_hash: S1_GENESIS.into(),
+            chain_id: Some(expected.chain_id),
+            network_id: Some(expected.network_id),
+            allowlist: Some(public_key),
+            carrying_height: Some(44_000),
+        })
+        .unwrap();
+        assert_eq!(verdict["verdict"], json!("valid"));
+    }
+
     /// The signing tool refuses unknown features, malformed extensions and
     /// an out-of-window height — admission policy, before any key is read.
     #[test]
@@ -1165,6 +1263,7 @@ mod tests {
                 out: dir.join("out.json"),
                 carrying_height: carrying,
                 station_submitter_key_activation_height: None,
+                device_submission_limit_activation_height: None,
                 faucet_pop: None,
             })
             .expect_err("must refuse")
@@ -1223,6 +1322,7 @@ mod tests {
             out: dir.join("out.json"),
             carrying_height: None,
             station_submitter_key_activation_height: None,
+            device_submission_limit_activation_height: None,
             faucet_pop: None,
         })
         .expect_err("version step")
@@ -1242,6 +1342,7 @@ mod tests {
             out: dir.join("out.json"),
             carrying_height: None,
             station_submitter_key_activation_height: None,
+            device_submission_limit_activation_height: None,
             faucet_pop: None,
         })
         .expect("an unheld schedulable feature still signs");
@@ -1270,6 +1371,7 @@ mod tests {
             out: signed.clone(),
             carrying_height: None,
             station_submitter_key_activation_height: None,
+            device_submission_limit_activation_height: None,
             faucet_pop: None,
         })
         .expect("sign");
@@ -1389,6 +1491,7 @@ mod tests {
                 out: dir.join("e0f-signed.json"),
                 carrying_height: Some(37_000),
                 station_submitter_key_activation_height: None,
+                device_submission_limit_activation_height: None,
                 faucet_pop: pop,
             },
             rows,
@@ -1521,6 +1624,7 @@ mod tests {
             out: dir.join("out.json"),
             carrying_height: None,
             station_submitter_key_activation_height: None,
+            device_submission_limit_activation_height: None,
             faucet_pop: None,
         })
         .expect_err("no proof")

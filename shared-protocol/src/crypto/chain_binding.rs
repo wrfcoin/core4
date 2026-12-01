@@ -1319,9 +1319,12 @@ pub enum ConsensusFeature {
     ///
     /// Inactive, a reveal is paid in full, exactly as before (the reduction
     /// only ever applied while `device_submission_limit` was active, and that
-    /// was never scheduled). Wire ordinal 35. Ships UNSCHEDULED and NOT
-    /// live-schedulable; scheduling is the owner's signature only, in a later
-    /// release, after `device_submission_limit` is active.
+    /// was never scheduled). Wire ordinal 35. Ships UNSCHEDULED. Schedulable
+    /// only at least [`LATE_DATA_PAY_DEVICE_LIMIT_LEAD_BLOCKS`] blocks after
+    /// `device_submission_limit` (`late_data_pay_schedule_allowed`, enforced
+    /// at admission); scheduling is the owner's signature. The curve is
+    /// unchanged: any change to it takes a new name, because every earlier
+    /// binary knows this one and would apply the old curve instead of halting.
     LateDataPay,
     /// #3565 design 1: owner-approved submitter keys. From activation an owner
     /// may sign `station_owner_action_v1` `set_submitter_key` (one key per
@@ -1510,6 +1513,26 @@ pub fn device_submission_limit_schedule_allowed(
 ) -> bool {
     submitter_key_activation
         .and_then(|keys| keys.checked_add(DEVICE_SUBMISSION_LIMIT_SUBMITTER_KEY_LEAD_BLOCKS))
+        .is_some_and(|earliest| activation_height >= earliest)
+}
+
+/// Blocks `device_submission_limit` must already have been active when
+/// `late_data_pay` activates: the late-data age is read from the commit's own
+/// timestamp, which is trusted once only the owner key or the station's
+/// approved submitter key can sign a commit (owner 2026-11-23).
+pub const LATE_DATA_PAY_DEVICE_LIMIT_LEAD_BLOCKS: u64 = 2_000;
+
+/// Admission rule for `late_data_pay` at `activation_height`:
+/// `device_submission_limit` must be scheduled (already, or in the same
+/// extension) at least [`LATE_DATA_PAY_DEVICE_LIMIT_LEAD_BLOCKS`] blocks
+/// earlier. ADMISSION POLICY only: the pay curve itself still reads
+/// `feature_active(LateDataPay)` alone, exactly as every earlier binary does.
+pub fn late_data_pay_schedule_allowed(
+    activation_height: u64,
+    device_limit_activation: Option<u64>,
+) -> bool {
+    device_limit_activation
+        .and_then(|limit| limit.checked_add(LATE_DATA_PAY_DEVICE_LIMIT_LEAD_BLOCKS))
         .is_some_and(|earliest| activation_height >= earliest)
 }
 
@@ -1720,10 +1743,7 @@ impl ConsensusFeature {
             | Self::TransferFeeBurn
             // Retired: superseded by `forecast_late_score_v2`, which every
             // earlier binary halts on; never scheduled under this name.
-            | Self::ForecastLateScore
-            // #3565 split: the device-signed clock comes first (owner 11-12);
-            // a later release makes it schedulable.
-            | Self::LateDataPay => false,
+            | Self::ForecastLateScore => false,
             Self::NodeShareSettlement => node_share_activation_ready(node_genesis_hash),
             Self::DomainSeparatedPreimages
             | Self::AccountAuthorizationDispatch
@@ -1778,7 +1798,12 @@ impl ConsensusFeature {
             // registration step). No dependency on another feature: a
             // `payout_bond` simply cannot name a bond before bonds exist. The
             // owner signs the schedule.
-            | Self::AttesterPayV2 => true,
+            | Self::AttesterPayV2
+            // #3565 split (owner 2026-11-23): the late-data curve, unchanged;
+            // schedulable only at least `LATE_DATA_PAY_DEVICE_LIMIT_LEAD_BLOCKS`
+            // after `device_submission_limit` (`late_data_pay_schedule_allowed`,
+            // enforced at admission). The owner signs the schedule.
+            | Self::LateDataPay => true,
         }
     }
 
@@ -3441,6 +3466,9 @@ mod tests {
         expected.push("streak_replay_recipient_parity");
         // Ordinal 33: the binary accepts scheduling it; the owner signs it.
         expected.push("advisory_governance");
+        // #3565 split: ordinal 35, schedulable under its device-limit lead
+        // rule (owner 2026-11-23); the owner signs it.
+        expected.push("late_data_pay");
         // #3565 design 1: ordinal 36, the binary accepts a schedule.
         expected.push("station_submitter_key");
         // Ordinal 41: skill pay (6 h / 12 h), schedulable under its
@@ -3470,7 +3498,6 @@ mod tests {
             ConsensusFeature::StationCoordinatesFixedPoint,
             ConsensusFeature::TransferFeeBurn,
             ConsensusFeature::ForecastLateScore,
-            ConsensusFeature::LateDataPay,
         ] {
             assert!(!held.schedulable(None), "{held} must not be schedulable yet");
         }
@@ -3496,6 +3523,9 @@ mod tests {
         expected.push("streak_replay_recipient_parity");
         // Ordinal 33: the binary accepts scheduling it; the owner signs it.
         expected.push("advisory_governance");
+        // #3565 split: ordinal 35, schedulable under its device-limit lead
+        // rule (owner 2026-11-23); the owner signs it.
+        expected.push("late_data_pay");
         // #3565 design 1: ordinal 36, the binary accepts a schedule.
         expected.push("station_submitter_key");
         // Ordinal 41: skill pay (6 h / 12 h), schedulable under its
