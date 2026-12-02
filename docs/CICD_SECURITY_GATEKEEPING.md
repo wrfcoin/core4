@@ -357,6 +357,10 @@ groups:
 
 #### Standards Compliance
 
+> **Note:** WRFCoin holds no SOC 2, ISO 27001 or PCI-DSS certification and has not completed a
+> third-party security audit (one is planned before mainnet). The frameworks below are targets, not
+> achieved certifications.
+
 - **SOC 2 Type II**: Annual third-party security audit
 - **ISO 27001**: Information security management system
 - **PCI DSS**: Payment card industry compliance (future)

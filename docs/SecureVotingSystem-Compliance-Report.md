@@ -528,6 +528,10 @@ Contract Security Top 10 SC02 (Access Control) requirements through:
 
 ### Regulatory Compliance
 
+> **Note:** WRFCoin holds no SOC 2, ISO 27001 or PCI-DSS certification and has not completed a
+> third-party security audit (one is planned before mainnet). The frameworks below are targets, not
+> achieved certifications.
+
 **Additional Compliance Frameworks:**
 
 - **SOC 2 Type II**: Security, Availability, Processing Integrity
