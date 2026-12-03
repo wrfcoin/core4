@@ -14,7 +14,7 @@
 
 > **Incentivizing global environmental data contribution through blockchain technology**
 
-WRFCoin is a comprehensive weather forecasting blockchain platform that rewards users for contributing environmental data and forecasts. By combining climate data collection, carbon credit trading, and DeFi features, WRFCoin creates a decentralized ecosystem for weather intelligence.
+WRFCoin is a comprehensive weather forecasting blockchain platform that rewards users for contributing environmental data and forecasts. Carbon credit trading, DeFi and cross-chain features below are roadmap items, not features of the running testnet (chain 888); see [PLATFORM_OVERVIEW.md](PLATFORM_OVERVIEW.md) for current status.
 
 ---
 
@@ -26,12 +26,11 @@ WRFCoin is a comprehensive weather forecasting blockchain platform that rewards 
 - **Multi-Source Consensus**: Aggregation and validation across multiple data sources
 - **Achievement System**: Tiered rewards for Data Collector, Consistency Champion, and Quality Pioneer
 
-### Cross-Chain Interoperability
-- **13+ Blockchain Networks**: Ethereum, Polygon, BSC, Avalanche, Arbitrum, Cosmos, Polkadot, Solana, and more
-- **7+ Bridge Protocols**: Axelar, LayerZero, Wormhole, Stargate, IBC, XCMP
-- **Atomic Swaps**: Trustless cross-chain token exchanges
+### Cross-Chain Interoperability (roadmap, not implemented)
+- **Bridges to other chains**: planned; `core4` has cross-chain message types only and no bridge protocol integration
+- **Atomic Swaps**: planned
 
-### DeFi & Carbon Credits
+### DeFi & Carbon Credits (roadmap, not on testnet 888)
 - **AMM Pools**: Automated market making for WRF token
 - **Yield Farming**: Staking rewards for liquidity providers
 - **Quadratic Voting Governance**: Fair DAO proposal and voting system
@@ -39,9 +38,9 @@ WRFCoin is a comprehensive weather forecasting blockchain platform that rewards 
 - **Carbon Credit Trading**: Tokenized carbon credits with verification
 
 ### Enterprise Security
-- **Quantum-Resistant Cryptography**: CRYSTALS-KYBER, DILITHIUM, FALCON, SPHINCS+, XMSS
-- **HSM Integration**: AWS CloudHSM, Azure Key Vault, HashiCorp Vault, YubiKey
-- **Compliance**: SOC2 Type II, ISO 27001, PCI-DSS, GDPR, ISO 14064
+- **Post-quantum cryptography**: planned before mainnet (NIST FIPS 203/204/205); not implemented yet
+- **HSM Integration**: PKCS#11 signing (for example SoftHSM2 or a YubiKey)
+- **Compliance**: no certifications held; a third-party security audit is planned before mainnet
 
 ---
 
@@ -56,10 +55,10 @@ API moved to their own repositories. Use the links at the top of this page.
 
 | Layer | Technologies |
 |-------|--------------|
-| **Blockchain Core** | Rust, CRYSTALS-KYBER, DILITHIUM |
+| **Blockchain Core** | Rust, Ed25519, Blake3 |
 | **Backend Services** | Node.js, TypeScript, Express, GraphQL |
 | **Frontend** | React 18+, TypeScript, Vite |
-| **Smart Contracts** | Solidity, Hardhat (348 contracts) |
+| **Smart Contracts** | Solidity, Hardhat (not deployed on testnet 888) |
 | **Database** | PostgreSQL 15, Drizzle ORM (21 tables) |
 | **Cache & Messaging** | Redis 7, WebSockets |
 | **Infrastructure** | Docker, Kubernetes, Prometheus, Grafana |
@@ -82,7 +81,7 @@ API moved to their own repositories. Use the links at the top of this page.
 │  │         │ │  :3000  │ │         │ │         │ │         │   │
 │  └─────────┘ └─────────┘ └─────────┘ └─────────┘ └─────────┘   │
 ├─────────────────────────────────────────────────────────────────┤
-│  Blockchain Core (Rust)         │  Smart Contracts (348)        │
+│  Blockchain Core (Rust)         │  Smart Contracts (planned)    │
 ├─────────────────────────────────────────────────────────────────┤
 │  PostgreSQL  │  Redis  │  IPFS  │  Filecoin  │  Arweave        │
 └─────────────────────────────────────────────────────────────────┘
