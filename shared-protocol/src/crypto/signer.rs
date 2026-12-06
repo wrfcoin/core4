@@ -28,7 +28,10 @@ use std::fmt;
 ///
 /// Preserves the existing 128-byte buffer for `Ed25519` (`CKM_EDDSA`) while
 /// sizing future FIPS 204 (`CKM_ML_DSA`) and FIPS 205 (`CKM_SLH_DSA`) HSM
-/// signing paths without hardcoded 128-byte truncation.
+/// signing paths without hardcoded 128-byte truncation. For hybrid suites
+/// (`0x10`/`0x11`/`0x14`/`0x20`), this sizes the single ML-DSA/SLH-DSA token
+/// signature half (the classical Ed25519/P-256 half is produced separately by
+/// its paired token or YubiKey).
 pub fn pkcs11_signature_buffer_len(suite: CryptoSuiteId) -> Result<usize> {
     match suite {
         CryptoSuiteId::Ed25519 | CryptoSuiteId::P256WebAuthn => Ok(128),

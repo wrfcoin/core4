@@ -370,3 +370,125 @@ fn node_claim_limit_pkcs11_buffers_and_state_root_are_deterministic() {
     s2.recalculate_state_root();
     assert_ne!(s1.state_root, s2.state_root, "state_root must commit to CryptoSuiteId");
 }
+
+#[test]
+fn tagged_pq_epoch_disables_classical_ed25519_verification_and_preserves_bincode() {
+    use wrfcoin_shared_protocol::security::key_registry::{SigningKeyRegistry, SigningRole};
+
+    let mut registry = SigningKeyRegistry::default();
+    let mut rng = StdRng::seed_from_u64(0x2026_1206);
+    let sk = PrivateKey::generate(&mut rng);
+    let pk = PublicKey::from_private_key(&sk);
+    let pk_hex = pk.to_hex();
+
+    // Epoch 0: classical Ed25519 active at t = 100.
+    registry
+        .register_key_epoch(&pk_hex, SigningRole::Oracle, 0, pk_hex.clone(), 100)
+        .unwrap();
+
+    let msg = b"oracle attestation payload";
+    let classical_sig = sk.sign(msg).to_hex();
+    let tagged_v3_msg = tagged_signing_preimage_v3(
+        "888",
+        "testnet",
+        &[0x11; 32],
+        "wrfcoin.oracle_attestation.v1",
+        CryptoSuiteId::Ed25519,
+        msg,
+    );
+    let tagged_ed_sig = TaggedSignature::from_ed25519(&sk.sign(&tagged_v3_msg));
+
+    // Before PQ epoch activates: both classical and tagged Ed25519 verify.
+    assert!(registry.verify_signature_for_identity_role(
+        &pk_hex,
+        SigningRole::Oracle,
+        150,
+        msg,
+        &classical_sig
+    ));
+    assert!(registry.verify_signature_for_identity_role_epoch(
+        &pk_hex,
+        SigningRole::Oracle,
+        0,
+        150,
+        msg,
+        &classical_sig
+    ));
+    assert_eq!(
+        registry.verify_tagged_signature_for_identity_role(
+            &pk_hex,
+            SigningRole::Oracle,
+            150,
+            &tagged_v3_msg,
+            &tagged_ed_sig,
+        ),
+        Ok(true)
+    );
+
+    // Epoch 1: hybrid Ed25519 + ML-DSA-65 activates at t = 200.
+    let mut hybrid_bytes = pk.as_bytes().to_vec();
+    hybrid_bytes.extend(vec![0x5Au8; ML_DSA_65_PUBKEY_LEN]);
+    let hybrid_pk =
+        TaggedPublicKey::new(CryptoSuiteId::HybridEd25519MlDsa65, hybrid_bytes).unwrap();
+    registry
+        .register_tagged_key_epoch(&pk_hex, SigningRole::Oracle, 1, &hybrid_pk, 200)
+        .unwrap();
+
+    // Non-consensus suite is rejected on registration.
+    let offchain_pk =
+        TaggedPublicKey::new(CryptoSuiteId::Secp256k1OffChain, vec![0x02; 33]).unwrap();
+    assert!(
+        registry
+            .register_tagged_key_epoch(&pk_hex, SigningRole::Oracle, 2, &offchain_pk, 300)
+            .is_err()
+    );
+
+    // Below t = 200: PQ epoch is not yet active, so classical epoch 0 still works.
+    assert!(!registry.has_active_pq_epoch(&pk_hex, SigningRole::Oracle, 199));
+    assert!(registry.verify_signature_for_identity_role(
+        &pk_hex,
+        SigningRole::Oracle,
+        199,
+        msg,
+        &classical_sig
+    ));
+
+    // At t = 200: PQ epoch is active -> classical Ed25519-only is immediately disabled!
+    assert!(registry.has_active_pq_epoch(&pk_hex, SigningRole::Oracle, 200));
+    assert!(!registry.verify_signature_for_identity_role(
+        &pk_hex,
+        SigningRole::Oracle,
+        200,
+        msg,
+        &classical_sig
+    ));
+    assert!(!registry.verify_signature_for_identity_role_epoch(
+        &pk_hex,
+        SigningRole::Oracle,
+        0,
+        200,
+        msg,
+        &classical_sig
+    ));
+    assert_eq!(
+        registry.verify_tagged_signature_for_identity_role(
+            &pk_hex,
+            SigningRole::Oracle,
+            200,
+            &tagged_v3_msg,
+            &tagged_ed_sig,
+        ),
+        Ok(false),
+        "tagged Ed25519-only must be refused once a PQ/hybrid epoch is active"
+    );
+
+    // Checkpoint bincode round-trip preserves both legacy and tagged epochs untouched.
+    let encoded = bincode::serialize(&registry).unwrap();
+    let decoded: SigningKeyRegistry = bincode::deserialize(&encoded).unwrap();
+    let snap = decoded.snapshot_for_role(SigningRole::Oracle);
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].1.len(), 2);
+    assert_eq!(snap[0].1[0].suite(), Ok(CryptoSuiteId::Ed25519));
+    assert_eq!(snap[0].1[1].suite(), Ok(CryptoSuiteId::HybridEd25519MlDsa65));
+    assert_eq!(snap[0].1[1].key_id(), Ok(hybrid_pk.key_id()));
+}
