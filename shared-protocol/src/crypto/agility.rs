@@ -7,7 +7,7 @@
 //! and account authorization upgrades) import these canonical tagged containers
 //! directly so every new signed surface is algorithm-agile from day one.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha3::{Digest, Sha3_256};
 use thiserror::Error;
 
@@ -77,7 +77,7 @@ pub enum AgilityError {
 /// epochs, BFT finality votes, and v2 address derivation.
 ///
 /// Tag `0x00` is permanently reserved/invalid (fail-closed zero-init guard).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum CryptoSuiteId {
     /// Classical Ed25519 (strict verification).
@@ -258,6 +258,25 @@ impl CryptoSuiteId {
     }
 }
 
+impl Serialize for CryptoSuiteId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_u8(self.tag())
+    }
+}
+
+impl<'de> Deserialize<'de> for CryptoSuiteId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let tag = u8::deserialize(deserializer)?;
+        Self::from_tag(tag).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Fixed 32-byte key identifier (`SHA3-256("wrfcoin.key_id.v1" || alg_tag || key_bytes)`).
 ///
 /// Used on high-frequency paths (receipts, BFT votes, block headers, attestations)
@@ -288,10 +307,60 @@ impl KeyId {
 }
 
 /// Algorithm-tagged public key (`alg_tag || key_bytes`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TaggedPublicKey {
     suite: CryptoSuiteId,
     bytes: Vec<u8>,
+}
+
+impl Serialize for TaggedPublicKey {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&self.to_hex())
+        } else {
+            serializer.serialize_bytes(&self.to_tagged_bytes())
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TaggedPublicKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        if deserializer.is_human_readable() {
+            let s = String::deserialize(deserializer)?;
+            Self::from_hex(&s).map_err(serde::de::Error::custom)
+        } else {
+            struct TaggedBytesVisitor;
+            impl<'de> serde::de::Visitor<'de> for TaggedBytesVisitor {
+                type Value = TaggedPublicKey;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("canonical tagged public key bytes (alg_tag || key_bytes)")
+                }
+
+                fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    TaggedPublicKey::from_tagged_bytes(v).map_err(E::custom)
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut buf = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
+                    while let Some(b) = seq.next_element::<u8>()? {
+                        buf.push(b);
+                    }
+                    TaggedPublicKey::from_tagged_bytes(&buf).map_err(serde::de::Error::custom)
+                }
+            }
+            deserializer.deserialize_bytes(TaggedBytesVisitor)
+        }
+    }
 }
 
 impl TaggedPublicKey {
@@ -378,7 +447,8 @@ impl TaggedPublicKey {
             | CryptoSuiteId::HybridEd25519MlDsa65
             | CryptoSuiteId::HybridEd25519MlDsa87
             | CryptoSuiteId::HybridEd25519SlhDsa192s => {
-                PublicKey::from_bytes(&self.bytes[..ED25519_PUBKEY_LEN]).ok()
+                let slice = self.bytes.get(..ED25519_PUBKEY_LEN)?;
+                PublicKey::from_bytes(slice).ok()
             },
             _ => None,
         }
@@ -422,10 +492,60 @@ impl TaggedPublicKey {
 }
 
 /// Algorithm-tagged signature (`alg_tag || sig_bytes`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TaggedSignature {
     suite: CryptoSuiteId,
     bytes: Vec<u8>,
+}
+
+impl Serialize for TaggedSignature {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&self.to_hex())
+        } else {
+            serializer.serialize_bytes(&self.to_tagged_bytes())
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TaggedSignature {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        if deserializer.is_human_readable() {
+            let s = String::deserialize(deserializer)?;
+            Self::from_hex(&s).map_err(serde::de::Error::custom)
+        } else {
+            struct TaggedBytesVisitor;
+            impl<'de> serde::de::Visitor<'de> for TaggedBytesVisitor {
+                type Value = TaggedSignature;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("canonical tagged signature bytes (alg_tag || sig_bytes)")
+                }
+
+                fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    TaggedSignature::from_tagged_bytes(v).map_err(E::custom)
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut buf = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(20_000));
+                    while let Some(b) = seq.next_element::<u8>()? {
+                        buf.push(b);
+                    }
+                    TaggedSignature::from_tagged_bytes(&buf).map_err(serde::de::Error::custom)
+                }
+            }
+            deserializer.deserialize_bytes(TaggedBytesVisitor)
+        }
+    }
 }
 
 impl TaggedSignature {
@@ -675,5 +795,106 @@ mod tests {
         assert!(CryptoSuiteId::MlDsa87.disables_classical_only_on_upgrade());
         assert!(CryptoSuiteId::HybridEd25519SlhDsa192s.disables_classical_only_on_upgrade());
         assert!(CryptoSuiteId::HybridP256WebAuthnMlDsa65.disables_classical_only_on_upgrade());
+    }
+
+    #[test]
+    fn serde_saves_suite_as_tag_byte_and_keys_sigs_as_validated_tagged_bytes() {
+        // 1. CryptoSuiteId serializes as its canonical tag byte (NOT enum variant index 0..=8).
+        assert_eq!(
+            bincode::serialize(&CryptoSuiteId::Ed25519).unwrap(),
+            vec![0x01]
+        );
+        assert_eq!(
+            bincode::serialize(&CryptoSuiteId::HybridEd25519MlDsa65).unwrap(),
+            vec![0x10]
+        );
+        assert_eq!(
+            bincode::serialize(&CryptoSuiteId::HybridEd25519MlDsa87).unwrap(),
+            vec![0x11]
+        );
+        assert_eq!(
+            serde_json::to_string(&CryptoSuiteId::HybridEd25519MlDsa65).unwrap(),
+            "16"
+        );
+        assert_eq!(
+            bincode::deserialize::<CryptoSuiteId>(&[0x10]).unwrap(),
+            CryptoSuiteId::HybridEd25519MlDsa65
+        );
+        // Reserved 0x00 and unassigned tag bytes fail closed on decode.
+        assert!(bincode::deserialize::<CryptoSuiteId>(&[0x00]).is_err());
+        assert!(bincode::deserialize::<CryptoSuiteId>(&[0x04]).is_err());
+        assert!(serde_json::from_str::<CryptoSuiteId>("0").is_err());
+        assert!(serde_json::from_str::<CryptoSuiteId>("255").is_err());
+
+        // 2. TaggedPublicKey & TaggedSignature bincode payload matches to_tagged_bytes() exactly.
+        let sk = PrivateKey::from_bytes(&[11u8; 32]).unwrap();
+        let pk = PublicKey::from_private_key(&sk);
+        let tpk = TaggedPublicKey::from_ed25519(&pk);
+        let tsig = TaggedSignature::from_ed25519(&sk.sign(b"hello"));
+
+        let pk_bin = bincode::serialize(&tpk).unwrap();
+        let expected_pk_bytes = tpk.to_tagged_bytes();
+        assert_eq!(pk_bin.len(), 8 + expected_pk_bytes.len());
+        assert_eq!(
+            &pk_bin[..8],
+            &(expected_pk_bytes.len() as u64).to_le_bytes()
+        );
+        assert_eq!(&pk_bin[8..], expected_pk_bytes.as_slice());
+        assert_eq!(
+            bincode::deserialize::<TaggedPublicKey>(&pk_bin).unwrap(),
+            tpk
+        );
+
+        let sig_bin = bincode::serialize(&tsig).unwrap();
+        let expected_sig_bytes = tsig.to_tagged_bytes();
+        assert_eq!(sig_bin.len(), 8 + expected_sig_bytes.len());
+        assert_eq!(
+            &sig_bin[..8],
+            &(expected_sig_bytes.len() as u64).to_le_bytes()
+        );
+        assert_eq!(&sig_bin[8..], expected_sig_bytes.as_slice());
+        assert_eq!(
+            bincode::deserialize::<TaggedSignature>(&sig_bin).unwrap(),
+            tsig
+        );
+
+        // JSON encodes canonical hex of to_tagged_bytes() and round-trips.
+        let pk_json = serde_json::to_string(&tpk).unwrap();
+        assert_eq!(pk_json, format!("\"{}\"", hex::encode(&expected_pk_bytes)));
+        assert_eq!(
+            serde_json::from_str::<TaggedPublicKey>(&pk_json).unwrap(),
+            tpk
+        );
+
+        let sig_json = serde_json::to_string(&tsig).unwrap();
+        assert_eq!(
+            sig_json,
+            format!("\"{}\"", hex::encode(&expected_sig_bytes))
+        );
+        assert_eq!(
+            serde_json::from_str::<TaggedSignature>(&sig_json).unwrap(),
+            tsig
+        );
+
+        // 3. Deserializing a short key/sig, unknown tag, or trailing byte MUST be rejected
+        // (cannot bypass length checks or panic ed25519_component()).
+        let short_pk_raw = vec![0x01u8, 0xaa, 0xbb, 0xcc]; // Ed25519 tag + only 3 bytes
+        let short_pk_bin = bincode::serialize(&short_pk_raw).unwrap();
+        assert!(bincode::deserialize::<TaggedPublicKey>(&short_pk_bin).is_err());
+        assert!(serde_json::from_str::<TaggedPublicKey>("\"01aabbcc\"").is_err());
+
+        let short_sig_raw = vec![0x01u8; 10];
+        let short_sig_bin = bincode::serialize(&short_sig_raw).unwrap();
+        assert!(bincode::deserialize::<TaggedSignature>(&short_sig_bin).is_err());
+        assert!(serde_json::from_str::<TaggedSignature>("\"01010101\"").is_err());
+
+        let mut trailing_pk_raw = tpk.to_tagged_bytes();
+        trailing_pk_raw.push(0x00);
+        let trailing_pk_bin = bincode::serialize(&trailing_pk_raw).unwrap();
+        assert!(bincode::deserialize::<TaggedPublicKey>(&trailing_pk_bin).is_err());
+
+        let zero_tag_raw = vec![0x00u8; 33];
+        let zero_tag_bin = bincode::serialize(&zero_tag_raw).unwrap();
+        assert!(bincode::deserialize::<TaggedPublicKey>(&zero_tag_bin).is_err());
     }
 }
