@@ -105,6 +105,12 @@ pub struct VerifyWork {
     pub groth16: u32,
     /// Bulletproof-style range proof verifications.
     pub range_proofs: u32,
+    /// ML-DSA-65 (FIPS 204) signature verifications (`crypto_agility_v1` / Stage 2).
+    pub ml_dsa_65: u32,
+    /// ML-DSA-87 (FIPS 204) signature verifications (`crypto_agility_v1` / Stage 2).
+    pub ml_dsa_87: u32,
+    /// SLH-DSA-SHA2-192s (FIPS 205) signature verifications (`crypto_agility_v1` / Stage 2).
+    pub slh_dsa: u32,
 }
 
 impl VerifyWork {
@@ -114,6 +120,9 @@ impl VerifyWork {
         ring_members: 0,
         groth16: 0,
         range_proofs: 0,
+        ml_dsa_65: 0,
+        ml_dsa_87: 0,
+        slh_dsa: 0,
     };
 
     /// One ordinary signature and nothing else.
@@ -121,6 +130,39 @@ impl VerifyWork {
         Self {
             ed25519: count,
             ..Self::NONE
+        }
+    }
+
+    /// Primitive verification work forced by one signature under `suite`.
+    pub const fn for_suite(suite: crate::crypto::agility::CryptoSuiteId) -> Self {
+        use crate::crypto::agility::CryptoSuiteId;
+        match suite {
+            CryptoSuiteId::Ed25519 => Self { ed25519: 1, ..Self::NONE },
+            CryptoSuiteId::P256WebAuthn | CryptoSuiteId::Secp256k1OffChain => {
+                Self { ecdsa: 1, ..Self::NONE }
+            },
+            CryptoSuiteId::HybridEd25519MlDsa65 => Self {
+                ed25519: 1,
+                ml_dsa_65: 1,
+                ..Self::NONE
+            },
+            CryptoSuiteId::HybridEd25519MlDsa87 => Self {
+                ed25519: 1,
+                ml_dsa_87: 1,
+                ..Self::NONE
+            },
+            CryptoSuiteId::MlDsa65 => Self { ml_dsa_65: 1, ..Self::NONE },
+            CryptoSuiteId::MlDsa87 => Self { ml_dsa_87: 1, ..Self::NONE },
+            CryptoSuiteId::HybridEd25519SlhDsa192s => Self {
+                ed25519: 1,
+                slh_dsa: 1,
+                ..Self::NONE
+            },
+            CryptoSuiteId::HybridP256WebAuthnMlDsa65 => Self {
+                ecdsa: 1,
+                ml_dsa_65: 1,
+                ..Self::NONE
+            },
         }
     }
 
@@ -132,6 +174,9 @@ impl VerifyWork {
             ring_members: self.ring_members.saturating_add(other.ring_members),
             groth16: self.groth16.saturating_add(other.groth16),
             range_proofs: self.range_proofs.saturating_add(other.range_proofs),
+            ml_dsa_65: self.ml_dsa_65.saturating_add(other.ml_dsa_65),
+            ml_dsa_87: self.ml_dsa_87.saturating_add(other.ml_dsa_87),
+            slh_dsa: self.slh_dsa.saturating_add(other.slh_dsa),
         }
     }
 
@@ -157,6 +202,9 @@ pub struct VerifyPricing {
     pub per_ring_sig_member: u64,
     pub per_groth16_verify: u64,
     pub per_range_proof: u64,
+    pub per_ml_dsa_65: u64,
+    pub per_ml_dsa_87: u64,
+    pub per_slh_dsa: u64,
     /// Maximum verification units one block may force on a validator.
     pub block_verify_budget: u64,
 }
@@ -205,6 +253,17 @@ impl VerifyPricing {
         // reading cannot have produced an under-charge. Re-calibrate on an
         // idle box.
         per_range_proof: 40_000,
+        // NOT MEASURED YET (Stage 2 calibration pending on amd64 + arm64):
+        // Published FIPS 204 ML-DSA-65 verify is ~2-4.5x Ed25519; priced
+        // fail-expensive at 5x until Stage 2 benchmarks recalibrate it.
+        per_ml_dsa_65: 500,
+        // NOT MEASURED YET (Stage 2 calibration pending): published FIPS 204
+        // ML-DSA-87 verify is ~3-7x Ed25519; priced fail-expensive at 8x.
+        per_ml_dsa_87: 800,
+        // NOT MEASURED YET (Stage 2 calibration pending): published FIPS 205
+        // SLH-DSA-SHA2-192s verify is ~50-180x Ed25519; priced fail-expensive
+        // at 200x (cold governance backup root only).
+        per_slh_dsa: 20_000,
         // Derived, not guessed: at the measured rates one unit is ~0.216 µs of
         // verification, so this budget is ~1.08 s of CPU per block — about 7%
         // of the 15 s `TARGET_BLOCK_TIME_SECONDS`. A validator that cannot
@@ -223,7 +282,10 @@ impl VerifyPricing {
                 .saturating_add(term(work.ecdsa, self.per_ecdsa))
                 .saturating_add(term(work.ring_members, self.per_ring_sig_member))
                 .saturating_add(term(work.groth16, self.per_groth16_verify))
-                .saturating_add(term(work.range_proofs, self.per_range_proof)),
+                .saturating_add(term(work.range_proofs, self.per_range_proof))
+                .saturating_add(term(work.ml_dsa_65, self.per_ml_dsa_65))
+                .saturating_add(term(work.ml_dsa_87, self.per_ml_dsa_87))
+                .saturating_add(term(work.slh_dsa, self.per_slh_dsa)),
         )
     }
 }
@@ -1026,5 +1088,35 @@ mod tests {
         // Zero rate prices nothing; the function is linear in the rate.
         assert_eq!(minimum_fee_for(&dear, &pricing, 0), 0);
         assert_eq!(minimum_fee_for(&dear, &pricing, 2), dear_fee * 2);
+    }
+
+    #[test]
+    fn pq_verify_work_slots_price_hybrids_and_keep_classical_costs_unchanged() {
+        use crate::crypto::agility::CryptoSuiteId;
+        let pricing = VerifyPricing::CALIBRATED;
+
+        assert_eq!(pricing.units(&VerifyWork::NONE), VerifyUnits::ZERO);
+        assert_eq!(
+            pricing.units(&VerifyWork::for_suite(CryptoSuiteId::Ed25519)),
+            VerifyUnits(pricing.per_ed25519)
+        );
+        assert_eq!(
+            pricing.units(&VerifyWork::for_suite(CryptoSuiteId::HybridEd25519MlDsa65)),
+            VerifyUnits(pricing.per_ed25519 + pricing.per_ml_dsa_65)
+        );
+        assert_eq!(
+            pricing.units(&VerifyWork::for_suite(CryptoSuiteId::HybridEd25519MlDsa87)),
+            VerifyUnits(pricing.per_ed25519 + pricing.per_ml_dsa_87)
+        );
+        assert_eq!(
+            pricing.units(&VerifyWork::for_suite(CryptoSuiteId::HybridEd25519SlhDsa192s)),
+            VerifyUnits(pricing.per_ed25519 + pricing.per_slh_dsa)
+        );
+        assert_eq!(
+            pricing.units(&VerifyWork::for_suite(CryptoSuiteId::HybridP256WebAuthnMlDsa65)),
+            VerifyUnits(pricing.per_ecdsa + pricing.per_ml_dsa_65)
+        );
+        assert!(pricing.per_ml_dsa_87 > pricing.per_ml_dsa_65);
+        assert!(pricing.per_slh_dsa > pricing.per_ml_dsa_87);
     }
 }

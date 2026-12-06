@@ -3763,6 +3763,17 @@ impl State {
                                     push_u64(&mut material, escape.executable_at_height);
                                 }
                             },
+                            // `crypto_agility_v1`: storable only once the
+                            // feature is active, so absent from every
+                            // pre-activation root.
+                            crate::accounts::authorization::AuthorizationRule::TaggedKey {
+                                suite,
+                                key_id,
+                            } => {
+                                push_u64(&mut material, 4);
+                                push_u64(&mut material, suite.tag() as u64);
+                                push_bytes(&mut material, key_id.as_bytes());
+                            },
                         }
                     }
                 }

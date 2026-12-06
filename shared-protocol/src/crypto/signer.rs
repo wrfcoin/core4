@@ -16,9 +16,32 @@
 //!
 //! See `docs/operator/hsm-migration.md` for provisioning recipes.
 
+use crate::crypto::agility::{
+    CryptoSuiteId, ML_DSA_65_SIG_LEN, ML_DSA_87_SIG_LEN, SLH_DSA_SHA2_192S_SIG_LEN,
+};
 use crate::crypto::signature::{PrivateKey, PublicKey, Signature};
 use anyhow::{Result, anyhow, bail};
 use std::fmt;
+
+/// Minimum PKCS#11 `C_Sign` output buffer capacity required for a single
+/// token-side signature under `suite` (`crypto_agility_v1`).
+///
+/// Preserves the existing 128-byte buffer for `Ed25519` (`CKM_EDDSA`) while
+/// sizing future FIPS 204 (`CKM_ML_DSA`) and FIPS 205 (`CKM_SLH_DSA`) HSM
+/// signing paths without hardcoded 128-byte truncation.
+pub fn pkcs11_signature_buffer_len(suite: CryptoSuiteId) -> Result<usize> {
+    match suite {
+        CryptoSuiteId::Ed25519 | CryptoSuiteId::P256WebAuthn => Ok(128),
+        CryptoSuiteId::MlDsa65
+        | CryptoSuiteId::HybridEd25519MlDsa65
+        | CryptoSuiteId::HybridP256WebAuthnMlDsa65 => Ok(ML_DSA_65_SIG_LEN),
+        CryptoSuiteId::MlDsa87 | CryptoSuiteId::HybridEd25519MlDsa87 => Ok(ML_DSA_87_SIG_LEN),
+        CryptoSuiteId::HybridEd25519SlhDsa192s => Ok(SLH_DSA_SHA2_192S_SIG_LEN),
+        CryptoSuiteId::Secp256k1OffChain => {
+            bail!("crypto suite {suite:?} is not supported on consensus PKCS#11 signers")
+        },
+    }
+}
 
 /// Canonical env var names for signer configuration. Single source of truth
 /// so docs, tests, and call sites cannot drift.

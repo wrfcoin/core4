@@ -1,3 +1,6 @@
+use crate::crypto::agility::{
+    AgilityError, CryptoSuiteId, KeyId, TaggedPublicKey, TaggedSignature,
+};
 use crate::crypto::signature::{PublicKey, Signature};
 use anyhow::{Result, anyhow};
 use rustc_hash::FxHashMap;
@@ -14,12 +17,40 @@ pub enum SigningRole {
 }
 
 /// One key epoch entry for an identity and role.
+///
+/// Storage layout (4 positional fields) is preserved across checkpoint formats
+/// v5..v20. Classical Ed25519 keys are stored as 64-char raw hex; tagged keys
+/// (`crypto_agility_v1`) are stored as canonical tagged hex (`alg_tag || key_bytes`,
+/// always >= 66 hex chars, never colliding with 64-char legacy Ed25519 hex).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KeyEpochRecord {
     pub epoch: u64,
     pub public_key: String,
     pub activated_at: i64,
     pub revoked_at: Option<i64>,
+}
+
+impl KeyEpochRecord {
+    /// Parse this epoch's stored key as a canonical [`TaggedPublicKey`].
+    /// Legacy 64-hex Ed25519 records decode as `CryptoSuiteId::Ed25519`.
+    pub fn tagged_public_key(&self) -> std::result::Result<TaggedPublicKey, AgilityError> {
+        if self.public_key.len() == 64 {
+            let pk = PublicKey::from_hex(&self.public_key)
+                .map_err(|_| AgilityError::MalformedEd25519)?;
+            return Ok(TaggedPublicKey::from_ed25519(&pk));
+        }
+        TaggedPublicKey::from_hex(&self.public_key)
+    }
+
+    /// Algorithm suite of this epoch's public key.
+    pub fn suite(&self) -> std::result::Result<CryptoSuiteId, AgilityError> {
+        self.tagged_public_key().map(|k| k.suite())
+    }
+
+    /// Canonical 32-byte [`KeyId`] of this epoch's public key.
+    pub fn key_id(&self) -> std::result::Result<KeyId, AgilityError> {
+        self.tagged_public_key().map(|k| k.key_id())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -47,6 +78,44 @@ impl RoleKeyLifecycle {
         });
         self.epochs.sort_by_key(|entry| entry.epoch);
         Ok(())
+    }
+
+    fn insert_tagged_epoch(
+        &mut self,
+        epoch: u64,
+        public_key: &TaggedPublicKey,
+        activated_at: i64,
+    ) -> Result<()> {
+        if self.epochs.iter().any(|entry| entry.epoch == epoch) {
+            return Err(anyhow!("key epoch {epoch} already exists"));
+        }
+        if !public_key.suite().is_consensus_allowed() {
+            return Err(anyhow!(
+                "crypto suite {:?} is forbidden in consensus key registry",
+                public_key.suite()
+            ));
+        }
+        self.epochs.push(KeyEpochRecord {
+            epoch,
+            public_key: public_key.to_hex(),
+            activated_at,
+            revoked_at: None,
+        });
+        self.epochs.sort_by_key(|entry| entry.epoch);
+        Ok(())
+    }
+
+    fn has_active_pq_epoch(&self, signed_at: i64) -> bool {
+        self.epochs.iter().any(|entry| {
+            signed_at >= entry.activated_at
+                && entry
+                    .revoked_at
+                    .map(|revoked_at| signed_at < revoked_at)
+                    .unwrap_or(true)
+                && entry
+                    .suite()
+                    .is_ok_and(CryptoSuiteId::disables_classical_only_on_upgrade)
+        })
     }
 
     fn revoke_epoch(&mut self, epoch: u64, revoked_at: i64) -> Result<()> {
@@ -139,6 +208,53 @@ impl SigningKeyRegistry {
         lifecycle.insert_epoch(epoch, public_key, activated_at)
     }
 
+    /// Register an algorithm-tagged key epoch (`crypto_agility_v1`) without
+    /// altering the checkpoint wire layout of [`KeyEpochRecord`].
+    pub fn register_tagged_key_epoch(
+        &mut self,
+        identity: &str,
+        role: SigningRole,
+        epoch: u64,
+        public_key: &TaggedPublicKey,
+        activated_at: i64,
+    ) -> Result<()> {
+        let role_map = self.entries.entry(identity.to_string()).or_default();
+        let lifecycle = role_map.entry(role).or_default();
+        lifecycle.insert_tagged_epoch(epoch, public_key, activated_at)
+    }
+
+    /// True when `(identity, role)` has an active hybrid or post-quantum epoch
+    /// at `signed_at`, disabling standalone classical-only signatures.
+    pub fn has_active_pq_epoch(&self, identity: &str, role: SigningRole, signed_at: i64) -> bool {
+        self.entries
+            .get(identity)
+            .and_then(|role_map| role_map.get(&role))
+            .is_some_and(|lifecycle| lifecycle.has_active_pq_epoch(signed_at))
+    }
+
+    /// Active keys for `(identity, role)` at `signed_at`, decoded as canonical
+    /// [`TaggedPublicKey`] entries (legacy 64-hex keys decode as `Ed25519`).
+    pub fn active_tagged_keys_at(
+        &self,
+        identity: &str,
+        role: SigningRole,
+        signed_at: i64,
+    ) -> Vec<(u64, TaggedPublicKey)> {
+        self.active_keys_at(identity, role, signed_at)
+            .into_iter()
+            .filter_map(|(epoch, key_hex)| {
+                let parsed = if key_hex.len() == 64 {
+                    PublicKey::from_hex(&key_hex)
+                        .ok()
+                        .map(|pk| TaggedPublicKey::from_ed25519(&pk))
+                } else {
+                    TaggedPublicKey::from_hex(&key_hex).ok()
+                };
+                parsed.map(|pk| (epoch, pk))
+            })
+            .collect()
+    }
+
     pub fn revoke_key_epoch(
         &mut self,
         identity: &str,
@@ -213,6 +329,12 @@ impl SigningKeyRegistry {
         message: &[u8],
         signature_hex: &str,
     ) -> bool {
+        // Downgrade lock (`crypto_agility_v1`): once an identity has an active
+        // hybrid/PQ epoch for this role, classical Ed25519-only signatures are
+        // unconditionally refused.
+        if self.has_active_pq_epoch(identity, role, signed_at) {
+            return false;
+        }
         let signature = match Signature::from_hex(signature_hex) {
             Ok(sig) => sig,
             Err(_) => return false,
@@ -235,6 +357,9 @@ impl SigningKeyRegistry {
         message: &[u8],
         signature_hex: &str,
     ) -> bool {
+        if self.has_active_pq_epoch(identity, role, signed_at) {
+            return false;
+        }
         let signature = match Signature::from_hex(signature_hex) {
             Ok(sig) => sig,
             Err(_) => return false,
@@ -271,6 +396,49 @@ impl SigningKeyRegistry {
         PublicKey::from_hex(&key_hex)
             .map(|pk| pk.verify(message, &signature))
             .unwrap_or(false)
+    }
+
+    /// Verify a [`TaggedSignature`] against the active epochs for `(identity, role)`
+    /// at `signed_at` using suite-bound v3 preimages (`crypto_agility_v1`).
+    ///
+    /// Refuses non-consensus suites and enforces the classical-only downgrade
+    /// lock whenever a hybrid or post-quantum epoch is active at `signed_at`.
+    pub fn verify_tagged_signature_for_identity_role(
+        &self,
+        identity: &str,
+        role: SigningRole,
+        signed_at: i64,
+        message: &[u8],
+        signature: &TaggedSignature,
+    ) -> std::result::Result<bool, AgilityError> {
+        if !signature.suite().is_consensus_allowed() {
+            return Err(AgilityError::SuiteForbiddenInConsensus(signature.suite()));
+        }
+        if self.has_active_pq_epoch(identity, role, signed_at)
+            && !signature.suite().is_post_quantum()
+        {
+            return Ok(false);
+        }
+        let mut not_active_err = None;
+        for (_epoch, pk) in self.active_tagged_keys_at(identity, role, signed_at) {
+            if pk.suite() != signature.suite() {
+                continue;
+            }
+            match pk.verify_consensus(message, signature) {
+                Ok(()) => return Ok(true),
+                Err(AgilityError::SuiteNotActiveYet(s)) => {
+                    not_active_err = Some(AgilityError::SuiteNotActiveYet(s));
+                },
+                Err(AgilityError::SuiteForbiddenInConsensus(s)) => {
+                    return Err(AgilityError::SuiteForbiddenInConsensus(s));
+                },
+                Err(_) => {},
+            }
+        }
+        if let Some(err) = not_active_err {
+            return Err(err);
+        }
+        Ok(false)
     }
 
     pub fn snapshot_for_role(&self, role: SigningRole) -> Vec<(String, Vec<KeyEpochRecord>)> {
@@ -526,5 +694,130 @@ mod tests {
             err.to_string().contains("not found"),
             "missing-epoch error must mention 'not found', got: {err}"
         );
+    }
+
+    #[test]
+    fn tagged_pq_epoch_disables_classical_ed25519_verification_and_preserves_bincode() {
+        use crate::crypto::agility::{
+            CryptoSuiteId, ML_DSA_65_PUBKEY_LEN, TaggedPublicKey, TaggedSignature,
+            tagged_signing_preimage_v3,
+        };
+
+        let mut registry = SigningKeyRegistry::default();
+        let mut rng = StdRng::seed_from_u64(0x2026_1206);
+        let sk = PrivateKey::generate(&mut rng);
+        let pk = PublicKey::from_private_key(&sk);
+        let pk_hex = pk.to_hex();
+
+        // Epoch 0: classical Ed25519 active at t = 100.
+        registry
+            .register_key_epoch(&pk_hex, SigningRole::Oracle, 0, pk_hex.clone(), 100)
+            .unwrap();
+
+        let msg = b"oracle attestation payload";
+        let classical_sig = sk.sign(msg).to_hex();
+        let tagged_v3_msg = tagged_signing_preimage_v3(
+            "888",
+            "testnet",
+            &[0x11; 32],
+            "wrfcoin.oracle_attestation.v1",
+            CryptoSuiteId::Ed25519,
+            msg,
+        );
+        let tagged_ed_sig = TaggedSignature::from_ed25519(&sk.sign(&tagged_v3_msg));
+
+        // Before PQ epoch activates: both classical and tagged Ed25519 verify.
+        assert!(registry.verify_signature_for_identity_role(
+            &pk_hex,
+            SigningRole::Oracle,
+            150,
+            msg,
+            &classical_sig
+        ));
+        assert!(registry.verify_signature_for_identity_role_epoch(
+            &pk_hex,
+            SigningRole::Oracle,
+            0,
+            150,
+            msg,
+            &classical_sig
+        ));
+        assert_eq!(
+            registry.verify_tagged_signature_for_identity_role(
+                &pk_hex,
+                SigningRole::Oracle,
+                150,
+                &tagged_v3_msg,
+                &tagged_ed_sig,
+            ),
+            Ok(true)
+        );
+
+        // Epoch 1: hybrid Ed25519 + ML-DSA-65 activates at t = 200.
+        let mut hybrid_bytes = pk.as_bytes().to_vec();
+        hybrid_bytes.extend(vec![0x5Au8; ML_DSA_65_PUBKEY_LEN]);
+        let hybrid_pk =
+            TaggedPublicKey::new(CryptoSuiteId::HybridEd25519MlDsa65, hybrid_bytes).unwrap();
+        registry
+            .register_tagged_key_epoch(&pk_hex, SigningRole::Oracle, 1, &hybrid_pk, 200)
+            .unwrap();
+
+        // Non-consensus suite is rejected on registration.
+        let offchain_pk =
+            TaggedPublicKey::new(CryptoSuiteId::Secp256k1OffChain, vec![0x02; 33]).unwrap();
+        assert!(
+            registry
+                .register_tagged_key_epoch(&pk_hex, SigningRole::Oracle, 2, &offchain_pk, 300)
+                .is_err()
+        );
+
+        // Below t = 200: PQ epoch is not yet active, so classical epoch 0 still works.
+        assert!(!registry.has_active_pq_epoch(&pk_hex, SigningRole::Oracle, 199));
+        assert!(registry.verify_signature_for_identity_role(
+            &pk_hex,
+            SigningRole::Oracle,
+            199,
+            msg,
+            &classical_sig
+        ));
+
+        // At t = 200: PQ epoch is active -> classical Ed25519-only is immediately disabled!
+        assert!(registry.has_active_pq_epoch(&pk_hex, SigningRole::Oracle, 200));
+        assert!(!registry.verify_signature_for_identity_role(
+            &pk_hex,
+            SigningRole::Oracle,
+            200,
+            msg,
+            &classical_sig
+        ));
+        assert!(!registry.verify_signature_for_identity_role_epoch(
+            &pk_hex,
+            SigningRole::Oracle,
+            0,
+            200,
+            msg,
+            &classical_sig
+        ));
+        assert_eq!(
+            registry.verify_tagged_signature_for_identity_role(
+                &pk_hex,
+                SigningRole::Oracle,
+                200,
+                &tagged_v3_msg,
+                &tagged_ed_sig,
+            ),
+            Ok(false),
+            "tagged Ed25519-only must be refused once a PQ/hybrid epoch is active"
+        );
+
+        // Checkpoint bincode round-trip preserves both legacy and tagged epochs untouched.
+        let encoded = bincode::serialize(&registry).unwrap();
+        let decoded: SigningKeyRegistry = bincode::deserialize(&encoded).unwrap();
+        let snap = decoded.snapshot_for_role(SigningRole::Oracle);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].1.len(), 2);
+        assert_eq!(snap[0].1[0].suite(), Ok(CryptoSuiteId::Ed25519));
+        assert_eq!(snap[0].1[1].suite(), Ok(CryptoSuiteId::HybridEd25519MlDsa65));
+        assert_eq!(snap[0].1[1].key_id(), Ok(hybrid_pk.key_id()));
     }
 }

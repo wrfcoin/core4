@@ -37,7 +37,10 @@
 //! one without it — the property that lets this merge before a genesis cut.
 
 use crate::common::types::{Address, Timestamp};
-use crate::crypto::chain_binding::{ConsensusFeature, feature_active};
+use crate::crypto::agility::{
+    AgilityError, CryptoSuiteId, KeyId, TaggedPublicKey, TaggedSignature,
+};
+use crate::crypto::chain_binding::{ConsensusFeature, crypto_agility_v1_active, feature_active};
 use crate::crypto::signature::{PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -125,6 +128,20 @@ pub enum AuthorizationRule {
     SignerPlusSecurityKey {
         policy: crate::accounts::security_key::SecurityKeyPolicy,
     },
+    /// Algorithm-tagged / post-quantum authorization rule (`crypto_agility_v1`).
+    ///
+    /// Appended LAST (bincode ordinal 4) so earlier variant indices (0..=3)
+    /// are unchanged.
+    ///
+    /// **Downgrade lock:** once an account upgrades to any suite with
+    /// [`CryptoSuiteId::disables_classical_only_on_upgrade`] == `true` (every
+    /// hybrid and pure-PQ suite), standalone classical-only signatures
+    /// (`Ed25519`, `P256WebAuthn`) are unconditionally rejected on every debit
+    /// and declaration path for that account.
+    TaggedKey {
+        suite: CryptoSuiteId,
+        key_id: KeyId,
+    },
 }
 
 impl AuthorizationRule {
@@ -133,10 +150,21 @@ impl AuthorizationRule {
         matches!(self, Self::SignerIsSender)
     }
 
+    /// True when this rule permanently disables standalone classical-only
+    /// (`Ed25519` / `P256WebAuthn`) signing for the account.
+    pub const fn disables_classical_only(&self) -> bool {
+        match self {
+            Self::TaggedKey { suite, .. } => suite.disables_classical_only_on_upgrade(),
+            _ => false,
+        }
+    }
+
     /// The program this rule dispatches to, if any.
     pub fn program(&self) -> Option<[u8; 32]> {
         match self {
-            Self::SignerIsSender | Self::SignerPlusSecurityKey { .. } => None,
+            Self::SignerIsSender
+            | Self::SignerPlusSecurityKey { .. }
+            | Self::TaggedKey { .. } => None,
             Self::SmartAccount { program } | Self::Delegated { program, .. } => Some(*program),
         }
     }
@@ -267,6 +295,12 @@ fn encode_authorization_for_preimage(authorization: &Option<AccountAuthorization
                     }
                     push(&mut encoded, &policy.escape_delay_blocks.to_le_bytes());
                 },
+                Some(AuthorizationRule::TaggedKey { suite, key_id }) => {
+                    push(&mut encoded, &[1]);
+                    push(&mut encoded, &[4]);
+                    push(&mut encoded, &[suite.tag()]);
+                    push(&mut encoded, key_id.as_bytes());
+                },
             }
         },
     }
@@ -293,6 +327,17 @@ pub fn apply_declaration(
         matches!(rule, AuthorizationRule::SignerPlusSecurityKey { policy } if policy.enforced_at(height))
     }) {
         return Err(AuthorizationError::SecurityKeyRequired.into());
+    }
+    // Downgrade lock (`crypto_agility_v1`): an account upgraded to a hybrid or
+    // post-quantum `TaggedKey` suite MUST NEVER be overwritten or downgraded
+    // back to classical signing via an Ed25519-only `DeclareAuthorization`.
+    if existing
+        .current
+        .as_ref()
+        .and_then(|c| c.declared.as_ref())
+        .is_some_and(AuthorizationRule::disables_classical_only)
+    {
+        return Err(AuthorizationError::ClassicalOnlyDisabledByUpgrade.into());
     }
     if let Some(ref authorization) = declaration.authorization {
         if let Some(ref rule) = authorization.declared { check_declaration(rule, height, now)?; }
@@ -388,6 +433,16 @@ pub enum AuthorizationError {
     /// Security-key rules are written by `SecurityKeyAction` transactions, not
     /// by a generic declaration.
     SecurityKeyRuleIsActionManaged,
+    /// The account upgraded to a hybrid or post-quantum `TaggedKey` suite, so
+    /// standalone classical-only (`Ed25519` / `P256WebAuthn`) signing and
+    /// classical policy declarations are permanently refused.
+    ClassicalOnlyDisabledByUpgrade,
+    /// The declared or presented tagged crypto suite is forbidden on consensus
+    /// paths (for example `Secp256k1OffChain`).
+    TaggedSuiteNotAllowed,
+    /// The account's `TaggedKey` rule requires a matching tagged public key
+    /// and tagged signature, and none was supplied.
+    TaggedSignatureRequired,
 }
 
 impl std::fmt::Display for AuthorizationError {
@@ -420,6 +475,18 @@ impl std::fmt::Display for AuthorizationError {
             Self::SecurityKeyRuleIsActionManaged => write!(
                 f,
                 "security-key rules are managed by SecurityKeyAction transactions (security_key_spend)"
+            ),
+            Self::ClassicalOnlyDisabledByUpgrade => write!(
+                f,
+                "standalone classical-only signatures are disabled after hybrid/post-quantum key upgrade (crypto_agility_v1)"
+            ),
+            Self::TaggedSuiteNotAllowed => write!(
+                f,
+                "crypto suite is forbidden on consensus authorization paths (crypto_agility_v1)"
+            ),
+            Self::TaggedSignatureRequired => write!(
+                f,
+                "this account requires an algorithm-tagged signature matching its registered KeyId (crypto_agility_v1)"
             ),
         }
     }
@@ -479,6 +546,33 @@ pub fn authorize_debit_with_security_key<V: AuthorizationView>(
     height: u64,
     now: Timestamp,
 ) -> Result<(), AuthorizationError> {
+    authorize_debit_with_tagged_key(view, from, message, auth, security_key, None, height, now)
+}
+
+/// [`authorize_debit_with_security_key`] extended with an optional
+/// algorithm-tagged public key and signature (`crypto_agility_v1`).
+///
+/// When the account's resolved rule is [`AuthorizationRule::TaggedKey`]:
+/// - fails closed if `crypto_agility_v1` is not active at `height`;
+/// - refuses non-consensus suites (e.g. `Secp256k1OffChain`);
+/// - **downgrade lock:** if `suite.disables_classical_only_on_upgrade()` is
+///   true (any hybrid or post-quantum suite), any absent tagged proof or any
+///   classical-only (`!is_post_quantum()`) tagged proof is unconditionally
+///   rejected with [`AuthorizationError::ClassicalOnlyDisabledByUpgrade`],
+///   even if `auth` carries a valid classical Ed25519 signature from the
+///   account's original key;
+/// - binds the presented `TaggedPublicKey` to the account's registered
+///   `KeyId` and `suite`, then verifies the suite-bound v3 preimage.
+pub fn authorize_debit_with_tagged_key<V: AuthorizationView>(
+    view: &V,
+    from: &Address,
+    message: &[u8],
+    auth: SpendAuthorization<'_>,
+    security_key: Option<&crate::accounts::security_key::SecurityKeyAssertionWire>,
+    tagged_auth: Option<(&TaggedPublicKey, &TaggedSignature)>,
+    height: u64,
+    now: Timestamp,
+) -> Result<(), AuthorizationError> {
     let declaration = view.declared(from);
     match authorization_for(&declaration, height, now) {
         AuthorizationRule::SignerIsSender => verify_signer_is_sender(from, message, auth),
@@ -495,6 +589,45 @@ pub fn authorize_debit_with_security_key<V: AuthorizationView>(
                         AuthorizationError::SecurityKeyRequired
                     },
                     _ => AuthorizationError::SecurityKeyInvalid,
+                })
+        },
+        AuthorizationRule::TaggedKey { suite, key_id } => {
+            // Deny by default below `crypto_agility_v1` activation.
+            if !crypto_agility_v1_active(height) {
+                return Err(AuthorizationError::RuleNotImplemented);
+            }
+            if !suite.is_consensus_allowed() {
+                return Err(AuthorizationError::TaggedSuiteNotAllowed);
+            }
+            let Some((public_key, signature)) = tagged_auth else {
+                return if suite.disables_classical_only_on_upgrade() {
+                    Err(AuthorizationError::ClassicalOnlyDisabledByUpgrade)
+                } else {
+                    Err(AuthorizationError::TaggedSignatureRequired)
+                };
+            };
+            if suite.disables_classical_only_on_upgrade()
+                && (!public_key.suite().is_post_quantum() || !signature.suite().is_post_quantum())
+            {
+                return Err(AuthorizationError::ClassicalOnlyDisabledByUpgrade);
+            }
+            if public_key.suite() != suite || signature.suite() != suite {
+                return Err(AuthorizationError::InvalidSignature);
+            }
+            if public_key.key_id() != key_id {
+                return Err(AuthorizationError::SignerIsNotSender);
+            }
+            public_key
+                .verify_consensus(message, signature)
+                .map_err(|err| match err {
+                    AgilityError::SuiteForbiddenInConsensus(_) => {
+                        AuthorizationError::TaggedSuiteNotAllowed
+                    },
+                    AgilityError::SuiteNotActiveYet(_) => AuthorizationError::RuleNotImplemented,
+                    AgilityError::VerificationFailed(_) | AgilityError::SuiteMismatch { .. } => {
+                        AuthorizationError::InvalidSignature
+                    },
+                    _ => AuthorizationError::MalformedSignature,
                 })
         },
         AuthorizationRule::SmartAccount { .. } | AuthorizationRule::Delegated { .. } => {
@@ -529,6 +662,18 @@ pub fn check_declaration(
     }
     if matches!(rule, AuthorizationRule::SignerPlusSecurityKey { .. }) {
         return Err(AuthorizationError::SecurityKeyRuleIsActionManaged);
+    }
+    if let AuthorizationRule::TaggedKey { suite, .. } = rule {
+        if !crypto_agility_v1_active(height) {
+            return Err(AuthorizationError::RuleNotImplemented);
+        }
+        if !suite.is_consensus_allowed() {
+            return Err(AuthorizationError::TaggedSuiteNotAllowed);
+        }
+        // `TaggedKey` upgrades require a dedicated upgrade action with Stage 2
+        // verifier support so an account can never lock itself out via generic
+        // classical `DeclareAuthorization`.
+        return Err(AuthorizationError::RuleNotImplemented);
     }
     if let Some(program) = rule.program() {
         if program == [0u8; 32] {
