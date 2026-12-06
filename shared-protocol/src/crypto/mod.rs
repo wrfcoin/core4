@@ -1,3 +1,4 @@
+pub mod agility;
 pub mod canonical;
 pub mod chain_binding;
 pub mod protocol_support;
