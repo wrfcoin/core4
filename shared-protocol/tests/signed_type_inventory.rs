@@ -223,6 +223,13 @@ const UNREGISTERED: &[(&str, &str)] = &[
          for operator/ceremony validation, never a gossiped or on-chain signed object itself",
     ),
     (
+        "TaggedFinalityVote",
+        "algorithm-tagged BFT finality vote (bft_finality_v1): signs the SHA3-256 digest of \
+         tagged_signing_preimage_v3 under FINALITY_VOTE_V3_DOMAIN_TAG (wrfcoin.finality_vote.v3) \
+         binding chain_id, network_id, genesis_hash, CryptoSuiteId, epoch, validator_set_hash, \
+         block_height, block_hash, and voter_key_id; verified via TaggedPublicKey::verify_consensus",
+    ),
+    (
         "WebAuthnAssertion",
         "WebAuthn P-256 assertion container (#2169): `signature` is an ECDSA-P256 \
          signature over authenticatorData || SHA256(clientDataJSON), whose \

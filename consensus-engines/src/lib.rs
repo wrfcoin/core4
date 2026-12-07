@@ -42,6 +42,12 @@ pub use selection::bft_finality::{
     BftFinalityError, BftFinalityGadget, FinalityCertificate, FinalityEvent, FinalityValidator,
     FinalityVote,
 };
+pub use selection::tagged_bft_finality::{
+    BFT_WIRE_VERSION_V2, FINALITY_VOTE_V3_DOMAIN_TAG, MAX_TAGGED_FINALITY_CERT_WIRE_BYTES,
+    MAX_TAGGED_FINALITY_VOTE_WIRE_BYTES, TaggedBftError, TaggedBftFinalityGadget,
+    TaggedFinalityCertificate, TaggedFinalityScope, TaggedFinalityValidator, TaggedFinalityVote,
+    compute_tagged_validator_set_hash, finality_vote_signing_digest_v3,
+};
 
 #[cfg(test)]
 mod wire_layout_fixtures;

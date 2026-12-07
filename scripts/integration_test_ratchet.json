@@ -40,6 +40,10 @@
     },
     {
       "package": "wrfcoin-consensus-engines",
+      "target": "tagged_bft_finality_v1"
+    },
+    {
+      "package": "wrfcoin-consensus-engines",
       "target": "pop_forecast_verification"
     },
     {
@@ -1115,6 +1119,10 @@
     {
       "package": "wrfcoin-shared-protocol",
       "target": "crypto_agility_v1_inactive"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "bft_finality_v1_inactive"
     },
     {
       "package": "wrfcoin-shared-protocol",

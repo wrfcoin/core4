@@ -21,7 +21,9 @@
 //! announces the committee that finality votes then bind themselves to (#2256),
 //! so the two agree on what "this validator set" hashes to.
 
+use crate::crypto::agility::{AgilityError, TaggedPublicKey};
 use crate::crypto::hash::{Hash, hash_bytes};
+use crate::crypto::signature::PublicKey;
 
 /// A single member of a validator set (#2227).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -148,6 +150,80 @@ where
         }
     }
     hash_bytes(&material)
+}
+
+/// Default equal stake weight assigned to each active block producer when
+/// deriving the initial BFT finality committee from `State::producer_set_history`
+/// (`bft_finality_v1`).
+pub const DEFAULT_PRODUCER_FINALITY_WEIGHT: u64 = 100;
+
+/// One algorithm-tagged validator's contribution to a v2 committee hash
+/// (`bft_finality_v1` + `crypto_agility_v1`).
+pub struct TaggedValidatorSetEntry<'a> {
+    /// Stable validator identifier.
+    pub id: &'a str,
+    /// Stake weight used for strict `> 2/3` supermajority calculation.
+    pub stake_weight: u64,
+    /// Algorithm-tagged public key (`alg_tag || key_bytes`).
+    pub public_key: &'a TaggedPublicKey,
+}
+
+/// Canonical hash of an algorithm-tagged finality committee (`wrfcoin.validator_set.v2|`).
+///
+/// Entries are sorted by `id`, then hashed with SHA3-256:
+/// ```text
+/// "wrfcoin.validator_set.v2|"
+///   || u64_LE(count)
+///   || for each entry:
+///        u64_LE(id_len) || id || u64_LE(stake_weight)
+///        || u32_LE(tagged_pk_len) || tagged_pk_bytes
+/// ```
+/// Committing to `tagged_pk_bytes` (`alg_tag || key_bytes`) binds every
+/// member's `CryptoSuiteId` into the committee identity so a classical-to-PQ
+/// upgrade produces a distinct committee hash.
+pub fn canonical_tagged_validator_set_hash<'a, I>(entries: I) -> Hash
+where
+    I: IntoIterator<Item = TaggedValidatorSetEntry<'a>>,
+{
+    let mut sorted: Vec<TaggedValidatorSetEntry<'a>> = entries.into_iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(b.id));
+
+    let mut material = Vec::with_capacity(64 + sorted.len() * 64);
+    material.extend_from_slice(b"wrfcoin.validator_set.v2|");
+    material.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
+    for e in &sorted {
+        let id = e.id.as_bytes();
+        let tagged = e.public_key.to_tagged_bytes();
+        let tagged_len = u32::try_from(tagged.len()).expect("tagged public key length fits in u32");
+        material.extend_from_slice(&(id.len() as u64).to_le_bytes());
+        material.extend_from_slice(id);
+        material.extend_from_slice(&e.stake_weight.to_le_bytes());
+        material.extend_from_slice(&tagged_len.to_le_bytes());
+        material.extend_from_slice(&tagged);
+    }
+    hash_bytes(&material)
+}
+
+/// Derive canonical equal-weight tagged finality committee members from an
+/// on-chain [`crate::consensus::producer_set::ProducerSetChange`].
+///
+/// Validates every producer key structurally and wraps it as
+/// `CryptoSuiteId::Ed25519 (0x01)` (until Stage 2 upgrades producer keys to
+/// hybrid PQ suites). Members are returned in canonical `producer_id` order.
+pub fn tagged_validators_from_producer_set(
+    set: &crate::consensus::producer_set::ProducerSetChange,
+) -> Result<Vec<(String, u64, TaggedPublicKey)>, AgilityError> {
+    let mut out = Vec::with_capacity(set.members.len());
+    for member in set.canonical_members() {
+        let pk = PublicKey::from_bytes(&member.public_key)
+            .map_err(|_| AgilityError::MalformedEd25519)?;
+        out.push((
+            member.producer_id.clone(),
+            DEFAULT_PRODUCER_FINALITY_WEIGHT,
+            TaggedPublicKey::from_ed25519(&pk),
+        ));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -5,5 +5,6 @@
 
 pub mod bft_finality;
 pub mod finality;
+pub mod tagged_bft_finality;
 pub mod validator_set_source;
 pub mod vrf;
