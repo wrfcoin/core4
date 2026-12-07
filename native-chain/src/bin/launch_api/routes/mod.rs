@@ -39,6 +39,7 @@ pub mod snapshot;
 pub mod sybil;
 pub mod stake;
 pub mod status_page;
+pub mod tagged_key;
 pub mod transactions;
 #[cfg(feature = "zk")]
 pub mod zk;
@@ -127,6 +128,20 @@ pub fn configure_launch_routes(cfg: &mut web::ServiceConfig) {
                         .limit(security_key::MAX_SECURITY_KEY_ACTION_JSON_BYTES),
                 )
                 .route(web::post().to(security_key::submit_security_key_action)),
+        )
+        // Post-quantum hybrid account upgrades (`pq_hybrid_sig_v1`, Stage 2D):
+        // public status read and dual-authorized upgrade admission.
+        .route(
+            "/accounts/{address}/tagged-key",
+            web::get().to(tagged_key::get_tagged_key_status),
+        )
+        .service(
+            web::resource("/accounts/tagged-key/upgrade")
+                .app_data(
+                    web::JsonConfig::default()
+                        .limit(tagged_key::MAX_TAGGED_KEY_UPGRADE_JSON_BYTES),
+                )
+                .route(web::post().to(tagged_key::submit_tagged_key_upgrade)),
         )
         .route("/prometheus", web::get().to(chain::get_prometheus_metrics))
         .route("/metrics", web::get().to(chain::get_prometheus_metrics))

@@ -95,6 +95,12 @@ pub struct LegacyTransactionSubmitRequest {
     /// ignored otherwise.
     #[serde(default)]
     pub security_key_auth: Option<wrfcoin_shared_protocol::accounts::security_key::SecurityKeyAssertionWire>,
+    /// Hybrid post-quantum (`0x10` Ed25519+ML-DSA-65 or `0x11` Ed25519+ML-DSA-87)
+    /// spend proof over `tagged_debit_message(suite, transfer_preimage)` (Stage 2D).
+    /// Required when the `from` account has upgraded to `AuthorizationRule::TaggedKey`
+    /// or is a native `addr_v2` hybrid PQ account once `pq_hybrid_sig_v1` is active.
+    #[serde(default)]
+    pub tagged_key_auth: Option<wrfcoin_shared_protocol::accounts::tagged_key::TaggedKeySpendProofWire>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -292,6 +298,9 @@ pub async fn submit_transaction_compat(
     // Set when the `from` account's security-key policy is in force at tip+1
     // and the supplied assertion verified; carried as `security_key_auth`.
     let mut security_key_member = None;
+    // Set when a hybrid PQ `tagged_key_auth` spend proof verified; carried as
+    // `tagged_key_auth` in `Transaction::data` (Stage 2D).
+    let mut tagged_key_member = None;
     let (tx_type, payload_value, privacy_mode) = {
         // #1727: a transparent transfer debits `from` with no per-input
         // signature, so it must carry a verifiable `from`-bound authorization.
@@ -375,6 +384,21 @@ pub async fn submit_transaction_compat(
                              (a WebAuthn assertion over the security-key spend challenge)",
                         );
                     },
+                    (
+                        _,
+                        Err(
+                            wrfcoin_shared_protocol::accounts::authorization::AuthorizationError::ClassicalOnlyDisabledByUpgrade
+                            | wrfcoin_shared_protocol::accounts::authorization::AuthorizationError::TaggedSignatureRequired,
+                        ),
+                    ) => {
+                        return envelope_error(
+                            &req,
+                            StatusCode::BAD_REQUEST,
+                            "TAGGED_KEY_REQUIRED",
+                            "this account upgraded to a post-quantum hybrid key: standalone \
+                             classical Ed25519 signatures are disabled; supply tagged_key_auth",
+                        );
+                    },
                     (_, Err(error)) => {
                         if let Err(resp) = enforce_legacy_submit_rate_limit(&req, &state).await {
                             return resp;
@@ -406,6 +430,30 @@ pub async fn submit_transaction_compat(
                             "passkey_p256_auth is not active at the next block height \
                              {next_height}; use auth_pubkey/auth_signature (ed25519)"
                         ),
+                    );
+                }
+                let classical_disabled = {
+                    let chain = state.blockchain.read().await;
+                    from.parse::<Address>().ok().is_some_and(|account| {
+                        let decl = wrfcoin_shared_protocol::accounts::authorization::AuthorizationView::declared(
+                            &chain.state,
+                            &account,
+                        );
+                        wrfcoin_shared_protocol::accounts::authorization::authorization_for(
+                            &decl,
+                            next_height,
+                            wrfcoin_shared_protocol::accounts::authorization::DEBIT_TIME_UNPLUMBED_2168,
+                        )
+                        .disables_classical_only()
+                    })
+                };
+                if classical_disabled {
+                    return envelope_error(
+                        &req,
+                        StatusCode::BAD_REQUEST,
+                        "TAGGED_KEY_REQUIRED",
+                        "this account upgraded to a post-quantum hybrid key: standalone \
+                         passkey signatures are disabled; supply tagged_key_auth",
                     );
                 }
                 let mut payload = build_transparent_opt_out_payload(
@@ -506,6 +554,53 @@ pub async fn submit_transaction_compat(
                 }
                 payload
             },
+            (None, None) if body.tagged_key_auth.is_some() => {
+                let next_height = state.blockchain.read().await.height.saturating_add(1);
+                if !wrfcoin_shared_protocol::accounts::tagged_key::tagged_key_upgrade_active(next_height) {
+                    return envelope_error(
+                        &req,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "FEATURE_NOT_ACTIVE",
+                        format!(
+                            "pq_hybrid_sig_v1 is not active at the next block height \
+                             {next_height}; use auth_pubkey/auth_signature (ed25519)"
+                        ),
+                    );
+                }
+                let payload = build_transparent_opt_out_payload(
+                    from,
+                    to,
+                    amount,
+                    body.transparent_opt_out_reason.as_deref(),
+                    None,
+                    None,
+                );
+                let checked = {
+                    let chain = state.blockchain.read().await;
+                    payload.authorize_with_view_security_and_tagged_key(
+                        &chain.state,
+                        nonce_u64,
+                        next_height,
+                        wrfcoin_shared_protocol::accounts::authorization::DEBIT_TIME_UNPLUMBED_2168,
+                        None,
+                        body.tagged_key_auth.as_ref(),
+                    )
+                };
+                if let Err(error) = checked {
+                    // Each refused attempt can cost an ML-DSA + Ed25519 verify.
+                    if let Err(resp) = enforce_legacy_submit_rate_limit(&req, &state).await {
+                        return resp;
+                    }
+                    return envelope_error(
+                        &req,
+                        StatusCode::BAD_REQUEST,
+                        "AUTHORIZATION_INVALID",
+                        format!("tagged_key_auth failed verification: {error}"),
+                    );
+                }
+                tagged_key_member = body.tagged_key_auth.clone();
+                payload
+            },
             (None, None) => {
                 // #3258 review R1: a failed authorization is charged to
                 // the caller's budget (see the AUTHORIZATION_INVALID arm).
@@ -518,7 +613,8 @@ pub async fn submit_transaction_compat(
                     "VALIDATION_ERROR",
                     "transparent transfers require auth_pubkey and auth_signature \
                      (ed25519 over from|to|amount|nonce) from the from-account key, \
-                     or passkey_auth once passkey_p256_auth is active",
+                     tagged_key_auth once pq_hybrid_sig_v1 is active, or passkey_auth \
+                     once passkey_p256_auth is active",
                 );
             },
         };
@@ -558,6 +654,12 @@ pub async fn submit_transaction_compat(
         if let (Some(proof), Some(object)) = (security_key_member.take(), value.as_object_mut()) {
             object.insert(
                 wrfcoin_shared_protocol::accounts::security_key::SECURITY_KEY_AUTH_MEMBER.to_string(),
+                serde_json::to_value(proof).unwrap_or(serde_json::Value::Null),
+            );
+        }
+        if let (Some(proof), Some(object)) = (tagged_key_member.take(), value.as_object_mut()) {
+            object.insert(
+                wrfcoin_shared_protocol::accounts::tagged_key::TAGGED_KEY_AUTH_MEMBER.to_string(),
                 serde_json::to_value(proof).unwrap_or(serde_json::Value::Null),
             );
         }

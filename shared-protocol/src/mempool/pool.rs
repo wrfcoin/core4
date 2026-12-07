@@ -520,17 +520,19 @@ impl Mempool {
             }
         }
 
-        // Stage 2B account PQ upgrades: admit only on chains scheduling the
-        // prerequisites, and require valid dual authorization statelessly.
+        // Stage 2B account PQ upgrades: admit once the next mined block
+        // (`tip + 1`) activates the prerequisites, and require valid dual
+        // authorization statelessly. Block validation enforces exact `ctx.height`.
         if tx.tx_type == TransactionType::TaggedKeyUpgrade {
             let height = current_height.ok_or_else(|| anyhow!("SP_TAGGED_KEY_UPGRADE_HEIGHT_REQUIRED"))?;
-            if !crate::accounts::tagged_key::tagged_key_upgrade_active(height) {
+            let next_height = height.saturating_add(1);
+            if !crate::accounts::tagged_key::tagged_key_upgrade_active(next_height) {
                 return Err(anyhow!("SP_TAGGED_KEY_UPGRADE_INACTIVE"));
             }
             let payload = tx
                 .parse_tagged_key_upgrade_payload()
                 .ok_or_else(|| anyhow!("SP_TAGGED_KEY_UPGRADE_PAYLOAD_INVALID"))?;
-            if !crate::accounts::tagged_key::stateless_payload_valid(&payload, height) {
+            if !crate::accounts::tagged_key::stateless_payload_valid(&payload, next_height) {
                 return Err(anyhow!("SP_TAGGED_KEY_UPGRADE_AUTHORIZATION"));
             }
         }
