@@ -2646,6 +2646,8 @@ impl State {
                 | TransactionType::ShieldedWithdrawal
                 | TransactionType::RewardClaim
                 | TransactionType::SecurityKeyAction
+                // Stage 2B account PQ upgrades apply through the same shared sink.
+                | TransactionType::TaggedKeyUpgrade
                 // Applied through the same shared sink as Transfer, so producer
                 // == applier == WAL replay. Its arm refuses it pre-activation.
                 | TransactionType::SendAllowlist
@@ -8871,7 +8873,15 @@ impl State {
                     )
                 })?;
                 let security_key = tx.security_key_spend_proof();
-                self.apply_transparent_transfer(payload, tx.nonce, tx.fee, current_block, security_key.as_ref())
+                let tagged_key = tx.tagged_key_spend_proof();
+                self.apply_transparent_transfer(
+                    payload,
+                    tx.nonce,
+                    tx.fee,
+                    current_block,
+                    security_key.as_ref(),
+                    tagged_key.as_ref(),
+                )
             },
             // Security-key wallets: one signed action against the account's
             // declaration (`accounts::security_key::apply_action`). Refused
@@ -8905,6 +8915,36 @@ impl State {
                         crate::accounts::session_keys::revoke_all(&mut self.session_keys, &account);
                     }
                 }
+                Ok(())
+            },
+            // Stage 2B on-chain account post-quantum upgrade: validates dual
+            // authorization, writes `AuthorizationRule::TaggedKey`, and revokes
+            // any classical pre-upgrade session keys. Refused below activation.
+            TransactionType::TaggedKeyUpgrade => {
+                if !crate::accounts::tagged_key::tagged_key_upgrade_active(current_block) {
+                    return Err(StateError::InvalidTransition);
+                }
+                let payload = tx.parse_tagged_key_upgrade_payload().ok_or_else(|| {
+                    StateError::Governance(
+                        "SP_TAGGED_KEY_UPGRADE_PAYLOAD_INVALID: invalid tagged key upgrade payload"
+                            .to_string(),
+                    )
+                })?;
+                let identity = crate::crypto::chain_binding::ChainIdentity::active();
+                let (account, _suite) = crate::accounts::tagged_key::apply_upgrade(
+                    &mut self.authorization_declarations,
+                    &payload,
+                    current_block,
+                    &identity.chain_id,
+                    &identity.network_id,
+                )
+                .map_err(|e| {
+                    StateError::Governance(format!("SP_TAGGED_KEY_UPGRADE_REJECTED: {e}"))
+                })?;
+                // Immediately revoke any pre-upgrade classical session keys so
+                // Owner Condition #1 (no classical-only signing after upgrade)
+                // holds across every spend path.
+                crate::accounts::session_keys::revoke_all(&mut self.session_keys, &account);
                 Ok(())
             },
             TransactionType::GovernanceProposal => {
@@ -9271,6 +9311,7 @@ impl State {
         declared_fee: u64,
         current_block: u64,
         security_key: Option<&crate::accounts::security_key::SecurityKeyAssertionWire>,
+        tagged_key: Option<&crate::accounts::tagged_key::TaggedKeySpendProofWire>,
     ) -> Result<(), StateError> {
         if !payload.transparent_opt_out {
             return Err(StateError::Privacy(
@@ -9308,14 +9349,30 @@ impl State {
         // A protected account's session keys were all co-signed by its
         // security key (registration gate + revoke-on-enable in the
         // `ApplySessionKeyAction` and `SecurityKeyAction` arms).
-        let owner_authorized = payload.verify_owner_authorization_at_height_with_view_and_security_key(
-            self,
-            tx_nonce,
-            current_block,
-            crate::accounts::authorization::DEBIT_TIME_UNPLUMBED_2168,
-            security_key,
-        );
+        let owner_authorized =
+            payload.verify_owner_authorization_at_height_with_view_security_and_tagged_key(
+                self,
+                tx_nonce,
+                current_block,
+                crate::accounts::authorization::DEBIT_TIME_UNPLUMBED_2168,
+                security_key,
+                tagged_key,
+            );
+        let classical_disabled_by_upgrade = payload
+            .from
+            .parse::<Address>()
+            .ok()
+            .is_some_and(|from| {
+                let decl = crate::accounts::authorization::AuthorizationView::declared(self, &from);
+                crate::accounts::authorization::authorization_for(
+                    &decl,
+                    current_block,
+                    crate::accounts::authorization::DEBIT_TIME_UNPLUMBED_2168,
+                )
+                .disables_classical_only()
+            });
         let session_authorized = !owner_authorized
+            && !classical_disabled_by_upgrade
             && crate::accounts::session_keys::session_keys_active(current_block)
             && payload.verify_session_key_signature(tx_nonce);
         if !owner_authorized && !session_authorized {
@@ -12130,6 +12187,7 @@ mod tests {
             | TransactionType::RewardClaim
             | TransactionType::SlashingReport
             | TransactionType::SecurityKeyAction
+            | TransactionType::TaggedKeyUpgrade
             | TransactionType::SendAllowlist
             | TransactionType::AdvisoryGovernance => ProtocolDispatchIntent::AppliesState,
             TransactionType::Regular

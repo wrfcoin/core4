@@ -665,7 +665,7 @@ impl TaggedBftFinalityGadget {
         );
         validator
             .public_key
-            .verify_consensus(&digest, &vote.signature)
+            .verify_consensus_at_height(&digest, &vote.signature, vote.block_height)
             .map_err(|err| match err {
                 AgilityError::SuiteForbiddenInConsensus(s) => {
                     TaggedBftError::SuiteForbiddenInConsensus(s)

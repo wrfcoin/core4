@@ -130,6 +130,18 @@ const UNREGISTERED: &[(&str, &str)] = &[
          wrfcoin.security_key_spend.v1 over the pinned debit preimages",
     ),
     (
+        "TaggedKeySpendProofWire",
+        "hybrid/tagged spend signature container (Stage 2B): wraps an algorithm-tagged public key \
+         and signature over wrfcoin.tagged_key_debit.v1 || suite.tag() || inner debit preimage; \
+         never signed as a standalone object",
+    ),
+    (
+        "TaggedKeyUpgradePayload",
+        "dual-signature container (Stage 2B, TransactionType::TaggedKeyUpgrade): current key signs \
+         wrfcoin.tagged_key_upgrade_auth.v1 and new hybrid key signs wrfcoin.tagged_key_upgrade_pop.v1 \
+         (both pinned and exercised in shared-protocol/tests/pq_hybrid_sig_v1_stage2b.rs)",
+    ),
+    (
         "NodeBondLifecycle",
         "transport signature container (Node S2): owner, governance and payout keys sign \
          the registered NodeBondAuthorization; dedicated online keys sign the registered \

@@ -618,7 +618,7 @@ pub fn authorize_debit_with_tagged_key<V: AuthorizationView>(
                 return Err(AuthorizationError::SignerIsNotSender);
             }
             public_key
-                .verify_consensus(message, signature)
+                .verify_consensus_at_height(message, signature, height)
                 .map_err(|err| match err {
                     AgilityError::SuiteForbiddenInConsensus(_) => {
                         AuthorizationError::TaggedSuiteNotAllowed

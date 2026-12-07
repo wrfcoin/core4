@@ -1,6 +1,7 @@
 use crate::crypto::agility::{
     AgilityError, CryptoSuiteId, KeyId, TaggedPublicKey, TaggedSignature,
 };
+use crate::crypto::chain_binding::{crypto_agility_v1_active, pq_hybrid_sig_v1_active};
 use crate::crypto::signature::{PublicKey, Signature};
 use anyhow::{Result, anyhow};
 use rustc_hash::FxHashMap;
@@ -227,6 +228,36 @@ impl SigningKeyRegistry {
         lifecycle.insert_tagged_epoch(epoch, public_key, activated_at)
     }
 
+    /// Height-gated tagged key-epoch registration (`Stage 2B`, closes `#246`
+    /// review item #3).
+    ///
+    /// Refuses unless `crypto_agility_v1` is active at `height`; for hybrid or
+    /// post-quantum suites, additionally requires `pq_hybrid_sig_v1` active at
+    /// `height` so timestamp alone can never register a tagged/PQ epoch before
+    /// the consensus activation height.
+    pub fn register_tagged_key_epoch_at_height(
+        &mut self,
+        height: u64,
+        identity: &str,
+        role: SigningRole,
+        epoch: u64,
+        public_key: &TaggedPublicKey,
+        activated_at: i64,
+    ) -> Result<()> {
+        if !crypto_agility_v1_active(height) {
+            return Err(anyhow!(
+                "crypto_agility_v1 is not active at height {height}; refusing tagged key epoch registration"
+            ));
+        }
+        if public_key.suite().is_post_quantum() && !pq_hybrid_sig_v1_active(height) {
+            return Err(anyhow!(
+                "pq_hybrid_sig_v1 is not active at height {height}; refusing post-quantum key epoch registration for suite {:?}",
+                public_key.suite()
+            ));
+        }
+        self.register_tagged_key_epoch(identity, role, epoch, public_key, activated_at)
+    }
+
     /// True when `(identity, role)` has an active hybrid or post-quantum epoch
     /// at `signed_at`, disabling standalone classical-only signatures.
     pub fn has_active_pq_epoch(&self, identity: &str, role: SigningRole, signed_at: i64) -> bool {
@@ -415,6 +446,48 @@ impl SigningKeyRegistry {
         message: &[u8],
         signature: &TaggedSignature,
     ) -> std::result::Result<bool, AgilityError> {
+        self.verify_tagged_signature_for_identity_role_with_policy(
+            identity,
+            role,
+            signed_at,
+            message,
+            signature,
+            false,
+        )
+    }
+
+    /// Height-aware tagged signature verification for `(identity, role)`
+    /// (`Stage 2B`): consults `pq_hybrid_sig_v1_active(height)` so registered
+    /// hybrid ML-DSA-65/87 epochs verify once active and fail closed below
+    /// activation.
+    pub fn verify_tagged_signature_for_identity_role_at_height(
+        &self,
+        height: u64,
+        identity: &str,
+        role: SigningRole,
+        signed_at: i64,
+        message: &[u8],
+        signature: &TaggedSignature,
+    ) -> std::result::Result<bool, AgilityError> {
+        self.verify_tagged_signature_for_identity_role_with_policy(
+            identity,
+            role,
+            signed_at,
+            message,
+            signature,
+            pq_hybrid_sig_v1_active(height),
+        )
+    }
+
+    fn verify_tagged_signature_for_identity_role_with_policy(
+        &self,
+        identity: &str,
+        role: SigningRole,
+        signed_at: i64,
+        message: &[u8],
+        signature: &TaggedSignature,
+        pq_hybrid_active: bool,
+    ) -> std::result::Result<bool, AgilityError> {
         if !signature.suite().is_consensus_allowed() {
             return Err(AgilityError::SuiteForbiddenInConsensus(signature.suite()));
         }
@@ -428,7 +501,7 @@ impl SigningKeyRegistry {
             if pk.suite() != signature.suite() {
                 continue;
             }
-            match pk.verify_consensus(message, signature) {
+            match pk.verify_consensus_with_policy(message, signature, pq_hybrid_active) {
                 Ok(()) => return Ok(true),
                 Err(AgilityError::SuiteNotActiveYet(s)) => {
                     not_active_err = Some(AgilityError::SuiteNotActiveYet(s));
