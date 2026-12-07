@@ -1,6 +1,6 @@
-//! `bft_finality_v1` (ordinal 44, Slice 1) is registered, unscheduled,
-//! behaviourless (`has_behaviour = false`, so genesis schedules naming it fail
-//! closed until Slice 2 runtime wiring lands), and not live-schedulable yet.
+//! `bft_finality_v1` (ordinal 44): registered, unscheduled by default,
+//! behaviour-bearing (`has_behaviour = true`), and live-schedulable
+//! (`schedulable = true`, Slice 3 after 6-point multi-process proof).
 //! Also pins `canonical_tagged_validator_set_hash` and
 //! `tagged_validators_from_producer_set`.
 
@@ -26,7 +26,7 @@ use wrfcoin_shared_protocol::crypto::signature::{PrivateKey, PublicKey};
 const NAME: &str = "bft_finality_v1";
 
 #[test]
-fn feature_is_registered_at_ordinal_44_unscheduled_and_fail_closed_in_slice_1() {
+fn feature_is_registered_at_ordinal_44_unscheduled_and_schedulable_in_slice_3() {
     let feature = ConsensusFeature::BftFinalityV1;
     assert_eq!(feature.name(), NAME);
     assert_eq!(ConsensusFeature::parse(NAME), Some(feature));
@@ -39,7 +39,10 @@ fn feature_is_registered_at_ordinal_44_unscheduled_and_fail_closed_in_slice_1() 
     assert_eq!(KNOWN_FEATURES.len(), ConsensusFeature::ALL.len());
 
     for node in [None, Some("ab".repeat(32)), Some("cd".repeat(32))] {
-        assert!(!feature.schedulable(node.as_deref()), "{node:?}");
+        assert!(
+            feature.schedulable(node.as_deref()),
+            "Slice 3 flips bft_finality_v1 schedulable after 6-point multi-process proof: {node:?}"
+        );
     }
 
     assert!(!FeatureSchedule::default().active(feature, u64::MAX));

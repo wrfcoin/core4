@@ -1791,10 +1791,7 @@ impl ConsensusFeature {
             // Stage 1B crypto-agility foundation: wired and gated; flipping
             // schedulable is a separate reviewed release step once Stage 2 PQ
             // verifiers and activation crossing tests are ready.
-            | Self::CryptoAgilityV1
-            // BFT finality Slice 1: registered ahead of Slice 2 runtime wiring
-            // and Slice 3 multi-process proof; not schedulable yet.
-            | Self::BftFinalityV1 => false,
+            | Self::CryptoAgilityV1 => false,
             Self::NodeShareSettlement => node_share_activation_ready(node_genesis_hash),
             Self::DomainSeparatedPreimages
             | Self::AccountAuthorizationDispatch
@@ -1854,7 +1851,13 @@ impl ConsensusFeature {
             // schedulable only at least `LATE_DATA_PAY_DEVICE_LIMIT_LEAD_BLOCKS`
             // after `device_submission_limit` (`late_data_pay_schedule_allowed`,
             // enforced at admission). The owner signs the schedule.
-            | Self::LateDataPay => true,
+            | Self::LateDataPay
+            // Algorithm-tagged BFT finality overlay (`#247` + `#251` + Slice 3
+            // 6-point multi-process proof): wired end to end (committee derived
+            // from producer_set_history, META_BFT_LAST_VOTED anti-equivocation
+            // watermark, #3331 snapshot finality wait, boot gauge restore).
+            // Unscheduled by default; the owner signs the schedule extension.
+            | Self::BftFinalityV1 => true,
         }
     }
 
@@ -3540,6 +3543,9 @@ mod tests {
         // Ordinal 42: attester pay v2; the binary accepts a schedule, the
         // owner signs it.
         expected.push("attester_pay_v2");
+        // Ordinal 44: algorithm-tagged BFT finality overlay (Slice 3 after
+        // 6-point multi-process proof); unscheduled by default, owner signs it.
+        expected.push("bft_finality_v1");
         for node in [None, Some(other.as_str())] {
             let schedulable: Vec<&str> = ConsensusFeature::ALL
                 .iter()
@@ -3561,7 +3567,6 @@ mod tests {
             ConsensusFeature::TransferFeeBurn,
             ConsensusFeature::ForecastLateScore,
             ConsensusFeature::CryptoAgilityV1,
-            ConsensusFeature::BftFinalityV1,
         ] {
             assert!(!held.schedulable(None), "{held} must not be schedulable yet");
         }
@@ -3599,6 +3604,9 @@ mod tests {
         // Ordinal 42: attester pay v2; the binary accepts a schedule, the
         // owner signs it.
         expected.push("attester_pay_v2");
+        // Ordinal 44: algorithm-tagged BFT finality overlay (Slice 3 after
+        // 6-point multi-process proof); unscheduled by default, owner signs it.
+        expected.push("bft_finality_v1");
         assert_eq!(schedulable, expected);
     }
 
