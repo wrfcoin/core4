@@ -617,12 +617,15 @@ fn sign_with_context_login(
 
     context_specific_login(session, &context_login.credential)?;
 
-    let mut signature = vec![0u8; 128];
+    let buffer_len =
+        super::pkcs11_signature_buffer_len(crate::crypto::agility::CryptoSuiteId::Ed25519)?;
+    let mut signature = vec![0u8; buffer_len];
     let mut signature_len = signature.len() as cryptoki_sys::CK_ULONG;
     // SAFETY: the retained, mutex-guarded session has an initialized signing operation and a
     // SAFETY: successful context login. The payload pointer/length describes its live borrowed
-    // SAFETY: slice; `signature` owns 128 writable bytes and `signature_len` starts at that capacity.
-    // SAFETY: A module writing past that supplied bound would violate the trusted PKCS#11 ABI.
+    // SAFETY: slice; `signature` owns `buffer_len` writable bytes (128 for CKM_EDDSA) and
+    // SAFETY: `signature_len` starts at that capacity. A module writing past that supplied bound
+    // SAFETY: would violate the trusted PKCS#11 ABI.
     let rv = unsafe {
         sign(
             session_handle,

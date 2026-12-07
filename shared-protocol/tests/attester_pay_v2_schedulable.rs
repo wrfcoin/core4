@@ -47,8 +47,8 @@ fn the_feature_is_registered_at_ordinal_42_schedulable_everywhere_and_unschedule
     assert_eq!(ConsensusFeature::parse(NAME), Some(feature));
     assert_eq!(bincode::serialize(&feature).unwrap(), 42u32.to_le_bytes(), "appended at ordinal 42");
     assert_eq!(ConsensusFeature::ALL.get(42), Some(&feature));
-    assert_eq!(*ConsensusFeature::ALL.last().unwrap(), feature);
-    assert_eq!(ConsensusFeature::ALL.len(), 43);
+    // `crypto_agility_v1` (43) is appended after `attester_pay_v2` (42).
+    assert_eq!(ConsensusFeature::ALL.len(), 44);
     // Every earlier ordinal is where it was.
     for (ordinal, earlier) in ConsensusFeature::ALL.iter().enumerate().take(42) {
         assert_eq!(bincode::serialize(earlier).unwrap(), (ordinal as u32).to_le_bytes(), "{earlier}");
@@ -57,7 +57,7 @@ fn the_feature_is_registered_at_ordinal_42_schedulable_everywhere_and_unschedule
         assert!(feature.schedulable(node.as_deref()), "{node:?}");
     }
     assert!(feature.has_behaviour());
-    assert_eq!(KNOWN_FEATURES.last(), Some(&NAME));
+    assert_eq!(KNOWN_FEATURES.get(42), Some(&NAME));
     assert_eq!(KNOWN_FEATURES.len(), ConsensusFeature::ALL.len());
     assert_eq!(KNOWN_FEATURES.iter().filter(|name| **name == NAME).count(), 1);
     // Unscheduled: in no default schedule, and inactive at every height here.
@@ -77,9 +77,9 @@ fn a_binary_without_the_name_halts_at_its_activation_and_this_one_does_not() {
     // This binary implements it: no upgrade required.
     assert_eq!(upgrade_required_in_feature_schedule(&schedule), None);
     assert_eq!(upgrade_required_in_schedule(&format!("0:v1,{at}:{NAME}")), None);
-    // Every earlier binary's known list is this one without the name: it
+    // Every earlier binary's known list predating `attester_pay_v2` (0..42)
     // stops at the activation height.
-    let earlier: Vec<&str> = KNOWN_FEATURES.iter().copied().filter(|name| *name != NAME).collect();
+    let earlier: Vec<&str> = KNOWN_FEATURES.iter().copied().take(42).collect();
     assert_eq!(earlier.len(), 42);
     assert_eq!(earlier.last(), Some(&"forecast_late_score_v2"));
     let halt = upgrade_required_in_feature_schedule_with(&schedule, &earlier).expect("halts");

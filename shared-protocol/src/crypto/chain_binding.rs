@@ -1402,6 +1402,20 @@ pub enum ConsensusFeature {
     /// not upgraded halts at the activation. Scheduling is the owner's
     /// signature only.
     AttesterPayV2,
+    /// Cryptographic agility foundation (`crypto_agility_v1`, Stage 1B).
+    ///
+    /// Gates algorithm-tagged account authorization (`AuthorizationRule::TaggedKey`
+    /// with downgrade lock disabling standalone classical Ed25519/P-256 signing
+    /// once upgraded to any hybrid or post-quantum suite) and the expanded
+    /// `MAX_NODE_CLAIM_BYTES_CRYPTO_AGILITY_V1` wire ceiling required to carry
+    /// post-quantum signatures in node-share claims.
+    ///
+    /// Appended LAST at wire ordinal 43 so every earlier enum ordinal (0..=42)
+    /// is unchanged. Ships UNSCHEDULED and NOT live-schedulable yet; flipping
+    /// `schedulable` is a separate reviewed release decision after activation
+    /// testing and Stage 2 PQ verifier integration. Inactive, every path and
+    /// `state_root` is byte-identical to before.
+    CryptoAgilityV1,
 }
 
 /// The retirement feature for each slot of a `BOND_ADMISSION_KEY_PINS` row,
@@ -1560,6 +1574,14 @@ pub fn node_share_activation_ready(_node_genesis_hash: Option<&str>) -> bool {
     NODE_SHARE_3527_AND_S6_COMPLETE
 }
 
+/// Whether `crypto_agility_v1` is in force at `height`.
+///
+/// The single gate for Stage 1B agility rules (tagged account authorization,
+/// classical-only downgrade lock, and expanded PQ-capable node-claim bounds).
+pub fn crypto_agility_v1_active(height: u64) -> bool {
+    feature_active(ConsensusFeature::CryptoAgilityV1, height)
+}
+
 impl ConsensusFeature {
     /// Every feature this binary implements, in declaration order.
     pub const ALL: &'static [ConsensusFeature] = &[
@@ -1606,6 +1628,7 @@ impl ConsensusFeature {
         Self::StationRegistrarKeyRetire1,
         Self::ForecastLateScoreV2,
         Self::AttesterPayV2,
+        Self::CryptoAgilityV1,
     ];
 
     /// The stable name the genesis schedule carries.
@@ -1654,6 +1677,7 @@ impl ConsensusFeature {
             Self::StationRegistrarKeyRetire1 => "station_registrar_key_retire_1",
             Self::ForecastLateScoreV2 => "forecast_late_score_v2",
             Self::AttesterPayV2 => "attester_pay_v2",
+            Self::CryptoAgilityV1 => "crypto_agility_v1",
         }
     }
 
@@ -1743,7 +1767,11 @@ impl ConsensusFeature {
             | Self::TransferFeeBurn
             // Retired: superseded by `forecast_late_score_v2`, which every
             // earlier binary halts on; never scheduled under this name.
-            | Self::ForecastLateScore => false,
+            | Self::ForecastLateScore
+            // Stage 1B crypto-agility foundation: wired and gated; flipping
+            // schedulable is a separate reviewed release step once Stage 2 PQ
+            // verifiers and activation crossing tests are ready.
+            | Self::CryptoAgilityV1 => false,
             Self::NodeShareSettlement => node_share_activation_ready(node_genesis_hash),
             Self::DomainSeparatedPreimages
             | Self::AccountAuthorizationDispatch
@@ -1852,6 +1880,9 @@ impl ConsensusFeature {
             // The vote apply, settlement derivation and apply, the payee
             // lookup and the oracle registration step read it.
             Self::AttesterPayV2 => true,
+            // AuthorizationRule::TaggedKey enforcement and height-aware
+            // node-claim wire bounds read it.
+            Self::CryptoAgilityV1 => true,
             // The contribution reward reads it (late-data reduction).
             Self::LateDataPay => true,
             // The owner-action extractor, admission, apply and the commit check read it.
@@ -1967,11 +1998,13 @@ mod forecast_skill_baseline_tests {
             (41, ConsensusFeature::ForecastLateScoreV2),
             // Attester pay v2, appended at 42.
             (42, ConsensusFeature::AttesterPayV2),
+            // Crypto agility v1 (Stage 1B), appended at 43.
+            (43, ConsensusFeature::CryptoAgilityV1),
         ] {
             assert_eq!(ConsensusFeature::ALL[ordinal as usize], feature);
             assert_eq!(bincode::serialize(&feature).unwrap(), ordinal.to_le_bytes());
         }
-        assert_eq!(ConsensusFeature::ALL.len(), 43);
+        assert_eq!(ConsensusFeature::ALL.len(), 44);
         assert_eq!(
             ConsensusFeature::ALL[13],
             ConsensusFeature::ScheduleExtension
@@ -3498,6 +3531,7 @@ mod tests {
             ConsensusFeature::StationCoordinatesFixedPoint,
             ConsensusFeature::TransferFeeBurn,
             ConsensusFeature::ForecastLateScore,
+            ConsensusFeature::CryptoAgilityV1,
         ] {
             assert!(!held.schedulable(None), "{held} must not be schedulable yet");
         }

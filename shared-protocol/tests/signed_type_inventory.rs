@@ -217,6 +217,12 @@ const UNREGISTERED: &[(&str, &str)] = &[
          never gossiped, so it carries no DOMAIN_TAG by design",
     ),
     (
+        "TaggedRotationPlan",
+        "local validator rotation-plan container (crypto_agility_v1, mirrors RotationPlan): \
+         carries an in-memory proof-of-possession signature over ROTATION_POP_DOMAIN_V3 \
+         for operator/ceremony validation, never a gossiped or on-chain signed object itself",
+    ),
+    (
         "WebAuthnAssertion",
         "WebAuthn P-256 assertion container (#2169): `signature` is an ECDSA-P256 \
          signature over authenticatorData || SHA256(clientDataJSON), whose \
