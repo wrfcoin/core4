@@ -114,13 +114,16 @@ pub async fn endorse(
     if let Err(response) = require_role(&req, &state, ApiRole::Operator) {
         return response;
     }
+    let tip_height = state.blockchain.read().await.height;
     let parsed = (|| {
-        if body.claim_hex.len()
-            > 2 * wrfcoin_shared_protocol::consensus::node_share_contracts::MAX_NODE_CLAIM_BYTES
-        {
+        let max_claim_bytes =
+            wrfcoin_shared_protocol::consensus::node_share_contracts::max_node_claim_bytes_at_height(
+                tip_height,
+            );
+        if body.claim_hex.len() > 2 * max_claim_bytes {
             return None;
         }
-        BondedServiceClaim::from_wire(&hex::decode(&body.claim_hex).ok()?).ok()
+        BondedServiceClaim::from_wire_at_height(&hex::decode(&body.claim_hex).ok()?, tip_height).ok()
     })();
     let Some(claim) = parsed else {
         return envelope_error(
@@ -186,7 +189,7 @@ pub async fn endorse(
     drop(chain);
     match signed {
         Ok(claim) => {
-            let wire = match claim.to_wire() {
+            let wire = match claim.to_wire_at_height(tip_height) {
                 Ok(wire) => wire,
                 Err(_) => {
                     return envelope_error(

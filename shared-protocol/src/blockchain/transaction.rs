@@ -187,6 +187,11 @@ pub enum TransactionType {
     /// its sender. Append-only index 44. Refused everywhere until
     /// `forecast_late_score` is in force.
     ForecastScore,
+    /// On-chain account post-quantum upgrade (`accounts::tagged_key::TaggedKeyUpgradePayload`
+    /// in `data`, Stage 2B), append-only index 45. Applied through the shared
+    /// governance sink (`ProcessGovernanceTransaction`) and refused everywhere
+    /// below `crypto_agility_v1 && pq_hybrid_sig_v1 && account_authorization_dispatch`.
+    TaggedKeyUpgrade,
 }
 
 impl fmt::Display for TransactionType {
@@ -235,6 +240,7 @@ impl fmt::Display for TransactionType {
             TransactionType::SendAllowlist => write!(f, "SendAllowlist"),
             TransactionType::AdvisoryGovernance => write!(f, "AdvisoryGovernance"),
             TransactionType::ForecastScore => write!(f, "ForecastScore"),
+            TransactionType::TaggedKeyUpgrade => write!(f, "TaggedKeyUpgrade"),
             TransactionType::SlashEvidenceReport => write!(f, "SlashEvidenceReport"),
             TransactionType::SessionKeyAction => write!(f, "SessionKeyAction"),
         }
@@ -2925,21 +2931,107 @@ impl TransparentTransferPayload {
         timestamp: Timestamp,
         security_key: Option<&crate::accounts::security_key::SecurityKeyAssertionWire>,
     ) -> Result<(), crate::accounts::authorization::AuthorizationError> {
-        use crate::accounts::authorization::AuthorizationError;
+        self.authorize_with_view_security_and_tagged_key(
+            view,
+            nonce,
+            height,
+            timestamp,
+            security_key,
+            None,
+        )
+    }
+
+    /// [`Self::authorize_with_view_and_security_key`] extended with the
+    /// transaction's optional `tagged_key_auth` hybrid PQ proof (Stage 2B).
+    ///
+    /// - When the account has `AuthorizationRule::TaggedKey`, delegates to
+    ///   `authorize_debit_with_tagged_key` over the suite-bound debit preimage
+    ///   (`tagged_debit_message`), unconditionally refusing classical-only
+    ///   signatures.
+    /// - When the account has no declared rule yet and `from` equals a fresh
+    ///   hybrid PQ `addr_v2` (`pk.derive_address_v2() == from`) once
+    ///   `tagged_key_upgrade_active(height)` holds, verifies the hybrid PQ proof
+    ///   directly.
+    /// - For every other account, behaves identically to
+    ///   [`Self::authorize_with_view_and_security_key`].
+    pub fn authorize_with_view_security_and_tagged_key<
+        V: crate::accounts::authorization::AuthorizationView,
+    >(
+        &self,
+        view: &V,
+        nonce: u64,
+        height: u64,
+        timestamp: Timestamp,
+        security_key: Option<&crate::accounts::security_key::SecurityKeyAssertionWire>,
+        tagged_key: Option<&crate::accounts::tagged_key::TaggedKeySpendProofWire>,
+    ) -> Result<(), crate::accounts::authorization::AuthorizationError> {
+        use crate::accounts::authorization::{
+            AuthorizationError, AuthorizationRule, authorization_for,
+            authorize_debit_with_tagged_key,
+        };
+        use crate::accounts::tagged_key::{
+            is_supported_account_pq_suite, tagged_debit_message, tagged_key_upgrade_active,
+        };
+        let Ok(from_address) = self.from.parse::<Address>() else {
+            return Err(AuthorizationError::SignerIsNotSender);
+        };
+        let inner_msg = self.authorization_message(nonce);
+        let declaration = view.declared(&from_address);
+        let rule = authorization_for(&declaration, height, timestamp);
+
+        if matches!(rule, AuthorizationRule::TaggedKey { .. }) {
+            let parsed = tagged_key.and_then(|wire| wire.parse().ok());
+            let (tagged_msg, tagged_ref) = match parsed.as_ref() {
+                Some((pk, sig)) => (
+                    tagged_debit_message(pk.suite(), &inner_msg),
+                    Some((pk, sig)),
+                ),
+                None => (inner_msg.clone(), None),
+            };
+            return authorize_debit_with_tagged_key(
+                view,
+                &from_address,
+                &tagged_msg,
+                SpendAuthorization {
+                    signer_public_key: self.auth_pubkey.as_deref().unwrap_or(""),
+                    signature: self.auth_signature.as_deref().unwrap_or(""),
+                },
+                security_key,
+                tagged_ref,
+                height,
+                timestamp,
+            );
+        }
+
+        // Fresh native `addr_v2` hybrid PQ account spend (no prior upgrade tx needed).
+        if matches!(rule, AuthorizationRule::SignerIsSender)
+            && tagged_key_upgrade_active(height)
+            && self.auth_pubkey.is_none()
+            && self.auth_signature.is_none()
+        {
+            if let Some(wire) = tagged_key {
+                if let Ok((pk, sig)) = wire.parse() {
+                    if is_supported_account_pq_suite(pk.suite())
+                        && pk.derive_address_v2() == from_address
+                    {
+                        let tagged_msg = tagged_debit_message(pk.suite(), &inner_msg);
+                        return pk
+                            .verify_consensus_at_height(&tagged_msg, &sig, height)
+                            .map_err(|_| AuthorizationError::InvalidSignature);
+                    }
+                }
+            }
+        }
+
         let (Some(pk_hex), Some(sig_hex)) =
             (self.auth_pubkey.as_deref(), self.auth_signature.as_deref())
         else {
             return Err(AuthorizationError::MalformedSignature);
         };
-        // Bind the signer to the account being debited. `from` must be a real
-        // hex address; protocol transfers debit a keyed account, never a label.
-        let Ok(from_address) = self.from.parse::<Address>() else {
-            return Err(AuthorizationError::SignerIsNotSender);
-        };
         crate::accounts::authorization::authorize_debit_with_security_key(
             view,
             &from_address,
-            &self.authorization_message(nonce),
+            &inner_msg,
             SpendAuthorization {
                 signer_public_key: pk_hex,
                 signature: sig_hex,
@@ -3070,10 +3162,54 @@ impl TransparentTransferPayload {
         timestamp: Timestamp,
         security_key: Option<&crate::accounts::security_key::SecurityKeyAssertionWire>,
     ) -> bool {
-        self.authorize_with_view_and_security_key(view, nonce, height, timestamp, security_key)
+        self.verify_owner_authorization_at_height_with_view_security_and_tagged_key(
+            view,
+            nonce,
+            height,
+            timestamp,
+            security_key,
+            None,
+        )
+    }
+
+    /// [`Self::verify_owner_authorization_at_height_with_view_and_security_key`]
+    /// extended with optional `tagged_key_auth` hybrid PQ proof (Stage 2B).
+    ///
+    /// Enforces Owner Condition #1: if the account's declared rule disables
+    /// classical-only signing (`AuthorizationRule::TaggedKey` with any hybrid or
+    /// PQ suite), WebAuthn P-256 passkey fallback is unconditionally blocked.
+    pub fn verify_owner_authorization_at_height_with_view_security_and_tagged_key<
+        V: crate::accounts::authorization::AuthorizationView,
+    >(
+        &self,
+        view: &V,
+        nonce: u64,
+        height: u64,
+        timestamp: Timestamp,
+        security_key: Option<&crate::accounts::security_key::SecurityKeyAssertionWire>,
+        tagged_key: Option<&crate::accounts::tagged_key::TaggedKeySpendProofWire>,
+    ) -> bool {
+        if self
+            .authorize_with_view_security_and_tagged_key(
+                view,
+                nonce,
+                height,
+                timestamp,
+                security_key,
+                tagged_key,
+            )
             .is_ok()
-            || (crate::accounts::passkey::passkey_auth_active(height)
-                && self.verify_passkey_authorization(nonce))
+        {
+            return true;
+        }
+        let classical_disabled = self.from.parse::<Address>().ok().is_some_and(|from| {
+            let decl = view.declared(&from);
+            crate::accounts::authorization::authorization_for(&decl, height, timestamp)
+                .disables_classical_only()
+        });
+        !classical_disabled
+            && crate::accounts::passkey::passkey_auth_active(height)
+            && self.verify_passkey_authorization(nonce)
     }
 
     /// Authorization for mempool admission, which has no height (#2169): the
@@ -3257,20 +3393,94 @@ impl StakeAuthPayload {
         timestamp: Timestamp,
         security_key: Option<&crate::accounts::security_key::SecurityKeyAssertionWire>,
     ) -> bool {
-        let (Some(pk_hex), Some(sig_hex)) =
-            (self.auth_pubkey.as_deref(), self.auth_signature.as_deref())
-        else {
-            return false;
-        };
+        self.verify_authorization_with_view_security_and_tagged_key(
+            view,
+            is_unstake,
+            nonce,
+            height,
+            timestamp,
+            security_key,
+            None,
+        )
+    }
+
+    /// [`Self::verify_authorization_with_view_and_security_key`] extended with
+    /// an optional `tagged_key_auth` hybrid post-quantum spend proof (Stage 2B).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_authorization_with_view_security_and_tagged_key<
+        V: crate::accounts::authorization::AuthorizationView,
+    >(
+        &self,
+        view: &V,
+        is_unstake: bool,
+        nonce: u64,
+        height: u64,
+        timestamp: Timestamp,
+        security_key: Option<&crate::accounts::security_key::SecurityKeyAssertionWire>,
+        tagged_key: Option<&crate::accounts::tagged_key::TaggedKeySpendProofWire>,
+    ) -> bool {
         // Bind the signer to the account whose stake is mutated. `account` must
         // be a real hex address; staking locks/releases a keyed account balance.
         let Ok(account_address) = self.account.parse::<Address>() else {
             return false;
         };
+        let inner_msg = self.authorization_message(is_unstake, nonce);
+
+        // Stage 2B: if the account has an upgraded `AuthorizationRule::TaggedKey`
+        // OR is a fresh native `addr_v2` hybrid PQ account, verify `tagged_key_auth`
+        // against the suite-tagged debit preimage.
+        if crate::accounts::tagged_key::tagged_key_upgrade_active(height) {
+            let parsed_tagged = tagged_key.and_then(|w| w.parse().ok());
+            let declaration = view.declared(&account_address);
+            let rule =
+                crate::accounts::authorization::authorization_for(&declaration, height, timestamp);
+            if matches!(
+                rule,
+                crate::accounts::authorization::AuthorizationRule::TaggedKey { .. }
+            ) {
+                let Some((pk, sig)) = parsed_tagged else {
+                    return false;
+                };
+                let msg =
+                    crate::accounts::tagged_key::tagged_debit_message(pk.suite(), &inner_msg);
+                return crate::accounts::authorization::authorize_debit_with_tagged_key(
+                    view,
+                    &account_address,
+                    &msg,
+                    SpendAuthorization {
+                        signer_public_key: "",
+                        signature: "",
+                    },
+                    None,
+                    Some((&pk, &sig)),
+                    height,
+                    timestamp,
+                )
+                .is_ok();
+            } else if declaration.declared.is_none() {
+                if let Some((pk, sig)) = parsed_tagged {
+                    if crate::accounts::tagged_key::is_supported_account_pq_suite(pk.suite())
+                        && pk.derive_address_v2() == account_address
+                    {
+                        let msg = crate::accounts::tagged_key::tagged_debit_message(
+                            pk.suite(),
+                            &inner_msg,
+                        );
+                        return pk.verify_consensus_at_height(&msg, &sig, height).is_ok();
+                    }
+                }
+            }
+        }
+
+        let (Some(pk_hex), Some(sig_hex)) =
+            (self.auth_pubkey.as_deref(), self.auth_signature.as_deref())
+        else {
+            return false;
+        };
         crate::accounts::authorization::authorize_debit_with_security_key(
             view,
             &account_address,
-            &self.authorization_message(is_unstake, nonce),
+            &inner_msg,
             SpendAuthorization {
                 signer_public_key: pk_hex,
                 signature: sig_hex,
@@ -4593,6 +4803,69 @@ impl Transaction {
         self.verify_stake_authorization_with_view(&EmptyAuthorizationView, 0, Timestamp::new(0))
     }
 
+    /// Height-aware stateless `Stake`/`Unstake` authorization (Stage 2B):
+    /// additionally accepts a valid `tagged_key_auth` hybrid PQ proof once
+    /// account PQ upgrades are active at `height`. Full account-rule / key_id
+    /// binding runs statefully in `transition_extractor` via
+    /// [`Self::verify_stake_authorization_with_view`].
+    pub fn verify_stake_authorization_at_height(&self, height: u64) -> bool {
+        if self.verify_stake_authorization() {
+            return true;
+        }
+        let is_unstake = match self.tx_type {
+            TransactionType::Stake => false,
+            TransactionType::Unstake => true,
+            _ => return false,
+        };
+        if crate::accounts::tagged_key::tagged_key_upgrade_active(height) {
+            if let (Some(payload), Some(wire)) =
+                (self.parse_stake_auth_payload(), self.tagged_key_spend_proof())
+            {
+                if let Ok((pk, sig)) = wire.parse() {
+                    if crate::accounts::tagged_key::is_supported_account_pq_suite(pk.suite()) {
+                        let msg = crate::accounts::tagged_key::tagged_debit_message(
+                            pk.suite(),
+                            &payload.authorization_message(is_unstake, self.nonce),
+                        );
+                        return pk.verify_consensus_at_height(&msg, &sig, height).is_ok();
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Mempool admission `Stake`/`Unstake` authorization (Stage 2B):
+    /// accepts a valid `tagged_key_auth` hybrid PQ proof on a chain that
+    /// schedules `crypto_agility_v1` + `pq_hybrid_sig_v1` +
+    /// `account_authorization_dispatch`.
+    pub fn verify_stake_authorization_for_admission(&self) -> bool {
+        if self.verify_stake_authorization() {
+            return true;
+        }
+        let is_unstake = match self.tx_type {
+            TransactionType::Stake => false,
+            TransactionType::Unstake => true,
+            _ => return false,
+        };
+        if crate::accounts::tagged_key::tagged_key_upgrade_scheduled() {
+            if let (Some(payload), Some(wire)) =
+                (self.parse_stake_auth_payload(), self.tagged_key_spend_proof())
+            {
+                if let Ok((pk, sig)) = wire.parse() {
+                    if crate::accounts::tagged_key::is_supported_account_pq_suite(pk.suite()) {
+                        let msg = crate::accounts::tagged_key::tagged_debit_message(
+                            pk.suite(),
+                            &payload.authorization_message(is_unstake, self.nonce),
+                        );
+                        return pk.verify_consensus_with_policy(&msg, &sig, true).is_ok();
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn verify_stake_authorization_with_view<V: crate::accounts::authorization::AuthorizationView>(
         &self, view: &V, height: u64, timestamp: Timestamp,
     ) -> bool {
@@ -4602,9 +4875,16 @@ impl Transaction {
             _ => return false,
         };
         let security_key = self.security_key_spend_proof();
+        let tagged_key = self.tagged_key_spend_proof();
         match self.parse_stake_auth_payload() {
-            Some(payload) => payload.verify_authorization_with_view_and_security_key(
-                view, is_unstake, self.nonce, height, timestamp, security_key.as_ref(),
+            Some(payload) => payload.verify_authorization_with_view_security_and_tagged_key(
+                view,
+                is_unstake,
+                self.nonce,
+                height,
+                timestamp,
+                security_key.as_ref(),
+                tagged_key.as_ref(),
             ),
             None => false,
         }
@@ -4624,6 +4904,25 @@ impl Transaction {
         &self,
     ) -> Option<crate::accounts::security_key::SecurityKeyActionPayload> {
         if self.tx_type != TransactionType::SecurityKeyAction {
+            return None;
+        }
+        serde_json::from_str(self.data.as_deref()?).ok()
+    }
+
+    /// Optional `tagged_key_auth` member of this transaction's JSON `data`
+    /// (Stage 2B), read leniently: absent or malformed members read as `None`
+    /// without disturbing legacy payload decoding.
+    pub fn tagged_key_spend_proof(
+        &self,
+    ) -> Option<crate::accounts::tagged_key::TaggedKeySpendProofWire> {
+        crate::accounts::tagged_key::spend_proof_from_tx_data(self.data.as_deref())
+    }
+
+    /// Parse a `TaggedKeyUpgrade` payload from tx data (Stage 2B).
+    pub fn parse_tagged_key_upgrade_payload(
+        &self,
+    ) -> Option<crate::accounts::tagged_key::TaggedKeyUpgradePayload> {
+        if self.tx_type != TransactionType::TaggedKeyUpgrade {
             return None;
         }
         serde_json::from_str(self.data.as_deref()?).ok()
@@ -5064,24 +5363,59 @@ impl Transaction {
         if self.tx_type != TransactionType::Transfer {
             return false;
         }
-        match self.parse_transparent_transfer_payload() {
-            Some(payload) => payload.verify_authorization_at_height(self.nonce, height),
-            None => false,
+        let Some(payload) = self.parse_transparent_transfer_payload() else {
+            return false;
+        };
+        if payload.verify_authorization_at_height(self.nonce, height) {
+            return true;
         }
+        // Stage 2B: stateless hybrid PQ spend proof check once account PQ
+        // upgrades are active at `height`. Full account-rule / key_id binding
+        // is enforced statefully in `State::apply_transparent_transfer`.
+        if crate::accounts::tagged_key::tagged_key_upgrade_active(height) {
+            if let Some(wire) = self.tagged_key_spend_proof() {
+                if let Ok((pk, sig)) = wire.parse() {
+                    if crate::accounts::tagged_key::is_supported_account_pq_suite(pk.suite()) {
+                        let msg = crate::accounts::tagged_key::tagged_debit_message(
+                            pk.suite(),
+                            &payload.authorization_message(self.nonce),
+                        );
+                        return pk.verify_consensus_at_height(&msg, &sig, height).is_ok();
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// [`Self::verify_transparent_transfer_authorization`] for mempool
     /// admission (#2169): additionally accepts a passkey-authorised transfer
-    /// on a chain that schedules `passkey_p256_auth`. See
-    /// `TransparentTransferPayload::verify_authorization_for_admission`.
+    /// on a chain that schedules `passkey_p256_auth`, and a hybrid PQ-authorised
+    /// transfer on a chain that schedules `crypto_agility_v1` + `pq_hybrid_sig_v1`.
     pub fn verify_transparent_transfer_authorization_for_admission(&self) -> bool {
         if self.tx_type != TransactionType::Transfer {
             return false;
         }
-        match self.parse_transparent_transfer_payload() {
-            Some(payload) => payload.verify_authorization_for_admission(self.nonce),
-            None => false,
+        let Some(payload) = self.parse_transparent_transfer_payload() else {
+            return false;
+        };
+        if payload.verify_authorization_for_admission(self.nonce) {
+            return true;
         }
+        if crate::accounts::tagged_key::tagged_key_upgrade_scheduled() {
+            if let Some(wire) = self.tagged_key_spend_proof() {
+                if let Ok((pk, sig)) = wire.parse() {
+                    if crate::accounts::tagged_key::is_supported_account_pq_suite(pk.suite()) {
+                        let msg = crate::accounts::tagged_key::tagged_debit_message(
+                            pk.suite(),
+                            &payload.authorization_message(self.nonce),
+                        );
+                        return pk.verify_consensus_with_policy(&msg, &sig, true).is_ok();
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Canonical message a `GovernanceOperator` key signs to authorize a

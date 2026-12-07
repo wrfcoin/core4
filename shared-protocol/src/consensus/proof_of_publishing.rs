@@ -9492,6 +9492,12 @@ impl ProofOfPublishing {
         {
             return Some("SP_SECURITY_KEY_INACTIVE".into());
         }
+        // Stage 2B account PQ upgrades: refused everywhere below activation.
+        if tx.tx_type == TransactionType::TaggedKeyUpgrade
+            && !crate::accounts::tagged_key::tagged_key_upgrade_active(ctx.height)
+        {
+            return Some("SP_TAGGED_KEY_UPGRADE_INACTIVE".into());
+        }
         if tx.tx_type == TransactionType::NodeFraudReport {
             if !feature_active(ConsensusFeature::NodeShareSettlement, ctx.height) { return Some("SP_NODE_FRAUD_INACTIVE".into()); }
             acc.node_fraud_report_count += 1;
@@ -9732,7 +9738,7 @@ impl ProofOfPublishing {
         // identical verdict. Fail-closed: reject the block outright.
         if ctx.check_tx_signatures
             && matches!(tx.tx_type, TransactionType::Stake | TransactionType::Unstake)
-            && !tx.verify_stake_authorization()
+            && !tx.verify_stake_authorization_at_height(ctx.height)
         {
             return Some(format!(
                 "{} without valid account authorization (forgery rejected, #1763)",

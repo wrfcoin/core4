@@ -359,6 +359,8 @@ pub fn extract_transitions(
             // the same governance sink; a direct transition here would apply
             // them twice.
             | TransactionType::SecurityKeyAction
+            // Account PQ upgrades (`Stage 2B`) apply through the same governance sink.
+            | TransactionType::TaggedKeyUpgrade
             // Send-allowlist actions use the same governance-routed sink.
             | TransactionType::SendAllowlist
             // Advisory governance actions use the same governance-routed sink;

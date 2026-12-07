@@ -34,7 +34,9 @@ fn appended_evidence_transaction_discriminant_is_36() {
     assert_eq!(bincode::deserialize::<TransactionType>(&43u32.to_le_bytes()).unwrap(), TransactionType::AdvisoryGovernance);
     // The forecast score appends 44.
     assert_eq!(bincode::deserialize::<TransactionType>(&44u32.to_le_bytes()).unwrap(), TransactionType::ForecastScore);
-    assert!(bincode::deserialize::<TransactionType>(&45u32.to_le_bytes()).is_err());
+    // Account post-quantum key upgrades (`pq_hybrid_sig_v1` Stage 2B) append 45.
+    assert_eq!(bincode::deserialize::<TransactionType>(&45u32.to_le_bytes()).unwrap(), TransactionType::TaggedKeyUpgrade);
+    assert!(bincode::deserialize::<TransactionType>(&46u32.to_le_bytes()).is_err());
 }
 
 #[test]

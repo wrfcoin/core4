@@ -520,6 +520,21 @@ impl Mempool {
             }
         }
 
+        // Stage 2B account PQ upgrades: admit only on chains scheduling the
+        // prerequisites, and require valid dual authorization statelessly.
+        if tx.tx_type == TransactionType::TaggedKeyUpgrade {
+            let height = current_height.ok_or_else(|| anyhow!("SP_TAGGED_KEY_UPGRADE_HEIGHT_REQUIRED"))?;
+            if !crate::accounts::tagged_key::tagged_key_upgrade_active(height) {
+                return Err(anyhow!("SP_TAGGED_KEY_UPGRADE_INACTIVE"));
+            }
+            let payload = tx
+                .parse_tagged_key_upgrade_payload()
+                .ok_or_else(|| anyhow!("SP_TAGGED_KEY_UPGRADE_PAYLOAD_INVALID"))?;
+            if !crate::accounts::tagged_key::stateless_payload_valid(&payload, height) {
+                return Err(anyhow!("SP_TAGGED_KEY_UPGRADE_AUTHORIZATION"));
+            }
+        }
+
         let tx_size = self.check_transaction_admission_cost(&tx)?;
 
         // Admission checks authorization only. Provability (`responsible()`), the challenge deadline and duplicates
@@ -801,7 +816,7 @@ impl Mempool {
         // `sender_address`. Fail-closed: a Stake/Unstake without a valid,
         // action- and nonce-bound authorization is rejected.
         if matches!(tx.tx_type, TransactionType::Stake | TransactionType::Unstake)
-            && !tx.verify_stake_authorization()
+            && !tx.verify_stake_authorization_for_admission()
         {
             return Err(anyhow!(
                 "stake transaction rejected: missing or invalid account authorization signature"

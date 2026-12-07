@@ -400,6 +400,8 @@ impl VerifyCost for Transaction {
                 .unwrap_or(5),
             // Security-key action: the phrase key's ed25519 signature.
             TransactionType::SecurityKeyAction => 1,
+            // Account PQ upgrade (Stage 2B): current key auth + new key PoP (2 Ed25519 halves).
+            TransactionType::TaggedKeyUpgrade => 2,
             // Advisory governance: the signer's ed25519 signature over the
             // action. A new type, so no pre-activation price moves.
             TransactionType::AdvisoryGovernance => 1,
@@ -491,6 +493,11 @@ impl VerifyCost for Transaction {
                     crate::accounts::security_key::ACTION_PRICED_P256_VERIFICATIONS,
                 );
             },
+            // Account PQ upgrade (Stage 2B): fail-expensive worst-case hybrid->hybrid
+            // ML-DSA-87 dual verification (current auth + new key PoP).
+            TransactionType::TaggedKeyUpgrade => {
+                work.ml_dsa_87 = work.ml_dsa_87.saturating_add(2);
+            },
             _ => {},
         }
 
@@ -512,6 +519,20 @@ impl VerifyCost for Transaction {
             && self.security_key_spend_proof().is_some()
         {
             work.ecdsa = work.ecdsa.saturating_add(1);
+        }
+        // Stage 2B hybrid PQ spend proof (`tagged_key_auth`): charged only once
+        // account PQ upgrades are active at `height`; below activation `work` is
+        // byte-identical to `verify_work`.
+        if matches!(
+            self.tx_type,
+            TransactionType::Transfer | TransactionType::Stake | TransactionType::Unstake
+        ) && crate::accounts::tagged_key::tagged_key_upgrade_active(height)
+        {
+            if let Some(proof) = self.tagged_key_spend_proof() {
+                if let Ok((pk, _sig)) = proof.parse() {
+                    work = work.saturating_add(VerifyWork::for_suite(pk.suite()));
+                }
+            }
         }
         // `passkey_bond_payout`: from activation a node-bond lifecycle carrying
         // a well-formed `payout_passkey` member is charged one P-256

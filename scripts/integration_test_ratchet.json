@@ -44,6 +44,10 @@
     },
     {
       "package": "wrfcoin-consensus-engines",
+      "target": "tagged_bft_finality_pq_v1"
+    },
+    {
+      "package": "wrfcoin-consensus-engines",
       "target": "pop_forecast_verification"
     },
     {
@@ -1127,6 +1131,10 @@
     {
       "package": "wrfcoin-shared-protocol",
       "target": "pq_hybrid_sig_v1_inactive"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "pq_hybrid_sig_v1_stage2b"
     },
     {
       "package": "wrfcoin-privacy",
