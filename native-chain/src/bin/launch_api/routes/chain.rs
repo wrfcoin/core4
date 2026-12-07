@@ -1702,6 +1702,8 @@ fn build_runtime_monitoring_snapshot(
         state_diverged,
         chain_finalized_height,
         state_pruning_last_height: blockchain.state.last_state_pruning_height,
+        // determinism-ok: Prometheus telemetry gauge; never enters consensus state, blocks, or signatures.
+        validator_participation_rate: state.bft_participation_bps.load(Ordering::Relaxed) as f64 / 10_000.0,
         network: monitoring_network_telemetry(state),
     })
 }

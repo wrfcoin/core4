@@ -33,6 +33,11 @@ const META_LAST_CHECKPOINT: &str = "last_checkpoint_height";
 /// chain-safety: without this, `Blockchain::finalized_height` resets to 0 on
 /// every restart, allowing already-finalized blocks to be reorged (issue #1275).
 const META_FINALIZED_HEIGHT: &str = "finalized_height";
+/// Monotonic last-voted `(height: u64, block_hash: [u8; 32])` persisted BEFORE
+/// a producer broadcasts a `TaggedFinalityVote` (`bft_finality_v1`). Prevents
+/// crash-restart self-equivocation across a competing fork. Additive META key
+/// with zero checkpoint-format impact.
+const META_BFT_LAST_VOTED: &str = "bft_last_voted";
 /// Key for the permissionless-replay dedup map persisted in the meta table (#1845).
 const META_PERMISSIONLESS_REPLAY: &str = "permissionless_replay_seen";
 /// #3093: the consensus protocol version of the binary that last ran this
@@ -188,6 +193,10 @@ pub enum StorageError {
     /// holds chain history (a persisted height, a block or a WAL entry).
     #[error("{}", SNAPSHOT_INGEST_REQUIRES_FRESH_NODE)]
     ChainHistoryPresent,
+    /// `bft_finality_v1`: refusing to persist a BFT vote below or conflicting
+    /// with the already-persisted `META_BFT_LAST_VOTED` watermark.
+    #[error("BFT anti-equivocation vote guard refused: {0}")]
+    BftVoteRegressionOrConflict(String),
 }
 
 /// The refusal a snapshot ingest gives on a node that is not fresh (#3288 3b).
@@ -1151,6 +1160,30 @@ impl Storage {
         .map_err(|e| StorageError::SpawnBlocking(e.to_string()))?
     }
 
+    /// Load the persisted crash-safe `(height, block_hash)` last voted on by
+    /// this node's BFT finality voter (`bft_finality_v1`), if any.
+    pub fn load_bft_last_voted(&self) -> Result<Option<(u64, [u8; 32])>, StorageError> {
+        load_bft_last_voted_sync(&self.db, self.encryption.as_ref())
+    }
+
+    /// Durably persist `(height, block_hash)` BEFORE broadcasting a BFT vote
+    /// (`bft_finality_v1`). Strictly monotonic: refuses regression (`height < prev`)
+    /// and refuses conflicting hashes at the same height (`height == prev && hash != prev`),
+    /// preventing crash-restart self-equivocation. Idempotent for identical `(height, hash)`.
+    pub async fn persist_bft_last_voted(
+        &self,
+        height: u64,
+        block_hash: [u8; 32],
+    ) -> Result<(), StorageError> {
+        let db = Arc::clone(&self.db);
+        let encryption = self.encryption.clone();
+        tokio::task::spawn_blocking(move || {
+            persist_bft_last_voted_sync(&db, encryption.as_ref(), height, block_hash)
+        })
+        .await
+        .map_err(|e| StorageError::SpawnBlocking(e.to_string()))?
+    }
+
     pub fn needs_checkpoint(&self, height: u64) -> bool {
         height > 0 && height % self.checkpoint_interval == 0
     }
@@ -1651,6 +1684,71 @@ fn persist_finalized_height_sync(
         let mut meta = write_txn.open_table(META_TABLE)?;
         let encrypted = encrypt_value(encryption, &finalized_height.to_le_bytes())?;
         meta.insert(META_FINALIZED_HEIGHT, encrypted.as_slice())?;
+    }
+    write_txn.commit()?;
+    Ok(())
+}
+
+fn decode_bft_last_voted(raw: &[u8]) -> Result<(u64, [u8; 32]), StorageError> {
+    if raw.len() != 40 {
+        return Err(StorageCorruptionError::MetaLengthInvalid {
+            key: META_BFT_LAST_VOTED.to_string(),
+            expected: 40,
+            actual: raw.len(),
+        }
+        .into());
+    }
+    let mut h_bytes = [0u8; 8];
+    h_bytes.copy_from_slice(&raw[..8]);
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&raw[8..40]);
+    Ok((u64::from_le_bytes(h_bytes), hash))
+}
+
+fn load_bft_last_voted_sync(
+    db: &Database,
+    encryption: Option<&StorageEncryption>,
+) -> Result<Option<(u64, [u8; 32])>, StorageError> {
+    let read_txn = db.begin_read()?;
+    let meta = read_txn.open_table(META_TABLE)?;
+    let Some(guard) = meta.get(META_BFT_LAST_VOTED)? else {
+        return Ok(None);
+    };
+    let plaintext = decrypt_value(encryption, guard.value())?;
+    Ok(Some(decode_bft_last_voted(&plaintext)?))
+}
+
+fn persist_bft_last_voted_sync(
+    db: &Database,
+    encryption: Option<&StorageEncryption>,
+    height: u64,
+    block_hash: [u8; 32],
+) -> Result<(), StorageError> {
+    let write_txn = db.begin_write()?;
+    {
+        let mut meta = write_txn.open_table(META_TABLE)?;
+        if let Some(existing_raw) = meta.get(META_BFT_LAST_VOTED)?.map(|g| g.value().to_vec()) {
+            let plaintext = decrypt_value(encryption, &existing_raw)?;
+            let (prev_height, prev_hash) = decode_bft_last_voted(&plaintext)?;
+            if height < prev_height {
+                return Err(StorageError::BftVoteRegressionOrConflict(format!(
+                    "non-monotonic BFT vote regression: height {height} < persisted {prev_height}"
+                )));
+            }
+            if height == prev_height && block_hash != prev_hash {
+                return Err(StorageError::BftVoteRegressionOrConflict(format!(
+                    "BFT self-equivocation at height {height}: block hash differs from persisted vote"
+                )));
+            }
+            if height == prev_height && block_hash == prev_hash {
+                return Ok(());
+            }
+        }
+        let mut payload = [0u8; 40];
+        payload[..8].copy_from_slice(&height.to_le_bytes());
+        payload[8..40].copy_from_slice(&block_hash);
+        let encrypted = encrypt_value(encryption, &payload)?;
+        meta.insert(META_BFT_LAST_VOTED, encrypted.as_slice())?;
     }
     write_txn.commit()?;
     Ok(())
@@ -6418,5 +6516,72 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn bft_last_voted_persists_and_enforces_monotonicity_across_restarts() {
+        for encrypted in [false, true] {
+            let suffix = if encrypted { "enc" } else { "plain" };
+            let path = std::env::temp_dir().join(format!(
+                "wrfcoin_bft_last_voted_{suffix}_{}.redb",
+                uuid::Uuid::new_v4()
+            ));
+            let enc_hex = if encrypted {
+                Some("5a".repeat(32))
+            } else {
+                None
+            };
+            let open = |p: &std::path::Path| {
+                Storage::open_with_encryption(p, enc_hex.as_deref(), 100).unwrap()
+            };
+
+            let hash_a = [0x11u8; 32];
+            let hash_b = [0x22u8; 32];
+            let hash_c = [0x33u8; 32];
+
+            // Initial empty DB returns None; persisting (10, hash_a) succeeds.
+            {
+                let storage = open(&path);
+                assert_eq!(storage.load_bft_last_voted().unwrap(), None);
+                storage.persist_bft_last_voted(10, hash_a).await.unwrap();
+                assert_eq!(storage.load_bft_last_voted().unwrap(), Some((10, hash_a)));
+            }
+
+            // Reopen simulates crash/restart: state survives, idempotent retry ok,
+            // conflicting hash at same height and lower height are both refused.
+            {
+                let storage = open(&path);
+                assert_eq!(storage.load_bft_last_voted().unwrap(), Some((10, hash_a)));
+
+                // Idempotent same-(height, hash) retry is permitted.
+                storage.persist_bft_last_voted(10, hash_a).await.unwrap();
+
+                // Same height, conflicting block hash MUST be refused (anti-equivocation).
+                let conflict = storage.persist_bft_last_voted(10, hash_b).await;
+                assert!(
+                    matches!(conflict, Err(StorageError::BftVoteRegressionOrConflict(_))),
+                    "same-height conflicting vote must be refused: {conflict:?}"
+                );
+
+                // Height regression MUST be refused.
+                let regression = storage.persist_bft_last_voted(9, hash_c).await;
+                assert!(
+                    matches!(regression, Err(StorageError::BftVoteRegressionOrConflict(_))),
+                    "regressing vote height must be refused: {regression:?}"
+                );
+
+                // Strictly advancing height succeeds.
+                storage.persist_bft_last_voted(11, hash_c).await.unwrap();
+                assert_eq!(storage.load_bft_last_voted().unwrap(), Some((11, hash_c)));
+            }
+
+            // Final reopen verifies updated watermark persisted.
+            {
+                let storage = open(&path);
+                assert_eq!(storage.load_bft_last_voted().unwrap(), Some((11, hash_c)));
+            }
+
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

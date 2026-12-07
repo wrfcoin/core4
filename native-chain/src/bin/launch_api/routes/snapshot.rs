@@ -994,6 +994,39 @@ pub async fn verify_state_snapshot_inclusion(
     HttpResponse::Ok().json(serde_json::json!({ "valid": valid }))
 }
 
+/// Wait briefly for `blockchain.finalized_height()` to catch up to the current
+/// tip when BFT finality is live (`finalized > 0 && finalized < height`), so
+/// normal 1–2s vote propagation does not make signed snapshot exports (`#3331`)
+/// return transient `503 SNAPSHOT_TIP_NOT_FINALIZED` responses.
+///
+/// Zero-cost fast path (0ms) when `finalized == 0` (BFT inert) or already
+/// `finalized >= height`. Releases the read lock between 100ms polls so the
+/// finality consumer task can acquire the write lock and advance finality.
+pub(crate) async fn wait_for_snapshot_tip_finalized(
+    blockchain: &std::sync::Arc<tokio::sync::RwLock<Blockchain>>,
+    max_wait: std::time::Duration,
+) {
+    let poll_interval = std::time::Duration::from_millis(100);
+    // determinism-ok: node-local HTTP/P2P export wait deadline; never enters consensus state or blocks.
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        let (height, finalized) = {
+            let chain = blockchain.read().await;
+            (chain.height, chain.finalized_height())
+        };
+        if finalized == 0 || finalized >= height {
+            return;
+        }
+        // determinism-ok: node-local HTTP/P2P export wait deadline; never enters consensus state or blocks.
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let sleep_for = poll_interval.min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(sleep_for).await;
+    }
+}
+
 pub async fn get_snapshot_sync_payload(
     req: HttpRequest,
     state: web::Data<AppState>,
@@ -1003,6 +1036,16 @@ pub async fn get_snapshot_sync_payload(
     }
     // #3551: one full snapshot build at a time, process-wide.
     let _snapshot_build = snapshot_build_slot().lock().await;
+    // #3331 + bft_finality_v1: if BFT finality is active and a signed export
+    // is requested, wait briefly (0ms fast-path when inert or already
+    // finalized) for the latest tip's votes to settle before cutting.
+    if state.snapshot_signing_key.is_some() {
+        wait_for_snapshot_tip_finalized(
+            &state.blockchain,
+            std::time::Duration::from_secs(4),
+        )
+        .await;
+    }
     let blockchain = state.blockchain.read().await;
     let current = match snapshot_export_cut(&state, &blockchain).await {
         Ok(current) => current,

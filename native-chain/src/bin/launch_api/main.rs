@@ -1,3 +1,4 @@
+mod bft_runtime;
 mod finality_events;
 mod genesis_producers;
 mod helpers;
@@ -3210,6 +3211,9 @@ async fn main() -> std::io::Result<()> {
             "PRODUCER_NOT_AUTHORIZED_FOR_NEXT_BLOCK — {message}"
         ))
     })?;
+    // Retain a shared handle for `bft_finality_v1` vote signing so the BFT
+    // overlay reuses the node's exact producer signer (YubiKey / HSM / keyfile).
+    let producer_signer_for_bft = producer_signer.clone();
     if let Some(producer_signer) = producer_signer {
         pop_adapter.set_producer_signer(producer_signer).await;
     }
@@ -3396,6 +3400,35 @@ async fn main() -> std::io::Result<()> {
         Arc::new(derived)
     };
 
+    let bft_last_voted_init = match storage.load_bft_last_voted() {
+        Ok(Some((h, hash))) => {
+            log::info!(
+                "Loaded persisted BFT last-voted watermark: height={h} hash={} (bft_finality_v1)",
+                hex::encode(hash)
+            );
+            Some((h, hash))
+        },
+        Ok(None) => None,
+        Err(e) => {
+            log::error!(
+                "REFUSING TO START: failed to load persisted META_BFT_LAST_VOTED ({e}) — \
+                 refusing to boot without crash-safe anti-equivocation state."
+            );
+            return Err(std::io::Error::other(format!(
+                "failed to load META_BFT_LAST_VOTED: {e}"
+            )));
+        },
+    };
+    let bft_participation_bps = Arc::new(AtomicU64::new(0));
+    let tagged_bft_runtime = Arc::new(RwLock::new(bft_runtime::BftFinalityRuntime::new(
+        wrfcoin_shared_protocol::crypto::domain_signing::signing_chain_id(),
+        wrfcoin_shared_protocol::crypto::domain_signing::signing_network_id(),
+        genesis_hash.as_deref(),
+        bft_last_voted_init,
+        producer_signer_for_bft,
+        bft_participation_bps.clone(),
+    )));
+
     #[cfg(feature = "p2p")]
     let p2p_consumer_health = P2pConsumerHealth::new(p2p_event_rx.is_some());
 
@@ -3445,6 +3478,7 @@ async fn main() -> std::io::Result<()> {
         p2p_consumer_health: p2p_consumer_health.clone(),
         event_tx: websocket::new_event_channel().0,
         finality_signal_tx,
+        bft_participation_bps,
         #[cfg(feature = "p2p")]
         p2p: p2p_client,
         #[cfg(feature = "p2p")]
@@ -3710,6 +3744,48 @@ async fn main() -> std::io::Result<()> {
         p2p_bonded_fetch::spawn_bonded_fetch_server(requests, state.clone(), client);
     }
 
+    // Spawn background BFT vote-emitter task (`bft_finality_v1`, Slice 2).
+    // Strictly inert (zero signing, zero storage writes, zero P2P traffic)
+    // while `ConsensusFeature::BftFinalityV1` is unscheduled / inactive at tip
+    // height or while `state_diverged` is latched.
+    {
+        let bft_rt = tagged_bft_runtime.clone();
+        let state_for_bft = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if state_for_bft
+                    .state_diverged
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    continue;
+                }
+                let genesis_hex = state_for_bft.genesis_hash.get();
+                let outcome = {
+                    let mut rt = bft_rt.write().await;
+                    rt.maybe_cast_vote(
+                        &state_for_bft.blockchain,
+                        &state_for_bft.storage,
+                        genesis_hex.as_deref(),
+                        Some(&state_for_bft.finality_signal_tx),
+                    )
+                    .await
+                };
+                #[cfg(feature = "p2p")]
+                if let bft_runtime::VoteCastOutcome::Voted { vote, certificate } = outcome {
+                    bft_runtime::broadcast_tagged_vote(&state_for_bft.p2p, &vote);
+                    if let Some(cert) = certificate {
+                        bft_runtime::broadcast_tagged_certificate(&state_for_bft.p2p, &cert);
+                    }
+                }
+                #[cfg(not(feature = "p2p"))]
+                let _ = outcome;
+            }
+        });
+    }
+
     // Spawn P2P event consumer to process incoming blocks/transactions from peers.
     #[cfg(feature = "p2p")]
     if let Some(event_rx) = p2p_event_rx {
@@ -3720,6 +3796,7 @@ async fn main() -> std::io::Result<()> {
         let p2p = state.p2p.clone();
         let da_runtime = state.da_challenge_runtime.clone();
         let bft = bft_finality_for_p2p.clone();
+        let tagged_bft = Some(tagged_bft_runtime.clone());
         let fin_tx = Some(state.finality_signal_tx.clone());
         #[cfg(feature = "execution")]
         let forecast_task_assignments = state.forecast_task_assignments.clone();
@@ -3734,7 +3811,7 @@ async fn main() -> std::io::Result<()> {
         // makes the runtime gate exercisable in tests without env globals.
         let recovery_policy =
             wrfcoin_native_chain::p2p_divergence::StateDivergenceRecoveryPolicy::from_env();
-        let consumer = p2p_events::run_p2p_event_loop(
+        let consumer = p2p_events::run_p2p_event_loop_with_tagged_bft(
             event_rx,
             bc,
             mp,
@@ -3743,6 +3820,7 @@ async fn main() -> std::io::Result<()> {
             p2p,
             da_runtime,
             bft,
+            tagged_bft,
             fin_tx,
             #[cfg(feature = "execution")]
             forecast_task_assignments,
@@ -5775,6 +5853,7 @@ mod tests {
             p2p_consumer_health: P2pConsumerHealth::new(false),
             event_tx: websocket::new_event_channel().0,
             finality_signal_tx,
+            bft_participation_bps: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "p2p")]
             p2p: None,
             #[cfg(feature = "p2p")]
@@ -5894,6 +5973,7 @@ mod tests {
             p2p_consumer_health: P2pConsumerHealth::new(false),
             event_tx: websocket::new_event_channel().0,
             finality_signal_tx,
+            bft_participation_bps: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "p2p")]
             p2p: None,
             #[cfg(feature = "p2p")]
@@ -6008,6 +6088,7 @@ mod tests {
                 p2p_consumer_health: P2pConsumerHealth::new(false),
                 event_tx: websocket::new_event_channel().0,
                 finality_signal_tx,
+                bft_participation_bps: Arc::new(AtomicU64::new(0)),
                 #[cfg(feature = "p2p")]
                 p2p: None,
                 #[cfg(feature = "p2p")]
@@ -6098,6 +6179,7 @@ mod tests {
             p2p_consumer_health: P2pConsumerHealth::new(false),
             event_tx: websocket::new_event_channel().0,
             finality_signal_tx,
+            bft_participation_bps: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "p2p")]
             p2p: None,
             #[cfg(feature = "p2p")]
