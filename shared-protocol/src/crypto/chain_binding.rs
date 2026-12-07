@@ -3543,6 +3543,9 @@ mod tests {
         // Ordinal 42: attester pay v2; the binary accepts a schedule, the
         // owner signs it.
         expected.push("attester_pay_v2");
+        // Ordinal 44: algorithm-tagged BFT finality overlay (Slice 3 after
+        // 6-point multi-process proof); unscheduled by default, owner signs it.
+        expected.push("bft_finality_v1");
         for node in [None, Some(other.as_str())] {
             let schedulable: Vec<&str> = ConsensusFeature::ALL
                 .iter()
@@ -3564,7 +3567,6 @@ mod tests {
             ConsensusFeature::TransferFeeBurn,
             ConsensusFeature::ForecastLateScore,
             ConsensusFeature::CryptoAgilityV1,
-            ConsensusFeature::BftFinalityV1,
         ] {
             assert!(!held.schedulable(None), "{held} must not be schedulable yet");
         }
@@ -3602,6 +3604,9 @@ mod tests {
         // Ordinal 42: attester pay v2; the binary accepts a schedule, the
         // owner signs it.
         expected.push("attester_pay_v2");
+        // Ordinal 44: algorithm-tagged BFT finality overlay (Slice 3 after
+        // 6-point multi-process proof); unscheduled by default, owner signs it.
+        expected.push("bft_finality_v1");
         assert_eq!(schedulable, expected);
     }
 
