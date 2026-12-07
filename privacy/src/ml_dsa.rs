@@ -68,7 +68,8 @@ impl std::fmt::Display for MlDsaError {
                 write!(f, "invalid ML-DSA public key length: expected {expected}, got {actual}")
             },
             Self::InvalidSecretKeyLength { expected, actual } => {
-                write!(f, "invalid ML-DSA secret key length: expected {expected}, got {actual}")
+                // secret-copy-ok: formats integer byte lengths only, never secret key material
+                write!(f, "invalid ML-DSA secret key length: expected {expected}, got {actual}") // secret-copy-ok: integer byte lengths only
             },
             Self::InvalidSignatureLength { expected, actual } => {
                 write!(f, "invalid ML-DSA signature length: expected {expected}, got {actual}")
