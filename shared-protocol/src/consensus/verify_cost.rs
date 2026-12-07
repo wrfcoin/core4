@@ -253,12 +253,13 @@ impl VerifyPricing {
         // reading cannot have produced an under-charge. Re-calibrate on an
         // idle box.
         per_range_proof: 40_000,
-        // NOT MEASURED YET (Stage 2 calibration pending on amd64 + arm64):
-        // Published FIPS 204 ML-DSA-65 verify is ~2-4.5x Ed25519; priced
-        // fail-expensive at 5x until Stage 2 benchmarks recalibrate it.
+        // MEASURED on amd64 (`libcrux-ml-dsa =0.0.12` portable `--release`,
+        // 2026-12-07): 71.4 µs vs 26.0 µs Ed25519 = 2.74x; kept fail-expensive
+        // at 5x (500) to retain arm64 headroom.
         per_ml_dsa_65: 500,
-        // NOT MEASURED YET (Stage 2 calibration pending): published FIPS 204
-        // ML-DSA-87 verify is ~3-7x Ed25519; priced fail-expensive at 8x.
+        // MEASURED on amd64 (`libcrux-ml-dsa =0.0.12` portable `--release`,
+        // 2026-12-07): 114.1 µs vs 26.0 µs Ed25519 = 4.38x; kept fail-expensive
+        // at 8x (800) to retain arm64 headroom.
         per_ml_dsa_87: 800,
         // NOT MEASURED YET (Stage 2 calibration pending): published FIPS 205
         // SLH-DSA-SHA2-192s verify is ~50-180x Ed25519; priced fail-expensive

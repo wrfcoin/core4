@@ -98,6 +98,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "attester_pay_v2",
     "crypto_agility_v1",
     "bft_finality_v1",
+    "pq_hybrid_sig_v1",
 ];
 
 /// One entry of the known-vulnerable registry: a version that must never be
@@ -371,7 +372,8 @@ mod tests {
                 "forecast_late_score_v2",
                 "attester_pay_v2",
                 "crypto_agility_v1",
-                "bft_finality_v1"
+                "bft_finality_v1",
+                "pq_hybrid_sig_v1"
             ]
         );
     }

@@ -179,7 +179,7 @@ fn retirement_features_are_appended_known_and_unscheduled_by_default() {
     }
     // `forecast_late_score_v2` (41), `attester_pay_v2` (42),
     // `crypto_agility_v1` (43), and `bft_finality_v1` (44) are appended after them.
-    assert_eq!(ConsensusFeature::ALL.len(), 45);
+    assert_eq!(ConsensusFeature::ALL.len(), 46);
     assert_eq!(
         BOND_ADMISSION_KEY_RETIREMENTS,
         &[ConsensusFeature::BondAdmissionKeyRetire0, ConsensusFeature::BondAdmissionKeyRetire1]

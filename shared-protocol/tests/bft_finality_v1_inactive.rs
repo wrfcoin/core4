@@ -32,10 +32,10 @@ fn feature_is_registered_at_ordinal_44_unscheduled_and_schedulable_in_slice_3() 
     assert_eq!(ConsensusFeature::parse(NAME), Some(feature));
     assert_eq!(bincode::serialize(&feature).unwrap(), 44u32.to_le_bytes());
     assert_eq!(ConsensusFeature::ALL.get(44), Some(&feature));
-    assert_eq!(*ConsensusFeature::ALL.last().unwrap(), feature);
-    assert_eq!(ConsensusFeature::ALL.len(), 45);
+    // `pq_hybrid_sig_v1` (45) follows `bft_finality_v1` (44).
+    assert_eq!(ConsensusFeature::ALL.len(), 46);
     assert!(feature.has_behaviour(), "Slice 2 wires launch_api runtime behaviour");
-    assert_eq!(KNOWN_FEATURES.last(), Some(&NAME));
+    assert_eq!(KNOWN_FEATURES.get(44), Some(&NAME));
     assert_eq!(KNOWN_FEATURES.len(), ConsensusFeature::ALL.len());
 
     for node in [None, Some("ab".repeat(32)), Some("cd".repeat(32))] {
