@@ -87,6 +87,14 @@ pub enum InboundCertOutcome {
     },
 }
 
+/// Minimum interval between re-broadcasts of the exact same signed vote while
+/// the canonical tip remains above `finalized_height` (e.g., while a peer is
+/// reconnecting or gossipsub mesh is warming up). Sized just above libp2p
+/// gossipsub's 60-second duplicate-message cache so re-broadcasts are actually
+/// forwarded instead of dropped as duplicates. Zero re-signing when cached and
+/// strictly identical `(height, block_hash)` so it can never equivocate.
+const VOTE_REBROADCAST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(65);
+
 /// Runtime wrapper around [`TaggedBftFinalityGadget`] shared between the
 /// periodic vote-emitter task and the P2P event consumer.
 pub struct BftFinalityRuntime {
@@ -96,6 +104,7 @@ pub struct BftFinalityRuntime {
     gadget: Option<TaggedBftFinalityGadget>,
     active_epoch: Option<u64>,
     last_voted: Option<(u64, [u8; 32])>,
+    last_signed_vote: Option<(TaggedFinalityVote, std::time::Instant)>,
     signer: Option<Arc<dyn BlockSigner>>,
     participation_bps: Arc<AtomicU64>,
     #[cfg(test)]
@@ -118,6 +127,7 @@ impl BftFinalityRuntime {
             gadget: None,
             active_epoch: None,
             last_voted,
+            last_signed_vote: None,
             signer,
             participation_bps,
             #[cfg(test)]
@@ -296,18 +306,42 @@ impl BftFinalityRuntime {
                 }
                 if tip_height == prev_h {
                     if prev_hash == tip_hash {
-                        return VoteCastOutcome::AlreadyVotedOrFinalized;
+                        // Same canonical block is still unfinalized (`tip_height > finalized_height`).
+                        // Re-broadcasting the identical cached signed vote every
+                        // `VOTE_REBROADCAST_INTERVAL` heals gossipsub mesh warm-up
+                        // and peer reconnect races without re-signing or equivocating.
+                        if let Some((cached_vote, last_sent)) = self.last_signed_vote.as_mut() {
+                            if cached_vote.block_height == tip_height
+                                && cached_vote.block_hash == tip_hash
+                            {
+                                // determinism-ok: node-local vote rebroadcast throttle; never enters consensus state or blocks.
+                                if last_sent.elapsed() >= VOTE_REBROADCAST_INTERVAL {
+                                    // determinism-ok: node-local vote rebroadcast throttle; never enters consensus state or blocks.
+                                    *last_sent = std::time::Instant::now();
+                                    return VoteCastOutcome::Voted {
+                                        vote: cached_vote.clone(),
+                                        certificate: None,
+                                    };
+                                }
+                                return VoteCastOutcome::AlreadyVotedOrFinalized;
+                            }
+                        }
+                        // Restarted after persisting `META_BFT_LAST_VOTED` for this
+                        // exact `(tip_height, tip_hash)` while still unfinalized:
+                        // fall through to deterministically re-sign the identical
+                        // block so all-node restarts recover cleanly.
+                    } else {
+                        log::error!(
+                            "BFT voter refusing same-height conflicting vote at height {tip_height} \
+                             (already voted for {}, tip is {})",
+                            hex::encode(prev_hash),
+                            hex::encode(tip_hash)
+                        );
+                        return VoteCastOutcome::RefusedEquivocationGuard {
+                            tip_height,
+                            last_voted_height: prev_h,
+                        };
                     }
-                    log::error!(
-                        "BFT voter refusing same-height conflicting vote at height {tip_height} \
-                         (already voted for {}, tip is {})",
-                        hex::encode(prev_hash),
-                        hex::encode(tip_hash)
-                    );
-                    return VoteCastOutcome::RefusedEquivocationGuard {
-                        tip_height,
-                        last_voted_height: prev_h,
-                    };
                 }
             }
 
@@ -397,6 +431,9 @@ impl BftFinalityRuntime {
                 },
             }
         }
+
+        // determinism-ok: node-local vote rebroadcast throttle; never enters consensus state or blocks.
+        self.last_signed_vote = Some((vote.clone(), std::time::Instant::now()));
 
         VoteCastOutcome::Voted { vote, certificate }
     }
@@ -901,6 +938,85 @@ mod tests {
         let _ = std::fs::remove_file(&p1);
         let _ = std::fs::remove_file(&p2);
         let _ = std::fs::remove_file(&p3);
+    }
+
+    #[tokio::test]
+    async fn unfinalized_same_tip_rebroadcasts_cached_vote_and_recovers_after_restart() {
+        let signers = [test_signer(41), test_signer(42), test_signer(43)];
+        let mut base_chain = make_chain_with_blocks(6);
+        attach_three_producers(&mut base_chain, &signers);
+        let tip_hash: [u8; 32] = base_chain.tip.into();
+        let chain = Arc::new(RwLock::new(base_chain));
+        let (st, path) = temp_storage();
+
+        let mut rt = BftFinalityRuntime::new(
+            "888",
+            "testnet",
+            None,
+            None,
+            Some(signers[0].clone()),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .with_feature_active_override(true);
+
+        let VoteCastOutcome::Voted { vote: first_vote, .. } =
+            rt.maybe_cast_vote(&chain, &st, None, None).await
+        else {
+            panic!("must cast initial vote");
+        };
+
+        // Immediately polling again is throttled.
+        assert_eq!(
+            rt.maybe_cast_vote(&chain, &st, None, None).await,
+            VoteCastOutcome::AlreadyVotedOrFinalized
+        );
+
+        // Once the rebroadcast interval elapses while height 6 is still unfinalized,
+        // the exact same cached vote is returned without equivocation.
+        rt.last_signed_vote = Some((
+            first_vote.clone(),
+            std::time::Instant::now() - VOTE_REBROADCAST_INTERVAL - Duration::from_millis(50),
+        ));
+        let VoteCastOutcome::Voted {
+            vote: rebroadcast_vote,
+            certificate,
+        } = rt.maybe_cast_vote(&chain, &st, None, None).await
+        else {
+            panic!("must rebroadcast cached vote after interval");
+        };
+        assert_eq!(rebroadcast_vote, first_vote);
+        assert!(certificate.is_none());
+
+        // Simulating a clean restart where META_BFT_LAST_VOTED holds (6, tip_hash)
+        // and height 6 is still unfinalized: re-signs the identical block cleanly.
+        let persisted = st.read().await.load_bft_last_voted().unwrap();
+        assert_eq!(persisted, Some((6, tip_hash)));
+        let mut rt_restarted = BftFinalityRuntime::new(
+            "888",
+            "testnet",
+            None,
+            persisted,
+            Some(signers[0].clone()),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .with_feature_active_override(true);
+        let VoteCastOutcome::Voted {
+            vote: recovered_vote,
+            ..
+        } = rt_restarted.maybe_cast_vote(&chain, &st, None, None).await
+        else {
+            panic!("restarted node on same unfinalized tip must recover vote");
+        };
+        assert_eq!(recovered_vote, first_vote);
+
+        // Once height 6 is finalized, polling returns AlreadyVotedOrFinalized immediately.
+        chain.write().await.set_finalized_height(6);
+        assert_eq!(
+            rt_restarted.maybe_cast_vote(&chain, &st, None, None).await,
+            VoteCastOutcome::AlreadyVotedOrFinalized
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

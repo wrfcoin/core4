@@ -3340,6 +3340,22 @@ async fn main() -> std::io::Result<()> {
     let (finality_signal_tx, finality_signal_rx) =
         wrfcoin_shared_protocol::consensus::finality::finality_signal_channel();
 
+    // Seed raw BFT Prometheus gauges from persisted `META_FINALIZED_HEIGHT` at
+    // boot so a restarted node on a BFT-active chain immediately reports its
+    // restored finalized height and active status instead of flashing 0 until
+    // the next block finalizes. Remains strictly 0 while `bft_finality_v1` is
+    // unscheduled (`finalized_height() == 0`).
+    let restored_finalized_height = blockchain.finalized_height();
+    if restored_finalized_height > 0 {
+        wrfcoin_shared_protocol::monitoring::CORE_METRICS.mark_bft_finality_active();
+        wrfcoin_shared_protocol::monitoring::CORE_METRICS
+            .record_bft_advance(restored_finalized_height);
+        log::info!(
+            "Restored BFT finalized height from storage: height={restored_finalized_height} \
+             (bft_finality_active latched to 1)"
+        );
+    }
+
     // BFT finality gadget binding for inbound p2p vote/cert fan-out (#1388).
     //
     // The local gadget instance is intentionally unattached here — the
