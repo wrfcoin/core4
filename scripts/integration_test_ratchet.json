@@ -1137,6 +1137,14 @@
       "target": "pq_hybrid_sig_v1_stage2b"
     },
     {
+      "package": "wrfcoin-shared-protocol",
+      "target": "pq_golden_vectors_v1"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "pq_hybrid_sig_v1_schedule_crossing"
+    },
+    {
       "package": "wrfcoin-privacy",
       "target": "nist_acvp_fips204"
     },

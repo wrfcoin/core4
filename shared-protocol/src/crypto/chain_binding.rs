@@ -1803,15 +1803,7 @@ impl ConsensusFeature {
             | Self::TransferFeeBurn
             // Retired: superseded by `forecast_late_score_v2`, which every
             // earlier binary halts on; never scheduled under this name.
-            | Self::ForecastLateScore
-            // Stage 1B crypto-agility foundation: wired and gated; flipping
-            // schedulable is a separate reviewed release step once Stage 2 PQ
-            // verifiers and activation crossing tests are ready.
-            | Self::CryptoAgilityV1
-            // Stage 2A hybrid PQ signature verifier (`Ed25519 + ML-DSA-65/87`):
-            // wired and NIST-ACVP verified; flipping schedulable waits for
-            // Stage 2B account-upgrade / apply wiring and crossing tests.
-            | Self::PqHybridSigV1 => false,
+            | Self::ForecastLateScore => false,
             Self::NodeShareSettlement => node_share_activation_ready(node_genesis_hash),
             Self::DomainSeparatedPreimages
             | Self::AccountAuthorizationDispatch
@@ -1877,7 +1869,19 @@ impl ConsensusFeature {
             // from producer_set_history, META_BFT_LAST_VOTED anti-equivocation
             // watermark, #3331 snapshot finality wait, boot gauge restore).
             // Unscheduled by default; the owner signs the schedule extension.
-            | Self::BftFinalityV1 => true,
+            | Self::BftFinalityV1
+            // Stage 1 + Stage 2A/2B/2C-1 cryptographic agility foundation:
+            // wired end to end (algorithm-tagged keys/sigs/KeyId/addr_v2,
+            // AuthorizationRule::TaggedKey downgrade lock, height-gated
+            // BondedServiceClaim wire bounds and SigningKeyRegistry epochs).
+            // Unscheduled by default; the owner signs the schedule extension.
+            | Self::CryptoAgilityV1
+            // Stage 2A/2B/2C-1 hybrid post-quantum signatures (portable FIPS 204
+            // ML-DSA-65/87, NIST ACVP verified, TaggedKeyUpgrade + hybrid
+            // Transfer/Stake/Unstake + BFT PQ hook + crossing determinism +
+            // 3-way golden vectors). Unscheduled by default; the owner signs
+            // the schedule extension.
+            | Self::PqHybridSigV1 => true,
         }
     }
 
@@ -3567,9 +3571,15 @@ mod tests {
         // Ordinal 42: attester pay v2; the binary accepts a schedule, the
         // owner signs it.
         expected.push("attester_pay_v2");
+        // Ordinal 43: cryptographic agility foundation (Stage 1 + Stage 2B/2C-1);
+        // unscheduled by default, owner signs it.
+        expected.push("crypto_agility_v1");
         // Ordinal 44: algorithm-tagged BFT finality overlay (Slice 3 after
         // 6-point multi-process proof); unscheduled by default, owner signs it.
         expected.push("bft_finality_v1");
+        // Ordinal 45: hybrid post-quantum signatures (Stage 2A/2B/2C-1);
+        // unscheduled by default, owner signs it.
+        expected.push("pq_hybrid_sig_v1");
         for node in [None, Some(other.as_str())] {
             let schedulable: Vec<&str> = ConsensusFeature::ALL
                 .iter()
@@ -3590,8 +3600,6 @@ mod tests {
             ConsensusFeature::StationCoordinatesFixedPoint,
             ConsensusFeature::TransferFeeBurn,
             ConsensusFeature::ForecastLateScore,
-            ConsensusFeature::CryptoAgilityV1,
-            ConsensusFeature::PqHybridSigV1,
         ] {
             assert!(!held.schedulable(None), "{held} must not be schedulable yet");
         }
@@ -3629,9 +3637,15 @@ mod tests {
         // Ordinal 42: attester pay v2; the binary accepts a schedule, the
         // owner signs it.
         expected.push("attester_pay_v2");
+        // Ordinal 43: cryptographic agility foundation (Stage 1 + Stage 2B/2C-1);
+        // unscheduled by default, owner signs it.
+        expected.push("crypto_agility_v1");
         // Ordinal 44: algorithm-tagged BFT finality overlay (Slice 3 after
         // 6-point multi-process proof); unscheduled by default, owner signs it.
         expected.push("bft_finality_v1");
+        // Ordinal 45: hybrid post-quantum signatures (Stage 2A/2B/2C-1);
+        // unscheduled by default, owner signs it.
+        expected.push("pq_hybrid_sig_v1");
         assert_eq!(schedulable, expected);
     }
 
