@@ -12,9 +12,18 @@
 //! an error. A forged hybrid signature therefore requires breaking or stealing
 //! **both** the physical YubiKey and the paired ML-DSA key.
 
+use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use sha3::{Digest, Sha3_256};
+use wrfcoin_privacy::ml_dsa::{
+    ML_DSA_SEED_LEN, PQ_SEED_AEAD_CIPHERTEXT_LEN, PQ_SEED_AEAD_NONCE_LEN, seal_pq_seed_aead,
+    unseal_pq_seed_aead,
+};
+use zeroize::{Zeroize, Zeroizing};
 
 use super::BlockSigner;
 use crate::crypto::agility::{
@@ -22,6 +31,37 @@ use crate::crypto::agility::{
     MlDsa87KeyPair, MlDsa87PublicKey, MlDsa87SecretKey, MlDsa87Signature, TaggedPublicKey,
     TaggedSignature, WRFCOIN_MLDSA_CONTEXT,
 };
+use crate::security::key_file::open_owner_only_key_file;
+
+/// Envelope format version for hardware-sealed post-quantum ML-DSA seeds.
+pub const SEALED_PQ_ENVELOPE_VERSION: u32 = 1;
+
+/// Maximum serialized byte size of a [`SealedPqSeedEnvelope`] file on disk.
+pub const MAX_SEALED_ENVELOPE_BYTES: usize = 16 * 1024;
+
+/// Salt length bound into each sealed envelope's KEK derivation and AAD (32 bytes).
+pub const SEALED_ENVELOPE_SALT_LEN: usize = 32;
+
+/// Sealer kind string for [`YubiKeyHsmKekUnsealer`].
+pub const SEALER_KIND_YUBIKEY_ED25519_KEK_V1: &str = "yubikey_ed25519_kek_v1";
+
+/// Sealer kind string for [`Tpm2SealedKekUnsealer`].
+pub const SEALER_KIND_TPM2_SEALED_KEK_V1: &str = "tpm2_sealed_kek_v1";
+
+/// Domain separator for the 32-byte deterministic Ed25519 KEK challenge signed
+/// by a YubiKey / PKCS#11 hardware token.
+pub const YUBIKEY_PQ_KEK_CHALLENGE_DOMAIN: &[u8] = b"wrfcoin.pq_seed_kek_challenge.v1";
+
+/// Domain separator for hashing the YubiKey's deterministic Ed25519 signature
+/// into a 32-byte ChaCha20-Poly1305 key-encryption key.
+pub const YUBIKEY_PQ_KEK_DERIVE_DOMAIN: &[u8] = b"wrfcoin.pq_seed_kek_derive.v1";
+
+/// Domain separator for hashing a TPM 2.0 unsealed secret + per-envelope salt
+/// into a 32-byte ChaCha20-Poly1305 key-encryption key.
+pub const TPM2_PQ_KEK_DERIVE_DOMAIN: &[u8] = b"wrfcoin.tpm2_pq_kek_derive.v1";
+
+/// Domain separator for AEAD associated data authenticated over envelope metadata.
+const SEALED_PQ_ENVELOPE_AAD_DOMAIN: &[u8] = b"wrfcoin.sealed_pq_envelope_aad.v1";
 
 /// Post-quantum signing half paired with a classical [`BlockSigner`] inside
 /// [`HybridCompositeSigner`].
@@ -258,6 +298,501 @@ impl HybridCompositeSigner {
             other => bail!("unsupported hybrid composite suite {other:?}"),
         }
     }
+
+    /// Construct a [`HybridCompositeSigner`] by unsealing a hardware-encrypted
+    /// [`SealedPqEnvelope`] through `unsealer`. Plaintext PQ seed material
+    /// never touches disk and is zeroized immediately after keypair expansion.
+    pub fn from_sealed_envelope(
+        classical: Arc<dyn BlockSigner>,
+        envelope: &SealedPqEnvelope,
+        unsealer: &dyn PqKeyUnsealer,
+    ) -> Result<Self> {
+        let pq = envelope.unseal_pq_signer(unsealer)?;
+        Self::new(classical, pq)
+    }
+
+    /// Convenience constructor for hosts (such as WSL2 / Windows workstations
+    /// without `/dev/tpmrm0`) that bind the sealed PQ seed directly to the
+    /// operator's physical YubiKey / PKCS#11 Ed25519 [`BlockSigner`].
+    pub fn from_sealed_envelope_with_yubikey(
+        classical: Arc<dyn BlockSigner>,
+        envelope: &SealedPqEnvelope,
+    ) -> Result<Self> {
+        let unsealer = YubiKeyHsmKekUnsealer::new(Arc::clone(&classical));
+        Self::from_sealed_envelope(classical, envelope, &unsealer)
+    }
+
+    /// Load a [`SealedPqEnvelope`] from an owner-only (`0600` / user-only DACL,
+    /// non-symlink) file and unseal it into a ready [`HybridCompositeSigner`].
+    pub fn from_sealed_envelope_file(
+        classical: Arc<dyn BlockSigner>,
+        path: &Path,
+        unsealer: &dyn PqKeyUnsealer,
+    ) -> Result<Self> {
+        let envelope = SealedPqEnvelope::read_owner_only(path)?;
+        Self::from_sealed_envelope(classical, &envelope, unsealer)
+    }
+}
+
+/// Hardware or external key-unsealing backend for [`SealedPqEnvelope`].
+///
+/// Implementations derive a 32-byte ChaCha20-Poly1305 key-encryption key (KEK)
+/// from hardware that never exports its underlying root secret (for example a
+/// YubiKey 5 PIV Ed25519 slot via [`YubiKeyHsmKekUnsealer`] or a bare-metal
+/// Linux TPM 2.0 persistent sealed object via [`Tpm2SealedKekUnsealer`]).
+pub trait PqKeyUnsealer: Send + Sync {
+    /// Derive the 32-byte KEK for `envelope`, returning a zeroizing buffer.
+    fn derive_kek(&self, envelope: &SealedPqEnvelope) -> Result<Zeroizing<[u8; 32]>>;
+
+    /// Non-secret provenance label recorded on the unsealed [`PqSigner`].
+    fn provenance(&self) -> &str;
+}
+
+/// On-disk AEAD-encrypted container for a 32-byte FIPS 204 ML-DSA-65 or
+/// ML-DSA-87 seed.
+///
+/// Keeps raw post-quantum seed material out of plain files: stealing this JSON
+/// file yields only ChaCha20-Poly1305 ciphertext authenticated over all metadata
+/// fields (`version`, `suite`, `pq_public_key_hex`, `sealer_kind`,
+/// `sealer_binding`, `salt_hex`). Unsealing requires physical access to the
+/// bound hardware token (`YubiKeyHsmKekUnsealer` or `Tpm2SealedKekUnsealer`)
+/// and verifies that the regenerated public key matches `pq_public_key_hex`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SealedPqEnvelope {
+    pub version: u32,
+    /// `"ml_dsa_65"` or `"ml_dsa_87"`.
+    pub suite: String,
+    /// Expected raw FIPS 204 public key hex (`1,952` B or `2,592` B), verified
+    /// after unsealing so a mismatched KEK or corrupted binding fails closed.
+    pub pq_public_key_hex: String,
+    /// Unsealer scheme identifier (e.g. [`SEALER_KIND_YUBIKEY_ED25519_KEK_V1`]
+    /// or [`SEALER_KIND_TPM2_SEALED_KEK_V1`]).
+    pub sealer_kind: String,
+    /// Non-secret hardware identity bound into AAD (e.g. YubiKey Ed25519 public
+    /// key hex or TPM 2.0 persistent handle `0x81000001`).
+    pub sealer_binding: String,
+    /// 32-byte random salt (64 hex chars) bound into KEK derivation and AAD.
+    pub salt_hex: String,
+    /// 12-byte random ChaCha20-Poly1305 nonce (24 hex chars).
+    pub nonce_hex: String,
+    /// 48-byte ChaCha20-Poly1305 ciphertext (`32`-byte payload + `16`-byte tag, 96 hex chars).
+    pub ciphertext_hex: String,
+}
+
+fn push_lp(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+impl SealedPqEnvelope {
+    /// Parse `self.suite` into [`CryptoSuiteId::MlDsa65`] or [`CryptoSuiteId::MlDsa87`].
+    pub fn pq_suite(&self) -> Result<CryptoSuiteId> {
+        match self.suite.as_str() {
+            "ml_dsa_65" => Ok(CryptoSuiteId::MlDsa65),
+            "ml_dsa_87" => Ok(CryptoSuiteId::MlDsa87),
+            other => bail!("unsupported sealed PQ envelope suite: {other}"),
+        }
+    }
+
+    /// Decode and validate the 32-byte salt.
+    pub fn salt_bytes(&self) -> Result<[u8; SEALED_ENVELOPE_SALT_LEN]> {
+        let raw = hex::decode(self.salt_hex.trim()).context("invalid sealed envelope salt hex")?;
+        let arr: [u8; SEALED_ENVELOPE_SALT_LEN] = raw
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("sealed envelope salt must be 32 bytes"))?;
+        Ok(arr)
+    }
+
+    /// Canonical length-prefixed AEAD associated data covering all public
+    /// envelope metadata so any tampering fails Poly1305 authentication.
+    pub fn canonical_aad(&self) -> Result<Vec<u8>> {
+        if self.version != SEALED_PQ_ENVELOPE_VERSION {
+            bail!(
+                "unsupported sealed PQ envelope version {} (expected {})",
+                self.version,
+                SEALED_PQ_ENVELOPE_VERSION
+            );
+        }
+        let _ = self.pq_suite()?;
+        let salt = self.salt_bytes()?;
+        let pk_bytes = hex::decode(self.pq_public_key_hex.trim())
+            .context("invalid sealed envelope pq_public_key_hex")?;
+        let mut aad = Vec::with_capacity(256 + pk_bytes.len());
+        push_lp(&mut aad, SEALED_PQ_ENVELOPE_AAD_DOMAIN);
+        push_lp(&mut aad, &self.version.to_le_bytes());
+        push_lp(&mut aad, self.suite.as_bytes());
+        push_lp(&mut aad, &pk_bytes);
+        push_lp(&mut aad, self.sealer_kind.as_bytes());
+        push_lp(&mut aad, self.sealer_binding.as_bytes());
+        push_lp(&mut aad, &salt);
+        Ok(aad)
+    }
+
+    /// Seal a 32-byte ML-DSA-65 seed under `unsealer`.
+    pub fn seal_mldsa65(
+        seed: &[u8; ML_DSA_SEED_LEN],
+        unsealer: &dyn PqKeyUnsealer,
+        sealer_kind: impl Into<String>,
+        sealer_binding: impl Into<String>,
+    ) -> Result<Self> {
+        let kp = MlDsa65KeyPair::from_seed(*seed);
+        Self::seal_inner(
+            "ml_dsa_65",
+            kp.public_key.as_bytes(),
+            seed,
+            unsealer,
+            sealer_kind.into(),
+            sealer_binding.into(),
+        )
+    }
+
+    /// Seal a 32-byte ML-DSA-87 seed under `unsealer`.
+    pub fn seal_mldsa87(
+        seed: &[u8; ML_DSA_SEED_LEN],
+        unsealer: &dyn PqKeyUnsealer,
+        sealer_kind: impl Into<String>,
+        sealer_binding: impl Into<String>,
+    ) -> Result<Self> {
+        let kp = MlDsa87KeyPair::from_seed(*seed);
+        Self::seal_inner(
+            "ml_dsa_87",
+            kp.public_key.as_bytes(),
+            seed,
+            unsealer,
+            sealer_kind.into(),
+            sealer_binding.into(),
+        )
+    }
+
+    fn seal_inner(
+        suite: &str,
+        pq_public_key_bytes: &[u8],
+        seed: &[u8; ML_DSA_SEED_LEN],
+        unsealer: &dyn PqKeyUnsealer,
+        sealer_kind: String,
+        sealer_binding: String,
+    ) -> Result<Self> {
+        let mut salt = [0u8; SEALED_ENVELOPE_SALT_LEN];
+        let mut nonce = [0u8; PQ_SEED_AEAD_NONCE_LEN];
+        // determinism-ok: local envelope sealing randomness on signer host only; never called during consensus verification or replay.
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut salt);
+        // determinism-ok: local envelope AEAD nonce generation on signer host only; never called during consensus verification or replay.
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+
+        let mut env = Self {
+            version: SEALED_PQ_ENVELOPE_VERSION,
+            suite: suite.to_string(),
+            pq_public_key_hex: hex::encode(pq_public_key_bytes),
+            sealer_kind,
+            sealer_binding,
+            salt_hex: hex::encode(salt),
+            nonce_hex: hex::encode(nonce),
+            ciphertext_hex: String::new(),
+        };
+        let aad = env.canonical_aad()?;
+        let kek = unsealer.derive_kek(&env)?;
+        let ct = seal_pq_seed_aead(&kek, &nonce, &aad, seed)
+            .map_err(|e| anyhow::anyhow!("failed to AEAD-seal PQ envelope: {e}"))?;
+        env.ciphertext_hex = hex::encode(ct);
+        Ok(env)
+    }
+
+    /// Decrypt, authenticate, and public-key-verify the sealed 32-byte ML-DSA
+    /// key material into a [`Zeroizing`] buffer.
+    pub fn unseal_material(&self, unsealer: &dyn PqKeyUnsealer) -> Result<Zeroizing<[u8; ML_DSA_SEED_LEN]>> {
+        let suite = self.pq_suite()?;
+        let aad = self.canonical_aad()?;
+        let nonce_raw =
+            hex::decode(self.nonce_hex.trim()).context("invalid sealed envelope nonce hex")?;
+        let nonce: [u8; PQ_SEED_AEAD_NONCE_LEN] = nonce_raw
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("sealed envelope nonce must be 12 bytes"))?;
+        let ct_raw = hex::decode(self.ciphertext_hex.trim())
+            .context("invalid sealed envelope ciphertext hex")?;
+        let ct: [u8; PQ_SEED_AEAD_CIPHERTEXT_LEN] = ct_raw
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("sealed envelope ciphertext must be 48 bytes"))?;
+
+        let kek = unsealer.derive_kek(self)?;
+        let material = unseal_pq_seed_aead(&kek, &nonce, &aad, &ct)
+            .map_err(|e| anyhow::anyhow!("failed to unseal PQ envelope: {e}"))?;
+
+        let expected_pk = hex::decode(self.pq_public_key_hex.trim())
+            .context("invalid sealed envelope pq_public_key_hex")?;
+        match suite {
+            CryptoSuiteId::MlDsa65 => {
+                let kp = MlDsa65KeyPair::from_seed(*material);
+                if kp.public_key.as_bytes().as_slice() != expected_pk.as_slice() {
+                    bail!("unsealed ML-DSA-65 material does not match envelope pq_public_key_hex");
+                }
+            },
+            CryptoSuiteId::MlDsa87 => {
+                let kp = MlDsa87KeyPair::from_seed(*material);
+                if kp.public_key.as_bytes().as_slice() != expected_pk.as_slice() {
+                    bail!("unsealed ML-DSA-87 material does not match envelope pq_public_key_hex");
+                }
+            },
+            other => bail!("unsupported sealed PQ envelope suite: {other:?}"),
+        }
+        Ok(material)
+    }
+
+    /// Unseal into a ready [`PqSigner`] (`SoftwareMlDsa65Signer` or
+    /// `SoftwareMlDsa87Signer`) tagged with `unsealer.provenance()`.
+    pub fn unseal_pq_signer(&self, unsealer: &dyn PqKeyUnsealer) -> Result<Arc<dyn PqSigner>> {
+        let suite = self.pq_suite()?;
+        let material = self.unseal_material(unsealer)?;
+        let prov = format!("{}:{}", unsealer.provenance(), self.suite);
+        match suite {
+            CryptoSuiteId::MlDsa65 => Ok(Arc::new(SoftwareMlDsa65Signer::from_seed(*material, prov))),
+            CryptoSuiteId::MlDsa87 => Ok(Arc::new(SoftwareMlDsa87Signer::from_seed(*material, prov))),
+            other => bail!("unsupported sealed PQ envelope suite: {other:?}"),
+        }
+    }
+
+    /// Write this sealed envelope to `path` with owner-only permissions (`0600`
+    /// on Unix at file creation time so it is never group/world-readable).
+    pub fn write_owner_only(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        let json = serde_json::to_vec_pretty(self).context("serialize sealed PQ envelope")?;
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
+                .with_context(|| format!("open sealed PQ envelope for write: {}", path.display()))?
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .with_context(|| format!("open sealed PQ envelope for write: {}", path.display()))?;
+        file.write_all(&json)
+            .with_context(|| format!("write sealed PQ envelope: {}", path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync sealed PQ envelope: {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Load a [`SealedPqSeedEnvelope`] using [`open_owner_only_key_file`]
+    /// (rejects symlinks, non-regular files, Unix modes looser than `0600`,
+    /// Windows foreign-account DACLs, and files exceeding [`MAX_SEALED_ENVELOPE_BYTES`]).
+    pub fn read_owner_only(path: &Path) -> Result<Self> {
+        let file = open_owner_only_key_file(path)
+            .map_err(|e| anyhow::anyhow!("sealed PQ envelope permission check failed: {e}"))?;
+        let mut buf = Vec::new();
+        file.take((MAX_SEALED_ENVELOPE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .with_context(|| format!("read sealed PQ envelope: {}", path.display()))?;
+        if buf.len() > MAX_SEALED_ENVELOPE_BYTES {
+            bail!(
+                "sealed PQ envelope exceeds maximum size ({MAX_SEALED_ENVELOPE_BYTES} bytes)"
+            );
+        }
+        let env: Self = serde_json::from_slice(&buf).context("parse sealed PQ envelope JSON")?;
+        let _ = env.canonical_aad()?;
+        Ok(env)
+    }
+}
+
+/// Hardware-bound KEK unsealer backed by the operator's existing classical
+/// YubiKey 5 / PKCS#11 Ed25519 [`BlockSigner`].
+///
+/// Works on workstations where Linux `/dev/tpmrm0` is unavailable (e.g. WSL2)
+/// as well as bare-metal Linux/macOS/Windows hosts: derives the 32-byte AEAD
+/// key-encryption key by asking the hardware token to sign a fixed 32-byte
+/// SHA3-256 domain-separated challenge (which fits inside YubiKey PIV 9A's
+/// input limit and produces a deterministic RFC 8032 Ed25519 signature without
+/// ever exporting the hardware private key).
+pub struct YubiKeyHsmKekUnsealer {
+    classical: Arc<dyn BlockSigner>,
+    provenance: String,
+}
+
+impl std::fmt::Debug for YubiKeyHsmKekUnsealer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YubiKeyHsmKekUnsealer")
+            .field("classical_pubkey", &self.classical.public_key().to_hex())
+            .field("provenance", &self.provenance)
+            .finish()
+    }
+}
+
+impl YubiKeyHsmKekUnsealer {
+    pub fn new(classical: Arc<dyn BlockSigner>) -> Self {
+        let provenance = format!("yubikey-sealed({})", classical.provenance());
+        Self {
+            classical,
+            provenance,
+        }
+    }
+
+    /// Binding string written to `SealedPqSeedEnvelope::sealer_binding`.
+    pub fn binding_id(&self) -> String {
+        self.classical.public_key().to_hex()
+    }
+
+    /// Build the 32-byte SHA3-256 KEK challenge signed by the YubiKey.
+    pub fn challenge_digest(envelope: &SealedPqEnvelope) -> Result<[u8; 32]> {
+        let salt = envelope.salt_bytes()?;
+        let pk_bytes = hex::decode(envelope.pq_public_key_hex.trim())
+            .context("invalid pq_public_key_hex in challenge")?;
+        let mut hasher = Sha3_256::new();
+        hasher.update(YUBIKEY_PQ_KEK_CHALLENGE_DOMAIN);
+        hasher.update(envelope.suite.as_bytes());
+        hasher.update(&(pk_bytes.len() as u64).to_le_bytes());
+        hasher.update(&pk_bytes);
+        hasher.update(salt);
+        Ok(hasher.finalize().into())
+    }
+}
+
+impl PqKeyUnsealer for YubiKeyHsmKekUnsealer {
+    fn derive_kek(&self, envelope: &SealedPqEnvelope) -> Result<Zeroizing<[u8; 32]>> {
+        if envelope.sealer_kind != SEALER_KIND_YUBIKEY_ED25519_KEK_V1 {
+            bail!(
+                "YubiKeyHsmKekUnsealer expects sealer_kind {}, got {}",
+                SEALER_KIND_YUBIKEY_ED25519_KEK_V1,
+                envelope.sealer_kind
+            );
+        }
+        let expected_binding = self.binding_id();
+        if envelope.sealer_binding != expected_binding {
+            bail!(
+                "sealed PQ envelope is bound to YubiKey {} but connected signer is {}",
+                envelope.sealer_binding,
+                expected_binding
+            );
+        }
+        let salt = envelope.salt_bytes()?;
+        let challenge = Self::challenge_digest(envelope)?;
+        let sig = self.classical.sign(&challenge)?;
+        let mut sig_bytes = sig.as_bytes();
+        let mut hasher = Sha3_256::new();
+        hasher.update(YUBIKEY_PQ_KEK_DERIVE_DOMAIN);
+        hasher.update(sig_bytes);
+        hasher.update(salt);
+        sig_bytes.zeroize();
+        let digest: [u8; 32] = hasher.finalize().into();
+        Ok(Zeroizing::new(digest))
+    }
+
+    fn provenance(&self) -> &str {
+        &self.provenance
+    }
+}
+
+/// Whether this host exposes a Linux TPM 2.0 resource manager device
+/// (`/dev/tpmrm0`). Returns `false` on non-Linux hosts and WSL2 without TPM
+/// passthrough.
+pub fn host_has_tpm2_device() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/dev/tpmrm0").exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Validate a TPM 2.0 persistent handle string (`0x81[0-9a-fA-F]{6}` — strictly
+/// hexadecimal, zero shell metacharacters).
+pub fn is_valid_tpm2_persistent_handle(handle: &str) -> bool {
+    let Some(rest) = handle.strip_prefix("0x81").or_else(|| handle.strip_prefix("0X81")) else {
+        return false;
+    };
+    rest.len() == 6 && rest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Bare-metal Linux TPM 2.0 unsealer invoking `tpm2_unseal` directly (no shell)
+/// against a validated persistent handle (`0x81xxxxxx`) on `/dev/tpmrm0`.
+pub struct Tpm2SealedKekUnsealer {
+    persistent_handle: String,
+    provenance: String,
+}
+
+impl std::fmt::Debug for Tpm2SealedKekUnsealer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tpm2SealedKekUnsealer")
+            .field("persistent_handle", &self.persistent_handle)
+            .finish()
+    }
+}
+
+impl Tpm2SealedKekUnsealer {
+    pub fn new(persistent_handle: impl Into<String>) -> Result<Self> {
+        let handle = persistent_handle.into();
+        if !is_valid_tpm2_persistent_handle(&handle) {
+            bail!(
+                "invalid TPM 2.0 persistent handle '{handle}' (expected 0x81 followed by 6 hex digits)"
+            );
+        }
+        let provenance = format!("tpm2-sealed({handle})");
+        Ok(Self {
+            persistent_handle: handle,
+            provenance,
+        })
+    }
+
+    pub fn persistent_handle(&self) -> &str {
+        &self.persistent_handle
+    }
+}
+
+impl PqKeyUnsealer for Tpm2SealedKekUnsealer {
+    fn derive_kek(&self, envelope: &SealedPqEnvelope) -> Result<Zeroizing<[u8; 32]>> {
+        if envelope.sealer_kind != SEALER_KIND_TPM2_SEALED_KEK_V1 {
+            bail!(
+                "Tpm2SealedKekUnsealer expects sealer_kind {}, got {}",
+                SEALER_KIND_TPM2_SEALED_KEK_V1,
+                envelope.sealer_kind
+            );
+        }
+        if envelope.sealer_binding != self.persistent_handle {
+            bail!(
+                "sealed PQ envelope is bound to TPM handle {} but configured handle is {}",
+                envelope.sealer_binding,
+                self.persistent_handle
+            );
+        }
+        if !host_has_tpm2_device() {
+            bail!("TPM 2.0 device /dev/tpmrm0 is not available on this host");
+        }
+        let salt = envelope.salt_bytes()?;
+        let output = std::process::Command::new("tpm2_unseal")
+            .arg("-c")
+            .arg(&self.persistent_handle)
+            .env("TPM2TOOLS_TCTI", "device:/dev/tpmrm0")
+            .output()
+            .context("failed to execute tpm2_unseal")?;
+        if !output.status.success() {
+            bail!("tpm2_unseal failed with exit status {}", output.status);
+        }
+        let mut raw_secret = output.stdout;
+        if raw_secret.len() < 32 {
+            raw_secret.zeroize();
+            bail!("tpm2_unseal returned fewer than 32 secret bytes");
+        }
+        let mut hasher = Sha3_256::new();
+        hasher.update(TPM2_PQ_KEK_DERIVE_DOMAIN);
+        hasher.update(&raw_secret);
+        hasher.update(salt);
+        raw_secret.zeroize();
+        let digest: [u8; 32] = hasher.finalize().into();
+        Ok(Zeroizing::new(digest))
+    }
+
+    fn provenance(&self) -> &str {
+        &self.provenance
+    }
 }
 
 #[cfg(test)]
@@ -402,5 +937,136 @@ mod tests {
 
         let c2 = HybridCompositeSigner::new(ed_ok, pq_fail).unwrap();
         assert!(c2.sign_tagged(b"msg").is_err());
+    }
+
+    #[test]
+    fn yubikey_sealed_envelope_roundtrips_mldsa65_and_mldsa87_and_rejects_tamper() {
+        let yk_a = Arc::new(StaticEdSigner {
+            sk: PrivateKey::from_bytes(&[0x61; 32]).unwrap(),
+            prov: SignerProvenance::EnvKey {
+                var_name: "TEST_YK_A".into(),
+            },
+            fail: false,
+        });
+        let yk_b = Arc::new(StaticEdSigner {
+            sk: PrivateKey::from_bytes(&[0x62; 32]).unwrap(),
+            prov: SignerProvenance::EnvKey {
+                var_name: "TEST_YK_B".into(),
+            },
+            fail: false,
+        });
+        let unsealer_a = YubiKeyHsmKekUnsealer::new(yk_a.clone());
+        let unsealer_b = YubiKeyHsmKekUnsealer::new(yk_b.clone());
+
+        let seed65 = [0xA1; 32];
+        let env65 = SealedPqEnvelope::seal_mldsa65(
+            &seed65,
+            &unsealer_a,
+            SEALER_KIND_YUBIKEY_ED25519_KEK_V1,
+            unsealer_a.binding_id(),
+        )
+        .expect("seal mldsa65");
+        let comp65 = HybridCompositeSigner::from_sealed_envelope_with_yubikey(yk_a.clone(), &env65)
+            .expect("unseal mldsa65 with bound yubikey");
+        let msg = tagged_signing_preimage_v3(
+            "888",
+            "testnet",
+            &[0x88; 32],
+            "wrfcoin.bft_vote.v3",
+            CryptoSuiteId::HybridEd25519MlDsa65,
+            b"sealed-roundtrip",
+        );
+        let sig65 = comp65.sign_tagged(&msg).expect("sign hybrid65");
+        assert_eq!(
+            comp65
+                .tagged_public_key()
+                .verify_consensus_with_policy(&msg, &sig65, true),
+            Ok(())
+        );
+
+        // ML-DSA-87 conservative governance envelope also round-trips cleanly.
+        let seed87 = [0xB2; 32];
+        let env87 = SealedPqEnvelope::seal_mldsa87(
+            &seed87,
+            &unsealer_a,
+            SEALER_KIND_YUBIKEY_ED25519_KEK_V1,
+            unsealer_a.binding_id(),
+        )
+        .expect("seal mldsa87");
+        let comp87 = HybridCompositeSigner::from_sealed_envelope_with_yubikey(yk_a.clone(), &env87)
+            .expect("unseal mldsa87");
+        assert_eq!(comp87.suite(), CryptoSuiteId::HybridEd25519MlDsa87);
+
+        // Wrong YubiKey is refused both by binding check AND by Poly1305 AEAD.
+        assert!(env65.unseal_material(&unsealer_b).is_err());
+        let mut rebound = env65.clone();
+        rebound.sealer_binding = unsealer_b.binding_id();
+        assert!(rebound.unseal_material(&unsealer_b).is_err());
+
+        // Tampering 1 bit in ciphertext or salt fails Poly1305 authentication.
+        let mut bad_ct = env65.clone();
+        let mut ct_bytes = hex::decode(&bad_ct.ciphertext_hex).unwrap();
+        ct_bytes[5] ^= 0x01;
+        bad_ct.ciphertext_hex = hex::encode(ct_bytes);
+        assert!(bad_ct.unseal_material(&unsealer_a).is_err());
+
+        let mut bad_salt = env65.clone();
+        let mut salt_bytes = hex::decode(&bad_salt.salt_hex).unwrap();
+        salt_bytes[0] ^= 0x80;
+        bad_salt.salt_hex = hex::encode(salt_bytes);
+        assert!(bad_salt.unseal_material(&unsealer_a).is_err());
+    }
+
+    #[test]
+    fn sealed_envelope_file_enforces_owner_only_permissions_and_rejects_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "wrfcoin-sealed-pq-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let yk = Arc::new(StaticEdSigner {
+            sk: PrivateKey::from_bytes(&[0x71; 32]).unwrap(),
+            prov: SignerProvenance::EnvKey {
+                var_name: "TEST_YK_FILE".into(),
+            },
+            fail: false,
+        });
+        let unsealer = YubiKeyHsmKekUnsealer::new(yk.clone());
+        let env = SealedPqEnvelope::seal_mldsa65(
+            &[0xC3; 32],
+            &unsealer,
+            SEALER_KIND_YUBIKEY_ED25519_KEK_V1,
+            unsealer.binding_id(),
+        )
+        .expect("seal");
+
+        let path = dir.join("pq_envelope.sealed.json");
+        env.write_owner_only(&path).expect("write 0600");
+        let loaded = HybridCompositeSigner::from_sealed_envelope_file(yk.clone(), &path, &unsealer)
+            .expect("read 0600 envelope");
+        assert_eq!(loaded.suite(), CryptoSuiteId::HybridEd25519MlDsa65);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let link_path = dir.join("pq_envelope.link.json");
+            std::os::unix::fs::symlink(&path, &link_path).expect("symlink");
+            assert!(SealedPqEnvelope::read_owner_only(&link_path).is_err());
+
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(SealedPqEnvelope::read_owner_only(&path).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tpm2_handle_validation_rejects_non_persistent_and_shell_metacharacters() {
+        assert!(is_valid_tpm2_persistent_handle("0x81000001"));
+        assert!(is_valid_tpm2_persistent_handle("0x81ABCDEF"));
+        assert!(!is_valid_tpm2_persistent_handle("0x80000001"));
+        assert!(!is_valid_tpm2_persistent_handle("0x81000001; id"));
+        assert!(!is_valid_tpm2_persistent_handle("0x8100"));
+        assert!(Tpm2SealedKekUnsealer::new("0x81000001").is_ok());
+        assert!(Tpm2SealedKekUnsealer::new("$(whoami)").is_err());
     }
 }

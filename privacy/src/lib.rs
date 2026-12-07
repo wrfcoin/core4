@@ -38,7 +38,9 @@ pub use ml_dsa::{
     ML_DSA_87_SEED_DOMAIN, ML_DSA_87_SIGNATURE_LEN, ML_DSA_MAX_CONTEXT_LEN, ML_DSA_SEED_LEN,
     ML_DSA_SIGNING_RND_LEN, MlDsa65KeyPair, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature,
     MlDsa87KeyPair, MlDsa87PublicKey, MlDsa87SecretKey, MlDsa87Signature, MlDsaError,
-    WRFCOIN_MLDSA_CONTEXT, derive_mldsa65_seed_from_master, derive_mldsa87_seed_from_master,
+    PQ_SEED_AEAD_CIPHERTEXT_LEN, PQ_SEED_AEAD_NONCE_LEN, WRFCOIN_MLDSA_CONTEXT,
+    derive_mldsa65_seed_from_master, derive_mldsa87_seed_from_master, seal_pq_seed_aead,
+    unseal_pq_seed_aead,
 };
 pub use p256_ecdsa::{P256Error, P256PublicKey, P256Signature, P256SigningKey};
 pub use mlsag_budget::{

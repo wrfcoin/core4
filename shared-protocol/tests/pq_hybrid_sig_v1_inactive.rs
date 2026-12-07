@@ -46,8 +46,10 @@ fn feature_is_registered_at_ordinal_45_unscheduled_and_held_in_stage_2a() {
     assert_eq!(KNOWN_FEATURES.get(45), Some(&NAME));
     assert_eq!(KNOWN_FEATURES.len(), ConsensusFeature::ALL.len());
 
+    // Live-schedulable as of Stage 2C-1, but remains unscheduled by default
+    // until the owner signs a schedule extension.
     for node in [None, Some("ab".repeat(32)), Some("cd".repeat(32))] {
-        assert!(!feature.schedulable(node.as_deref()), "{node:?}");
+        assert!(feature.schedulable(node.as_deref()), "{node:?}");
     }
 
     assert!(!FeatureSchedule::default().active(feature, u64::MAX));

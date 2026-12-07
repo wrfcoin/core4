@@ -18,9 +18,13 @@
 //! formally-verified portable Rust algorithm, avoiding platform-specific SIMD
 //! edge-case divergence (`RUSTSEC-2026-0125` class).
 
+use chacha20poly1305::{
+    ChaCha20Poly1305, Nonce,
+    aead::{Aead, KeyInit, Payload},
+};
 use libcrux_ml_dsa::{ml_dsa_65, ml_dsa_87};
 use sha3::{Digest, Sha3_256};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Canonical FIPS 204 ML-DSA domain-separation context string bound on every
 /// WRFCoin hybrid/PQ signature.
@@ -42,6 +46,13 @@ pub const ML_DSA_65_SEED_DOMAIN: &[u8] = b"wrfcoin.mldsa65.seed.v1";
 /// Domain separator for deterministic BIP-39 -> ML-DSA-87 32-byte seed derivation.
 pub const ML_DSA_87_SEED_DOMAIN: &[u8] = b"wrfcoin.mldsa87.seed.v1";
 
+/// ChaCha20-Poly1305 nonce length for sealed PQ seed envelopes (12 bytes).
+pub const PQ_SEED_AEAD_NONCE_LEN: usize = 12;
+
+/// ChaCha20-Poly1305 ciphertext length for a sealed 32-byte ML-DSA seed
+/// (`32`-byte seed + `16`-byte Poly1305 authentication tag = `48` bytes).
+pub const PQ_SEED_AEAD_CIPHERTEXT_LEN: usize = ML_DSA_SEED_LEN + 16;
+
 pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = 1_952;
 pub const ML_DSA_65_SECRET_KEY_LEN: usize = 4_032;
 pub const ML_DSA_65_SIGNATURE_LEN: usize = 3_309;
@@ -59,6 +70,8 @@ pub enum MlDsaError {
     ContextTooLong { actual: usize },
     SigningFailed,
     SignatureInvalid,
+    SeedSealFailed,
+    SeedUnsealFailed,
 }
 
 impl std::fmt::Display for MlDsaError {
@@ -82,6 +95,8 @@ impl std::fmt::Display for MlDsaError {
             },
             Self::SigningFailed => write!(f, "ML-DSA signing failed"),
             Self::SignatureInvalid => write!(f, "ML-DSA signature verification failed"),
+            Self::SeedSealFailed => write!(f, "PQ seed AEAD sealing failed"), // secret-copy-ok: static error literal only, no secret bytes
+            Self::SeedUnsealFailed => write!(f, "PQ seed AEAD unsealing/authentication failed"), // secret-copy-ok: static error literal only, no secret bytes
         }
     }
 }
@@ -503,6 +518,57 @@ impl MlDsa87KeyPair {
         seed.zeroize();
         kp
     }
+}
+
+/// Encrypt a 32-byte ML-DSA seed under a hardware-derived 32-byte `kek` using
+/// ChaCha20-Poly1305 with associated data `aad`.
+pub fn seal_pq_seed_aead(
+    kek: &[u8; 32],
+    nonce: &[u8; PQ_SEED_AEAD_NONCE_LEN],
+    aad: &[u8],
+    seed: &[u8; ML_DSA_SEED_LEN],
+) -> Result<[u8; PQ_SEED_AEAD_CIPHERTEXT_LEN], MlDsaError> {
+    let cipher = ChaCha20Poly1305::new(kek.into());
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: seed.as_slice(),
+                aad,
+            },
+        )
+        .map_err(|_| MlDsaError::SeedSealFailed)?;
+    let out: [u8; PQ_SEED_AEAD_CIPHERTEXT_LEN] =
+        ct.try_into().map_err(|_| MlDsaError::SeedSealFailed)?;
+    Ok(out)
+}
+
+/// Decrypt and authenticate a sealed 32-byte ML-DSA seed under `kek`, returning
+/// a [`Zeroizing`] buffer that wipes the plaintext seed on drop.
+pub fn unseal_pq_seed_aead(
+    kek: &[u8; 32],
+    nonce: &[u8; PQ_SEED_AEAD_NONCE_LEN],
+    aad: &[u8],
+    ciphertext: &[u8; PQ_SEED_AEAD_CIPHERTEXT_LEN],
+) -> Result<Zeroizing<[u8; ML_DSA_SEED_LEN]>, MlDsaError> {
+    let cipher = ChaCha20Poly1305::new(kek.into());
+    let mut pt = cipher
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext.as_slice(),
+                aad,
+            },
+        )
+        .map_err(|_| MlDsaError::SeedUnsealFailed)?;
+    if pt.len() != ML_DSA_SEED_LEN {
+        pt.zeroize();
+        return Err(MlDsaError::SeedUnsealFailed);
+    }
+    let mut out = Zeroizing::new([0u8; ML_DSA_SEED_LEN]);
+    out.copy_from_slice(&pt);
+    pt.zeroize();
+    Ok(out)
 }
 
 #[cfg(test)]
