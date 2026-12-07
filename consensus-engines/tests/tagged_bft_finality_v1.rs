@@ -97,6 +97,7 @@ async fn three_producer_unanimous_quorum_emits_signal_cert_and_wire_roundtrips()
     let mut gadget =
         TaggedBftFinalityGadget::from_producer_set(scope_888(), &producer_set, Some(sink_tx))
             .expect("producer-set gadget");
+    gadget.set_reference_height(50_200);
     assert_eq!(gadget.epoch(), 3);
     assert_eq!(gadget.validator_count(), 3);
     assert_eq!(gadget.total_weight(), 300);
@@ -285,4 +286,83 @@ fn unsupported_wire_version_and_oversized_cert_fail_closed() {
         gadget.validate_certificate(&oversized),
         Err(TaggedBftError::InvalidCertificate(_))
     ));
+}
+
+#[test]
+fn stale_height_future_window_and_equivocation_evidence_hardening() {
+    let (sk0, pk0) = keypair(501);
+    let (sk1, pk1) = keypair(502);
+    let (sk2, pk2) = keypair(503);
+    let validators = vec![
+        TaggedFinalityValidator::new("v0", 100, TaggedPublicKey::from_ed25519(&pk0)),
+        TaggedFinalityValidator::new("v1", 100, TaggedPublicKey::from_ed25519(&pk1)),
+        TaggedFinalityValidator::new("v2", 100, TaggedPublicKey::from_ed25519(&pk2)),
+    ];
+    let mut gadget = TaggedBftFinalityGadget::new(scope_888(), 0, validators)
+        .unwrap()
+        .with_max_future_vote_window(16);
+    gadget.set_reference_height(100);
+
+    // 1. Future-height anti-OOM window: vote at height 117 (> 100 + 16) is rejected
+    //    BEFORE signature verification (even with a garbage signature!).
+    let mut far_future = sign_ed25519_vote(&gadget, &sk0, &pk0, 117, [0x11; 32]);
+    far_future.signature = TaggedSignature::new(CryptoSuiteId::Ed25519, vec![0xFF; 64]).unwrap();
+    assert_eq!(
+        gadget.submit_vote_verified(far_future),
+        Err(TaggedBftError::HeightTooFarAhead {
+            block_height: 117,
+            max_allowed: 116,
+        })
+    );
+
+    // 2. Finalize height 100 cleanly.
+    let h = 100;
+    let bh = [0xAA; 32];
+    gadget.submit_vote_verified(sign_ed25519_vote(&gadget, &sk0, &pk0, h, bh)).unwrap();
+    gadget.submit_vote_verified(sign_ed25519_vote(&gadget, &sk1, &pk1, h, bh)).unwrap();
+    gadget.submit_vote_verified(sign_ed25519_vote(&gadget, &sk2, &pk2, h, bh)).unwrap();
+    assert_eq!(gadget.finalized_height(), h);
+
+    // 3. Cheap check first: a stale vote at height <= finalized_height with a
+    //    GARBAGE signature MUST return AlreadyFinalized (not InvalidSignature),
+    //    proving signature verification was short-circuited.
+    let mut stale_garbage = sign_ed25519_vote(&gadget, &sk0, &pk0, h, bh);
+    stale_garbage.signature = TaggedSignature::new(CryptoSuiteId::Ed25519, vec![0x00; 64]).unwrap();
+    assert_eq!(
+        gadget.submit_vote_verified(stale_garbage),
+        Err(TaggedBftError::AlreadyFinalized(h))
+    );
+
+    // 4. Equivocation evidence capture:
+    //    - A FORGED conflicting vote at height 101 returns InvalidSignature and
+    //      records ZERO equivocation evidence.
+    //    - A REAL double-signed vote at height 101 returns Equivocation AND
+    //      captures a verifiable TaggedEquivocationEvidence pair!
+    let v_first = sign_ed25519_vote(&gadget, &sk0, &pk0, 101, [0x01; 32]);
+    gadget.submit_vote_verified(v_first.clone()).unwrap();
+
+    let mut forged_conflict = sign_ed25519_vote(&gadget, &sk0, &pk0, 101, [0x02; 32]);
+    forged_conflict.signature =
+        TaggedSignature::new(CryptoSuiteId::Ed25519, vec![0xDE; 64]).unwrap();
+    assert!(matches!(
+        gadget.submit_vote_verified(forged_conflict),
+        Err(TaggedBftError::InvalidSignature(_))
+    ));
+    assert!(
+        gadget.equivocations().is_empty(),
+        "forged conflicting vote must never synthesize equivocation evidence"
+    );
+
+    let real_conflict = sign_ed25519_vote(&gadget, &sk0, &pk0, 101, [0x02; 32]);
+    assert!(matches!(
+        gadget.submit_vote_verified(real_conflict.clone()),
+        Err(TaggedBftError::Equivocation { block_height: 101, .. })
+    ));
+    let ev = gadget.take_equivocations();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].validator_id, "v0");
+    assert_eq!(ev[0].block_height, 101);
+    assert_eq!(ev[0].first_vote, v_first);
+    assert_eq!(ev[0].second_vote, real_conflict);
+    assert!(gadget.equivocations().is_empty());
 }

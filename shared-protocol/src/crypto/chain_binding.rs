@@ -1906,9 +1906,10 @@ impl ConsensusFeature {
             // AuthorizationRule::TaggedKey enforcement and height-aware
             // node-claim wire bounds read it.
             Self::CryptoAgilityV1 => true,
-            // Slice 1 registers the gate ahead of Slice 2 launch_api wiring:
-            // genesis schedules naming it are refused until Slice 2 flips this.
-            Self::BftFinalityV1 => false,
+            // Tagged BFT finality runtime (Slice 2): launch_api vote emitter,
+            // P2P ingestion, META_BFT_LAST_VOTED persistence, and #3331
+            // snapshot-export finality wait read it.
+            Self::BftFinalityV1 => true,
             // The contribution reward reads it (late-data reduction).
             Self::LateDataPay => true,
             // The owner-action extractor, admission, apply and the commit check read it.
@@ -3500,9 +3501,7 @@ mod tests {
                 feature.has_behaviour(),
                 !matches!(
                     feature,
-                    ConsensusFeature::StakeSubmissionNonce
-                        | ConsensusFeature::ForecastLateScore
-                        | ConsensusFeature::BftFinalityV1
+                    ConsensusFeature::StakeSubmissionNonce | ConsensusFeature::ForecastLateScore
                 ),
                 "{feature}"
             );

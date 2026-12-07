@@ -51,6 +51,14 @@ pub const MAX_TAGGED_FINALITY_VOTE_WIRE_BYTES: usize = 65_536;
 /// Maximum wire size of one serialized [`TaggedFinalityCertificate`] (matches P2P `FinalityCertificate` cap).
 pub const MAX_TAGGED_FINALITY_CERT_WIRE_BYTES: usize = 262_144;
 
+/// Default maximum heights ahead of `max(finalized_height, reference_height)`
+/// accepted by [`TaggedBftFinalityGadget::submit_vote_verified`]. Prevents a
+/// faulty committee member from exhausting memory with far-future signed votes.
+pub const DEFAULT_MAX_FUTURE_VOTE_WINDOW: u64 = 256;
+
+/// Maximum retained [`TaggedEquivocationEvidence`] records per gadget instance.
+pub const MAX_RETAINED_EQUIVOCATIONS: usize = 64;
+
 const PRUNE_LAG_MULTIPLIER: u64 = 2;
 const MIN_PRUNE_LAG: u64 = 64;
 
@@ -259,6 +267,17 @@ impl TaggedFinalityCertificate {
     }
 }
 
+/// Cryptographically verified double-vote proof captured when a validator signs
+/// two conflicting blocks at the same height.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaggedEquivocationEvidence {
+    pub validator_id: String,
+    pub voter_key_id: KeyId,
+    pub block_height: u64,
+    pub first_vote: TaggedFinalityVote,
+    pub second_vote: TaggedFinalityVote,
+}
+
 /// Errors produced by [`TaggedBftFinalityGadget`] and tagged wire framing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TaggedBftError {
@@ -304,6 +323,13 @@ pub enum TaggedBftError {
     InvalidSignature(String),
     #[error("block at height {0} is already finalized")]
     AlreadyFinalized(u64),
+    #[error(
+        "vote height {block_height} exceeds accepted future window (max allowed {max_allowed})"
+    )]
+    HeightTooFarAhead {
+        block_height: u64,
+        max_allowed: u64,
+    },
     #[error("equivocation by validator {validator_id} at height {block_height}")]
     Equivocation {
         validator_id: String,
@@ -345,8 +371,13 @@ pub struct TaggedBftFinalityGadget {
     votes_by_height: FxHashMap<u64, Vec<TaggedBlockVotes>>,
     voter_height_votes: FxHashMap<(KeyId, u64), [u8; 32]>,
     finalized_height: u64,
+    /// Local chain tip reference used with `finalized_height` to anchor the
+    /// future-vote anti-OOM window when `finalized_height` is still 0 or lagging.
+    reference_height: u64,
+    max_future_vote_window: u64,
     finality_sink: Option<FinalitySignalSender>,
     last_certificate: Option<TaggedFinalityCertificate>,
+    equivocations: Vec<TaggedEquivocationEvidence>,
 }
 
 impl TaggedBftFinalityGadget {
@@ -414,8 +445,11 @@ impl TaggedBftFinalityGadget {
             votes_by_height: FxHashMap::default(),
             voter_height_votes: FxHashMap::default(),
             finalized_height: 0,
+            reference_height: 0,
+            max_future_vote_window: DEFAULT_MAX_FUTURE_VOTE_WINDOW,
             finality_sink: None,
             last_certificate: None,
+            equivocations: Vec::new(),
         })
     }
 
@@ -441,6 +475,36 @@ impl TaggedBftFinalityGadget {
     pub fn with_finality_sink(mut self, sink: FinalitySignalSender) -> Self {
         self.finality_sink = Some(sink);
         self
+    }
+
+    pub fn with_max_future_vote_window(mut self, window: u64) -> Self {
+        self.max_future_vote_window = window.max(1);
+        self
+    }
+
+    /// Monotonically advance the reference height (e.g. local canonical tip)
+    /// used to bound the future-vote anti-OOM window.
+    pub fn set_reference_height(&mut self, height: u64) {
+        if height > self.reference_height {
+            self.reference_height = height;
+        }
+    }
+
+    /// Maximum height accepted for incoming votes right now.
+    pub fn max_accepted_vote_height(&self) -> u64 {
+        self.finalized_height
+            .max(self.reference_height)
+            .saturating_add(self.max_future_vote_window)
+    }
+
+    /// Retained cryptographically verified equivocation proofs.
+    pub fn equivocations(&self) -> &[TaggedEquivocationEvidence] {
+        &self.equivocations
+    }
+
+    /// Drain retained equivocation proofs for operator persistence/logging.
+    pub fn take_equivocations(&mut self) -> Vec<TaggedEquivocationEvidence> {
+        std::mem::take(&mut self.equivocations)
     }
 
     pub fn scope(&self) -> &TaggedFinalityScope {
@@ -522,12 +586,28 @@ impl TaggedBftFinalityGadget {
     }
 
     /// Cryptographically verify and accumulate one [`TaggedFinalityVote`].
+    ///
+    /// Cheap structural, finalized-height, future-window, committee, suite, and
+    /// same-block duplicate checks run **before** signature verification so stale,
+    /// duplicate, or out-of-window packets never burn Ed25519/ML-DSA CPU.
+    /// Conflicting votes at the same height still verify their signature first
+    /// so an unauthenticated spoof cannot synthesize false equivocation evidence.
     pub fn submit_vote_verified(
         &mut self,
         vote: TaggedFinalityVote,
     ) -> Result<FinalityEvent, TaggedBftError> {
         if vote.version != BFT_WIRE_VERSION_V2 {
             return Err(TaggedBftError::UnsupportedWireVersion(vote.version));
+        }
+        if vote.block_height <= self.finalized_height && self.finalized_height > 0 {
+            return Err(TaggedBftError::AlreadyFinalized(vote.block_height));
+        }
+        let max_allowed = self.max_accepted_vote_height();
+        if vote.block_height > max_allowed {
+            return Err(TaggedBftError::HeightTooFarAhead {
+                block_height: vote.block_height,
+                max_allowed,
+            });
         }
         if vote.epoch != self.epoch || vote.validator_set_hash != self.validator_set_hash {
             return Err(TaggedBftError::WrongCommittee {
@@ -565,6 +645,18 @@ impl TaggedBftFinalityGadget {
             });
         }
 
+        // Fast-path duplicate same-block vote before signature verification.
+        let height_key = (vote.voter_key_id, vote.block_height);
+        if let Some(prev_hash) = self.voter_height_votes.get(&height_key) {
+            if *prev_hash == vote.block_hash {
+                return Ok(FinalityEvent::DuplicateVoteRejected {
+                    block_hash: vote.block_hash,
+                    block_height: vote.block_height,
+                    validator_id: validator.id,
+                });
+            }
+        }
+
         let digest = self.signing_digest_for(
             required_suite,
             vote.block_hash,
@@ -582,23 +674,31 @@ impl TaggedBftFinalityGadget {
                 _ => TaggedBftError::InvalidSignature(validator.id.clone()),
             })?;
 
-        if vote.block_height <= self.finalized_height && self.finalized_height > 0 {
-            return Err(TaggedBftError::AlreadyFinalized(vote.block_height));
-        }
-
-        let height_key = (vote.voter_key_id, vote.block_height);
-        if let Some(prev_hash) = self.voter_height_votes.get(&height_key) {
-            if *prev_hash == vote.block_hash {
-                return Ok(FinalityEvent::DuplicateVoteRejected {
-                    block_hash: vote.block_hash,
-                    block_height: vote.block_height,
+        // Verified conflicting vote at same height -> record cryptographic equivocation proof.
+        if let Some(&prev_hash) = self.voter_height_votes.get(&height_key) {
+            if prev_hash != vote.block_hash {
+                if self.equivocations.len() < MAX_RETAINED_EQUIVOCATIONS {
+                    if let Some(first_vote) = self
+                        .votes_by_height
+                        .get(&vote.block_height)
+                        .and_then(|entries| entries.iter().find(|bv| bv.block_hash == prev_hash))
+                        .and_then(|bv| bv.votes.get(&vote.voter_key_id))
+                        .cloned()
+                    {
+                        self.equivocations.push(TaggedEquivocationEvidence {
+                            validator_id: validator.id.clone(),
+                            voter_key_id: vote.voter_key_id,
+                            block_height: vote.block_height,
+                            first_vote,
+                            second_vote: vote.clone(),
+                        });
+                    }
+                }
+                return Err(TaggedBftError::Equivocation {
                     validator_id: validator.id,
+                    block_height: vote.block_height,
                 });
             }
-            return Err(TaggedBftError::Equivocation {
-                validator_id: validator.id,
-                block_height: vote.block_height,
-            });
         }
 
         self.voter_height_votes.insert(height_key, vote.block_hash);
@@ -715,6 +815,7 @@ impl TaggedBftFinalityGadget {
             self.epoch,
             self.ordered_validators.clone(),
         )?;
+        replay.set_reference_height(cert.block_height);
         let mut finalized_weight = None;
         let mut finalized_voter_count = None;
 

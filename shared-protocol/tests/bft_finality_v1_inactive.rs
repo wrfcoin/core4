@@ -15,8 +15,8 @@ use wrfcoin_shared_protocol::crypto::agility::{
     CryptoSuiteId, ML_DSA_65_PUBKEY_LEN, TaggedPublicKey,
 };
 use wrfcoin_shared_protocol::crypto::chain_binding::{
-    ActivationScheduleError, ActivationTableError, ConsensusFeature, FeatureSchedule,
-    GENESIS_ACTIVATION_SCHEDULE_KEY, bft_finality_v1_active, feature_active,
+    ConsensusFeature, FeatureSchedule, GENESIS_ACTIVATION_SCHEDULE_KEY, bft_finality_v1_active,
+    feature_active,
 };
 use wrfcoin_shared_protocol::crypto::protocol_support::{
     KNOWN_FEATURES, boot_refused, upgrade_required_in_schedule, upgrade_required_in_schedule_with,
@@ -34,7 +34,7 @@ fn feature_is_registered_at_ordinal_44_unscheduled_and_fail_closed_in_slice_1() 
     assert_eq!(ConsensusFeature::ALL.get(44), Some(&feature));
     assert_eq!(*ConsensusFeature::ALL.last().unwrap(), feature);
     assert_eq!(ConsensusFeature::ALL.len(), 45);
-    assert!(!feature.has_behaviour(), "Slice 1 is registration + core only");
+    assert!(feature.has_behaviour(), "Slice 2 wires launch_api runtime behaviour");
     assert_eq!(KNOWN_FEATURES.last(), Some(&NAME));
     assert_eq!(KNOWN_FEATURES.len(), ConsensusFeature::ALL.len());
 
@@ -48,18 +48,15 @@ fn feature_is_registered_at_ordinal_44_unscheduled_and_fail_closed_in_slice_1() 
         assert!(!bft_finality_v1_active(height));
     }
 
-    // Genesis schedule naming bft_finality_v1 is refused while has_behaviour is false.
-    let err = FeatureSchedule::from_genesis_metadata(vec![(
+    // Genesis schedule naming bft_finality_v1 now resolves cleanly since Slice 2
+    // implements runtime behaviour (live schedule extensions remain held until Slice 3).
+    let parsed = FeatureSchedule::from_genesis_metadata(vec![(
         GENESIS_ACTIVATION_SCHEDULE_KEY,
         "0:v1,50000:bft_finality_v1",
     )])
-    .expect_err("behaviourless feature must be refused at genesis resolution");
-    assert_eq!(
-        err,
-        ActivationScheduleError::Invalid(ActivationTableError::FeatureWithoutBehaviour {
-            feature: NAME.into()
-        })
-    );
+    .expect("behaviour-bearing bft_finality_v1 resolves from genesis metadata");
+    assert!(!parsed.active(feature, 49_999));
+    assert!(parsed.active(feature, 50_000));
 
     // Older binaries without bft_finality_v1 halt cleanly at activation height.
     let at = 70_000;

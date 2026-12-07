@@ -2130,6 +2130,8 @@ fn note_payload_decode_failure(kind: &str, context: &str, error: &dyn std::fmt::
 /// - **Peer lifecycle / status**: logged for observability.
 /// - **Weather**: currently cached or logged depending on content-ref availability.
 /// - **Forecast / compute events**: wired into execution/scheduler in-memory state.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn run_p2p_event_loop(
     event_rx: mpsc::Receiver<P2pEvent>,
     blockchain: Arc<RwLock<Blockchain>>,
@@ -2139,6 +2141,57 @@ pub async fn run_p2p_event_loop(
     p2p: Option<P2pClient>,
     da_challenge_runtime: DaChallengeRuntime,
     bft_finality: Option<Arc<RwLock<BftFinalityGadget>>>,
+    finality_signal_tx: Option<FinalitySignalSender>,
+    #[cfg(feature = "execution")] forecast_task_assignments: Arc<
+        RwLock<FxHashMap<String, ForecastArtifactManifest>>,
+    >,
+    #[cfg(feature = "execution")] forecast_node_heartbeats: Arc<RwLock<FxHashMap<String, i64>>>,
+    #[cfg(feature = "execution")] forecast_task_results: Arc<
+        RwLock<FxHashMap<String, ForecastVerificationReceipt>>,
+    >,
+    state_diverged: Arc<AtomicBool>,
+    recovery_policy: StateDivergenceRecoveryPolicy,
+    peer_reputation: crate::peer_reputation::SharedPeerReputation,
+    commit_signing_key: Arc<wrfcoin_native_chain::crypto::signature::PrivateKey>,
+) {
+    run_p2p_event_loop_with_tagged_bft(
+        event_rx,
+        blockchain,
+        mempool,
+        storage,
+        consensus,
+        p2p,
+        da_challenge_runtime,
+        bft_finality,
+        None,
+        finality_signal_tx,
+        #[cfg(feature = "execution")]
+        forecast_task_assignments,
+        #[cfg(feature = "execution")]
+        forecast_node_heartbeats,
+        #[cfg(feature = "execution")]
+        forecast_task_results,
+        state_diverged,
+        recovery_policy,
+        peer_reputation,
+        commit_signing_key,
+    )
+    .await;
+}
+
+/// Production P2P event consumer entrypoint with an attached algorithm-tagged
+/// BFT finality runtime (`bft_finality_v1`, Slice 2).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_p2p_event_loop_with_tagged_bft(
+    event_rx: mpsc::Receiver<P2pEvent>,
+    blockchain: Arc<RwLock<Blockchain>>,
+    mempool: Arc<RwLock<Mempool>>,
+    storage: Arc<RwLock<Storage>>,
+    consensus: Arc<TypedConsensusManager<PopConsensusAdapter>>,
+    p2p: Option<P2pClient>,
+    da_challenge_runtime: DaChallengeRuntime,
+    bft_finality: Option<Arc<RwLock<BftFinalityGadget>>>,
+    tagged_bft_runtime: Option<Arc<RwLock<crate::bft_runtime::BftFinalityRuntime>>>,
     finality_signal_tx: Option<FinalitySignalSender>,
     #[cfg(feature = "execution")] forecast_task_assignments: Arc<
         RwLock<FxHashMap<String, ForecastArtifactManifest>>,
@@ -2169,7 +2222,7 @@ pub async fn run_p2p_event_loop(
     // weather gossip is not turned into transactions.
     commit_signing_key: Arc<wrfcoin_native_chain::crypto::signature::PrivateKey>,
 ) {
-    run_p2p_event_loop_with_persist_control(
+    run_p2p_event_loop_inner(
         event_rx,
         blockchain,
         mempool,
@@ -2178,6 +2231,7 @@ pub async fn run_p2p_event_loop(
         p2p,
         da_challenge_runtime,
         bft_finality,
+        tagged_bft_runtime,
         finality_signal_tx,
         #[cfg(feature = "execution")]
         forecast_task_assignments,
@@ -2195,7 +2249,59 @@ pub async fn run_p2p_event_loop(
     .await;
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 async fn run_p2p_event_loop_with_persist_control(
+    event_rx: mpsc::Receiver<P2pEvent>,
+    blockchain: Arc<RwLock<Blockchain>>,
+    mempool: Arc<RwLock<Mempool>>,
+    storage: Arc<RwLock<Storage>>,
+    consensus: Arc<TypedConsensusManager<PopConsensusAdapter>>,
+    p2p: Option<P2pClient>,
+    da_challenge_runtime: DaChallengeRuntime,
+    bft_finality: Option<Arc<RwLock<BftFinalityGadget>>>,
+    finality_signal_tx: Option<FinalitySignalSender>,
+    #[cfg(feature = "execution")] forecast_task_assignments: Arc<
+        RwLock<FxHashMap<String, ForecastArtifactManifest>>,
+    >,
+    #[cfg(feature = "execution")] forecast_node_heartbeats: Arc<RwLock<FxHashMap<String, i64>>>,
+    #[cfg(feature = "execution")] forecast_task_results: Arc<
+        RwLock<FxHashMap<String, ForecastVerificationReceipt>>,
+    >,
+    state_diverged: Arc<AtomicBool>,
+    recovery_policy: StateDivergenceRecoveryPolicy,
+    peer_reputation: crate::peer_reputation::SharedPeerReputation,
+    commit_signing_key: Arc<wrfcoin_native_chain::crypto::signature::PrivateKey>,
+    persist_control: Option<EventPersistTestControl>,
+) {
+    run_p2p_event_loop_inner(
+        event_rx,
+        blockchain,
+        mempool,
+        storage,
+        consensus,
+        p2p,
+        da_challenge_runtime,
+        bft_finality,
+        None,
+        finality_signal_tx,
+        #[cfg(feature = "execution")]
+        forecast_task_assignments,
+        #[cfg(feature = "execution")]
+        forecast_node_heartbeats,
+        #[cfg(feature = "execution")]
+        forecast_task_results,
+        state_diverged,
+        recovery_policy,
+        peer_reputation,
+        commit_signing_key,
+        persist_control,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_p2p_event_loop_inner(
     mut event_rx: mpsc::Receiver<P2pEvent>,
     blockchain: Arc<RwLock<Blockchain>>,
     mempool: Arc<RwLock<Mempool>>,
@@ -2204,6 +2310,7 @@ async fn run_p2p_event_loop_with_persist_control(
     p2p: Option<P2pClient>,
     da_challenge_runtime: DaChallengeRuntime,
     bft_finality: Option<Arc<RwLock<BftFinalityGadget>>>,
+    tagged_bft_runtime: Option<Arc<RwLock<crate::bft_runtime::BftFinalityRuntime>>>,
     finality_signal_tx: Option<FinalitySignalSender>,
     #[cfg(feature = "execution")] forecast_task_assignments: Arc<
         RwLock<FxHashMap<String, ForecastArtifactManifest>>,
@@ -2905,12 +3012,43 @@ async fn run_p2p_event_loop_with_persist_control(
                     .await;
             },
 
-            // #1388: a peer broadcast a finality vote on the
-            // wrfcoin/finality-votes/1 topic. Decode, hand to the gadget
-            // via the cryptographically-verified path, and re-broadcast
-            // any newly-produced certificate so peers that missed
-            // individual votes still see the finality decision.
+            // #1388 + bft_finality_v1: a peer broadcast a finality vote on the
+            // wrfcoin/finality-votes/1 topic. Route v2 (`0x02`) algorithm-tagged
+            // votes to `BftFinalityRuntime` (gated on `bft_finality_v1`), and
+            // preserve the legacy `bft_finality` fallback for non-v2 payloads.
             P2pEvent::FinalityVote { peer_id, vote_bytes } => {
+                if crate::bft_runtime::is_tagged_v2_wire_payload(&vote_bytes) {
+                    if let Some(runtime) = tagged_bft_runtime.as_ref() {
+                        let peer_label = peer_id.to_string();
+                        let outcome = {
+                            let mut rt = runtime.write().await;
+                            rt.handle_inbound_vote(
+                                &peer_label,
+                                &vote_bytes,
+                                &blockchain,
+                                None,
+                                finality_signal_tx.as_ref(),
+                            )
+                            .await
+                        };
+                        match outcome {
+                            crate::bft_runtime::InboundVoteOutcome::DecodeFailed => {
+                                note_payload_decode_failure(
+                                    "finality_vote",
+                                    &format!("v2 from {peer_id}"),
+                                    &"malformed tagged v2 vote payload",
+                                );
+                            },
+                            crate::bft_runtime::InboundVoteOutcome::Accepted {
+                                certificate: Some(cert),
+                            } => {
+                                crate::bft_runtime::broadcast_tagged_certificate(&p2p, &cert);
+                            },
+                            _ => {},
+                        }
+                        continue;
+                    }
+                }
                 let Some(gadget) = bft_finality.as_ref() else {
                     log::debug!(
                         "P2P FinalityVote from {peer_id} dropped — no BFT gadget attached"
@@ -2963,13 +3101,38 @@ async fn run_p2p_event_loop_with_persist_control(
                 }
             },
 
-            // #1388/#1783: a peer broadcast a complete certificate. Certificate
-            // gossip is untrusted P2P input, so it must be validated before it
-            // can advance the local finality signal channel. The gate below is
-            // intentionally fail-closed: no attached gadget, stale height,
-            // unknown/noncanonical local block, invalid signature set, or
-            // below-quorum vote weight all drop the certificate.
+            // #1388/#1783 + bft_finality_v1: a peer broadcast a complete
+            // certificate. Route v2 (`0x02`) algorithm-tagged certificates to
+            // `BftFinalityRuntime` (gated on `bft_finality_v1`); legacy payloads
+            // stay on the existing fail-closed `bft_finality` path.
             P2pEvent::FinalityCertificate { peer_id, cert_bytes } => {
+                if crate::bft_runtime::is_tagged_v2_wire_payload(&cert_bytes) {
+                    if let Some(runtime) = tagged_bft_runtime.as_ref() {
+                        let peer_label = peer_id.to_string();
+                        let outcome = {
+                            let mut rt = runtime.write().await;
+                            rt.handle_inbound_cert(
+                                &peer_label,
+                                &cert_bytes,
+                                &blockchain,
+                                None,
+                                finality_signal_tx.as_ref(),
+                            )
+                            .await
+                        };
+                        if matches!(
+                            outcome,
+                            crate::bft_runtime::InboundCertOutcome::DecodeFailed
+                        ) {
+                            note_payload_decode_failure(
+                                "finality_certificate",
+                                &format!("v2 from {peer_id}"),
+                                &"malformed tagged v2 certificate payload",
+                            );
+                        }
+                        continue;
+                    }
+                }
                 let Some(gadget) = bft_finality.as_ref() else {
                     log::warn!(
                         "P2P FinalityCertificate from {peer_id} dropped — no BFT gadget attached"
