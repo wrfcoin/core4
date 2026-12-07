@@ -56,6 +56,10 @@ k256 = { version = "0.13", features = ["ecdsa", "sha2"] }
 # curve from k256; never conflated. `pem`/`pkcs8` deliberately off.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+# Stage 2 post-quantum signatures (FIPS 204 ML-DSA-65 / ML-DSA-87): exact
+# version pin with SIMD features disabled so x86_64, aarch64, Windows, WASM
+# and Android execute the identical formally-verified portable implementation.
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65", "mldsa87"] }
 rustc-hash = "2.0"
 wrf-primitives = { path = "primitives" }
 ark-bn254     = "=0.6.0"

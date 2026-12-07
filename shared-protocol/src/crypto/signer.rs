@@ -548,6 +548,11 @@ impl BlockSigner for EnvKeySigner {
 #[cfg(feature = "hsm")]
 mod pkcs11;
 
+pub mod hybrid;
+pub use hybrid::{
+    HybridCompositeSigner, PqSigner, SoftwareMlDsa65Signer, SoftwareMlDsa87Signer,
+};
+
 mod testnet_oracle_key;
 pub use testnet_oracle_key::{
     TESTNET_ORACLE_KEY_FILE, TestnetOracleKeySigner, load_testnet_oracle_key,

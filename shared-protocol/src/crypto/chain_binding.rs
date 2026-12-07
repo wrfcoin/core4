@@ -1429,6 +1429,14 @@ pub enum ConsensusFeature {
     /// and `schedulable` both `false` until Slice 2 runtime wiring and Slice 3
     /// multi-process verification land).
     BftFinalityV1,
+    /// Stage 2A hybrid post-quantum signatures (`Ed25519 + ML-DSA-65` `0x10`
+    /// and `Ed25519 + ML-DSA-87` `0x11` under FIPS 204 portable verification).
+    ///
+    /// Appended LAST at wire ordinal 45 so every earlier enum ordinal (0..=44)
+    /// is unchanged. Unscheduled by default and held from live scheduling
+    /// (`schedulable = false`) until Stage 2B account-upgrade / block-apply
+    /// wiring and determinism crossing tests land.
+    PqHybridSigV1,
 }
 
 /// The retirement feature for each slot of a `BOND_ADMISSION_KEY_PINS` row,
@@ -1600,6 +1608,12 @@ pub fn bft_finality_v1_active(height: u64) -> bool {
     feature_active(ConsensusFeature::BftFinalityV1, height)
 }
 
+/// Whether `pq_hybrid_sig_v1` (FIPS 204 hybrid Ed25519 + ML-DSA-65/87
+/// signature verification) is in force at `height`.
+pub fn pq_hybrid_sig_v1_active(height: u64) -> bool {
+    feature_active(ConsensusFeature::PqHybridSigV1, height)
+}
+
 impl ConsensusFeature {
     /// Every feature this binary implements, in declaration order.
     pub const ALL: &'static [ConsensusFeature] = &[
@@ -1648,6 +1662,7 @@ impl ConsensusFeature {
         Self::AttesterPayV2,
         Self::CryptoAgilityV1,
         Self::BftFinalityV1,
+        Self::PqHybridSigV1,
     ];
 
     /// The stable name the genesis schedule carries.
@@ -1698,6 +1713,7 @@ impl ConsensusFeature {
             Self::AttesterPayV2 => "attester_pay_v2",
             Self::CryptoAgilityV1 => "crypto_agility_v1",
             Self::BftFinalityV1 => "bft_finality_v1",
+            Self::PqHybridSigV1 => "pq_hybrid_sig_v1",
         }
     }
 
@@ -1791,7 +1807,11 @@ impl ConsensusFeature {
             // Stage 1B crypto-agility foundation: wired and gated; flipping
             // schedulable is a separate reviewed release step once Stage 2 PQ
             // verifiers and activation crossing tests are ready.
-            | Self::CryptoAgilityV1 => false,
+            | Self::CryptoAgilityV1
+            // Stage 2A hybrid PQ signature verifier (`Ed25519 + ML-DSA-65/87`):
+            // wired and NIST-ACVP verified; flipping schedulable waits for
+            // Stage 2B account-upgrade / apply wiring and crossing tests.
+            | Self::PqHybridSigV1 => false,
             Self::NodeShareSettlement => node_share_activation_ready(node_genesis_hash),
             Self::DomainSeparatedPreimages
             | Self::AccountAuthorizationDispatch
@@ -1913,6 +1933,8 @@ impl ConsensusFeature {
             // P2P ingestion, META_BFT_LAST_VOTED persistence, and #3331
             // snapshot-export finality wait read it.
             Self::BftFinalityV1 => true,
+            // Stage 2A hybrid Ed25519 + ML-DSA-65/87 consensus verification reads it.
+            Self::PqHybridSigV1 => true,
             // The contribution reward reads it (late-data reduction).
             Self::LateDataPay => true,
             // The owner-action extractor, admission, apply and the commit check read it.
@@ -2032,11 +2054,13 @@ mod forecast_skill_baseline_tests {
             (43, ConsensusFeature::CryptoAgilityV1),
             // Tagged BFT finality v1 (Slice 1), appended at 44.
             (44, ConsensusFeature::BftFinalityV1),
+            // Hybrid PQ signatures v1 (Stage 2A), appended at 45.
+            (45, ConsensusFeature::PqHybridSigV1),
         ] {
             assert_eq!(ConsensusFeature::ALL[ordinal as usize], feature);
             assert_eq!(bincode::serialize(&feature).unwrap(), ordinal.to_le_bytes());
         }
-        assert_eq!(ConsensusFeature::ALL.len(), 45);
+        assert_eq!(ConsensusFeature::ALL.len(), 46);
         assert_eq!(
             ConsensusFeature::ALL[13],
             ConsensusFeature::ScheduleExtension
@@ -3567,6 +3591,7 @@ mod tests {
             ConsensusFeature::TransferFeeBurn,
             ConsensusFeature::ForecastLateScore,
             ConsensusFeature::CryptoAgilityV1,
+            ConsensusFeature::PqHybridSigV1,
         ] {
             assert!(!held.schedulable(None), "{held} must not be schedulable yet");
         }

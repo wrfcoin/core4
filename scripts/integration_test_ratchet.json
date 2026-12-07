@@ -1126,6 +1126,14 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "pq_hybrid_sig_v1_inactive"
+    },
+    {
+      "package": "wrfcoin-privacy",
+      "target": "nist_acvp_fips204"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "pinned_key_retirement_slots"
     },
     {

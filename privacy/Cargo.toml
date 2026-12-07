@@ -26,6 +26,10 @@ wrf-primitives.workspace = true
 # (`scripts/check-dep-budget.sh`, 30) is untouched — this crate is already in
 # its graph and is where curve arithmetic belongs.
 p256.workspace = true
+# Stage 2 FIPS 204 ML-DSA-65 / ML-DSA-87 portable verifier & signer. Lives here
+# alongside `p256` (#2169) so `wrfcoin-shared-protocol`'s direct-dependency
+# budget (`scripts/check-dep-budget.sh`, 30) is untouched.
+libcrux-ml-dsa.workspace = true
 
 [dev-dependencies]
 wrf-primitives = { workspace = true, features = ["integration-guard"] }

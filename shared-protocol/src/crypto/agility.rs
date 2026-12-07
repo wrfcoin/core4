@@ -12,7 +12,15 @@ use sha3::{Digest, Sha3_256};
 use thiserror::Error;
 
 use crate::common::types::Address;
+use crate::crypto::chain_binding::pq_hybrid_sig_v1_active;
 use crate::crypto::signature::{PublicKey, Signature};
+
+pub use wrfcoin_privacy::ml_dsa::{
+    ML_DSA_65_SEED_DOMAIN, ML_DSA_87_SEED_DOMAIN, MlDsa65KeyPair, MlDsa65PublicKey,
+    MlDsa65SecretKey, MlDsa65Signature, MlDsa87KeyPair, MlDsa87PublicKey, MlDsa87SecretKey,
+    MlDsa87Signature, MlDsaError, WRFCOIN_MLDSA_CONTEXT, derive_mldsa65_seed_from_master,
+    derive_mldsa87_seed_from_master,
+};
 
 /// Domain separator for canonical 32-byte `KeyId` derivation.
 pub const KEY_ID_DOMAIN: &[u8] = b"wrfcoin.key_id.v1";
@@ -389,6 +397,30 @@ impl TaggedPublicKey {
         }
     }
 
+    /// Combine an Ed25519 public key and an ML-DSA-65 verification key into a
+    /// canonical `0x10` (`HybridEd25519MlDsa65`) tagged public key.
+    pub fn from_hybrid_ed25519_mldsa65(ed: &PublicKey, pq: &MlDsa65PublicKey) -> Self {
+        let mut bytes = Vec::with_capacity(ED25519_PUBKEY_LEN + ML_DSA_65_PUBKEY_LEN);
+        bytes.extend_from_slice(ed.as_bytes());
+        bytes.extend_from_slice(pq.as_bytes());
+        Self {
+            suite: CryptoSuiteId::HybridEd25519MlDsa65,
+            bytes,
+        }
+    }
+
+    /// Combine an Ed25519 public key and an ML-DSA-87 verification key into a
+    /// canonical `0x11` (`HybridEd25519MlDsa87`) tagged public key.
+    pub fn from_hybrid_ed25519_mldsa87(ed: &PublicKey, pq: &MlDsa87PublicKey) -> Self {
+        let mut bytes = Vec::with_capacity(ED25519_PUBKEY_LEN + ML_DSA_87_PUBKEY_LEN);
+        bytes.extend_from_slice(ed.as_bytes());
+        bytes.extend_from_slice(pq.as_bytes());
+        Self {
+            suite: CryptoSuiteId::HybridEd25519MlDsa87,
+            bytes,
+        }
+    }
+
     /// Decode from canonical wire bytes (`alg_tag || exact_key_bytes`, no trailing bytes).
     pub fn from_tagged_bytes(raw: &[u8]) -> Result<Self, AgilityError> {
         let (&tag, rest) = raw.split_first().ok_or(AgilityError::EmptyPayload)?;
@@ -454,16 +486,66 @@ impl TaggedPublicKey {
         }
     }
 
-    /// Verify a tagged signature over `message`.
+    /// Extract the ML-DSA-65 public key component for `HybridEd25519MlDsa65` or `MlDsa65`.
+    pub fn mldsa65_component(&self) -> Option<MlDsa65PublicKey> {
+        let slice = match self.suite {
+            CryptoSuiteId::HybridEd25519MlDsa65 => self.bytes.get(ED25519_PUBKEY_LEN..)?,
+            CryptoSuiteId::MlDsa65 => self.bytes.as_slice(),
+            _ => return None,
+        };
+        MlDsa65PublicKey::from_bytes(slice).ok()
+    }
+
+    /// Extract the ML-DSA-87 public key component for `HybridEd25519MlDsa87` or `MlDsa87`.
+    pub fn mldsa87_component(&self) -> Option<MlDsa87PublicKey> {
+        let slice = match self.suite {
+            CryptoSuiteId::HybridEd25519MlDsa87 => self.bytes.get(ED25519_PUBKEY_LEN..)?,
+            CryptoSuiteId::MlDsa87 => self.bytes.as_slice(),
+            _ => return None,
+        };
+        MlDsa87PublicKey::from_bytes(slice).ok()
+    }
+
+    /// Verify a tagged signature over `message` under the Stage 1 classical-only
+    /// policy (`pq_hybrid_active = false`).
     ///
-    /// - Enforces exact suite match and rejects non-consensus suites (`Secp256k1OffChain`).
-    /// - For `Ed25519` (`0x01`), verifies using `PublicKey::verify` (`verify_strict`).
-    /// - For post-quantum / hybrid suites, fails closed with `SuiteNotActiveYet` until
-    ///   Stage 2 wires the pinned FIPS 204/205 verifier behind `ConsensusFeature::PqHybridSigV1`.
+    /// Preserves pre-activation behavior: `Ed25519` (`0x01`) verifies strictly,
+    /// while hybrid/PQ suites fail closed with `SuiteNotActiveYet`. Height-aware
+    /// consensus callers should use [`Self::verify_consensus_at_height`] or
+    /// [`Self::verify_consensus_with_policy`].
     pub fn verify_consensus(
         &self,
         message: &[u8],
         sig: &TaggedSignature,
+    ) -> Result<(), AgilityError> {
+        self.verify_consensus_with_policy(message, sig, false)
+    }
+
+    /// Verify a tagged signature over `message`, consulting `pq_hybrid_sig_v1` at `height`.
+    pub fn verify_consensus_at_height(
+        &self,
+        message: &[u8],
+        sig: &TaggedSignature,
+        height: u64,
+    ) -> Result<(), AgilityError> {
+        self.verify_consensus_with_policy(message, sig, pq_hybrid_sig_v1_active(height))
+    }
+
+    /// Verify a tagged signature over `message` with an explicit `pq_hybrid_active` gate.
+    ///
+    /// - Enforces exact suite match and rejects non-consensus suites (`Secp256k1OffChain`).
+    /// - `Ed25519` (`0x01`): strict Ed25519 verification (`verify_strict`).
+    /// - `HybridEd25519MlDsa65` (`0x10`) and `HybridEd25519MlDsa87` (`0x11`):
+    ///   - Fail closed with `SuiteNotActiveYet` when `pq_hybrid_active == false`.
+    ///   - When active, enforce strict dual-verify: fast-fail Ed25519 `verify_strict`
+    ///     first, then portable FIPS 204 ML-DSA verify under [`WRFCOIN_MLDSA_CONTEXT`].
+    ///     Valid **if and only if both halves verify**.
+    /// - Future pure-PQ / SLH-DSA / PQ-WebAuthn suites remain fail-closed until scheduled.
+    pub fn verify_consensus_with_policy(
+        &self,
+        message: &[u8],
+        sig: &TaggedSignature,
+        pq_hybrid_active: bool,
     ) -> Result<(), AgilityError> {
         if !self.suite.is_consensus_allowed() {
             return Err(AgilityError::SuiteForbiddenInConsensus(self.suite));
@@ -485,6 +567,48 @@ impl TaggedPublicKey {
                 } else {
                     Err(AgilityError::VerificationFailed(self.suite))
                 }
+            },
+            CryptoSuiteId::HybridEd25519MlDsa65 => {
+                if !pq_hybrid_active {
+                    return Err(AgilityError::SuiteNotActiveYet(self.suite));
+                }
+                // Check 1 (fast fail): strict Ed25519 (~26 us) rejects junk before PQ work.
+                let ed_pk = PublicKey::from_bytes(&self.bytes[..ED25519_PUBKEY_LEN])
+                    .map_err(|_| AgilityError::MalformedEd25519)?;
+                let ed_sig = Signature::from_bytes(&sig.bytes[..ED25519_SIG_LEN])
+                    .map_err(|_| AgilityError::MalformedEd25519)?;
+                if !ed_pk.verify(message, &ed_sig) {
+                    return Err(AgilityError::VerificationFailed(self.suite));
+                }
+                // Check 2: portable FIPS 204 ML-DSA-65 under WRFCOIN_MLDSA_CONTEXT.
+                let pq_pk = MlDsa65PublicKey::from_bytes(&self.bytes[ED25519_PUBKEY_LEN..])
+                    .map_err(|_| AgilityError::VerificationFailed(self.suite))?;
+                let pq_sig = MlDsa65Signature::from_bytes(&sig.bytes[ED25519_SIG_LEN..])
+                    .map_err(|_| AgilityError::VerificationFailed(self.suite))?;
+                pq_pk
+                    .verify(message, &pq_sig)
+                    .map_err(|_| AgilityError::VerificationFailed(self.suite))
+            },
+            CryptoSuiteId::HybridEd25519MlDsa87 => {
+                if !pq_hybrid_active {
+                    return Err(AgilityError::SuiteNotActiveYet(self.suite));
+                }
+                // Check 1 (fast fail): strict Ed25519.
+                let ed_pk = PublicKey::from_bytes(&self.bytes[..ED25519_PUBKEY_LEN])
+                    .map_err(|_| AgilityError::MalformedEd25519)?;
+                let ed_sig = Signature::from_bytes(&sig.bytes[..ED25519_SIG_LEN])
+                    .map_err(|_| AgilityError::MalformedEd25519)?;
+                if !ed_pk.verify(message, &ed_sig) {
+                    return Err(AgilityError::VerificationFailed(self.suite));
+                }
+                // Check 2: portable FIPS 204 ML-DSA-87 under WRFCOIN_MLDSA_CONTEXT.
+                let pq_pk = MlDsa87PublicKey::from_bytes(&self.bytes[ED25519_PUBKEY_LEN..])
+                    .map_err(|_| AgilityError::VerificationFailed(self.suite))?;
+                let pq_sig = MlDsa87Signature::from_bytes(&sig.bytes[ED25519_SIG_LEN..])
+                    .map_err(|_| AgilityError::VerificationFailed(self.suite))?;
+                pq_pk
+                    .verify(message, &pq_sig)
+                    .map_err(|_| AgilityError::VerificationFailed(self.suite))
             },
             other => Err(AgilityError::SuiteNotActiveYet(other)),
         }
@@ -560,6 +684,30 @@ impl TaggedSignature {
         Self {
             suite: CryptoSuiteId::Ed25519,
             bytes: sig.as_bytes().to_vec(),
+        }
+    }
+
+    /// Combine an Ed25519 signature and an ML-DSA-65 signature into a canonical
+    /// `0x10` (`HybridEd25519MlDsa65`) tagged signature.
+    pub fn from_hybrid_ed25519_mldsa65(ed: &Signature, pq: &MlDsa65Signature) -> Self {
+        let mut bytes = Vec::with_capacity(ED25519_SIG_LEN + ML_DSA_65_SIG_LEN);
+        bytes.extend_from_slice(&ed.as_bytes());
+        bytes.extend_from_slice(pq.as_bytes());
+        Self {
+            suite: CryptoSuiteId::HybridEd25519MlDsa65,
+            bytes,
+        }
+    }
+
+    /// Combine an Ed25519 signature and an ML-DSA-87 signature into a canonical
+    /// `0x11` (`HybridEd25519MlDsa87`) tagged signature.
+    pub fn from_hybrid_ed25519_mldsa87(ed: &Signature, pq: &MlDsa87Signature) -> Self {
+        let mut bytes = Vec::with_capacity(ED25519_SIG_LEN + ML_DSA_87_SIG_LEN);
+        bytes.extend_from_slice(&ed.as_bytes());
+        bytes.extend_from_slice(pq.as_bytes());
+        Self {
+            suite: CryptoSuiteId::HybridEd25519MlDsa87,
+            bytes,
         }
     }
 

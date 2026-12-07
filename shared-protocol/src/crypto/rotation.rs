@@ -40,7 +40,7 @@
 use std::fmt;
 
 use crate::crypto::agility::{
-    AgilityError, CryptoSuiteId, KeyId, TaggedPublicKey, TaggedSignature,
+    AgilityError, CryptoSuiteId, KeyId, TaggedPublicKey, TaggedSignature, tagged_signing_preimage_v3,
 };
 use crate::crypto::domain_signing::{signing_chain_id, signing_network_id};
 use crate::crypto::signature::{PublicKey, Signature};
@@ -167,6 +167,8 @@ pub enum RotationError {
     OverlapWindowTooShort { got: u64, minimum: u64 },
     /// No valid proof of possession under the new key.
     NewKeyNotProven,
+    /// No valid authorization signature under the old key (`validate_authorized_v3`).
+    OldKeyNotAuthorized,
     /// `effective_height` is at or before the current height.
     EffectiveHeightInPast { effective: u64, current: u64 },
     /// The new key is the same as the old one — not a rotation.
@@ -195,6 +197,10 @@ impl fmt::Display for RotationError {
                 f,
                 "new key has no valid proof of possession — refusing to rotate to a key \
                  that may not be held"
+            ),
+            Self::OldKeyNotAuthorized => write!(
+                f,
+                "old key has no valid rotation authorization signature"
             ),
             Self::EffectiveHeightInPast { effective, current } => write!(
                 f,
@@ -401,6 +407,69 @@ pub fn is_equivocation_across_rotation(
 /// Domain tag for algorithm-tagged validator key rotation proofs of possession (`crypto_agility_v1`).
 pub const ROTATION_POP_DOMAIN_V3: &[u8] = b"wrfcoin.validator_key_rotation_pop.v3";
 
+/// Domain tag for the old key's authorization of a validator key rotation (Stage 2A).
+pub const ROTATION_OLD_AUTH_DOMAIN_V3: &[u8] = b"wrfcoin.validator_key_rotation_old_auth.v3";
+
+fn tagged_rotation_canonical_body(
+    old: &TaggedPublicKey,
+    new: &TaggedPublicKey,
+    effective_height: u64,
+) -> Vec<u8> {
+    let old_bytes = old.to_tagged_bytes();
+    let new_bytes = new.to_tagged_bytes();
+    let mut body = Vec::with_capacity(old_bytes.len() + new_bytes.len() + 24);
+    let mut push = |field: &[u8]| {
+        body.extend_from_slice(&(field.len() as u64).to_le_bytes());
+        body.extend_from_slice(field);
+    };
+    push(&old_bytes);
+    push(&new_bytes);
+    push(&effective_height.to_le_bytes());
+    body
+}
+
+/// Build the genesis-bound v3 proof-of-possession preimage that `new` must sign
+/// to authorize a [`TaggedRotationPlan`] (Stage 2A, closes `#246` review item #2).
+pub fn tagged_rotation_pop_message_v3(
+    chain_id: &str,
+    network_id: &str,
+    genesis_hash: &[u8; 32],
+    old: &TaggedPublicKey,
+    new: &TaggedPublicKey,
+    effective_height: u64,
+) -> Vec<u8> {
+    let body = tagged_rotation_canonical_body(old, new, effective_height);
+    tagged_signing_preimage_v3(
+        chain_id,
+        network_id,
+        genesis_hash,
+        "wrfcoin.validator_key_rotation_pop.v3",
+        new.suite(),
+        &body,
+    )
+}
+
+/// Build the genesis-bound v3 authorization preimage that `old` must sign to
+/// approve rotating to `new` at `effective_height`.
+pub fn tagged_rotation_old_auth_message_v3(
+    chain_id: &str,
+    network_id: &str,
+    genesis_hash: &[u8; 32],
+    old: &TaggedPublicKey,
+    new: &TaggedPublicKey,
+    effective_height: u64,
+) -> Vec<u8> {
+    let body = tagged_rotation_canonical_body(old, new, effective_height);
+    tagged_signing_preimage_v3(
+        chain_id,
+        network_id,
+        genesis_hash,
+        "wrfcoin.validator_key_rotation_old_auth.v3",
+        old.suite(),
+        &body,
+    )
+}
+
 /// Build the exact preimage payload a new [`TaggedPublicKey`] must self-sign
 /// (via [`crate::crypto::agility::tagged_signing_preimage_v3`]) to prove possession.
 pub fn tagged_rotation_pop_message(
@@ -493,6 +562,94 @@ impl TaggedRotationPlan {
         let message = tagged_rotation_pop_message(&self.old, &self.new, self.effective_height);
         self.new
             .verify_consensus(&message, proof)
+            .map_err(|err| match err {
+                AgilityError::SuiteForbiddenInConsensus(s) => {
+                    RotationError::SuiteForbiddenInConsensus(s)
+                },
+                AgilityError::SuiteNotActiveYet(s) => RotationError::SuiteNotActiveYet(s),
+                _ => RotationError::NewKeyNotProven,
+            })?;
+        Ok(())
+    }
+
+    /// Stage 2A dual-authorized rotation validation bound to `(chain_id, network_id, genesis_hash)`.
+    ///
+    /// Enforces all structural/downgrade rules AND verifies **both**:
+    /// 1. `old_key_auth` under `self.old` over [`tagged_rotation_old_auth_message_v3`].
+    /// 2. `self.proof` under `self.new` over [`tagged_rotation_pop_message_v3`].
+    ///
+    /// Both verifications pass `pq_hybrid_active` into
+    /// [`TaggedPublicKey::verify_consensus_with_policy`], so classical->hybrid
+    /// and hybrid->hybrid rotations succeed only when `pq_hybrid_sig_v1` is active.
+    pub fn validate_authorized_v3(
+        &self,
+        current_height: u64,
+        chain_id: &str,
+        network_id: &str,
+        genesis_hash: &[u8; 32],
+        old_key_auth: &TaggedSignature,
+        pq_hybrid_active: bool,
+    ) -> Result<(), RotationError> {
+        if !self.old.suite().is_consensus_allowed() {
+            return Err(RotationError::SuiteForbiddenInConsensus(self.old.suite()));
+        }
+        if !self.new.suite().is_consensus_allowed() {
+            return Err(RotationError::SuiteForbiddenInConsensus(self.new.suite()));
+        }
+        if self.old.suite().disables_classical_only_on_upgrade()
+            && !self.new.suite().is_post_quantum()
+        {
+            return Err(RotationError::DowngradeToClassicalForbidden {
+                old: self.old.suite(),
+                new: self.new.suite(),
+            });
+        }
+        if self.old == self.new {
+            return Err(RotationError::KeyUnchanged);
+        }
+        if self.effective_height <= current_height {
+            return Err(RotationError::EffectiveHeightInPast {
+                effective: self.effective_height,
+                current: current_height,
+            });
+        }
+        if self.overlap_blocks < MIN_OVERLAP_BLOCKS {
+            return Err(RotationError::OverlapWindowTooShort {
+                got: self.overlap_blocks,
+                minimum: MIN_OVERLAP_BLOCKS,
+            });
+        }
+        let old_msg = tagged_rotation_old_auth_message_v3(
+            chain_id,
+            network_id,
+            genesis_hash,
+            &self.old,
+            &self.new,
+            self.effective_height,
+        );
+        self.old
+            .verify_consensus_with_policy(&old_msg, old_key_auth, pq_hybrid_active)
+            .map_err(|err| match err {
+                AgilityError::SuiteForbiddenInConsensus(s) => {
+                    RotationError::SuiteForbiddenInConsensus(s)
+                },
+                AgilityError::SuiteNotActiveYet(s) => RotationError::SuiteNotActiveYet(s),
+                _ => RotationError::OldKeyNotAuthorized,
+            })?;
+
+        let Some(proof) = &self.proof else {
+            return Err(RotationError::NewKeyNotProven);
+        };
+        let new_msg = tagged_rotation_pop_message_v3(
+            chain_id,
+            network_id,
+            genesis_hash,
+            &self.old,
+            &self.new,
+            self.effective_height,
+        );
+        self.new
+            .verify_consensus_with_policy(&new_msg, proof, pq_hybrid_active)
             .map_err(|err| match err {
                 AgilityError::SuiteForbiddenInConsensus(s) => {
                     RotationError::SuiteForbiddenInConsensus(s)
