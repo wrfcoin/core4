@@ -1416,6 +1416,19 @@ pub enum ConsensusFeature {
     /// testing and Stage 2 PQ verifier integration. Inactive, every path and
     /// `state_root` is byte-identical to before.
     CryptoAgilityV1,
+    /// Algorithm-tagged BFT finality overlay (`bft_finality_v1`).
+    ///
+    /// Activates 3-producer (strict `> 2/3`) BFT finality voting and certificate
+    /// gossip using `CryptoSuiteId` tagged keys/signatures, 32-byte `KeyId`s,
+    /// and chain/genesis-bound v3 vote preimages from day one. Votes and
+    /// certificates travel on `wrfcoin/finality-votes/1` without altering block
+    /// headers, `State`, `state_root`, or checkpoint format 20.
+    ///
+    /// Appended LAST at wire ordinal 44 so every earlier enum ordinal (0..=43)
+    /// is unchanged. Slice 1 registers the gate and tagged core (`has_behaviour`
+    /// and `schedulable` both `false` until Slice 2 runtime wiring and Slice 3
+    /// multi-process verification land).
+    BftFinalityV1,
 }
 
 /// The retirement feature for each slot of a `BOND_ADMISSION_KEY_PINS` row,
@@ -1582,6 +1595,11 @@ pub fn crypto_agility_v1_active(height: u64) -> bool {
     feature_active(ConsensusFeature::CryptoAgilityV1, height)
 }
 
+/// Whether `bft_finality_v1` (tagged BFT finality overlay) is in force at `height`.
+pub fn bft_finality_v1_active(height: u64) -> bool {
+    feature_active(ConsensusFeature::BftFinalityV1, height)
+}
+
 impl ConsensusFeature {
     /// Every feature this binary implements, in declaration order.
     pub const ALL: &'static [ConsensusFeature] = &[
@@ -1629,6 +1647,7 @@ impl ConsensusFeature {
         Self::ForecastLateScoreV2,
         Self::AttesterPayV2,
         Self::CryptoAgilityV1,
+        Self::BftFinalityV1,
     ];
 
     /// The stable name the genesis schedule carries.
@@ -1678,6 +1697,7 @@ impl ConsensusFeature {
             Self::ForecastLateScoreV2 => "forecast_late_score_v2",
             Self::AttesterPayV2 => "attester_pay_v2",
             Self::CryptoAgilityV1 => "crypto_agility_v1",
+            Self::BftFinalityV1 => "bft_finality_v1",
         }
     }
 
@@ -1771,7 +1791,10 @@ impl ConsensusFeature {
             // Stage 1B crypto-agility foundation: wired and gated; flipping
             // schedulable is a separate reviewed release step once Stage 2 PQ
             // verifiers and activation crossing tests are ready.
-            | Self::CryptoAgilityV1 => false,
+            | Self::CryptoAgilityV1
+            // BFT finality Slice 1: registered ahead of Slice 2 runtime wiring
+            // and Slice 3 multi-process proof; not schedulable yet.
+            | Self::BftFinalityV1 => false,
             Self::NodeShareSettlement => node_share_activation_ready(node_genesis_hash),
             Self::DomainSeparatedPreimages
             | Self::AccountAuthorizationDispatch
@@ -1883,6 +1906,9 @@ impl ConsensusFeature {
             // AuthorizationRule::TaggedKey enforcement and height-aware
             // node-claim wire bounds read it.
             Self::CryptoAgilityV1 => true,
+            // Slice 1 registers the gate ahead of Slice 2 launch_api wiring:
+            // genesis schedules naming it are refused until Slice 2 flips this.
+            Self::BftFinalityV1 => false,
             // The contribution reward reads it (late-data reduction).
             Self::LateDataPay => true,
             // The owner-action extractor, admission, apply and the commit check read it.
@@ -2000,11 +2026,13 @@ mod forecast_skill_baseline_tests {
             (42, ConsensusFeature::AttesterPayV2),
             // Crypto agility v1 (Stage 1B), appended at 43.
             (43, ConsensusFeature::CryptoAgilityV1),
+            // Tagged BFT finality v1 (Slice 1), appended at 44.
+            (44, ConsensusFeature::BftFinalityV1),
         ] {
             assert_eq!(ConsensusFeature::ALL[ordinal as usize], feature);
             assert_eq!(bincode::serialize(&feature).unwrap(), ordinal.to_le_bytes());
         }
-        assert_eq!(ConsensusFeature::ALL.len(), 44);
+        assert_eq!(ConsensusFeature::ALL.len(), 45);
         assert_eq!(
             ConsensusFeature::ALL[13],
             ConsensusFeature::ScheduleExtension
@@ -3472,7 +3500,9 @@ mod tests {
                 feature.has_behaviour(),
                 !matches!(
                     feature,
-                    ConsensusFeature::StakeSubmissionNonce | ConsensusFeature::ForecastLateScore
+                    ConsensusFeature::StakeSubmissionNonce
+                        | ConsensusFeature::ForecastLateScore
+                        | ConsensusFeature::BftFinalityV1
                 ),
                 "{feature}"
             );
@@ -3532,6 +3562,7 @@ mod tests {
             ConsensusFeature::TransferFeeBurn,
             ConsensusFeature::ForecastLateScore,
             ConsensusFeature::CryptoAgilityV1,
+            ConsensusFeature::BftFinalityV1,
         ] {
             assert!(!held.schedulable(None), "{held} must not be schedulable yet");
         }
