@@ -3214,6 +3214,44 @@ async fn main() -> std::io::Result<()> {
     // Retain a shared handle for `bft_finality_v1` vote signing so the BFT
     // overlay reuses the node's exact producer signer (YubiKey / HSM / keyfile).
     let producer_signer_for_bft = producer_signer.clone();
+    // Stage 2E: optionally pair the classical producer signer with a
+    // hardware-sealed ML-DSA-65/87 envelope when `WRFCOIN_PQ_SEALED_ENVELOPE`
+    // is configured. Fails closed if configured and unsealing fails.
+    let producer_hybrid_signer = if let Some(ref classical) = producer_signer {
+        match wrfcoin_shared_protocol::crypto::signer::hybrid::load_producer_hybrid_signer_from_env(
+            classical.clone(),
+        ) {
+            Ok(Some(hybrid)) => {
+                log::info!(
+                    "[producer-pq-signer] hardware-sealed hybrid signer ready: suite={:?} key_id={} provenance={}",
+                    hybrid.suite(),
+                    hybrid.tagged_public_key().key_id().to_hex(),
+                    hybrid.pq_provenance(),
+                );
+                Some(hybrid)
+            },
+            Ok(None) => None,
+            Err(err) => {
+                eprintln!(
+                    "FATAL: {} is set, but failed to unseal hybrid PQ producer signer: {err:#}",
+                    protocol_signer::env_vars::PRODUCER_PQ_SEALED_ENVELOPE,
+                );
+                std::process::exit(1);
+            },
+        }
+    // determinism-ok: startup configuration validation, never enters consensus verification or replay.
+    } else if std::env::var(protocol_signer::env_vars::PRODUCER_PQ_SEALED_ENVELOPE)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        eprintln!(
+            "FATAL: {} is set, but no classical producer signer is configured; hybrid PQ signing requires both",
+            protocol_signer::env_vars::PRODUCER_PQ_SEALED_ENVELOPE,
+        );
+        std::process::exit(1);
+    } else {
+        None
+    };
     if let Some(producer_signer) = producer_signer {
         pop_adapter.set_producer_signer(producer_signer).await;
     }
@@ -3436,14 +3474,17 @@ async fn main() -> std::io::Result<()> {
         },
     };
     let bft_participation_bps = Arc::new(AtomicU64::new(0));
-    let tagged_bft_runtime = Arc::new(RwLock::new(bft_runtime::BftFinalityRuntime::new(
-        wrfcoin_shared_protocol::crypto::domain_signing::signing_chain_id(),
-        wrfcoin_shared_protocol::crypto::domain_signing::signing_network_id(),
-        genesis_hash.as_deref(),
-        bft_last_voted_init,
-        producer_signer_for_bft,
-        bft_participation_bps.clone(),
-    )));
+    let tagged_bft_runtime = Arc::new(RwLock::new(
+        bft_runtime::BftFinalityRuntime::new(
+            wrfcoin_shared_protocol::crypto::domain_signing::signing_chain_id(),
+            wrfcoin_shared_protocol::crypto::domain_signing::signing_network_id(),
+            genesis_hash.as_deref(),
+            bft_last_voted_init,
+            producer_signer_for_bft,
+            bft_participation_bps.clone(),
+        )
+        .with_hybrid_signer(producer_hybrid_signer),
+    ));
 
     #[cfg(feature = "p2p")]
     let p2p_consumer_health = P2pConsumerHealth::new(p2p_event_rx.is_some());

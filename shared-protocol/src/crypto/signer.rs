@@ -98,6 +98,20 @@ pub mod env_vars {
     /// [`HSM_PRODUCER_KEY_LABEL`] when unset.
     pub const HSM_PRODUCER_PUBKEY_LABEL: &str = "WRFCOIN_HSM_PRODUCER_PUBKEY_LABEL";
 
+    /// Path to the owner-only (`0600`) hardware-sealed post-quantum ML-DSA
+    /// envelope ([`super::hybrid::SealedPqEnvelope`]) paired with the producer's
+    /// classical YubiKey/HSM signer (Stage 2E). Unset keeps the node classical.
+    pub const PRODUCER_PQ_SEALED_ENVELOPE: &str = "WRFCOIN_PQ_SEALED_ENVELOPE";
+
+    /// Unsealer backend for [`PRODUCER_PQ_SEALED_ENVELOPE`]: `"yubikey"`
+    /// (default, derives KEK via RFC 8032 challenge signed by the host's
+    /// YubiKey/PKCS#11 signer) or `"tpm2"` (bare-metal Linux `/dev/tpmrm0`).
+    pub const PRODUCER_PQ_UNSEALER: &str = "WRFCOIN_PQ_UNSEALER";
+
+    /// TPM 2.0 persistent handle (`0x81xxxxxx`) used when
+    /// [`PRODUCER_PQ_UNSEALER`] is `"tpm2"`.
+    pub const PRODUCER_PQ_TPM2_HANDLE: &str = "WRFCOIN_PQ_TPM2_HANDLE";
+
     // -- Oracle attestation signing (#2464) --------------------------------
     //
     // A third signing role, alongside the snapshot signer and the block

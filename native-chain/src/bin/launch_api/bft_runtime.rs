@@ -32,7 +32,7 @@ use wrfcoin_shared_protocol::crypto::agility::{
     CryptoSuiteId, TaggedPublicKey, TaggedSignature,
 };
 use wrfcoin_shared_protocol::crypto::chain_binding::{ConsensusFeature, feature_active};
-use wrfcoin_shared_protocol::crypto::signer::BlockSigner;
+use wrfcoin_shared_protocol::crypto::signer::{BlockSigner, HybridCompositeSigner};
 use wrfcoin_shared_protocol::monitoring::CORE_METRICS;
 
 #[cfg(feature = "p2p")]
@@ -106,6 +106,7 @@ pub struct BftFinalityRuntime {
     last_voted: Option<(u64, [u8; 32])>,
     last_signed_vote: Option<(TaggedFinalityVote, std::time::Instant)>,
     signer: Option<Arc<dyn BlockSigner>>,
+    hybrid_signer: Option<Arc<HybridCompositeSigner>>,
     participation_bps: Arc<AtomicU64>,
     #[cfg(test)]
     feature_active_override: Option<bool>,
@@ -129,10 +130,24 @@ impl BftFinalityRuntime {
             last_voted,
             last_signed_vote: None,
             signer,
+            hybrid_signer: None,
             participation_bps,
             #[cfg(test)]
             feature_active_override: None,
         }
+    }
+
+    /// Attach an optional hardware-sealed hybrid PQ composite signer
+    /// (Stage 2E). When the active on-chain committee registers this node's
+    /// hybrid [`TaggedPublicKey`], [`Self::maybe_cast_vote`] automatically
+    /// emits `0x10`/`0x11` hybrid votes; during classical epochs it continues
+    /// casting `0x01` Ed25519 votes for zero-downtime pre-staging.
+    pub fn with_hybrid_signer(
+        mut self,
+        hybrid_signer: Option<Arc<HybridCompositeSigner>>,
+    ) -> Self {
+        self.hybrid_signer = hybrid_signer;
+        self
     }
 
     #[cfg(test)]
@@ -276,11 +291,19 @@ impl BftFinalityRuntime {
         genesis_hex: Option<&str>,
         finality_signal_tx: Option<&FinalitySignalSender>,
     ) -> VoteCastOutcome {
-        let Some(signer) = self.signer.clone() else {
+        if self.signer.is_none() && self.hybrid_signer.is_none() {
             return VoteCastOutcome::NotEligible;
-        };
+        }
+        let classical_signer = self.signer.clone();
+        let hybrid_signer = self.hybrid_signer.clone();
 
-        let (tip_height, tip_hash, epoch, validator_set_hash, voter_key_id, digest) = {
+        enum SelectedVoteSigner {
+            Hybrid(Arc<HybridCompositeSigner>),
+            Classical(Arc<dyn BlockSigner>),
+        }
+
+        let (tip_height, tip_hash, epoch, validator_set_hash, voter_key_id, digest, selected_signer) =
+        {
             let chain = blockchain.read().await;
             if !self.is_feature_active(chain.height) {
                 return VoteCastOutcome::Inactive;
@@ -345,21 +368,41 @@ impl BftFinalityRuntime {
                 }
             }
 
-            let voter_pk = TaggedPublicKey::from_ed25519(&signer.public_key());
-            let voter_key_id = voter_pk.key_id();
             let Some(gadget) = self.gadget.as_ref() else {
                 return VoteCastOutcome::NotEligible;
             };
-            if gadget.validator_by_key_id(&voter_key_id).is_none() {
-                return VoteCastOutcome::NotEligible;
-            }
 
-            let digest = gadget.signing_digest_for(
-                CryptoSuiteId::Ed25519,
-                tip_hash,
-                tip_height,
-                voter_key_id,
-            );
+            // Stage 2E: prefer the hardware-sealed hybrid composite signer when
+            // the active on-chain committee contains this validator's hybrid
+            // TaggedPublicKey; otherwise fall back to classical Ed25519 so
+            // operators can pre-stage sealed PQ envelopes before rotation.
+            let (suite, voter_key_id, selected_signer) = if let Some(hybrid) =
+                hybrid_signer.as_ref().filter(|h| {
+                    gadget
+                        .validator_by_key_id(&h.tagged_public_key().key_id())
+                        .is_some()
+                }) {
+                (
+                    hybrid.suite(),
+                    hybrid.tagged_public_key().key_id(),
+                    SelectedVoteSigner::Hybrid(Arc::clone(hybrid)),
+                )
+            } else if let Some(signer) = classical_signer {
+                let voter_pk = TaggedPublicKey::from_ed25519(&signer.public_key());
+                let voter_key_id = voter_pk.key_id();
+                if gadget.validator_by_key_id(&voter_key_id).is_none() {
+                    return VoteCastOutcome::NotEligible;
+                }
+                (
+                    CryptoSuiteId::Ed25519,
+                    voter_key_id,
+                    SelectedVoteSigner::Classical(signer),
+                )
+            } else {
+                return VoteCastOutcome::NotEligible;
+            };
+
+            let digest = gadget.signing_digest_for(suite, tip_hash, tip_height, voter_key_id);
             (
                 tip_height,
                 tip_hash,
@@ -367,6 +410,7 @@ impl BftFinalityRuntime {
                 gadget.validator_set_hash(),
                 voter_key_id,
                 digest,
+                selected_signer,
             )
         };
 
@@ -387,10 +431,16 @@ impl BftFinalityRuntime {
         }
         self.last_voted = Some((tip_height, tip_hash));
 
-        // Sign on the blocking pool so PKCS#11 / YubiKey / remote-signer I/O
-        // never stalls the Tokio runtime.
-        let sig_res = tokio::task::spawn_blocking(move || signer.sign(&digest)).await;
-        let raw_sig = match sig_res {
+        // Sign on the blocking pool so PKCS#11 / YubiKey / remote-signer / ML-DSA
+        // signing never stalls the Tokio runtime.
+        let sig_res = tokio::task::spawn_blocking(move || match selected_signer {
+            SelectedVoteSigner::Hybrid(hybrid) => hybrid.sign_tagged(&digest),
+            SelectedVoteSigner::Classical(signer) => {
+                signer.sign(&digest).map(|sig| TaggedSignature::from_ed25519(&sig))
+            },
+        })
+        .await;
+        let signature = match sig_res {
             Ok(Ok(sig)) => sig,
             Ok(Err(err)) => {
                 log::error!("BFT voter signing failed at height {tip_height}: {err:#}");
@@ -409,7 +459,7 @@ impl BftFinalityRuntime {
             epoch,
             validator_set_hash,
             voter_key_id,
-            signature: TaggedSignature::from_ed25519(&raw_sig),
+            signature,
         };
 
         let mut certificate = None;
@@ -1077,5 +1127,207 @@ mod tests {
         assert!(start_stall.elapsed() >= Duration::from_millis(200));
         assert!(start_stall.elapsed() < Duration::from_secs(1));
         assert_eq!(chain.read().await.finalized_height(), 10);
+    }
+
+    #[tokio::test]
+    async fn hybrid_signer_prestages_classical_and_casts_mldsa65_bft_votes_in_hybrid_committee() {
+        use wrfcoin_consensus_engines::TaggedFinalityValidator;
+        use wrfcoin_shared_protocol::crypto::chain_binding::{
+            FeatureSchedule, install_feature_schedule,
+        };
+        use wrfcoin_shared_protocol::crypto::signer::SoftwareMlDsa65Signer;
+
+        install_feature_schedule(
+            FeatureSchedule::from_entries(vec![(
+                ConsensusFeature::PqHybridSigV1.name().to_string(),
+                1,
+            )])
+            .expect("valid schedule"),
+        );
+
+        let classical = [test_signer(61), test_signer(62), test_signer(63)];
+        let hybrids: [Arc<HybridCompositeSigner>; 3] = [
+            Arc::new(
+                HybridCompositeSigner::new(
+                    classical[0].clone(),
+                    Arc::new(SoftwareMlDsa65Signer::from_seed([0xA1; 32], "test-pq-1")),
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                HybridCompositeSigner::new(
+                    classical[1].clone(),
+                    Arc::new(SoftwareMlDsa65Signer::from_seed([0xA2; 32], "test-pq-2")),
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                HybridCompositeSigner::new(
+                    classical[2].clone(),
+                    Arc::new(SoftwareMlDsa65Signer::from_seed([0xA3; 32], "test-pq-3")),
+                )
+                .unwrap(),
+            ),
+        ];
+
+        let mut base_chain = make_chain_with_blocks(5);
+        attach_three_producers(&mut base_chain, &classical);
+        let tip_hash: [u8; 32] = base_chain.tip.into();
+        let genesis_bytes: [u8; 32] = {
+            let b1 = base_chain.block_at_height(1).unwrap();
+            b1.hash.unwrap_or_else(|| b1.calculate_hash()).into()
+        };
+        let chain = Arc::new(RwLock::new(base_chain));
+
+        // 1. Pre-staging check: during a classical epoch, a node configured with
+        //    both classical and hybrid signers transparently casts valid 0x01
+        //    classical votes so envelopes can be deployed with zero downtime.
+        let (st_pre, p_pre) = temp_storage();
+        let mut rt_pre = BftFinalityRuntime::new(
+            "888",
+            "testnet",
+            None,
+            None,
+            Some(classical[0].clone()),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .with_hybrid_signer(Some(hybrids[0].clone()))
+        .with_feature_active_override(true);
+        let VoteCastOutcome::Voted { vote: pre_vote, .. } =
+            rt_pre.maybe_cast_vote(&chain, &st_pre, None, None).await
+        else {
+            panic!("pre-staged hybrid node must cast classical vote during classical epoch");
+        };
+        assert_eq!(pre_vote.signature.suite(), CryptoSuiteId::Ed25519);
+        let _ = std::fs::remove_file(&p_pre);
+
+        // 2. Hybrid epoch check: when the committee registers hybrid 0x10 keys,
+        //    all 3 nodes emit 0x10 HybridEd25519MlDsa65 votes, form a 3/3
+        //    certificate over v2 wire framing, and finalize on a follower.
+        let hybrid_validators = vec![
+            TaggedFinalityValidator::new(
+                "producer-1",
+                100,
+                hybrids[0].tagged_public_key().clone(),
+            ),
+            TaggedFinalityValidator::new(
+                "producer-2",
+                100,
+                hybrids[1].tagged_public_key().clone(),
+            ),
+            TaggedFinalityValidator::new(
+                "producer-3",
+                100,
+                hybrids[2].tagged_public_key().clone(),
+            ),
+        ];
+        let scope = TaggedFinalityScope::new("888", "testnet", genesis_bytes);
+        let make_hybrid_rt = |idx: usize,
+                              bps: Arc<AtomicU64>,
+                              tx: Option<FinalitySignalSender>| {
+            let mut rt = BftFinalityRuntime::new(
+                "888",
+                "testnet",
+                None,
+                None,
+                Some(classical[idx].clone()),
+                bps,
+            )
+            .with_hybrid_signer(Some(hybrids[idx].clone()))
+            .with_feature_active_override(true);
+            let mut g = TaggedBftFinalityGadget::new(scope.clone(), 1, hybrid_validators.clone())
+                .unwrap();
+            if let Some(sink) = tx {
+                g = g.with_finality_sink(sink);
+            }
+            g.set_reference_height(5);
+            rt.active_epoch = Some(1);
+            rt.gadget = Some(g);
+            rt
+        };
+
+        let (st1, p1) = temp_storage();
+        let (st2, p2) = temp_storage();
+        let (st3, p3) = temp_storage();
+        let (tx1, mut rx1) =
+            wrfcoin_shared_protocol::consensus::finality::finality_signal_channel();
+        let (tx4, mut rx4) =
+            wrfcoin_shared_protocol::consensus::finality::finality_signal_channel();
+        let bps1 = Arc::new(AtomicU64::new(0));
+        let bps4 = Arc::new(AtomicU64::new(0));
+
+        let mut rt1 = make_hybrid_rt(0, bps1.clone(), Some(tx1.clone()));
+        let mut rt2 = make_hybrid_rt(1, Arc::new(AtomicU64::new(0)), None);
+        let mut rt3 = make_hybrid_rt(2, Arc::new(AtomicU64::new(0)), None);
+        let mut rt4 = BftFinalityRuntime::new("888", "testnet", None, None, None, bps4.clone())
+            .with_feature_active_override(true);
+        let mut g4 = TaggedBftFinalityGadget::new(scope.clone(), 1, hybrid_validators.clone())
+            .unwrap()
+            .with_finality_sink(tx4.clone());
+        g4.set_reference_height(5);
+        rt4.active_epoch = Some(1);
+        rt4.gadget = Some(g4);
+
+        let VoteCastOutcome::Voted { vote: v1, .. } =
+            rt1.maybe_cast_vote(&chain, &st1, None, Some(&tx1)).await
+        else {
+            panic!("hybrid producer 1 must vote");
+        };
+        let VoteCastOutcome::Voted { vote: v2, .. } =
+            rt2.maybe_cast_vote(&chain, &st2, None, None).await
+        else {
+            panic!("hybrid producer 2 must vote");
+        };
+        let VoteCastOutcome::Voted { vote: v3, .. } =
+            rt3.maybe_cast_vote(&chain, &st3, None, None).await
+        else {
+            panic!("hybrid producer 3 must vote");
+        };
+
+        assert_eq!(v1.signature.suite(), CryptoSuiteId::HybridEd25519MlDsa65);
+        assert_eq!(v2.signature.suite(), CryptoSuiteId::HybridEd25519MlDsa65);
+        assert_eq!(v3.signature.suite(), CryptoSuiteId::HybridEd25519MlDsa65);
+        assert_eq!(v1.voter_key_id, hybrids[0].tagged_public_key().key_id());
+
+        let out2 = rt1
+            .handle_inbound_vote("peer-2", &v2.to_wire().unwrap(), &chain, None, Some(&tx1))
+            .await;
+        assert_eq!(out2, InboundVoteOutcome::Accepted { certificate: None });
+
+        let out3 = rt1
+            .handle_inbound_vote("peer-3", &v3.to_wire().unwrap(), &chain, None, Some(&tx1))
+            .await;
+        let InboundVoteOutcome::Accepted {
+            certificate: Some(cert),
+        } = out3
+        else {
+            panic!("3/3 hybrid votes must finalize height 5");
+        };
+        assert_eq!(cert.block_height, 5);
+        assert_eq!(cert.votes.len(), 3);
+        assert_eq!(bps1.load(Ordering::Relaxed), 10_000);
+        let sig1 = rx1.try_recv().expect("rt1 must emit hybrid FinalitySignal");
+        assert_eq!(sig1.height, 5);
+        assert_eq!(sig1.block_hash, tip_hash);
+
+        let cert_out = rt4
+            .handle_inbound_cert("peer-1", &cert.to_wire().unwrap(), &chain, None, Some(&tx4))
+            .await;
+        assert_eq!(
+            cert_out,
+            InboundCertOutcome::Accepted {
+                block_height: 5,
+                participation_bps: 10_000,
+            }
+        );
+        let sig4 = rx4
+            .try_recv()
+            .expect("follower rt4 must emit FinalitySignal from hybrid cert");
+        assert_eq!(sig4.height, 5);
+        assert_eq!(sig4.block_hash, tip_hash);
+
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+        let _ = std::fs::remove_file(&p3);
     }
 }

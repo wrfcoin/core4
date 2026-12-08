@@ -13,7 +13,7 @@
 //! **both** the physical YubiKey and the paired ML-DSA key.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -260,6 +260,14 @@ impl HybridCompositeSigner {
 
     pub fn tagged_public_key(&self) -> &TaggedPublicKey {
         &self.tagged_public_key
+    }
+
+    pub fn pq_provenance(&self) -> &str {
+        self.pq.provenance()
+    }
+
+    pub fn classical_provenance(&self) -> &super::SignerProvenance {
+        self.classical.provenance()
     }
 
     /// Sign `message` with BOTH the classical Ed25519 signer and the PQ signer
@@ -795,6 +803,108 @@ impl PqKeyUnsealer for Tpm2SealedKekUnsealer {
     }
 }
 
+/// Canonical unsealer mode selector for [`HybridStartupConfig`].
+pub const UNSEALER_MODE_YUBIKEY: &str = "yubikey";
+pub const UNSEALER_MODE_TPM2: &str = "tpm2";
+
+/// Startup configuration for pairing a classical [`BlockSigner`] with an
+/// owner-only hardware-sealed post-quantum ML-DSA envelope (Stage 2E).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HybridStartupConfig {
+    pub envelope_path: PathBuf,
+    pub unsealer_mode: String,
+    pub tpm2_handle: Option<String>,
+}
+
+/// Fail-closed loader pairing `classical` with the hardware-sealed ML-DSA
+/// envelope described by `cfg`.
+///
+/// Refuses symlinks, permissions looser than `0600`, unknown unsealer modes,
+/// missing/invalid TPM handles, tampered AEAD envelopes, or hardware binding
+/// mismatches. Never silently falls back to classical-only signing.
+pub fn load_hybrid_composite_signer(
+    classical: Arc<dyn BlockSigner>,
+    cfg: &HybridStartupConfig,
+) -> Result<Arc<HybridCompositeSigner>> {
+    let mode = cfg.unsealer_mode.trim().to_ascii_lowercase();
+    let composite = match mode.as_str() {
+        UNSEALER_MODE_YUBIKEY => {
+            let unsealer = YubiKeyHsmKekUnsealer::new(classical.clone());
+            HybridCompositeSigner::from_sealed_envelope_file(
+                classical,
+                &cfg.envelope_path,
+                &unsealer,
+            )?
+        },
+        UNSEALER_MODE_TPM2 => {
+            let handle = cfg
+                .tpm2_handle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{} is required when {}={}",
+                        super::env_vars::PRODUCER_PQ_TPM2_HANDLE,
+                        super::env_vars::PRODUCER_PQ_UNSEALER,
+                        UNSEALER_MODE_TPM2,
+                    )
+                })?;
+            let unsealer = Tpm2SealedKekUnsealer::new(handle)?;
+            HybridCompositeSigner::from_sealed_envelope_file(
+                classical,
+                &cfg.envelope_path,
+                &unsealer,
+            )?
+        },
+        other => {
+            bail!(
+                "unsupported {} value '{}' (expected '{}' or '{}')",
+                super::env_vars::PRODUCER_PQ_UNSEALER,
+                other,
+                UNSEALER_MODE_YUBIKEY,
+                UNSEALER_MODE_TPM2,
+            );
+        },
+    };
+    Ok(Arc::new(composite))
+}
+
+/// Resolve the optional producer [`HybridCompositeSigner`] from the canonical
+/// `WRFCOIN_PQ_*` environment variables (Stage 2E).
+///
+/// - When `WRFCOIN_PQ_SEALED_ENVELOPE` is unset or empty, returns `Ok(None)`
+///   so classical nodes experience zero behavior change.
+/// - When `WRFCOIN_PQ_SEALED_ENVELOPE` is set, loads & unseals fail-closed:
+///   any error MUST abort producer startup rather than silently downgrading.
+pub fn load_producer_hybrid_signer_from_env(
+    classical: Arc<dyn BlockSigner>,
+) -> Result<Option<Arc<HybridCompositeSigner>>> {
+    // determinism-ok: startup credential/config read, never enters consensus verification or replay.
+    let raw_path = std::env::var(super::env_vars::PRODUCER_PQ_SEALED_ENVELOPE).ok();
+    let Some(path_str) = raw_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    // determinism-ok: startup credential/config read, never enters consensus verification or replay.
+    let unsealer_mode = std::env::var(super::env_vars::PRODUCER_PQ_UNSEALER)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| UNSEALER_MODE_YUBIKEY.to_string());
+    // determinism-ok: startup credential/config read, never enters consensus verification or replay.
+    let tpm2_handle = std::env::var(super::env_vars::PRODUCER_PQ_TPM2_HANDLE)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let cfg = HybridStartupConfig {
+        envelope_path: PathBuf::from(path_str),
+        unsealer_mode,
+        tpm2_handle,
+    };
+    load_hybrid_composite_signer(classical, &cfg).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1068,5 +1178,74 @@ mod tests {
         assert!(!is_valid_tpm2_persistent_handle("0x8100"));
         assert!(Tpm2SealedKekUnsealer::new("0x81000001").is_ok());
         assert!(Tpm2SealedKekUnsealer::new("$(whoami)").is_err());
+    }
+
+    #[test]
+    fn startup_loader_unseals_yubikey_envelope_and_fails_closed_on_misconfiguration() {
+        let dir = std::env::temp_dir().join(format!(
+            "wrfcoin-hybrid-startup-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let yk: Arc<dyn BlockSigner> = Arc::new(StaticEdSigner {
+            sk: PrivateKey::from_bytes(&[0x31; 32]).unwrap(),
+            prov: SignerProvenance::EnvKey {
+                var_name: "TEST_YUBIKEY_PRIMARY".into(),
+            },
+            fail: false,
+        });
+        let wrong_yk: Arc<dyn BlockSigner> = Arc::new(StaticEdSigner {
+            sk: PrivateKey::from_bytes(&[0x32; 32]).unwrap(),
+            prov: SignerProvenance::EnvKey {
+                var_name: "TEST_YUBIKEY_OTHER".into(),
+            },
+            fail: false,
+        });
+        let unsealer = YubiKeyHsmKekUnsealer::new(yk.clone());
+        let env = SealedPqEnvelope::seal_mldsa65(
+            &[0x66; 32],
+            &unsealer,
+            SEALER_KIND_YUBIKEY_ED25519_KEK_V1,
+            unsealer.binding_id(),
+        )
+        .expect("seal");
+        let path = dir.join("producer.pq.sealed.json");
+        env.write_owner_only(&path).expect("write 0600");
+
+        // Happy path: yubikey mode unseals & signs hybrid 0x10.
+        let cfg = HybridStartupConfig {
+            envelope_path: path.clone(),
+            unsealer_mode: UNSEALER_MODE_YUBIKEY.into(),
+            tpm2_handle: None,
+        };
+        let hybrid = load_hybrid_composite_signer(yk.clone(), &cfg).expect("load hybrid");
+        assert_eq!(hybrid.suite(), CryptoSuiteId::HybridEd25519MlDsa65);
+        let sig = hybrid.sign_tagged(b"stage2e-startup-check").expect("sign");
+        hybrid
+            .tagged_public_key()
+            .verify_consensus_with_policy(b"stage2e-startup-check", &sig, true)
+            .expect("verify");
+
+        // Wrong YubiKey MUST fail closed.
+        assert!(load_hybrid_composite_signer(wrong_yk, &cfg).is_err());
+
+        // Unknown unsealer mode MUST fail closed.
+        let bad_mode = HybridStartupConfig {
+            envelope_path: path.clone(),
+            unsealer_mode: "plaintext".into(),
+            tpm2_handle: None,
+        };
+        assert!(load_hybrid_composite_signer(yk.clone(), &bad_mode).is_err());
+
+        // TPM2 mode without handle MUST fail closed.
+        let missing_handle = HybridStartupConfig {
+            envelope_path: path.clone(),
+            unsealer_mode: UNSEALER_MODE_TPM2.into(),
+            tpm2_handle: None,
+        };
+        assert!(load_hybrid_composite_signer(yk, &missing_handle).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
