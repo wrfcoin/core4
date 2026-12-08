@@ -16226,7 +16226,7 @@ mod tests {
             &app,
             test::TestRequest::get()
                 .uri("/metrics")
-                .insert_header(("Authorization", format!("Bearer {TEST_READER_TOKEN}")))
+                .insert_header(("Authorization", format!("Bearer {TEST_READER_TOKEN}")))  // secret-leak-ok: fixed test reader token in a cfg(test) request
                 .to_request(),
         )
         .await;

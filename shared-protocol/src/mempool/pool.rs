@@ -2545,8 +2545,8 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(seed);
         let private_key = PrivateKey::generate(&mut rng);
         let mut payload = CommitPayload {
-            commit_id: format!("commit-{seed}-{tag}"),
-            station_id: format!("station-{seed}"),
+            commit_id: format!("commit-{seed}-{tag}"),  // secret-leak-ok: test fixture id built from a test seed integer, not a secret
+            station_id: format!("station-{seed}"),  // secret-leak-ok: test fixture id built from a test seed integer, not a secret
             timestamp: 1_700_000_000_i64,
             contribution_type: "contribution".to_string(),
             auth_pubkey: None,
@@ -2554,7 +2554,7 @@ mod tests {
         };
         payload.sign_authorization(&private_key);
         let json = serde_json::to_string(&payload).expect("CommitPayload serialization failed");
-        build_launch_tx(TransactionType::ContributionCommit, json, &format!("{seed}-{tag}"))
+        build_launch_tx(TransactionType::ContributionCommit, json, &format!("{seed}-{tag}"))  // secret-leak-ok: test fixture id built from a test seed integer, not a secret
     }
 
     #[test]
@@ -3153,7 +3153,7 @@ mod tests {
     fn registered_attestation(
         registry: &mut SigningKeyRegistry, seed: u64, commit: &str,
     ) -> Transaction {
-        let (tx, oracle_id) = signed_oracle_attestation(seed, commit, &format!("{seed}-{commit}"));
+        let (tx, oracle_id) = signed_oracle_attestation(seed, commit, &format!("{seed}-{commit}"));  // secret-leak-ok: test fixture id built from a test seed integer, not a secret
         registry
             .ensure_legacy_identity_key(&oracle_id, SigningRole::Oracle, 0)
             .expect("register the oracle signing key");
@@ -3501,7 +3501,7 @@ mod tests {
         let private_key = PrivateKey::generate(&mut StdRng::seed_from_u64(seed));
         let mut payload = CommitPayload {
             commit_id: commit_id.to_string(),
-            station_id: format!("unregistered-{seed}"),
+            station_id: format!("unregistered-{seed}"),  // secret-leak-ok: test fixture id built from a test seed integer, not a secret
             timestamp: 1_700_000_000_i64,
             contribution_type: "contribution".to_string(),
             auth_pubkey: None,

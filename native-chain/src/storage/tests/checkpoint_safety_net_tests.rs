@@ -261,6 +261,7 @@ fn unreadable_marker_transition() -> StateTransition {
             actor_id: Some("operator-1".to_string()),
             details: Some(serde_json::json!({
                 "source": "wal-regression",
+                // determinism-ok: test fixture payload (audit details JSON), never consensus arithmetic
                 "nested": { "station_id": "station-42", "temperatures": [21.25, 22.5] }
             })),
         },
