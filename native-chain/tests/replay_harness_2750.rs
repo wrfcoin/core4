@@ -429,14 +429,16 @@ async fn a_committed_fixture_chain_replays_to_verified() {
                 roots_asserted, fixture.blocks,
                 "every fixture block carries a commitment; every one must be asserted"
             );
-            // The storage retains only the LATEST non-genesis checkpoint
-            // (persist_block_sync prunes older ones, keeping the height-0
-            // anchor), so exactly one checkpoint anchor is assertable — and
-            // the fixture's final block sits on a boundary precisely so that
-            // anchor exists and is compared.
+            // A checkpoint write keeps every checkpoint inside the reorg
+            // window (MAX_REORG_DEPTH blocks; the fixture is far shorter), so
+            // every boundary checkpoint is retained and must be compared — the
+            // fixture's final block sits on a boundary so the latest is among
+            // them.
+            assert!(fixture.blocks < 100, "fixture must fit inside the reorg window");
             assert_eq!(
-                checkpoints_asserted, 1,
-                "the latest checkpoint anchor must actually be compared"
+                checkpoints_asserted,
+                fixture.blocks / CHECKPOINT_INTERVAL,
+                "every retained checkpoint anchor must actually be compared"
             );
             assert_eq!(first_height, 1);
             assert_eq!(last_height, fixture.blocks);

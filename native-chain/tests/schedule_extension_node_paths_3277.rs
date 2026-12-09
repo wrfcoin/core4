@@ -211,6 +211,12 @@ fn production_files() -> Vec<String> {
         for entry in std::fs::read_dir(dir).expect("read_dir") {
             let path = entry.expect("entry").path();
             if path.is_dir() {
+                // A `tests` directory under `src` holds out-of-line test
+                // modules (`#[cfg(test)] mod tests { mod x; }`), never
+                // production code.
+                if path.file_name().is_some_and(|name| name == "tests") {
+                    continue;
+                }
                 walk(&path, out);
             } else if path.extension().is_some_and(|e| e == "rs") {
                 out.push(path);
