@@ -1424,6 +1424,7 @@ fn genesis_producer_members(
 const DEBUG_SEED_API_ENV: &str = "WRFCOIN_ENABLE_DEBUG_SEED_API";
 const MEMPOOL_MAX_SIZE_BYTES_ENV: &str = "WRFCOIN_MEMPOOL_MAX_SIZE_BYTES";
 const MEMPOOL_MAX_TXS_PER_SENDER_ENV: &str = "WRFCOIN_MEMPOOL_MAX_TXS_PER_SENDER";
+const MEMPOOL_MAX_ATTESTATIONS_PER_ORACLE_ENV: &str = "WRFCOIN_MEMPOOL_MAX_ATTESTATIONS_PER_ORACLE";
 const MEMPOOL_MAX_AGE_SECS_ENV: &str = "WRFCOIN_MEMPOOL_MAX_AGE_SECS";
 /// Seconds between two passes that age out pool entries older than the
 /// configured max age (`WRFCOIN_MEMPOOL_MAX_AGE_SECS`, default 4 h).
@@ -1615,7 +1616,7 @@ fn mempool_config_from_values(
 }
 
 fn mempool_config_from_env() -> Result<Config, String> {
-    mempool_config_from_values(
+    let mut config = mempool_config_from_values(
         // determinism-ok: startup-only node-local admission limits are copied into Config before the mempool is constructed
         std::env::var(MEMPOOL_MAX_SIZE_BYTES_ENV).ok().as_deref(),
         // determinism-ok: startup-only node-local admission limits are copied into Config before the mempool is constructed
@@ -1626,7 +1627,14 @@ fn mempool_config_from_env() -> Result<Config, String> {
         std::env::var(MEMPOOL_MAX_AGE_SECS_ENV).ok().as_deref(),
         // determinism-ok: startup-only node-local admission limits are copied into Config before the mempool is constructed
         std::env::var(MEMPOOL_MIN_FEE_RATE_ENV).ok().as_deref(),
-    )
+    )?;
+    config.mempool_max_attestations_per_oracle = parse_positive_mempool_override(
+        MEMPOOL_MAX_ATTESTATIONS_PER_ORACLE_ENV,
+        // determinism-ok: startup-only node-local admission limits are copied into Config before the mempool is constructed
+        std::env::var(MEMPOOL_MAX_ATTESTATIONS_PER_ORACLE_ENV).ok().as_deref(),
+        config.mempool_max_attestations_per_oracle,
+    )?;
+    Ok(config)
 }
 
 /// Whether the node-local debug seeding endpoint (`POST /debug/seed-account`)
@@ -9203,6 +9211,39 @@ mod tests {
         .await;
         assert_eq!(mismatch_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
+        let reveal_request = || {
+            test::TestRequest::post()
+                .uri("/transactions/contribution/reveal")
+                .insert_header(("Authorization", format!("Bearer {TEST_CONTRIBUTOR_TOKEN}")))
+                .set_json(json!({
+                    "contributor": contributor,
+                    "station_id": station_id,
+                    "payload": payload,
+                    "nonce": nonce,
+                    "commit_hash": valid_commit_hash,
+                    "timestamp": timestamp
+                }))
+                .to_request()
+        };
+        // A matching reveal for a commit that is neither on chain nor pending
+        // is refused by the mempool.
+        let unknown_commit_resp = test::call_service(&app, reveal_request()).await;
+        assert_eq!(unknown_commit_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.mempool.read().await.size(), 0);
+
+        state.blockchain.write().await.state.pending_commits.insert(
+            valid_commit_hash.clone(),
+            wrfcoin_shared_protocol::contributions::commit_reveal::CommitRecord {
+                commit_id: valid_commit_hash.clone(),
+                station_id: station_id.to_string(),
+                contribution_type: "contribution".to_string(),
+                provenance_class: Default::default(),
+                committed_at: 1,
+                commit_expires_at: u64::MAX,
+                reveal_expires_at: u64::MAX,
+            },
+        );
+
         let valid_resp = test::call_service(
             &app,
             test::TestRequest::post()
@@ -16185,7 +16226,7 @@ mod tests {
             &app,
             test::TestRequest::get()
                 .uri("/metrics")
-                .insert_header(("Authorization", format!("Bearer {TEST_READER_TOKEN}")))
+                .insert_header(("Authorization", format!("Bearer {TEST_READER_TOKEN}")))  // secret-leak-ok: fixed test reader token in a cfg(test) request
                 .to_request(),
         )
         .await;

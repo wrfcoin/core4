@@ -418,27 +418,54 @@ async fn contribution_reveal_happy_path() {
         contribution_type,
     );
 
+    let reveal_body = serde_json::json!({
+        "contributor": "wrf1abc123",
+        "station_id": station_id,
+        "commit_hash": computed_hash,
+        "nonce": nonce,
+        "payload": data,
+        "timestamp": timestamp,
+        "compute_receipt": {
+            "task_id": "task-2026-01",
+            "worker_id": "ff00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "work_hash": "c0ffee00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "work_factor": 1000,
+            "completed_at": 1730500000,
+            "nonce": "compute-nonce-001"
+        }
+    });
+    let post_reveal = || {
+        test::TestRequest::post()
+            .uri("/transactions/contribution/reveal")
+            .insert_header(("Authorization", format!("Bearer {TEST_CONTRIBUTOR_TOKEN}")))
+            .set_json(&reveal_body)
+            .to_request()
+    };
+
+    // A reveal whose commit this node has never seen is refused and not queued.
+    let resp = test::call_service(&app, post_reveal()).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let error: serde_json::Value = test::read_body_json(resp).await;
+    assert!(error.to_string().contains("SP_REVEAL_COMMIT_UNKNOWN"), "{error}");
+    assert!(state.mempool.read().await.get_all_transactions().is_empty());
+
+    // The client submits the commit first, then the reveal.
+    let (auth_pubkey, auth_signature) = commit_auth_fields(station_id, &computed_hash, 1003);
     let req = test::TestRequest::post()
-        .uri("/transactions/contribution/reveal")
+        .uri("/transactions/contribution/commit")
         .insert_header(("Authorization", format!("Bearer {TEST_CONTRIBUTOR_TOKEN}")))
         .set_json(serde_json::json!({
             "contributor": "wrf1abc123",
             "station_id": station_id,
             "commit_hash": computed_hash,
-            "nonce": nonce,
-            "payload": data,
-            "timestamp": timestamp,
-            "compute_receipt": {
-                "task_id": "task-2026-01",
-                "worker_id": "ff00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-                "work_hash": "c0ffee00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-                "work_factor": 1000,
-                "completed_at": 1730500000,
-                "nonce": "compute-nonce-001"
-            }
+            "auth_pubkey": auth_pubkey,
+            "auth_signature": auth_signature,
         }))
         .to_request();
     let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = test::call_service(&app, post_reveal()).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
 
     let body: serde_json::Value = test::read_body_json(resp).await;
@@ -890,7 +917,7 @@ async fn forecast_reveal_rejects_unusable_receipts_before_enqueue() {
     use wrfcoin_native_chain::blockchain::transaction::ForecastVerificationReceipt;
     use wrfcoin_native_chain::blockchain::state::StateTransition;
     let state = forecast_state();
-    let (_, valid, sk) = forecast_route_fixture();
+    let (commit, valid, sk) = forecast_route_fixture();
     let oracle = valid["verification_receipt"]["oracle_id"].as_str().unwrap().to_string();
     state.blockchain.write().await.apply_state_transition(StateTransition::SetOracleConfig {
         oracle_set: vec![oracle], oracle_quorum: 1,
@@ -934,6 +961,11 @@ async fn forecast_reveal_rejects_unusable_receipts_before_enqueue() {
         assert!(error.to_string().contains("message"), "clear error body for {kind}");
         assert!(state.mempool.read().await.get_all_transactions().is_empty(), "{kind} must not enqueue");
     }
+    // The commit goes in first; the usable reveal is then accepted.
+    let resp = test::call_service(&app, test::TestRequest::post()
+        .uri("/transactions/forecast/commit").insert_header(bearer(TEST_FORECASTER_TOKEN))
+        .set_json(commit).to_request()).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
     let resp = test::call_service(&app, test::TestRequest::post()
         .uri("/transactions/forecast/reveal").insert_header(bearer(TEST_FORECASTER_TOKEN))
         .set_json(&valid).to_request()).await;
@@ -948,13 +980,27 @@ async fn forecast_reveal_rejects_unusable_receipts_before_enqueue() {
 
 #[actix_web::test]
 async fn forecast_reveal_without_receipt_retains_baseline_submission() {
-    let (_, mut body, _) = forecast_route_fixture();
+    let (commit, mut body, _) = forecast_route_fixture();
     body.as_object_mut().unwrap().remove("verification_receipt");
-    let app = test::init_service(test_app(forecast_state())).await;
-    let resp = test::call_service(&app, test::TestRequest::post()
+    let state = forecast_state();
+    let app = test::init_service(test_app(state.clone())).await;
+    let post_reveal = || test::TestRequest::post()
         .uri("/transactions/forecast/reveal").insert_header(bearer(TEST_FORECASTER_TOKEN))
-        .set_json(body).to_request()).await;
+        .set_json(&body).to_request();
+    // Without its commit the reveal is refused and not queued.
+    let resp = test::call_service(&app, post_reveal()).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let error: serde_json::Value = test::read_body_json(resp).await;
+    assert!(error.to_string().contains("SP_REVEAL_COMMIT_UNKNOWN"), "{error}");
+    assert!(state.mempool.read().await.get_all_transactions().is_empty());
+    // Commit first, then the receipt-less reveal is accepted.
+    let resp = test::call_service(&app, test::TestRequest::post()
+        .uri("/transactions/forecast/commit").insert_header(bearer(TEST_FORECASTER_TOKEN))
+        .set_json(commit).to_request()).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
+    let resp = test::call_service(&app, post_reveal()).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert_eq!(state.mempool.read().await.get_all_transactions().len(), 2);
 }
 
 /// Key-bound relay fixture: a forecaster whose address is derived from its
@@ -1255,7 +1301,7 @@ async fn relayed_duplicate_commit_id_is_refused_without_charging() {
 #[actix_web::test]
 async fn relayed_reveal_that_does_not_rederive_charges_nothing() {
     let (state, _) = relay_quota_state(1).await;
-    let (_, reveal, _) = relayed_forecast_fixture_n(84_000, 0);
+    let (commit, reveal, _) = relayed_forecast_fixture_n(84_000, 0);
     let mut tampered = reveal.clone();
     tampered["payload"] = serde_json::json!({"temperature": -40.0});
     let mut untimed = reveal.clone();
@@ -1265,6 +1311,10 @@ async fn relayed_reveal_that_does_not_rederive_charges_nothing() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
         assert!(error.to_string().contains("does not match commit_hash"), "{error}");
     }
+    // Each relay submits the commit before its reveal (commit and reveal
+    // budgets are separate).
+    let (status, body) = post_forecast(&state, "commit", TEST_CONTRIBUTOR_TOKEN, &commit).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
     let (status, body) = post_forecast(&state, "reveal", TEST_CONTRIBUTOR_TOKEN, &reveal).await;
     assert_eq!(status, StatusCode::CREATED, "budget intact: {body}");
     // Resending the accepted reveal from another relay: duplicate, uncharged.
@@ -1273,7 +1323,9 @@ async fn relayed_reveal_that_does_not_rederive_charges_nothing() {
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
         assert!(error.to_string().contains("FORECAST_REVEAL_DUPLICATE"), "{error}");
     }
-    let (_, other, _) = relayed_forecast_fixture_n(84_000, 1);
+    let (other_commit, other, _) = relayed_forecast_fixture_n(84_000, 1);
+    let (status, body) = post_forecast(&state, "commit", TEST_RELAY_B_TOKEN, &other_commit).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
     let (status, body) = post_forecast(&state, "reveal", TEST_RELAY_B_TOKEN, &other).await;
     assert_eq!(status, StatusCode::CREATED, "relay B budget intact: {body}");
 }
@@ -1652,7 +1704,7 @@ async fn forecast_routes_are_wired_through_configure_launch_routes() {
 #[actix_web::test]
 async fn forecast_edge_tracks_the_consensus_oracle_set_after_rotation() {
     use wrfcoin_native_chain::blockchain::state::StateTransition;
-    let (_, body, _) = forecast_route_fixture();
+    let (commit, body, _) = forecast_route_fixture();
     let oracle = body["verification_receipt"]["oracle_id"].as_str().unwrap().to_string();
     for keep_oracle in [false, true] {
         let state = forecast_state();
@@ -1672,11 +1724,19 @@ async fn forecast_edge_tracks_the_consensus_oracle_set_after_rotation() {
         }
         let app = test::init_service(App::new().app_data(state.clone())
             .configure(routes::configure_launch_routes)).await;
+        // The commit is pending in both cases, so only the oracle set decides the reveal.
+        let resp = test::call_service(&app, test::TestRequest::post()
+            .uri("/transactions/forecast/commit").insert_header(bearer(TEST_FORECASTER_TOKEN))
+            .set_json(&commit).to_request()).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
         let resp = test::call_service(&app, test::TestRequest::post()
             .uri("/transactions/forecast/reveal").insert_header(bearer(TEST_FORECASTER_TOKEN))
             .set_json(&body).to_request()).await;
         assert_eq!(resp.status(), if keep_oracle { StatusCode::CREATED } else { StatusCode::UNPROCESSABLE_ENTITY });
-        assert_eq!(state.mempool.read().await.get_all_transactions().len(), usize::from(keep_oracle));
+        let reveals = state.mempool.read().await.get_transactions_by_type(
+            wrfcoin_native_chain::blockchain::transaction::TransactionType::ForecastReveal, 10).len();
+        assert_eq!(reveals, usize::from(keep_oracle));
+        assert_eq!(state.mempool.read().await.get_all_transactions().len(), 1 + usize::from(keep_oracle));
     }
 }
 
