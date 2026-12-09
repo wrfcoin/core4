@@ -57,6 +57,7 @@ that exploitation is currently demonstrated.
 | `GET /accounts/{address}/session-keys` | `http` | `native-chain/src/bin/launch_api/routes/session_keys.rs:session_keys::list_session_keys` | `authenticated` | no | no | global-read |
 | `POST /session-keys/submit` | `http` | `native-chain/src/bin/launch_api/routes/session_keys.rs:session_keys::submit_session_key_action` | `authenticated` | yes | no | global-write + legacy-submit (failed authorization) |
 | `GET /accounts/{address}/security-key` | `http` | `native-chain/src/bin/launch_api/routes/security_key.rs:security_key::get_security_key_status` | `public` | no | no | global-read |
+| `GET /accounts/{address}/tagged-key` | `http` | `native-chain/src/bin/launch_api/routes/tagged_key.rs:tagged_key::get_tagged_key_status` | `public` | no | no | global-read |
 | `GET /addresses/{address}` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_address_compat` | `authenticated` | no | no | global-read |
 | `GET /prometheus` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_prometheus_metrics` | `authenticated` | no | no | global-read |
 | `GET /metrics` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_prometheus_metrics` | `authenticated` | no | no | global-read |
@@ -484,3 +485,15 @@ failed attempts charge the caller's legacy-submit budget). It answers 503 `FEATU
 governance sink already handle, and consensus re-checks it at the inclusion height. The read
 `GET /accounts/{address}/security-key` is in the table above. `/transactions/submit` and `/session-keys/submit`
 also accept an optional `security_key_auth` assertion (no new route).
+
+## Post-quantum hybrid account upgrade route (`pq_hybrid_sig_v1`)
+
+`POST /accounts/tagged-key/upgrade` (`routes/tagged_key.rs:tagged_key::submit_tagged_key_upgrade`) is
+registered through a `web::resource(..)` (32 KiB JSON limit), which the table scanner (`.route(` only) does not
+see. Classification: `authenticated` (Contributor token), mutates state (mempool admission of a
+`TaggedKeyUpgrade`), bounded work (dual authorization Ed25519 + ML-DSA-65/87 verification in a State dry-run at
+tip+1; failed attempts charge the caller's legacy-submit budget). It answers 503 `FEATURE_NOT_ACTIVE` until
+`crypto_agility_v1`, `pq_hybrid_sig_v1`, and `account_authorization_dispatch` are active at the next block.
+Non-forking: consensus (`tagged_key::apply_upgrade`) re-checks every upgrade at inclusion height. The public read
+`GET /accounts/{address}/tagged-key` is in the table above. `/transactions/submit` also accepts an optional
+`tagged_key_auth` spend proof (no new route).
