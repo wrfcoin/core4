@@ -25,6 +25,12 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use wrfcoin_shared_protocol::blockchain::transaction::OracleAttestationPayload;
+use wrfcoin_shared_protocol::crypto::signer::hybrid::{
+    HybridCompositeSigner, HybridStartupConfig, SEALER_KIND_TPM2_SEALED_KEK_V1,
+    SEALER_KIND_YUBIKEY_ED25519_KEK_V1, SealedPqEnvelope, Tpm2SealedKekUnsealer,
+    UNSEALER_MODE_TPM2, UNSEALER_MODE_YUBIKEY, YubiKeyHsmKekUnsealer,
+    load_hybrid_composite_signer,
+};
 use wrfcoin_shared_protocol::crypto::signer::{
     ResolvedSigner, SignerEnv, env_vars, load_block_signer_for,
 };
@@ -46,6 +52,23 @@ pub enum CeremonyRole {
     Oracle,
     /// Block-producer key (`SignerEnv::producer`).
     Producer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum PqSuiteArg {
+    /// FIPS 204 ML-DSA-65 paired with classical Ed25519 (`0x10`, everyday producers/oracles).
+    Mldsa65,
+    /// FIPS 204 ML-DSA-87 paired with classical Ed25519 (`0x11`, governance/root keys).
+    Mldsa87,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum PqUnsealerArg {
+    /// Derive the AEAD KEK from a deterministic Ed25519 challenge signed by the
+    /// operator's YubiKey / PKCS#11 token (works on bare-metal and WSL2).
+    Yubikey,
+    /// Derive the AEAD KEK from a Linux TPM 2.0 persistent sealed handle (`0x81xxxxxx`).
+    Tpm2,
 }
 
 /// `wrfcoin ceremony …`
@@ -120,6 +143,60 @@ pub enum CeremonyCommands {
         /// run, or `enumerate_public_keys`) to compare instead of live tokens
         #[clap(long)]
         observed: Option<PathBuf>,
+    },
+
+    /// Generate a fresh FIPS 204 ML-DSA-65/87 keypair and seal its 32-byte seed
+    /// into an owner-only (`0600`) hardware-bound envelope (Stage 2E).
+    /// Plaintext PQ seed material never touches disk and is zeroized immediately
+    /// after sealing; the written envelope is immediately round-trip unsealed
+    /// and hybrid sign/verify self-checked before returning.
+    PqSealKey {
+        /// Classical signing role bound to this sealed envelope
+        #[clap(long, value_enum, default_value_t = CeremonyRole::Producer)]
+        role: CeremonyRole,
+
+        /// Post-quantum FIPS 204 ML-DSA parameter set to pair with Ed25519
+        #[clap(long, value_enum, default_value_t = PqSuiteArg::Mldsa65)]
+        suite: PqSuiteArg,
+
+        /// Hardware KEK unsealer backend (`yubikey` or `tpm2`)
+        #[clap(long, value_enum, default_value_t = PqUnsealerArg::Yubikey)]
+        unsealer: PqUnsealerArg,
+
+        /// TPM 2.0 persistent handle (`0x81xxxxxx`, required when `--unsealer tpm2`)
+        #[clap(long)]
+        tpm2_handle: Option<String>,
+
+        /// Output path for the owner-only (`0600`) sealed envelope JSON
+        #[clap(long)]
+        out: PathBuf,
+
+        /// Allow overwriting an existing sealed envelope file at `--out`
+        #[clap(long)]
+        force: bool,
+    },
+
+    /// Verify an existing hardware-sealed PQ envelope against the connected
+    /// classical signer (YubiKey / HSM / keyfile) by performing a live unseal
+    /// and hybrid Ed25519 + ML-DSA sign/verify self-check.
+    PqVerifyEnvelope {
+        /// Path to the owner-only (`0600`) sealed PQ envelope JSON
+        #[clap(long)]
+        envelope: PathBuf,
+
+        /// Classical signing role paired with the envelope
+        #[clap(long, value_enum, default_value_t = CeremonyRole::Producer)]
+        role: CeremonyRole,
+
+        /// Override unsealer backend (`yubikey` or `tpm2`); inferred from the
+        /// envelope's `sealer_kind` when omitted
+        #[clap(long, value_enum)]
+        unsealer: Option<PqUnsealerArg>,
+
+        /// TPM 2.0 persistent handle (`0x81xxxxxx`); defaults to the envelope's
+        /// `sealer_binding` when `--unsealer tpm2`
+        #[clap(long)]
+        tpm2_handle: Option<String>,
     },
 }
 
@@ -411,7 +488,187 @@ pub fn handle_ceremony_command(command: &CeremonyCommands) -> Result<Value> {
                 ))
             }
         },
+        CeremonyCommands::PqSealKey {
+            role,
+            suite,
+            unsealer,
+            tpm2_handle,
+            out,
+            force,
+        } => {
+            if out.exists() && !*force {
+                bail!(
+                    "refusing to overwrite existing sealed PQ envelope {} (pass --force to replace)",
+                    out.display()
+                );
+            }
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("failed to create {}", parent.display()))?;
+                }
+            }
+            let resolved = resolve_signer(*role)?;
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            // determinism-ok: operator ceremony key generation on local host only; never enters consensus replay.
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, seed.as_mut());
+
+            let envelope = match unsealer {
+                PqUnsealerArg::Yubikey => {
+                    let yk = YubiKeyHsmKekUnsealer::new(resolved.signer.clone());
+                    let binding = yk.binding_id();
+                    match suite {
+                        PqSuiteArg::Mldsa65 => SealedPqEnvelope::seal_mldsa65(
+                            &seed,
+                            &yk,
+                            SEALER_KIND_YUBIKEY_ED25519_KEK_V1,
+                            binding,
+                        )?,
+                        PqSuiteArg::Mldsa87 => SealedPqEnvelope::seal_mldsa87(
+                            &seed,
+                            &yk,
+                            SEALER_KIND_YUBIKEY_ED25519_KEK_V1,
+                            binding,
+                        )?,
+                    }
+                },
+                PqUnsealerArg::Tpm2 => {
+                    let handle = tpm2_handle
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            anyhow!("--tpm2-handle <0x81xxxxxx> is required when --unsealer tpm2")
+                        })?;
+                    let tpm = Tpm2SealedKekUnsealer::new(handle)?;
+                    match suite {
+                        PqSuiteArg::Mldsa65 => SealedPqEnvelope::seal_mldsa65(
+                            &seed,
+                            &tpm,
+                            SEALER_KIND_TPM2_SEALED_KEK_V1,
+                            tpm.persistent_handle(),
+                        )?,
+                        PqSuiteArg::Mldsa87 => SealedPqEnvelope::seal_mldsa87(
+                            &seed,
+                            &tpm,
+                            SEALER_KIND_TPM2_SEALED_KEK_V1,
+                            tpm.persistent_handle(),
+                        )?,
+                    }
+                },
+            };
+            drop(seed);
+
+            envelope.write_owner_only(out)?;
+
+            // Immediately round-trip read + unseal + dual sign/verify self-check
+            // so a broken seal never leaves an unusable envelope behind.
+            let cfg = HybridStartupConfig {
+                envelope_path: out.clone(),
+                unsealer_mode: match unsealer {
+                    PqUnsealerArg::Yubikey => UNSEALER_MODE_YUBIKEY.to_string(),
+                    PqUnsealerArg::Tpm2 => UNSEALER_MODE_TPM2.to_string(),
+                },
+                tpm2_handle: tpm2_handle.clone(),
+            };
+            let hybrid = load_hybrid_composite_signer(resolved.signer.clone(), &cfg)
+                .context("sealed envelope failed immediate round-trip unseal check")?;
+            verify_hybrid_selfcheck(&hybrid)?;
+
+            let tagged_pk = hybrid.tagged_public_key();
+            let key_id = tagged_pk.key_id().to_hex();
+            Ok(json!({
+                "summary": format!(
+                    "Sealed {:?} envelope written (0600) and round-trip verified (key_id={key_id})",
+                    hybrid.suite()
+                ),
+                "role": match role {
+                    CeremonyRole::Oracle => "oracle",
+                    CeremonyRole::Producer => "producer",
+                },
+                "suite": format!("{:?}", hybrid.suite()),
+                "pqSuite": envelope.suite,
+                "keyId": key_id,
+                "classicalPublicKey": resolved.signer.public_key().to_hex(),
+                "pqPublicKeyHex": envelope.pq_public_key_hex,
+                "taggedPublicKeyHex": hex::encode(tagged_pk.to_tagged_bytes()),
+                "sealerKind": envelope.sealer_kind,
+                "sealerBinding": envelope.sealer_binding,
+                "provenance": hybrid.pq_provenance(),
+                "output": out.display().to_string(),
+            }))
+        },
+        CeremonyCommands::PqVerifyEnvelope {
+            envelope: envelope_path,
+            role,
+            unsealer,
+            tpm2_handle,
+        } => {
+            let parsed = SealedPqEnvelope::read_owner_only(envelope_path)?;
+            let effective_unsealer = match unsealer {
+                Some(u) => *u,
+                None => match parsed.sealer_kind.as_str() {
+                    SEALER_KIND_YUBIKEY_ED25519_KEK_V1 => PqUnsealerArg::Yubikey,
+                    SEALER_KIND_TPM2_SEALED_KEK_V1 => PqUnsealerArg::Tpm2,
+                    other => bail!("unknown sealed envelope sealer_kind '{other}'"),
+                },
+            };
+            let effective_tpm2_handle = match effective_unsealer {
+                PqUnsealerArg::Yubikey => None,
+                PqUnsealerArg::Tpm2 => Some(
+                    tpm2_handle
+                        .clone()
+                        .unwrap_or_else(|| parsed.sealer_binding.clone()),
+                ),
+            };
+            let resolved = resolve_signer(*role)?;
+            let cfg = HybridStartupConfig {
+                envelope_path: envelope_path.clone(),
+                unsealer_mode: match effective_unsealer {
+                    PqUnsealerArg::Yubikey => UNSEALER_MODE_YUBIKEY.to_string(),
+                    PqUnsealerArg::Tpm2 => UNSEALER_MODE_TPM2.to_string(),
+                },
+                tpm2_handle: effective_tpm2_handle,
+            };
+            let hybrid = load_hybrid_composite_signer(resolved.signer.clone(), &cfg)?;
+            verify_hybrid_selfcheck(&hybrid)?;
+
+            let tagged_pk = hybrid.tagged_public_key();
+            let key_id = tagged_pk.key_id().to_hex();
+            Ok(json!({
+                "summary": format!(
+                    "Verified {:?} sealed envelope via live unseal + hybrid sign/verify (key_id={key_id})",
+                    hybrid.suite()
+                ),
+                "verified": true,
+                "role": match role {
+                    CeremonyRole::Oracle => "oracle",
+                    CeremonyRole::Producer => "producer",
+                },
+                "suite": format!("{:?}", hybrid.suite()),
+                "pqSuite": parsed.suite,
+                "keyId": key_id,
+                "classicalPublicKey": resolved.signer.public_key().to_hex(),
+                "pqPublicKeyHex": parsed.pq_public_key_hex,
+                "taggedPublicKeyHex": hex::encode(tagged_pk.to_tagged_bytes()),
+                "sealerKind": parsed.sealer_kind,
+                "sealerBinding": parsed.sealer_binding,
+                "provenance": hybrid.pq_provenance(),
+                "envelope": envelope_path.display().to_string(),
+            }))
+        },
     }
+}
+
+fn verify_hybrid_selfcheck(hybrid: &HybridCompositeSigner) -> Result<()> {
+    const SELFCHECK_MSG: &[u8] = b"wrfcoin.pq_seal_envelope_selfcheck.v1";
+    let sig = hybrid
+        .sign_tagged(SELFCHECK_MSG)
+        .context("hybrid signer failed live self-check signature")?;
+    hybrid
+        .tagged_public_key()
+        .verify_consensus_with_policy(SELFCHECK_MSG, &sig, true)
+        .map_err(|e| anyhow!("hybrid self-check signature verification failed: {e}"))
 }
 
 #[cfg(feature = "hsm")]
@@ -851,5 +1108,94 @@ mod tests {
         assert_eq!(report.matches(), 2);
         assert_eq!(report.unfilled(), 1);
         assert!(report.findings.iter().any(|f| matches!(f, CustodyFinding::Unexpected { .. })));
+    }
+
+    #[test]
+    fn pq_seal_key_and_verify_envelope_roundtrip_and_wrong_key_refusal() {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("pq-seal");
+        let producer_key_path = dir.join("producer.key");
+        let other_key_path = dir.join("other.key");
+        let envelope_path = dir.join("producer.pq-envelope.json");
+
+        let sk1 = key(71);
+        let sk2 = key(72);
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            for (path, sk) in [(&producer_key_path, &sk1), (&other_key_path, &sk2)] {
+                let mut f = fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(path)
+                    .unwrap();
+                f.write_all(sk.to_hex().as_bytes()).unwrap();
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&producer_key_path, sk1.to_hex()).unwrap();
+            fs::write(&other_key_path, sk2.to_hex()).unwrap();
+        }
+
+        // Clean any PIN vars and point producer key file at sk1.
+        std::env::remove_var(env_vars::HSM_MODULE_PATH);
+        std::env::remove_var(env_vars::HSM_PIN_ENV);
+        std::env::remove_var(env_vars::PRODUCER_SIGNER_PRIVATE_KEY);
+        std::env::set_var(env_vars::PRODUCER_SIGNER_KEY_FILE, &producer_key_path);
+
+        let sealed = handle_ceremony_command(&CeremonyCommands::PqSealKey {
+            role: CeremonyRole::Producer,
+            suite: PqSuiteArg::Mldsa65,
+            unsealer: PqUnsealerArg::Yubikey,
+            tpm2_handle: None,
+            out: envelope_path.clone(),
+            force: false,
+        })
+        .expect("pq-seal-key must succeed and round-trip self-check");
+        assert_eq!(sealed["pqSuite"], json!("ml_dsa_65"));
+        assert_eq!(sealed["suite"], json!("HybridEd25519MlDsa65"));
+        let key_id = sealed["keyId"].as_str().unwrap().to_string();
+        assert_eq!(key_id.len(), 64);
+
+        // Refuses accidental overwrite without --force.
+        let overwrite_err = handle_ceremony_command(&CeremonyCommands::PqSealKey {
+            role: CeremonyRole::Producer,
+            suite: PqSuiteArg::Mldsa65,
+            unsealer: PqUnsealerArg::Yubikey,
+            tpm2_handle: None,
+            out: envelope_path.clone(),
+            force: false,
+        })
+        .expect_err("must refuse to overwrite without --force");
+        assert!(overwrite_err.to_string().contains("--force"));
+
+        // Verify succeeds with matching producer signer.
+        let verified = handle_ceremony_command(&CeremonyCommands::PqVerifyEnvelope {
+            envelope: envelope_path.clone(),
+            role: CeremonyRole::Producer,
+            unsealer: None,
+            tpm2_handle: None,
+        })
+        .expect("pq-verify-envelope must succeed with bound signer");
+        assert_eq!(verified["verified"], json!(true));
+        assert_eq!(verified["keyId"], json!(key_id));
+
+        // Verify fails closed with a different classical signer (wrong YubiKey).
+        std::env::set_var(env_vars::PRODUCER_SIGNER_KEY_FILE, &other_key_path);
+        let wrong_err = handle_ceremony_command(&CeremonyCommands::PqVerifyEnvelope {
+            envelope: envelope_path.clone(),
+            role: CeremonyRole::Producer,
+            unsealer: None,
+            tpm2_handle: None,
+        })
+        .expect_err("wrong classical signer must fail closed");
+        assert!(wrong_err.to_string().contains("bound to YubiKey"));
+
+        std::env::remove_var(env_vars::PRODUCER_SIGNER_KEY_FILE);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
