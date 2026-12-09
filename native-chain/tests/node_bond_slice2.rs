@@ -104,8 +104,19 @@ async fn node_bond_checkpoint_missing_post_activation_marker_is_refused() {
     let mut old = state();
     old.node_bond_registry = None;
     old.node_receipt_registry = None;
+    // A pre-Node checkpoint carries none of the Node markers.
+    old.node_settlement = None;
+    old.node_fraud = None;
     old.recalculate_state_root();
-    let bytes = storage.checkpoint_state_bytes(A, &old).unwrap().unwrap();
+    // The writer reads its own checkpoint back before handing it out, so at
+    // `A` it (correctly) declines this state. The bytes do not depend on the
+    // height: take them for the height before activation, where they are a
+    // valid pre-Node checkpoint, and plant them at `A`.
+    assert!(
+        storage.checkpoint_state_bytes(A, &old).unwrap().is_none(),
+        "the writer must decline a post-activation checkpoint it cannot read back"
+    );
+    let bytes = storage.checkpoint_state_bytes(A - 1, &old).unwrap().unwrap();
     drop(storage);
     // Inject historical-format bytes directly: the current writer refuses this
     // invalid post-activation state before it reaches disk.

@@ -174,11 +174,15 @@ pub fn migrate_to_current(found: u32, body: &[u8]) -> Result<Vec<u8>, MigrationE
 /// ends, or an appended field would land at the wrong offset.
 fn decode_exact<'de, T: serde::Deserialize<'de>>(body: &'de [u8]) -> Result<T, bincode::Error> {
     use bincode::Options;
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .reject_trailing_bytes()
-        .with_limit(body.len() as u64)
-        .deserialize(body)
+    // Every layout decoded here is a checkpoint layout, current or frozen:
+    // audit details are JSON text inside it (see `audit_details_codec`).
+    wrfcoin_shared_protocol::blockchain::state::audit_details_codec::with_positional_codec(|| {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .with_limit(body.len() as u64)
+            .deserialize(body)
+    })
 }
 
 /// Format 3 → 4 (#3069 added Phase B producer settlement state).
@@ -650,7 +654,13 @@ impl CheckpointMigration for MigrationV19ToV20 {
 /// This is a checkpoint codec, never a signing preimage. Frozen format10
 /// validation prevents an accidental field reorder from silently truncating.
 pub(super) fn encode_compatible(state: &State) -> Result<Vec<u8>, bincode::Error> {
-    let mut payload = bincode::serialize(state)?;
+    // The checkpoint is positional: audit details go in as JSON text so they
+    // read back (see `audit_details_codec`). A state without details encodes
+    // to the same bytes as before.
+    let mut payload =
+        wrfcoin_shared_protocol::blockchain::state::audit_details_codec::with_positional_codec(
+            || bincode::serialize(state),
+        )?;
     // Format 20: any attester payout binding needs the full current layout.
     if !state.attester_payout_bonds.is_empty() {
         return Ok(envelope(CHECKPOINT_FORMAT_VERSION, &payload));

@@ -928,8 +928,89 @@ pub struct AuditEventRecord {
     pub subject_id: Option<String>,
     #[serde(default)]
     pub actor_id: Option<String>,
-    #[serde(default)]
+    /// Free-form JSON. In every self-describing codec (JSON for the API, the
+    /// write-ahead log and block metadata; CBOR for join snapshots) it is
+    /// written as the JSON value itself. Inside the positional checkpoint
+    /// codec it is written as its JSON text: see [`audit_details_codec`].
+    #[serde(default, with = "audit_details_codec")]
     pub details: Option<serde_json::Value>,
+}
+
+/// How [`AuditEventRecord::details`] is encoded.
+///
+/// A `serde_json::Value` can only be decoded by a self-describing format: its
+/// `Deserialize` asks the format what comes next. The state checkpoint is
+/// positional bincode, which cannot answer, so a state holding one audit event
+/// with details could be written as a checkpoint and never read back.
+///
+/// Inside [`audit_details_codec::with_positional_codec`] the field is encoded
+/// as `Option<String>` holding the JSON text, which a positional format reads
+/// back. Everywhere else it is encoded exactly as before, so JSON and CBOR
+/// output is unchanged byte for byte. `None` is the same single tag byte in
+/// both shapes, so a checkpoint of a state with no details is unchanged too.
+///
+/// The switch is a scope, not a property of the serializer, on purpose:
+/// serde's only hint is `is_human_readable`, and the join-snapshot CBOR codec
+/// is not human-readable either. Keying on that hint would change snapshot
+/// bytes. Only the checkpoint codec enters the scope.
+pub mod audit_details_codec {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::cell::Cell;
+
+    thread_local! {
+        static POSITIONAL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Run `f` with audit details encoded as JSON text. For the positional
+    /// checkpoint codec only.
+    ///
+    /// Why a per-thread flag is safe here:
+    /// - `f` is a plain closure, not a future: it runs to completion on the
+    ///   calling thread before this function returns, so there is no `.await`
+    ///   and no thread hop while the flag is set. The three callers (the
+    ///   checkpoint encoder, `decode_exact` and `bounded_state_decode` in
+    ///   native-chain's storage) each wrap exactly one synchronous bincode
+    ///   call and nothing else.
+    /// - The previous value is restored by a drop guard, so it is restored on
+    ///   return and on unwind alike, and nested scopes compose.
+    /// - Another thread never sees the flag, so a snapshot or log write on a
+    ///   different thread at the same moment is unaffected.
+    ///
+    /// Do not call a snapshot, log or JSON codec from inside `f`: it would
+    /// pick up the text form too.
+    pub fn with_positional_codec<T>(f: impl FnOnce() -> T) -> T {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                POSITIONAL.with(|mode| mode.set(self.0));
+            }
+        }
+        let _restore = Restore(POSITIONAL.with(|mode| mode.replace(true)));
+        f()
+    }
+
+    pub fn serialize<S: Serializer>(
+        details: &Option<serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if POSITIONAL.with(Cell::get) {
+            details.as_ref().map(serde_json::Value::to_string).serialize(serializer)
+        } else {
+            details.serialize(serializer)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<serde_json::Value>, D::Error> {
+        if POSITIONAL.with(Cell::get) {
+            Option::<String>::deserialize(deserializer)?
+                .map(|text| serde_json::from_str(&text).map_err(serde::de::Error::custom))
+                .transpose()
+        } else {
+            Option::<serde_json::Value>::deserialize(deserializer)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

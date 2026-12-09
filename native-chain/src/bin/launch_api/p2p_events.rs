@@ -1700,12 +1700,29 @@ where
     // state (oracle set, quorum) instead of the current tip state (#972).
     let fork_state = {
         let st = storage.read().await;
-        let (cp_height, mut state) = match st.load_checkpoint_at_or_before(plan.fork_height) {
+        // `load_fork_point_base` returns a checkpoint only when the WAL is
+        // complete from it up to the fork point. Before, a checkpoint above the
+        // fork point left only the genesis anchor and an empty WAL here, and the
+        // fork point was silently rebuilt as genesis state (activation-crossing
+        // run, 2026-11-21).
+        let (cp_height, mut state) = match st.load_fork_point_base(plan.fork_height) {
             Ok(Some(pair)) => pair,
             Ok(None) => {
-                log::warn!(
+                log::error!(
                     "Reorg aborted: no checkpoint at or before fork height {}",
                     plan.fork_height
+                );
+                return ReorgOutcome::Transient;
+            },
+            Err(e @ wrfcoin_native_chain::storage::StorageError::ForkPointNotCovered { .. }) => {
+                log::error!(
+                    "Reorg aborted: {e}. This node cannot rebuild the fork-point state from its \
+                     own database, so it will stay on its current branch (local height {}) while \
+                     peers offer a longer one (tip height {}). Nothing was changed. Recovery: \
+                     stop the node, move its data directory aside and resync, from a join \
+                     snapshot or from genesis.",
+                    chain.height,
+                    plan.blocks_to_apply.last().map_or(0, |b| b.height),
                 );
                 return ReorgOutcome::Transient;
             },
@@ -2411,15 +2428,16 @@ async fn run_p2p_event_loop_inner(
                     }
                 }
                 // Released before the pool lock, as every other ingress does.
-                let (signing_keys, height, admissible) = {
+                let (signing_keys, height, admissible, chain_commits) = {
                     let chain = blockchain.read().await;
                     let admissible = admissible_gossip_txs(&chain.state, chain.height, decoded);
-                    (chain.state.signing_keys.clone(), chain.height, admissible)
+                    let (admissible, chain_commits) = order_gossip_batch(&chain.state, admissible);
+                    (chain.state.signing_keys.clone(), chain.height, admissible, chain_commits)
                 };
                 let mut mp = mempool.write().await;
                 for tx in admissible {
                     // Mempool naturally rejects duplicates.
-                    let _ = ingest_gossiped_transaction_at_height(&mut mp, tx, &signing_keys, Some(height));
+                    let _ = ingest_gossiped_transaction_with_chain_commits(&mut mp, tx, &signing_keys, Some(height), &|id| chain_commits.contains(id));
                 }
             },
 
@@ -3264,6 +3282,12 @@ static GOSSIP_STATION_REGISTRATIONS_DECLINED: std::sync::atomic::AtomicU64 =
 static GOSSIP_STATION_OWNER_TXS_DECLINED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Gossiped reveals refused because their commit was neither on chain nor
+/// pending here (SP_REVEAL_COMMIT_UNKNOWN). Most are junk; a steady count of
+/// real ones would mean the commit/reveal race below is biting on testnet.
+pub(crate) static GOSSIP_REVEALS_COMMIT_UNKNOWN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Log the first this-many declines individually.
 const DECLINED_LOG_FIRST: u64 = 10;
 
@@ -3393,13 +3417,63 @@ pub(crate) fn ingest_gossiped_transaction(
     ingest_gossiped_transaction_at_height(mempool, tx, signing_keys, None)
 }
 
+/// The admissible part of a gossip batch, ready for the pool: commits before
+/// reveals (so a reveal batched with its commit is admitted), and the commit
+/// ids of its reveals that are on chain. Read under the same chain lock as
+/// `admissible_gossip_txs`.
+pub(crate) fn order_gossip_batch(
+    state: &wrfcoin_native_chain::blockchain::state::State,
+    mut admissible: Vec<Transaction>,
+) -> (Vec<Transaction>, std::collections::HashSet<String>) {
+    admissible.sort_by_key(|tx| tx.parse_reveal_payload().is_some());
+    let chain_commits = reveal_commits_on_chain(state, &admissible);
+    (admissible, chain_commits)
+}
+
+/// The commit ids of the reveals in `txs` that are on chain, read under the
+/// same chain lock as the rest of the gossip batch's checks.
+pub(crate) fn reveal_commits_on_chain(
+    state: &wrfcoin_native_chain::blockchain::state::State,
+    txs: &[Transaction],
+) -> std::collections::HashSet<String> {
+    txs.iter()
+        .filter_map(|tx| tx.parse_reveal_payload())
+        .map(|reveal| reveal.commit_id)
+        .filter(|id| state.pending_commits.contains_key(id))
+        .collect()
+}
+
 /// The height is obtained from the same canonical chain read as signing keys.
 /// Unknown height remains fail-closed; peers cannot select the activation gate.
+/// No reveal-commit check; the live ingress uses
+/// [`ingest_gossiped_transaction_with_chain_commits`].
 pub(crate) fn ingest_gossiped_transaction_at_height(
     mempool: &mut Mempool,
     tx: Transaction,
     signing_keys: &wrfcoin_native_chain::security::key_registry::SigningKeyRegistry,
     current_height: Option<u64>,
+) -> GossipIngest {
+    ingest_gossiped_transaction_checked(mempool, tx, signing_keys, current_height, None)
+}
+
+/// As [`ingest_gossiped_transaction_at_height`], and a reveal is admitted only
+/// when its commit is on chain (`commit_on_chain`) or pending in the pool.
+pub(crate) fn ingest_gossiped_transaction_with_chain_commits(
+    mempool: &mut Mempool,
+    tx: Transaction,
+    signing_keys: &wrfcoin_native_chain::security::key_registry::SigningKeyRegistry,
+    current_height: Option<u64>,
+    commit_on_chain: &dyn Fn(&str) -> bool,
+) -> GossipIngest {
+    ingest_gossiped_transaction_checked(mempool, tx, signing_keys, current_height, Some(commit_on_chain))
+}
+
+fn ingest_gossiped_transaction_checked(
+    mempool: &mut Mempool,
+    tx: Transaction,
+    signing_keys: &wrfcoin_native_chain::security::key_registry::SigningKeyRegistry,
+    current_height: Option<u64>,
+    commit_on_chain: Option<&dyn Fn(&str) -> bool>,
 ) -> GossipIngest {
     // Node admission policy (no consensus effect): station registrations are
     // admitted only through the operator-only registrations route, which
@@ -3435,12 +3509,130 @@ pub(crate) fn ingest_gossiped_transaction_at_height(
         }
         return GossipIngest::RefusedByPolicy("station_owner_tx_gossip");
     }
-    match mempool.add_transaction_with_signing_keys_at_height(tx, Some(signing_keys), current_height) {
+    let admitted = match commit_on_chain {
+        Some(commit_on_chain) => mempool.add_transaction_with_chain_commits(
+            tx,
+            Some(signing_keys),
+            current_height,
+            commit_on_chain,
+        ),
+        None => mempool.add_transaction_with_signing_keys_at_height(tx, Some(signing_keys), current_height),
+    };
+    match admitted {
         Ok(()) => GossipIngest::Admitted,
         Err(e) => {
+            if e.to_string().starts_with("SP_REVEAL_COMMIT_UNKNOWN") {
+                let total = GOSSIP_REVEALS_COMMIT_UNKNOWN.fetch_add(1, Ordering::Relaxed) + 1;
+                // Rate-limited like the other gossip declines; the counter is exact.
+                if should_log_declined_registration(total) {
+                    log::info!(
+                        "P2P reveal not admitted: its commit is neither on chain nor pending here \
+                         (refused so far: {total})"
+                    );
+                }
+            }
             log::debug!("P2P transaction rejected by mempool: {e}");
             GossipIngest::Rejected
         },
+    }
+}
+
+#[cfg(test)]
+mod reveal_commit_gossip_tests {
+    use super::*;
+    use wrfcoin_native_chain::blockchain::state::State;
+    use wrfcoin_native_chain::config::settings::Config;
+    use wrfcoin_native_chain::security::key_registry::SigningKeyRegistry;
+    use wrfcoin_shared_protocol::blockchain::transaction::{CommitPayload, TransactionInput, TransactionOutput};
+    use wrfcoin_shared_protocol::contributions::commit_reveal::CommitRecord;
+    use wrfcoin_shared_protocol::crypto::hash::hash_string;
+    use wrfcoin_shared_protocol::crypto::signature::PrivateKey;
+
+    fn launch_tx(tx_type: TransactionType, data: String, tag: &str) -> Transaction {
+        let mut tx = Transaction::new(
+            vec![TransactionInput { txid: hash_string(tag), vout: 0, signature: None, public_key: None, coinbase_data: None }],
+            vec![TransactionOutput { amount: 1, address: format!("wrf-{tag}"), script: "OP_TRUE".to_string(), nft_data: None }],
+        );
+        tx.tx_type = tx_type;
+        tx.data = Some(data);
+        tx.set_id();
+        tx
+    }
+
+    /// A reveal and its commit id.
+    fn reveal(tag: &str) -> (Transaction, String) {
+        let station_id = format!("station-{tag}");
+        let nonce = format!("nonce-{tag}");
+        let data = serde_json::json!({ "t": tag });
+        let commit_id = Transaction::compute_commit_id(&data, &nonce, &station_id, 1_700_000_000, "contribution");
+        let payload = serde_json::json!({
+            "commit_id": commit_id, "station_id": station_id, "timestamp": 1_700_000_000_i64,
+            "contribution_type": "contribution", "data": data, "nonce": nonce,
+        });
+        (launch_tx(TransactionType::ContributionReveal, payload.to_string(), tag), commit_id)
+    }
+
+    fn commit(commit_id: &str, tag: &str) -> Transaction {
+        use rand::SeedableRng;
+        let key = PrivateKey::generate(&mut rand::rngs::StdRng::seed_from_u64(61));
+        let mut payload = CommitPayload {
+            commit_id: commit_id.to_string(),
+            station_id: "station-gossip".to_string(),
+            timestamp: 1_700_000_000,
+            contribution_type: "contribution".to_string(),
+            auth_pubkey: None,
+            auth_signature: None,
+        };
+        payload.sign_authorization(&key);
+        launch_tx(TransactionType::ContributionCommit, serde_json::to_string(&payload).unwrap(), tag)
+    }
+
+    fn ingest_batch(state: &State, mp: &mut Mempool, batch: Vec<Transaction>) -> Vec<GossipIngest> {
+        let keys = SigningKeyRegistry::default();
+        let (admissible, chain_commits) = order_gossip_batch(state, admissible_gossip_txs(state, 1, batch));
+        admissible
+            .into_iter()
+            .map(|tx| {
+                ingest_gossiped_transaction_with_chain_commits(mp, tx, &keys, Some(1), &|id| chain_commits.contains(id))
+            })
+            .collect()
+    }
+
+    /// Gossiped reveals: refused for an unknown commit, admitted for a commit
+    /// on chain, and admitted when the batch carries the commit even if the
+    /// reveal comes first in it.
+    #[test]
+    fn gossiped_reveal_needs_a_known_commit() {
+        let mut state = State::new();
+        let (on_chain, on_chain_id) = reveal("on-chain");
+        state.pending_commits.insert(
+            on_chain_id.clone(),
+            CommitRecord {
+                commit_id: on_chain_id.clone(),
+                station_id: "station-on-chain".to_string(),
+                contribution_type: "contribution".to_string(),
+                provenance_class: Default::default(),
+                committed_at: 1,
+                commit_expires_at: 100,
+                reveal_expires_at: 100,
+            },
+        );
+        let (unknown, _) = reveal("unknown");
+        let (batched, batched_id) = reveal("batched");
+        let batched_commit = commit(&batched_id, "batched-commit");
+
+        let mut mp = Mempool::new(&Config::default());
+        let refused_before = GOSSIP_REVEALS_COMMIT_UNKNOWN.load(Ordering::Relaxed);
+        assert_eq!(ingest_batch(&state, &mut mp, vec![unknown]), vec![GossipIngest::Rejected]);
+        assert!(GOSSIP_REVEALS_COMMIT_UNKNOWN.load(Ordering::Relaxed) > refused_before, "the refusal is counted");
+        assert_eq!(mp.size(), 0, "a reveal for an unknown commit is not stored");
+        assert_eq!(ingest_batch(&state, &mut mp, vec![on_chain]), vec![GossipIngest::Admitted]);
+        assert_eq!(
+            ingest_batch(&state, &mut mp, vec![batched, batched_commit]),
+            vec![GossipIngest::Admitted, GossipIngest::Admitted],
+            "the commit is ingested first, so its reveal in the same batch is admitted"
+        );
+        assert_eq!(mp.size(), 3);
     }
 }
 
@@ -4952,6 +5144,143 @@ mod tests {
             1,
             "positive control: the accepted fork tip must be durable"
         );
+    }
+
+    /// Reorg after a checkpoint ABOVE the fork point (activation-crossing run,
+    /// 2026-11-21). The node checkpoints at its side tip, the way a clean
+    /// shutdown on a minority branch does, and only then sees the longer
+    /// branch. The fork-point state must still be rebuilt from durable storage
+    /// (not from the genesis anchor), the longer branch must be installed, and
+    /// a restart must reconstruct the same state root.
+    #[tokio::test]
+    #[serial_test::serial(upgrade_deadline)]
+    async fn reorg_after_a_checkpoint_above_the_fork_point_rebuilds_the_fork_state() {
+        let storage = test_storage();
+        storage
+            .read()
+            .await
+            .persist_genesis_state(&Blockchain::default().state)
+            .await
+            .expect("genesis anchor");
+        let (common_chain, common_blocks) =
+            committed_fixture_blocks(Blockchain::default(), 1, 0x41).await;
+        let (_, local_blocks) = committed_fixture_blocks(common_chain.clone(), 1, 0x41).await;
+        let (_, fork) = committed_fixture_blocks(common_chain, 2, 0x42).await;
+
+        let chain = Arc::new(RwLock::new(Blockchain::default()));
+        feed_committed_block_at_v2(common_blocks[0].clone(), &chain, &storage).await;
+        feed_committed_block_at_v2(local_blocks[0].clone(), &chain, &storage).await;
+        assert_eq!(chain.read().await.height, 2, "fixture control: local side tip at 2");
+        // The shutdown checkpoint at the side tip, above the fork point (1).
+        let side_state = chain.read().await.state.clone();
+        storage
+            .read()
+            .await
+            .force_checkpoint(&side_state, 2)
+            .await
+            .expect("side-tip checkpoint");
+
+        let (client, _commands) = P2pClient::for_testing_with_commands(libp2p::PeerId::random());
+        let outcome = super::try_reorg_inner(
+            SigningProtocolVersion::V2,
+            fork.clone(),
+            &chain,
+            &storage,
+            &test_consensus(),
+            Some(&client),
+            std::convert::identity,
+        )
+        .await;
+        assert_eq!(outcome, super::ReorgOutcome::Reorged, "the longer branch must be installed");
+        let live = chain_mark(&chain).await;
+        assert_eq!(live.height, 3);
+        assert_eq!(live.tip, fork[1].hash.expect("fork tip hash"));
+
+        let restarted = storage.read().await.load_state().unwrap().expect("durable chain");
+        assert_eq!(restarted.height, 3);
+        assert_eq!(restarted.tip, live.tip);
+        assert_eq!(
+            restarted.state.state_root.to_string(),
+            live.state_root,
+            "a restart after the reorg must rebuild the live state root"
+        );
+    }
+
+    /// A database whose write-ahead log no longer covers the fork point (the
+    /// layout an older binary leaves: one checkpoint above the fork, the log
+    /// below it pruned) must refuse the reorg as retryable and leave the
+    /// live chain and durable storage untouched, never rebuild the fork point
+    /// from the genesis anchor.
+    #[tokio::test]
+    #[serial_test::serial(upgrade_deadline)]
+    async fn reorg_refuses_when_the_wal_does_not_cover_the_fork_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.redb");
+        let storage = Arc::new(RwLock::new(
+            Storage::open(&path, DEFAULT_CHECKPOINT_INTERVAL).unwrap(),
+        ));
+        storage
+            .read()
+            .await
+            .persist_genesis_state(&Blockchain::default().state)
+            .await
+            .expect("genesis anchor");
+        let (common_chain, common_blocks) =
+            committed_fixture_blocks(Blockchain::default(), 1, 0x41).await;
+        let (_, local_blocks) = committed_fixture_blocks(common_chain.clone(), 1, 0x41).await;
+        let (_, fork) = committed_fixture_blocks(common_chain, 2, 0x42).await;
+
+        let chain = Arc::new(RwLock::new(Blockchain::default()));
+        feed_committed_block_at_v2(common_blocks[0].clone(), &chain, &storage).await;
+        feed_committed_block_at_v2(local_blocks[0].clone(), &chain, &storage).await;
+        let side_state = chain.read().await.state.clone();
+        storage
+            .read()
+            .await
+            .force_checkpoint(&side_state, 2)
+            .await
+            .expect("side-tip checkpoint");
+        // The older binary's layout: that checkpoint pruned the whole log below it.
+        drop(storage);
+        {
+            let db = redb::Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let wal_table: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("wal");
+                let mut wal = txn.open_table(wal_table).unwrap();
+                wal.retain(|_, _| false).unwrap();
+                // ... and never wrote the log-coverage META key.
+                let meta_table: redb::TableDefinition<&str, &[u8]> =
+                    redb::TableDefinition::new("meta");
+                txn.open_table(meta_table).unwrap().remove("wal_complete_above").unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let storage = Arc::new(RwLock::new(
+            Storage::open(&path, DEFAULT_CHECKPOINT_INTERVAL).unwrap(),
+        ));
+        let before = chain_mark(&chain).await;
+        let durable_before = storage.read().await.load_state().unwrap().unwrap();
+
+        let (client, mut commands) =
+            P2pClient::for_testing_with_commands(libp2p::PeerId::random());
+        let outcome = super::try_reorg_inner(
+            SigningProtocolVersion::V2,
+            fork,
+            &chain,
+            &storage,
+            &test_consensus(),
+            Some(&client),
+            std::convert::identity,
+        )
+        .await;
+        assert_eq!(outcome, super::ReorgOutcome::Transient);
+        assert_eq!(chain_mark(&chain).await, before, "refused reorg changed the live chain");
+        assert!(commands.try_recv().is_err(), "refused reorg published to peers");
+        let durable_after = storage.read().await.load_state().unwrap().unwrap();
+        assert_eq!(durable_after.height, durable_before.height);
+        assert_eq!(durable_after.tip, durable_before.tip);
+        assert_eq!(durable_after.state.state_root, durable_before.state.state_root);
     }
 
     /// End to end: a follower on the losing side of a one-block fork backtracks,
@@ -8117,7 +8446,7 @@ mod tests {
         use wrfcoin_shared_protocol::consensus::node_share_contracts::NodeBondAction;
         let source = include_str!("p2p_events.rs");
         let ingress = source.split("P2pEvent::NewTransactions(tx_bytes_vec) => {").nth(1).unwrap().split("P2pEvent::PeerConnected").next().unwrap();
-        assert!(ingress.contains("ingest_gossiped_transaction_at_height(&mut mp, tx, &signing_keys, Some(height))"), "actual P2P ingress must pass canonical height to the exercised helper");
+        assert!(ingress.contains("ingest_gossiped_transaction_with_chain_commits(&mut mp, tx, &signing_keys, Some(height),"), "actual P2P ingress must pass canonical height to the exercised helper");
         let _state = f::state();
         let tx = f::transaction(&f::auth(10, 1, 0, NodeBondAction::Deposit, 1), 1_000_000);
         let keys = wrfcoin_native_chain::security::key_registry::SigningKeyRegistry::default();
@@ -17195,14 +17524,25 @@ mod station_registration_admission_tests {
                 let source = std::fs::read_to_string(&path).unwrap(); // key-file-exempt: reads Rust source for a guard test
                 let body = source.find("\n#[cfg(test)]\nmod ").map_or(source.as_str(), |cut| &source[..cut]);
                 let rel = path.strip_prefix(&root).unwrap().display().to_string();
-                for (at, _) in body.match_indices("add_transaction_with_signing_keys_at_height(") {
-                    let args: String = body[at..].chars().skip(44).take(120).collect();
-                    let keys_arg = args.split(',').nth(1).unwrap_or("").trim().to_string();
-                    found.push((rel.clone(), keys_arg));
+                for entry_point in [
+                    "add_transaction_with_signing_keys_at_height(",
+                    "add_transaction_with_chain_commits(",
+                ] {
+                    for (at, _) in body.match_indices(entry_point) {
+                        if body[..at].ends_with("fn ") {
+                            continue;
+                        }
+                        let args: String = body[at..].chars().skip(entry_point.len()).take(160).collect();
+                        let keys_arg = args.split(',').nth(1).unwrap_or("").trim().to_string();
+                        found.push((rel.clone(), keys_arg));
+                    }
                 }
                 // The gossip ingest passes a real registry, so each of its callers
                 // must run `admissible_gossip_txs` first. Pin them.
-                for (at, _) in body.match_indices("ingest_gossiped_transaction_at_height(") {
+                for (at, _) in body
+                    .match_indices("ingest_gossiped_transaction_at_height(")
+                    .chain(body.match_indices("ingest_gossiped_transaction_with_chain_commits("))
+                {
                     if body[..at].ends_with("fn ") {
                         continue;
                     }
@@ -17222,7 +17562,7 @@ mod station_registration_admission_tests {
             ingest_calls,
             vec![(
                 "p2p_events.rs".to_string(),
-                "let _ = ingest_gossiped_transaction_at_height(&mut mp, tx, &signing_keys, Some(height));".to_string()
+                "let _ = ingest_gossiped_transaction_with_chain_commits(&mut mp, tx, &signing_keys, Some(height), &|id| chain_commits.contains(id));".to_string()
             )],
             "the only non-test gossip ingest caller is the live NewTransactions arm"
         );
@@ -17232,7 +17572,7 @@ mod station_registration_admission_tests {
             let arm = &arm[..arm.find("P2pEvent::PeerConnected(").unwrap()];
             let filtered = arm.find("let admissible = admissible_gossip_txs(&chain.state, chain.height, decoded);").unwrap();
             let looped = arm.find("for tx in admissible {").unwrap();
-            let ingested = arm.find("ingest_gossiped_transaction_at_height(").unwrap();
+            let ingested = arm.find("ingest_gossiped_transaction_with_chain_commits(").unwrap();
             assert!(filtered < looped && looped < ingested, "the live arm ingests only what admissible_gossip_txs kept");
         }
         found.sort();
