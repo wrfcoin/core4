@@ -365,6 +365,7 @@ pub fn principal_for_token<'a>(
     token: &str,
 ) -> Option<&'a AuthPrincipal> {
     let mut found = None;
+    // determinism-ok: API auth lookup; every entry is scanned and at most one matches, so order cannot change the result
     for (configured, principal) in store.iter() {
         if token_bytes_eq(configured.as_bytes(), token.as_bytes()) {
             found = Some(principal);
