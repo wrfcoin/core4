@@ -1730,6 +1730,44 @@ pub const fn weather_contract_v1_active(_height: u64) -> bool {
     false
 }
 
+#[cfg(any(test, feature = "consensus-test-hooks"))]
+thread_local! {
+    static PRIVACY_GATE_BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Restores the privacy refusal on this thread when dropped.
+#[cfg(any(test, feature = "consensus-test-hooks"))]
+pub struct PrivacyGateBypass(());
+
+#[cfg(any(test, feature = "consensus-test-hooks"))]
+impl Drop for PrivacyGateBypass {
+    fn drop(&mut self) {
+        PRIVACY_GATE_BYPASS.with(|c| c.set(false));
+    }
+}
+
+/// Tests only: while the returned guard lives, THIS thread lets
+/// `ConfidentialTransfer` / `RewardClaim` past the refusal (block classifier
+/// and protocol sink), so pre-existing tests keep covering the legacy rules.
+/// Compiled only under `cfg(test)` or `consensus-test-hooks`, which only
+/// [dev-dependencies] enable; a shipped binary always refuses.
+#[cfg(any(test, feature = "consensus-test-hooks"))]
+pub fn privacy_gate_bypass_for_tests() -> PrivacyGateBypass {
+    PRIVACY_GATE_BYPASS.with(|c| c.set(true));
+    PrivacyGateBypass(())
+}
+
+/// Whether `ConfidentialTransfer` / `RewardClaim` may enter a block or the
+/// protocol sink. Never in a shipped binary: no feature schedules privacy
+/// transactions yet, so every node refuses both types at every height.
+pub fn privacy_transfers_allowed() -> bool {
+    #[cfg(any(test, feature = "consensus-test-hooks"))]
+    if PRIVACY_GATE_BYPASS.with(|c| c.get()) {
+        return true;
+    }
+    false
+}
+
 impl ConsensusFeature {
     /// Every feature this binary implements, in declaration order.
     pub const ALL: &'static [ConsensusFeature] = &[

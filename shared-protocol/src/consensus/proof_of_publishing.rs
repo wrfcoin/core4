@@ -9186,7 +9186,11 @@ impl ProofOfPublishing {
 
         // ── MLSAG ring-signature budget pre-pass ─────────────────────────
         let mut mlsag_deferred_count: u64 = 0;
-        if block.height >= MLSAG_BUDGET_ACTIVATION_HEIGHT {
+        // A RewardClaim makes the block invalid in the classifier: spend no
+        // ring-signature work on it.
+        if block.height >= MLSAG_BUDGET_ACTIVATION_HEIGHT
+            && crate::crypto::chain_binding::privacy_transfers_allowed()
+        {
             let mut mlsag_items: Vec<wrfcoin_privacy::MlsagVerifyItem> = Vec::new();
             for tx in &block.transactions {
                 if tx.tx_type != TransactionType::RewardClaim {
@@ -9648,6 +9652,18 @@ impl ProofOfPublishing {
                 "disabled shielded tx type {} (rejected pending value-backing proof, #1762)",
                 tx.tx_type
             ));
+        }
+
+        // ── 0a-bis. Privacy transaction types ────────────────────────────
+        // A block carrying either type is invalid on every node (producer
+        // self-screen, P2P applier and WAL replay share this classifier);
+        // mempool admission already refuses them. No feature schedules them.
+        if matches!(
+            tx.tx_type,
+            TransactionType::ConfidentialTransfer | TransactionType::RewardClaim
+        ) && !crate::crypto::chain_binding::privacy_transfers_allowed()
+        {
+            return Some("SP_PRIVACY_TRANSFERS_INACTIVE".into());
         }
 
         // ── 0a-ter. Unauthenticated GovernanceProposal surface (#2024) ───
@@ -18410,6 +18426,8 @@ mod tests {
 
     #[tokio::test]
     async fn privacy_enforcement_accepts_basic_privacy_tx() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let mut pop = ProofOfPublishing::new(1, 60, 0, 10);
         // #1728: default floor is now Standard; set Basic explicitly to test the
         // accept path against a raised floor.
@@ -18444,6 +18462,8 @@ mod tests {
 
     #[tokio::test]
     async fn privacy_enforcement_accepts_high_privacy_tx() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let mut pop = ProofOfPublishing::new(1, 60, 0, 10);
         // #1728: default floor is now Standard; set Basic explicitly so a High tx
         // is comfortably above the floor.
@@ -19997,6 +20017,8 @@ mod tests {
 
     #[tokio::test]
     async fn selective_disclosure_valid_proof_accepted() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let mut pop = pop_for_sd_tests();
         let (verifier_sk, oracle_set) = selective_disclosure_verifier_oracle_set(8_401);
         let disclosure = make_signed_disclosure(1000, &verifier_sk);
@@ -27930,6 +27952,10 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "privacy_tx_refusal_tests.rs"]
+mod privacy_tx_refusal_tests;
 
 #[cfg(test)]
 mod node_bond_block_guards_3527 {
