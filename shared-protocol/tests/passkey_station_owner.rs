@@ -415,3 +415,88 @@ fn passkey_owner_action_refusals() {
     both.owner_pubkey = PublicKey::from_private_key(&key(0x54)).to_hex();
     assert_eq!(both.verify_stateless_with_domain(&c, &n, H), Err(StationOwnerActionRefusal::OwnerKeyNotBound));
 }
+
+// ─── A repeated `owner_passkey` member: the pre-activation verdict is main's ─
+
+/// `json` with one more `owner_passkey` member appended (a repeated member
+/// when `json` already carries one).
+fn with_repeated_member(json: &str, member: &str) -> String {
+    let body = json.strip_suffix('}').expect("a JSON object");
+    format!("{body},\"owner_passkey\":{member}}}")
+}
+
+/// The extractor and admission verdicts of one owner-action JSON at `height`,
+/// against a state holding the station for `owner`.
+fn owner_action_verdict(owner: &str, tag: &str, json: String, height: u64) -> (String, String) {
+    let mut state = State::new();
+    state.register_weather_station(station(owner)).unwrap();
+    let tx = tx_of(tag, json);
+    let (c, n) = chain();
+    (
+        format!("{:?}", tx.station_owner_ledger_transition(height)),
+        format!("{:?}", state.precheck_station_owner_tx(&tx, height, &c, &n).map(|_| ())),
+    )
+}
+
+/// A binary without `passkey_station_owner` does not know the `owner_passkey`
+/// member, so its parser ignores it however often it appears. Below
+/// activation this binary must reach the same verdict: a payload with the
+/// member repeated is judged exactly as the same payload without the member.
+#[test]
+fn a_repeated_owner_passkey_member_gets_the_legacy_verdict_below_activation() {
+    schedule();
+    let (c, n) = chain();
+    let relay = key(0x55);
+
+    // An ed25519-signed approval, which the legacy rule accepts.
+    let ed_owner = key(0x56);
+    let ed_owner_address = PublicKey::from_private_key(&ed_owner).to_address();
+    let mut p = StationSubmitterKeyPayload::new(
+        STATION,
+        &ed_owner_address,
+        &PublicKey::from_private_key(&ed_owner).to_hex(),
+        Some((PublicKey::from_private_key(&relay).to_hex(), SubmitterClass::Relay)),
+        0,
+        6_000,
+    );
+    p.sign_with_domain(&c, &n, &ed_owner);
+    let plain = serde_json::to_string(&p).unwrap();
+    let repeated = with_repeated_member(&with_repeated_member(&plain, "1"), "2");
+    let legacy = owner_action_verdict(&ed_owner_address, "ed-plain", plain.clone(), BELOW);
+    assert!(legacy.0.starts_with("Some(ApplyStationSubmitterKey"), "legacy accepts it: {legacy:?}");
+    assert_eq!(legacy.1, "Ok(())");
+    assert_eq!(owner_action_verdict(&ed_owner_address, "ed-rep", repeated.clone(), BELOW), legacy);
+    // From activation the repeated member is not a passkey proof, and an
+    // ed25519 proof always wins: still accepted.
+    assert_eq!(
+        owner_action_verdict(&ed_owner_address, "ed-rep-h", repeated, H),
+        owner_action_verdict(&ed_owner_address, "ed-plain-h", plain, H)
+    );
+
+    // A passkey-signed approval with its member repeated: below activation,
+    // the verdict of the same payload with no member at all.
+    let auth = owner_pk();
+    let owner = owner_address(&auth);
+    let approve = set_relay_payload(&auth, &owner, &relay, 0, PASSKEY_STATION_ACTION_DOMAIN);
+    let approval_json = serde_json::to_string(approve.owner_passkey.as_ref().unwrap()).unwrap();
+    let json = serde_json::to_string(&approve).unwrap();
+    let mut no_member = approve.clone();
+    no_member.owner_passkey = None;
+    let legacy = owner_action_verdict(&owner, "pk-plain", serde_json::to_string(&no_member).unwrap(), BELOW);
+    assert_eq!(
+        owner_action_verdict(&owner, "pk-rep", with_repeated_member(&json, &approval_json), BELOW),
+        legacy
+    );
+    assert_eq!(owner_action_verdict(&owner, "pk-one", json, BELOW), legacy);
+
+    // A registration with its member repeated: same authority as without it.
+    let mut reg = payload(&ed_owner_address);
+    reg.sign_ownership_with_domain(&c, &n, &ed_owner);
+    let reg_json = serde_json::to_string(&reg).unwrap();
+    for h in [BELOW, H] {
+        assert_eq!(
+            authority(&tx_of("reg-rep", with_repeated_member(&with_repeated_member(&reg_json, "1"), "2")), h),
+            authority(&tx_of("reg-plain", reg_json.clone()), h)
+        );
+    }
+}

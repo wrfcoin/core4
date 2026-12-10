@@ -763,13 +763,12 @@ pub struct StationSubmitterKeyPayload {
     pub submitter_class: Option<SubmitterClass>,
     /// `passkey_station_owner`: the owner's passkey approval of this action,
     /// in place of `owner_pubkey`/`owner_signature` (which are then empty /
-    /// absent). Read leniently and ignored below activation, so a payload a
-    /// binary without the feature parses still parses, with the same result.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::accounts::passkey::deserialize_lenient_passkey"
-    )]
+    /// absent). Never read by the derived deserializer: the struct parses
+    /// exactly as a binary without the feature parses it (an `owner_passkey`
+    /// member, even a repeated one, is an ignored unknown member). Only
+    /// [`Transaction::parse_station_submitter_key_payload`] fills it, in a
+    /// separate parse, and only at or after activation.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub owner_passkey: Option<crate::accounts::passkey::PasskeyAuthorization>,
 }
 
@@ -1555,6 +1554,26 @@ impl Transaction {
         serde_json::from_str(data).ok()
     }
 
+    /// The `set_submitter_key` payload: the legacy parse, byte for byte the
+    /// parse a binary without `passkey_station_owner` runs (it never reads
+    /// `owner_passkey`). Only at or after activation is the `owner_passkey`
+    /// member then read, in a separate lenient parse of the same JSON; a
+    /// member that does not parse (malformed, or repeated) leaves it `None`.
+    pub fn parse_station_submitter_key_payload(
+        &self,
+        block_height: u64,
+    ) -> Option<StationSubmitterKeyPayload> {
+        let mut p: StationSubmitterKeyPayload =
+            self.parse_station_owner_payload(StationOwnerActionPayload::TX_KIND)?;
+        if crate::crypto::chain_binding::passkey_station_owner_active(block_height) {
+            p.owner_passkey = self
+                .data
+                .as_deref()
+                .and_then(crate::accounts::passkey_station::owner_passkey_member);
+        }
+        Some(p)
+    }
+
     /// The ONE constructor every extractor uses for an owner-ledger step
     /// (#3345 / #3347): the PoP producer arm, the P2P / WAL
     /// `transition_extractor`, and therefore WAL replay. `None` — the tx is
@@ -1630,8 +1649,7 @@ impl Transaction {
                     if !feature_active(ConsensusFeature::StationSubmitterKey, block_height) {
                         return None;
                     }
-                    let p: StationSubmitterKeyPayload =
-                        self.parse_station_owner_payload(StationOwnerActionPayload::TX_KIND)?;
+                    let p = self.parse_station_submitter_key_payload(block_height)?;
                     p.verify_stateless_with_domain(chain_id, network_id, block_height)
                         .ok()?;
                     let submitter = p.submitter().ok()?.map(|(key, class)| (key.to_string(), class));
@@ -1955,8 +1973,8 @@ impl State {
                     if !feature_active(ConsensusFeature::StationSubmitterKey, block_height) {
                         return Err(Rej::FeatureNotActive);
                     }
-                    let p: StationSubmitterKeyPayload = tx
-                        .parse_station_owner_payload(StationOwnerActionPayload::TX_KIND)
+                    let p = tx
+                        .parse_station_submitter_key_payload(block_height)
                         .ok_or(Rej::Malformed)?;
                     p.verify_stateless_with_domain(chain_id, network_id, block_height)
                         .map_err(Rej::Action)?;
