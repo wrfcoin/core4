@@ -35,7 +35,7 @@ use wrfcoin_shared_protocol::governance::schedule_extension::{
 use wrfcoin_shared_protocol::station_registry::{ContributionProvenanceClass, DataQualityTier};
 
 /// sha256 of the scenario on core4 main `7322bab` (before this feature).
-const GOLDEN: &str = "9b206bd8ce7c7a0c6d11f15d8607e79a98db7c7f67b1a934d4d63df9532fc876";
+const GOLDEN: &str = "9b206bd8ce7c7a0c6d11f15d8607e79a98db7c7f67b1a934d4d63df9532fc876"; // pragma: allowlist secret -- sha256 test digest, not a key
 
 const GOVERNANCE_ENV: &str = "WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS";
 const NONCE_AT: u64 = 1;
