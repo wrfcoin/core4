@@ -1,0 +1,56 @@
+{
+  "metric": {
+    "code": 0,
+    "time": "1765000999",
+    "data": {
+      "indoor": {
+        "temperature": { "time": "1765000100", "unit": "℃", "value": "22.7" },
+        "humidity": { "time": "1765000100", "unit": "%", "value": "47" }
+      },
+      "outdoor": {
+        "temperature": { "time": "1765000100", "unit": "℃", "value": "3.1" },
+        "humidity": { "time": "1765000160", "unit": "%", "value": "80" },
+        "dew_point": { "time": "1765000100", "unit": "℃", "value": "-1.2" }
+      },
+      "pressure": {
+        "relative": { "time": "1765000130", "unit": "hPa", "value": "1012.0" },
+        "absolute": { "time": "1765000130", "unit": "hPa", "value": "984.1" }
+      },
+      "wind": {
+        "wind_speed": { "time": "1765000100", "unit": "m/s", "value": "2.5" },
+        "wind_gust": { "time": "1765000100", "unit": "m/s", "value": "4.5" },
+        "wind_direction": { "time": "1765000100", "unit": "º", "value": "180" }
+      },
+      "rainfall": {
+        "hourly": { "time": "1765000100", "unit": "mm", "value": "0" },
+        "daily": { "time": "1765000100", "unit": "mm", "value": "16.5" }
+      },
+      "solar_and_uvi": {
+        "uvi": { "time": "1765000100", "unit": "UVI", "value": "1" },
+        "solar": { "time": "1765000100", "unit": "W/m²", "value": "85.1" }
+      }
+    }
+  },
+  "imperial": {
+    "code": "0",
+    "time": "1765000999",
+    "data": {
+      "outdoor": {
+        "temperature": { "time": "1765000160", "unit": "℉", "value": "68" },
+        "humidity": { "time": "1764990000", "unit": "%", "value": "20" }
+      },
+      "pressure": {
+        "absolute": { "time": "1765000160", "unit": "inHg", "value": "29.1" }
+      },
+      "wind": {
+        "wind_speed": { "time": "1765000160", "unit": "mph", "value": "10" },
+        "wind_gust": { "time": "1765000999", "unit": "mph", "value": "80" }
+      },
+      "rainfall_piezo": {
+        "hourly": { "time": "1765000160", "unit": "in", "value": "0.1" }
+      }
+    }
+  },
+  "throttled": { "code": 45001, "data": [] },
+  "refused": { "code": 40010, "data": [] }
+}

@@ -2480,6 +2480,35 @@ async function fetchRegisteredElevation(stationId, options = {}) {
 // Per-station fetch + normalize + (optional) submit loop
 // ---------------------------------------------------------------------------
 
+async function stationMetadata(station, lookupRegisteredElevation) {
+    const stationMeta = {
+        mac: station.mac || null,
+        device_model: station.model || station.device_model || 'unknown',
+        location: station.location || null,
+        lat: station.latitude ?? null,
+        lon: station.longitude ?? null,
+        // #3285: no default elevation. A roster value is kept for the accuracy
+        // report only; the registry lookup below replaces it when available.
+        elevation_m: Number.isFinite(station.elevation_m) ? station.elevation_m : null,
+        elevation_source: Number.isFinite(station.elevation_m) ? 'roster' : null,
+    };
+
+    if (typeof lookupRegisteredElevation === 'function') {
+        let registered = null;
+        try {
+            registered = await lookupRegisteredElevation(station.stationId);
+        } catch (_) {
+            registered = null;
+        }
+        if (registered && Number.isFinite(registered.elevation_m)) {
+            stationMeta.elevation_m = registered.elevation_m;
+            stationMeta.elevation_source = 'registry';
+        }
+    }
+
+    return stationMeta;
+}
+
 /**
  * Fetch and normalize Ambient Weather readings for a single station.
  *
@@ -2511,31 +2540,8 @@ async function fetchStationReadings(station, opts = {}) {
         return { ok: false, reason: 'invalid_config', detail: 'Missing appKey/apiKey for station' };
     }
 
-    let stationMeta = {
-        mac: station.mac || null,
-        device_model: station.model || station.device_model || 'unknown',
-        location: station.location || null,
-        lat: station.latitude ?? null,
-        lon: station.longitude ?? null,
-        // #3285: no default elevation. A roster value is kept for the accuracy
-        // report only; the registry lookup below replaces it when available.
-        elevation_m: Number.isFinite(station.elevation_m) ? station.elevation_m : null,
-        elevation_source: Number.isFinite(station.elevation_m) ? 'roster' : null,
-    };
+    let stationMeta = await stationMetadata(station, opts.lookupRegisteredElevation);
     let stationName = station.name || station.stationId;
-
-    if (typeof opts.lookupRegisteredElevation === 'function') {
-        let registered = null;
-        try {
-            registered = await opts.lookupRegisteredElevation(station.stationId);
-        } catch (_) {
-            registered = null;
-        }
-        if (registered && Number.isFinite(registered.elevation_m)) {
-            stationMeta.elevation_m = registered.elevation_m;
-            stationMeta.elevation_source = 'registry';
-        }
-    }
 
     await sleep(sleepMs); // respect 1 req/sec rate limit
     const devicesRes = await fetchDevicesFn(station.appKey, station.apiKey);
@@ -2961,6 +2967,7 @@ module.exports = {
     waitForHeartbeatCommits,
     // station loop
     fetchStationReadings,
+    stationMetadata,
     fetchRegisteredElevation,
     stationCycleOutcomeFromSubmission,
     submitStationReadings,

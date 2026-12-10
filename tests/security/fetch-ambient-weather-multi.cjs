@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Multi-contributor Ambient Weather → WRFCoin ingestion (closes core4#1732).
+ * Multi-contributor weather station → WRFCoin ingestion.
  *
  * The single-account collector (`fetch-ambient-weather.cjs`) submits every
  * reading under one hardcoded contributor/station identity. This variant
@@ -35,6 +35,8 @@
  *   WRFCOIN_MINER_ADDRESS     — this host's authorized producer payout address
  *   MULTI_TENANT_DISABLED     — set to "1" to force single-account fallback
  *   AMBIENT_READINGS_LIMIT    — readings per station (default 12)
+ *   ECOWITT_INGESTION_ENABLED — set to "true" to enable Ecowitt (default off)
+ *                              with --backend-roster for website stations
  *   NWS_STATION_ID            — NWS station for fallback single-account comparison
  *
  *   Single-account fallback also reads (same as fetch-ambient-weather.cjs):
@@ -94,6 +96,7 @@ const {
 const {
     validateStationRoster,
 } = require('./lib/ambient-roster-verifier.cjs');
+const { createEcowittReader } = require('./lib/ecowitt-reader.cjs');
 // Dashboard-visible per-station output files (infra#897). Same module the
 // single-account collector uses for its own ambient-weather-jon-accuracy.json
 // — reused here, not reimplemented, so the two collectors can never drift on
@@ -129,7 +132,7 @@ function getDefaultCliArgv() {
 const config = loadTestConfig({
     argv: getDefaultCliArgv(),
     scriptName: 'tests/security/fetch-ambient-weather-multi.cjs',
-    description: 'Multi-contributor Ambient Weather ingestion: fetch roster from backend, submit per owner.',
+    description: 'Multi-contributor weather station ingestion: fetch roster from backend, submit per owner.',
     requireToken: false,
     extraOptions: [
         { name: 'dry-run', type: 'boolean', description: 'Fetch and normalize only, do not submit' },
@@ -158,6 +161,8 @@ const MULTI_TENANT_DISABLED = process.env.MULTI_TENANT_DISABLED === '1';
 const BACKEND_ROSTER = Boolean(config.values['backend-roster']);
 const BACKEND_ROSTER_PATH = process.env.BACKEND_ROSTER_PATH || '/api/weather/stations/collector-roster';
 const BACKEND_ROSTER_VERSION = 'collector_roster_v1';
+const ECOWITT_ENABLED = process.env.ECOWITT_INGESTION_ENABLED === 'true';
+const fetchEcowittReadings = createEcowittReader();
 const BACKEND_ROSTER_MAX_BYTES = 2 * 1024 * 1024;
 const BACKEND_ROSTER_MAX_ENTRIES = 500;
 // How long a backend roster that can no longer be refreshed is still used.
@@ -338,20 +343,20 @@ function strictRosterProjection(entry) {
 
 /**
  * Validate and normalize one roster entry. Returns null (and logs) if invalid.
- * Only the 'ambient' provider is handled here. Provider key material remains
- * outside the typed/configured roster projection.
+ * Provider key material remains outside the typed/configured roster projection.
  */
-function normalizeRosterEntry(entry, index) {
+function normalizeRosterEntry(entry, index, { ecowittEnabled = ECOWITT_ENABLED, expectedProvider } = {}) {
     if (!entry || typeof entry !== 'object') {
         logStructured('warn', 'Skipping malformed roster entry', { index });
         return null;
     }
-    const provider = (entry.provider || 'ambient').toLowerCase();
-    if (provider !== 'ambient') {
-        logStructured('info', 'Skipping non-ambient roster entry', { index, provider });
+    const provider = typeof entry.provider === 'string' ? entry.provider.toLowerCase() : entry.provider;
+    const projected = strictRosterProjection(entry);
+    if (expectedProvider && (provider || 'ambient') !== expectedProvider) {
+        logStructured('info', 'Skipping entry for a different provider', { index });
         return null;
     }
-    const strict = validateStationRoster([strictRosterProjection(entry)]);
+    const strict = validateStationRoster([projected], { ecowittEnabled });
     if (!strict.ok) {
         logStructured('warn', 'Skipping roster entry missing required fields', {
             index,
@@ -373,13 +378,13 @@ function normalizeRosterEntry(entry, index) {
     };
 }
 
-function finalizeRoster(list, source) {
-    const entries = list.map(normalizeRosterEntry).filter(Boolean);
+function finalizeRoster(list, source, options) {
+    const entries = list.map((entry, index) => normalizeRosterEntry(entry, index, options)).filter(Boolean);
     if (list.length > 0 && entries.length === 0) {
         logStructured('error', 'Roster rejected fail-closed', { roster_source: source, entry_count: list.length });
         return { entries: [], source: 'invalid' };
     }
-    const strict = validateStationRoster(entries.map(strictRosterProjection));
+    const strict = validateStationRoster(entries.map(strictRosterProjection), { ecowittEnabled: ECOWITT_ENABLED });
     if (!strict.ok) {
         logStructured('error', 'Roster rejected fail-closed', {
             roster_source: source,
@@ -396,7 +401,10 @@ function finalizeRoster(list, source) {
 // ---------------------------------------------------------------------------
 // The last backend roster that could be read, kept in this process's memory
 // only. It is never written to disk and never logged: it holds provider keys.
-const backendRosterMemory = { entries: null, atMs: 0 };
+const backendRosterMemory = {
+    ambient: { entries: null, atMs: 0 },
+    ecowitt: { entries: null, atMs: 0 },
+};
 
 /**
  * The entries of a backend roster answer, each checked ON ITS OWN, or null if
@@ -405,16 +413,19 @@ const backendRosterMemory = { entries: null, atMs: 0 };
  * must not be able to stop the other stations. Duplicates of a device or a
  * station id inside the answer keep the first.
  */
-function backendRosterEntries(data) {
+function backendRosterEntries(data, provider = 'ambient') {
     if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
     if (data.version !== BACKEND_ROSTER_VERSION || !Array.isArray(data.stations)) return null;
-    if (data.stations.length > BACKEND_ROSTER_MAX_ENTRIES) return null;
+    if ((data.provider ?? 'ambient') !== provider || data.stations.length > BACKEND_ROSTER_MAX_ENTRIES) return null;
     const entries = [];
     const macs = new Set();
     const ids = new Set();
     let dropped = 0;
     data.stations.forEach((raw, index) => {
-        const entry = normalizeRosterEntry(raw, index);
+        const entry = normalizeRosterEntry(raw, index, {
+            ecowittEnabled: provider === 'ecowitt',
+            expectedProvider: provider,
+        });
         // A backend entry is only usable with both keys and a position: without
         // a position the pipeline would fall back to the provider's own.
         if (!entry || !entry.apiKey || !entry.appKey
@@ -452,23 +463,30 @@ function mayUseLastGood(res) {
  * { entries, state } with state 'fresh' | 'last_good' | 'none'. Never throws
  * and never logs the answer.
  */
-async function loadBackendRoster(deps = {}) {
+async function loadBackendRoster(deps = {}, provider = 'ambient') {
     const getJson = deps.getJson || ((urlPath) => backendGetJson(
         BACKEND_HOST, BACKEND_PORT, urlPath, WRFCOIN_TOKEN, 8000, BACKEND_ROSTER_MAX_BYTES,
     ));
     const nowMs = typeof deps.nowMs === 'function' ? deps.nowMs() : Date.now();
-    const memory = deps.memory || backendRosterMemory;
+    const memory = (provider === 'ambient' ? deps.memory : deps.ecowittMemory) || backendRosterMemory[provider];
+    let rosterPath = BACKEND_ROSTER_PATH;
+    if (provider === 'ecowitt') {
+        const url = new URL(rosterPath, 'http://backend');
+        url.searchParams.set('provider', 'ecowitt');
+        rosterPath = url.pathname + url.search;
+    }
     let res;
     try {
-        res = await getJson(BACKEND_ROSTER_PATH);
+        res = await getJson(rosterPath);
     } catch (_) {
         res = { status: null };
     }
-    const parsed = res && res.status === 200 ? backendRosterEntries(res.data) : null;
+    const parsed = res && res.status === 200 ? backendRosterEntries(res.data, provider) : null;
     if (parsed) {
         memory.entries = parsed.entries;
         memory.atMs = nowMs;
         logStructured('info', 'Loaded backend collector roster', {
+            provider,
             station_count: parsed.entries.length,
             dropped_entries: parsed.dropped,
         });
@@ -481,6 +499,7 @@ async function loadBackendRoster(deps = {}) {
         memory.atMs = 0;
         // Status only: the body is never logged.
         logStructured('warn', 'Backend collector roster refused or not a roster; backend stations dropped', {
+            provider,
             http_status: res.status,
             dropped_station_count: had,
         });
@@ -489,6 +508,7 @@ async function loadBackendRoster(deps = {}) {
     if (Array.isArray(memory.entries) && ageMs >= 0 && ageMs <= BACKEND_ROSTER_MAX_AGE_MS) {
         // Status only: the body is never logged, redacted or not.
         logStructured('warn', 'Backend collector roster unavailable; using the last good one in memory', {
+            provider,
             http_status: res ? res.status : null,
             station_count: memory.entries.length,
             age_seconds: Math.round(ageMs / 1000),
@@ -497,6 +517,7 @@ async function loadBackendRoster(deps = {}) {
     }
     memory.entries = null;
     logStructured('warn', 'Backend collector roster unavailable; no usable earlier answer', {
+        provider,
         http_status: res ? res.status : null,
     });
     return { entries: [], state: 'none' };
@@ -546,12 +567,14 @@ async function loadRoster(deps = {}) {
         logStructured('error', 'Roster file unreadable; backend roster not used this cycle', {});
         return { entries: [], source: file.source };
     }
+    const ecowittEnabled = deps.ecowittEnabled ?? ECOWITT_ENABLED;
     const backend = await loadBackendRoster(deps);
-    const merged = mergeRosters(file.entries, backend.entries);
+    const ecowitt = ecowittEnabled ? await loadBackendRoster(deps, 'ecowitt') : { entries: [] };
+    const merged = mergeRosters(file.entries, [...backend.entries, ...ecowitt.entries]);
     for (const drop of merged.dropped) {
-        logStructured('warn', 'Backend roster entry dropped: the file wins', drop);
+        logStructured('warn', 'Backend roster entry dropped: duplicate device or station id', drop);
     }
-    const strict = validateStationRoster(merged.entries.map(strictRosterProjection));
+    const strict = validateStationRoster(merged.entries.map(strictRosterProjection), { ecowittEnabled });
     if (!strict.ok) {
         // Cannot happen after the merge; if it does, the file alone is used.
         logStructured('error', 'Merged roster failed validation; using the file only', {
@@ -583,11 +606,8 @@ async function loadPrimaryRoster() {
                 station_count: list.length,
             });
             return finalizeRoster(list, 'file');
-        } catch (err) {
-            logStructured('error', 'Failed to read credentials fixture', {
-                file: CREDENTIALS_FILE,
-                error_message: err.message,
-            });
+        } catch (_) {
+            logStructured('error', 'Failed to read credentials fixture', { file: CREDENTIALS_FILE });
             return { entries: [], source: 'none', unreadable: true };
         }
     }
@@ -607,7 +627,7 @@ async function loadPrimaryRoster() {
         backend: `${BACKEND_HOST}:${BACKEND_PORT}`,
         station_count: res.data.length,
     });
-    return finalizeRoster(res.data, 'backend');
+    return finalizeRoster(res.data, 'backend', { expectedProvider: 'ambient' });
 }
 
 // ---------------------------------------------------------------------------
@@ -725,7 +745,14 @@ function emitCollectorCycleOutcome(stationId, result, emit = null) {
 
 async function processContributor(station, ctx) {
     const tag = `${station.stationId} / ${station.ownerAddress.slice(0, 10)}…`;
-    const fetchStationReadingsFn = ctx.fetchStationReadings || fetchStationReadings;
+    const ecowittEnabled = ctx.ecowittEnabled ?? ECOWITT_ENABLED;
+    const provider = station.provider || 'ambient';
+    if (provider !== 'ambient' && !(provider === 'ecowitt' && ecowittEnabled)) {
+        return { stationId: station.stationId, committed: 0, failed: 0, skipped: true, reason: 'unsupported_provider' };
+    }
+    const fetchStationReadingsFn = provider === 'ecowitt'
+        ? (ctx.fetchEcowittReadings || fetchEcowittReadings)
+        : (ctx.fetchStationReadings || fetchStationReadings);
     const submitStationReadingsFn = ctx.submitStationReadings || submitStationReadings;
     const emitCycleOutcome = ctx.emitCycleOutcome || null;
     const finish = (result) => ctx.dryRun
@@ -880,13 +907,14 @@ function formatContributorResultStatus(result) {
 // Main
 // ---------------------------------------------------------------------------
 async function main() {
-    console.log('=== Multi-Contributor Ambient Weather → WRFCoin Pipeline ===\n');
+    console.log('=== Multi-Contributor Weather Station → WRFCoin Pipeline ===\n');
     console.log(formatRuntimeReport(config, {
         dry_run: DRY_RUN,
         backend: `${BACKEND_HOST}:${BACKEND_PORT}`,
         multi_tenant_disabled: MULTI_TENANT_DISABLED,
         credentials_file: CREDENTIALS_FILE || 'none',
         backend_roster: BACKEND_ROSTER,
+        ecowitt_enabled: ECOWITT_ENABLED,
         loop_seconds: LOOP_SECONDS > 0 ? Math.max(MIN_LOOP_SECONDS, LOOP_SECONDS) : 0,
         max_age_minutes: MAX_AGE_MINUTES,
         ambient_readings_limit: READINGS_LIMIT,
@@ -979,7 +1007,7 @@ async function main() {
 
     const results = [];
     for (const station of entries) {
-        // Sequential, not parallel: respects Ambient Weather's 1 req/sec limit
+        // Sequential: respects provider pacing
         // and keeps node block production ordered. Per-contributor try/catch
         // inside processContributor guarantees isolation.
         results.push(await processContributor(station, ctx));
