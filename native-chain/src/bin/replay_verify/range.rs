@@ -67,6 +67,8 @@ const WINDOW: u64 = 200;
 pub const USAGE: &str = "usage:
   replay_verify --range-export DB ARCHIVE EVERY TO     write blocks, windows, block 1 and the
                                                        node's own checkpoints at boundaries
+  replay_verify --range-node-checkpoints DB OUT EVERY  list the checkpoints DB holds; write each
+                                                       one at a multiple of EVERY as OUT/cp-H.ckpt
   replay_verify --range-seed ARCHIVE [TO]              one process from genesis: write missing
                                                        checkpoints, check existing ones
   replay_verify --range-worker ARCHIVE A B             replay A+1..=B from cp-A, check against cp-B
@@ -249,6 +251,61 @@ fn install_protocol_from(block1: &Block) -> Result<(), String> {
         .map_err(|e| format!("block 1's protocol schedule could not be resolved: {e}"))?;
     wrfcoin_native_chain::upgrade::install_schedule_extension_authority_for_block1(block1);
     Ok(())
+}
+
+// ----------------------------------------------------------------- node checkpoints
+
+/// List every checkpoint `db` holds (newest first, the genesis anchor left
+/// out) and write each one whose height is a multiple of `every` as
+/// `out/cp-H.ckpt`, in the same archive encoding [`export`] writes. Used to
+/// collect a producer's own checkpoints from an offline DB copy, which holds
+/// only the few checkpoints the node has not yet pruned, at heights the tip
+/// alone decides; no block range or tip has to be known in advance.
+///
+/// `db` is opened read-only ([`Storage::open_read_only`]): this never creates
+/// or changes it. Prints one `NODE_CHECKPOINTS held=[..] written=[..]` line.
+/// A checkpoint the node's decoder refuses reads as absent (the storage
+/// reader's own rule), which ends the walk; the line says so.
+pub fn node_checkpoints(db: &Path, out: &Path, every: u64) -> Result<(Vec<u64>, Vec<u64>), String> {
+    if every == 0 {
+        return Err("EVERY must be positive".into());
+    }
+    let storage = Storage::open_read_only(db).map_err(|e| format!("open {}: {e}", db.display()))?;
+    let block1 = storage
+        .load_blocks_range(1, 1)
+        .map_err(|e| format!("block 1: {e}"))?
+        .into_iter()
+        .next()
+        .ok_or("block 1 missing")?;
+    install_protocol_from(&block1)?;
+
+    let (mut held, mut written) = (Vec::new(), Vec::new());
+    let mut cursor = u64::MAX;
+    loop {
+        match storage.load_checkpoint_at_or_before(cursor) {
+            Ok(Some((h, state))) if h > 0 => {
+                held.push(h);
+                if h % every == 0 {
+                    std::fs::create_dir_all(out)
+                        .map_err(|e| format!("mkdir {}: {e}", out.display()))?;
+                    write_atomic(
+                        &cp_path(out, h),
+                        &encode_checkpoint_archive_bytes(&state, h)
+                            .map_err(|e| format!("encode cp-{h}: {e}"))?,
+                    )?;
+                    written.push(h);
+                }
+                cursor = h - 1;
+            },
+            Ok(_) => break,
+            Err(e) => return Err(format!("checkpoint at or below {cursor}: {e}")),
+        }
+    }
+    println!(
+        "NODE_CHECKPOINTS held={held:?} written={written:?} every={every} \
+         (an undecodable checkpoint reads as absent and ends the list)"
+    );
+    Ok((held, written))
 }
 
 // ----------------------------------------------------------------- export
@@ -887,6 +944,12 @@ pub fn main(args: &[String]) -> i32 {
         (Some("--range-export"), Some(db)) => match (arg(2), num(3), num(4)) {
             (Some(a), Some(every), Some(to)) => {
                 export(Path::new(db), Path::new(a), every, to).map(|_| 0)
+            },
+            _ => Err(USAGE.into()),
+        },
+        (Some("--range-node-checkpoints"), Some(db)) => match (arg(2), num(3)) {
+            (Some(o), Some(every)) => {
+                node_checkpoints(Path::new(db), Path::new(o), every).map(|_| 0)
             },
             _ => Err(USAGE.into()),
         },

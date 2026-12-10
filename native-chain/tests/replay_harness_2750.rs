@@ -1015,3 +1015,66 @@ async fn parallel_ranges_join_and_a_tampered_checkpoint_breaks_the_seam() {
     let _ = std::fs::remove_dir_all(&archive);
     let _ = std::fs::remove_file(&fixture.db_path);
 }
+
+/// `--range-node-checkpoints` on the producer-built fixture chain (node
+/// checkpoints at 4 and 8): it lists what the DB holds without being told a
+/// tip, writes only the multiples of EVERY, never changes or creates the DB,
+/// and the files it writes are archive checkpoints the range replay accepts.
+#[tokio::test]
+async fn node_checkpoints_lists_held_heights_and_writes_usable_archive_checkpoints() {
+    let fixture = build_fixture("nodecp").await;
+    assert_eq!(fixture.blocks, 8, "the fixture is 8 blocks with checkpoints at 4 and 8");
+    let governance_hex = {
+        let mut rng = StdRng::seed_from_u64(2_055_216);
+        PublicKey::from_private_key(&PrivateKey::generate(&mut rng)).to_hex()
+    };
+    let root = std::env::temp_dir().join(format!("wrfcoin-r48-nodecp-{}", fastrand::u64(..)));
+    let archive = root.join("archive");
+    let only8 = root.join("only8");
+    let a = archive.to_str().expect("utf8 path");
+    let db = fixture.db_path.to_str().expect("utf8 path");
+
+    let missing = root.join("missing.redb");
+    let (code, out) = range_cli(
+        &["--range-node-checkpoints", missing.to_str().expect("utf8"), a, "4"],
+        &governance_hex,
+    );
+    assert_ne!(code, 0, "{out}");
+    assert!(!missing.exists(), "the mode created the missing input DB");
+
+    // An archive whose node checkpoints are then removed, so the range
+    // replay below can only pass on the files this mode writes.
+    let (code, out) = range_cli(&["--range-export", db, a, "4", "8"], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    for h in [4, 8] {
+        std::fs::remove_file(archive.join(format!("cp-{h}.ckpt"))).expect("remove exported cp");
+    }
+    let db_before = std::fs::read(&fixture.db_path).expect("read fixture db");
+
+    let (code, out) = range_cli(&["--range-node-checkpoints", db, a, "4"], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("NODE_CHECKPOINTS held=[8, 4] written=[8, 4] every=4"), "{out}");
+
+    let o8 = only8.to_str().expect("utf8 path");
+    let (code, out) = range_cli(&["--range-node-checkpoints", db, o8, "8"], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("NODE_CHECKPOINTS held=[8, 4] written=[8] every=8"), "{out}");
+    let mut names: Vec<String> = std::fs::read_dir(&only8)
+        .expect("read only8")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["cp-8.ckpt".to_string()]);
+
+    assert!(
+        std::fs::read(&fixture.db_path).expect("read fixture db") == db_before,
+        "the mode changed the input DB"
+    );
+
+    let (code, out) = range_cli(&["--range-parallel", a, "2"], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("SEAMS_OK: 0..=8 in 2 ranges, 8 blocks"), "{out}");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&fixture.db_path);
+}
