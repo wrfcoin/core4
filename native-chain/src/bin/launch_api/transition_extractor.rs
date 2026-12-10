@@ -787,8 +787,10 @@ fn derive_low_quality_streak_transitions_from_producer_state(
                         quality_policy.low_quality_slash_streak
                     ),
                 };
+                // `replay_state` is a view (stale root, see
+                // `pre_reward_state_for_replay`); its root is never read.
                 if replay_state
-                    .apply_transitions_batch(std::iter::once(slash.clone()))
+                    .apply_transitions_batch_deferring_root(std::iter::once(slash.clone()))
                     .is_ok()
                 {
                     transitions.push(slash);
