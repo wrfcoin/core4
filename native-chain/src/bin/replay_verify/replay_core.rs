@@ -341,19 +341,6 @@ where
     }
 }
 
-/// Append an applied block to the chain and refresh the effective feature
-/// schedule, as `apply_p2p_block_at` does after `add_block` (#3332), so the
-/// next block is extracted and applied under the schedule this one left in
-/// force. `Err` names a chain-continuity failure.
-pub fn commit_replayed_block(chain: &mut Blockchain, block: Block) -> Result<(), String> {
-    let height = block.height;
-    chain
-        .add_block(block)
-        .map_err(|e| format!("block {height} failed chain-continuity validation: {e}"))?;
-    refresh_schedule_from_canonical_state(&chain.state, "replay_verify applied block");
-    Ok(())
-}
-
 /// Replay with an observer for every stored checkpoint comparison (#3317).
 /// Diagnostics use this even when the final verdict is not per-block verified.
 pub fn replay_persisted_chain_with_checkpoint_observer<F>(
@@ -563,9 +550,15 @@ where
             }
         }
 
-        if let Err(reason) = commit_replayed_block(&mut chain, block) {
-            return ReplayVerdict::Unverified { reason };
+        if let Err(e) = chain.add_block(block) {
+            return ReplayVerdict::Unverified {
+                reason: format!("block {height} failed chain-continuity validation: {e}"),
+            };
         }
+        // #3332: the canonical state changed — the same refresh
+        // `apply_p2p_block_at` runs after `add_block`, so the next block is
+        // extracted and applied under the schedule this block left in force.
+        refresh_schedule_from_canonical_state(&chain.state, "replay_verify applied block");
 
         blocks_replayed += 1;
         last_height = height;

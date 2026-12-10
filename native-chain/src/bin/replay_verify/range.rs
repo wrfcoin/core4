@@ -58,7 +58,7 @@ use wrfcoin_native_chain::storage::{
 use wrfcoin_native_chain::upgrade::refresh_schedule_from_canonical_state;
 
 use crate::canonical::canonical_digest;
-use crate::replay_core::{apply_and_assert_block, commit_replayed_block};
+use crate::replay_core::apply_and_assert_block;
 
 /// Blocks before a range start that the worker loads as its chain window
 /// (the node's restart window is of the same order).
@@ -222,12 +222,19 @@ fn recomputed_root(state: &State) -> String {
     copy.state_root.to_string()
 }
 
-fn install_protocol(archive: &Path) -> Result<(), String> {
+fn read_block1(archive: &Path) -> Result<Block, String> {
     let path = archive.join("block-1.bin");
     let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let block1: Block =
         bincode::deserialize(&bytes).map_err(|e| format!("decode {}: {e}", path.display()))?;
-    install_protocol_from(&block1)
+    if block1.height != 1 {
+        return Err(format!("block-1.bin holds height {}", block1.height));
+    }
+    Ok(block1)
+}
+
+fn install_protocol(archive: &Path) -> Result<(), String> {
+    install_protocol_from(&read_block1(archive)?)
 }
 
 /// Checkpoint decoding and block apply both read the chain's protocol, so
@@ -366,6 +373,14 @@ enum Mode {
 type Start = (Blockchain, String, String, String, &'static str, String);
 
 fn start_chain(archive: &Path, boundaries: &[u64], from: u64) -> Result<Start, String> {
+    // A range worker comes to hold a chain here, so it reaches the block-1
+    // inputs here (schedule_extension_node_paths_3277 ledger): protocol
+    // version + base schedule, and the schedule-extension authority. Both
+    // are needed before the checkpoint decodes and before any block applies.
+    let block1 = read_block1(archive)?;
+    wrfcoin_shared_protocol::crypto::chain_binding::install_protocol_from_block1(&block1)
+        .map_err(|e| format!("block 1's protocol schedule could not be resolved: {e}"))?;
+    wrfcoin_native_chain::upgrade::install_schedule_extension_authority_for_block1(&block1);
     let (_bytes, sha, state) = load_cp(archive, from)?;
     let stored = state.state_root.to_string();
     let recomputed = recomputed_root(&state);
@@ -441,7 +456,6 @@ fn run_range_inner(archive: &Path, from: u64, to: u64, mode: Mode) -> Result<Ran
     if !boundaries.contains(&from) || !boundaries.contains(&to) {
         return Err(format!("{from} and {to} must both be archive boundaries"));
     }
-    install_protocol(archive)?;
     let (mut chain, start_sha, start_digest, start_root, anchor, start_tip) =
         start_chain(archive, &boundaries, from)?;
 
@@ -477,7 +491,15 @@ fn run_range_inner(archive: &Path, from: u64, to: u64, mode: Mode) -> Result<Ran
             let hash = block
                 .hash
                 .ok_or_else(|| format!("block {height} has no hash"))?;
-            commit_replayed_block(&mut chain, block)?;
+            // As the from-genesis loop and `apply_p2p_block_at`: append, then
+            // refresh the effective schedule from the new state (#3332).
+            chain
+                .add_block(block)
+                .map_err(|e| format!("block {height} failed chain-continuity validation: {e}"))?;
+            refresh_schedule_from_canonical_state(
+                &chain.state,
+                "replay_verify range applied block",
+            );
             result.end_tip_hash = hash.to_string();
             result.blocks_replayed += 1;
         }
