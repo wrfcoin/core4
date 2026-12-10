@@ -2480,8 +2480,10 @@ fn decode_state_checkpoint_migrating(
         }
         .into());
     }
-    // Raw legacy bytes: the pre-envelope writer's codec.
-    bounded_state_decode(bytes, false)
+    // Raw (un-enveloped) bytes: read exactly as the format-20 reader did,
+    // as a format-20 `State` (trailing bytes allowed) with that writer's NFT
+    // codec, then the deployed format10 fallback below.
+    decode_raw_format20(bytes)
         .or_else(|current_error| {
             // Same deployed format10 without the historical envelope remains
             // readable, using the strict frozen decoder before appending.
@@ -2498,6 +2500,34 @@ fn decode_state_checkpoint_migrating(
             }
             .into()
         })
+}
+
+/// Raw (un-enveloped) checkpoint bytes, read the way the format-20 reader
+/// read them: as the format-20 `State` layout with trailing bytes allowed and
+/// NFT properties read as the JSON value. The bytes that layout consumes are
+/// then taken as a format-20 body, the empty weather NFT id set is appended
+/// (format 21), and the result is decoded with the same codec. Anything the
+/// format-20 reader ignored after that layout stays ignored.
+fn decode_raw_format20(bytes: &[u8]) -> Result<State, bincode::Error> {
+    use bincode::Options;
+    use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::{
+        with_nft_properties_as_value, with_positional_codec,
+    };
+    let mut cursor = std::io::Cursor::new(bytes);
+    let _: legacy::state_v20::State = with_positional_codec(|| {
+        with_nft_properties_as_value(|| {
+            bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .allow_trailing_bytes()
+                .with_limit(bytes.len() as u64)
+                .deserialize_from(&mut cursor)
+        })
+    })?;
+    let consumed = usize::try_from(cursor.position())
+        .map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?;
+    let mut body = bytes[..consumed].to_vec();
+    body.extend_from_slice(&[0u8; migrations::EMPTY_WEATHER_NFT_IDS_BYTES]);
+    bounded_state_decode(&body, false)
 }
 
 /// Decode a `State` with bincode's size limit set to the input length (#2881

@@ -1653,4 +1653,54 @@ mod tests {
         bound_legacy.attester_payout_bonds = bound.attester_payout_bonds.clone();
         [base, bound, legacy, marker, bound_legacy]
     }
+
+    /// Raw (un-enveloped) checkpoint bodies written by `origin/main` f6676ab's
+    /// raw path (`bincode(State)` in the positional checkpoint scope, format
+    /// 20): one with payout bindings and no NFT, one with legacy NFTs and
+    /// bindings. Produced by running this test there with
+    /// `WRITE_RAW_FORMAT20_FIXTURES=1`. The reader must read them exactly as
+    /// main's reader does: the same state (same recomputed root, bindings,
+    /// NFTs) for the first, the same codec error for the second.
+    #[test]
+    fn raw_format20_checkpoints_written_by_main_read_as_on_main() {
+        use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::with_positional_codec;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let names = ["checkpoint_raw_v20_bindings_main.bin", "checkpoint_raw_v20_legacy_nfts_main.bin"];
+        if std::env::var_os("WRITE_RAW_FORMAT20_FIXTURES").is_some() {
+            let [_, bound, _, _, bound_legacy] = pre_feature_states();
+            for (name, state) in names.iter().zip([&bound, &bound_legacy]) {
+                let bytes = with_positional_codec(|| bincode::serialize(state)).unwrap();
+                std::fs::write(dir.join(name), bytes).unwrap();
+            }
+        }
+        let outcomes: Vec<String> = names
+            .iter()
+            .map(|name| {
+                let bytes = std::fs::read(dir.join(name)).unwrap();
+                assert_ne!(bytes[..8], CHECKPOINT_ENVELOPE_MAGIC, "raw, not enveloped");
+                match super::super::decode_state_checkpoint(&bytes, 53_000) {
+                    Ok(mut state) => {
+                        state.recalculate_state_root();
+                        format!(
+                            "ok root={:?} nfts={} bonds={} accounts={}",
+                            state.state_root,
+                            state.nfts.len(),
+                            state.attester_payout_bonds.len(),
+                            state.accounts.len()
+                        )
+                    },
+                    Err(e) => format!("err {e}"),
+                }
+            })
+            .collect();
+        println!("RAW_FORMAT20_READER={outcomes:?}");
+        // Main f6676ab's reader on these bytes, verbatim.
+        assert_eq!(
+            outcomes,
+            [
+                "ok root=Hash([233, 7, 141, 104, 102, 124, 71, 238, 29, 49, 43, 231, 14, 44, 138, 172, 24, 146, 90, 194, 82, 192, 77, 236, 201, 198, 12, 216, 171, 199, 50, 138]) nfts=0 bonds=2 accounts=0",
+                "err EXIT_INCOMPATIBLE_CHECKPOINT_FORMAT: the pre-envelope (unversioned) checkpoint/snapshot at height 53000 cannot be decoded with this binary's persistence layout (decode detail: Bincode does not support the serde::Deserializer::deserialize_any method). If this volume was written by an OLDER binary, this is a persistence-format gap, not damage — the layout changed between builds (#2727; e.g. #2508 inserted State/CommitRecord fields mid-struct) and the binary that wrote the volume can still read it. Refusing to start rather than misread persisted state. Operator options, decided BEFORE restarting: (1) roll the image back to the binary that wrote this volume — if that reads the volume fine, this was the format gap, not corruption; (2) reset the data volume and rejoin via snapshot (infra/testnet: test_reset_node_from_genesis.sh); (3) point the node at a fresh data directory. There is no in-place migration.",
+            ]
+        );
+    }
 }
