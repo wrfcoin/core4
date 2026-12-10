@@ -1458,6 +1458,27 @@ pub enum ConsensusFeature {
     /// Schedulable only on a chain instance with a pinned registrar key, like
     /// `station_registrar_key`. Scheduling is the owner's signature only.
     StationRegistrarWebV1,
+    /// A passkey (WebAuthn P-256) wallet can own a weather station.
+    ///
+    /// From activation:
+    /// - a station registration may carry `owner_passkey` in place of the
+    ///   ed25519 `owner_pubkey`/`owner_signature`: the credential must derive
+    ///   `owner_address`, its rp_id must be the pinned station-owner rp_id
+    ///   (owner ruling 2026-11-09), and the assertion must verify over the
+    ///   ownership message under its own tag (`wrfcoin_passkey_station_owner_v1`).
+    ///   The governance preimage binds the passkey key, as it binds
+    ///   `owner_pubkey`. The registrar paths (phone and website) stay ed25519-only.
+    /// - the `set_submitter_key` owner action may be signed by the owner's
+    ///   passkey (`wrfcoin_passkey_station_action_v1`), so a passkey owner can
+    ///   approve the relay or device key that signs its readings.
+    ///
+    /// Payout routing is unchanged (rewards pay the registered owner address).
+    /// Below activation the new members are ignored, so every payload, preimage,
+    /// block and state root is byte-identical to a binary without it.
+    ///
+    /// Appended LAST at wire ordinal 47. Unscheduled, and not live-schedulable
+    /// until the website/backend side can produce passkey proofs.
+    PasskeyStationOwner,
 }
 
 /// The retirement feature for each slot of a `BOND_ADMISSION_KEY_PINS` row,
@@ -1635,6 +1656,12 @@ pub fn pq_hybrid_sig_v1_active(height: u64) -> bool {
     feature_active(ConsensusFeature::PqHybridSigV1, height)
 }
 
+/// Whether `passkey_station_owner` (a passkey wallet owns a station) is in
+/// force at `height`.
+pub fn passkey_station_owner_active(height: u64) -> bool {
+    feature_active(ConsensusFeature::PasskeyStationOwner, height)
+}
+
 impl ConsensusFeature {
     /// Every feature this binary implements, in declaration order.
     pub const ALL: &'static [ConsensusFeature] = &[
@@ -1685,6 +1712,7 @@ impl ConsensusFeature {
         Self::BftFinalityV1,
         Self::PqHybridSigV1,
         Self::StationRegistrarWebV1,
+        Self::PasskeyStationOwner,
     ];
 
     /// The stable name the genesis schedule carries.
@@ -1737,6 +1765,7 @@ impl ConsensusFeature {
             Self::BftFinalityV1 => "bft_finality_v1",
             Self::PqHybridSigV1 => "pq_hybrid_sig_v1",
             Self::StationRegistrarWebV1 => "station_registrar_web_v1",
+            Self::PasskeyStationOwner => "passkey_station_owner",
         }
     }
 
@@ -1831,7 +1860,11 @@ impl ConsensusFeature {
             | Self::TransferFeeBurn
             // Retired: superseded by `forecast_late_score_v2`, which every
             // earlier binary halts on; never scheduled under this name.
-            | Self::ForecastLateScore => false,
+            | Self::ForecastLateScore
+            // Wired and tested; made schedulable in the release that ships it,
+            // once the website/backend can produce passkey owner proofs and
+            // the determinism differential has passed. The owner signs it.
+            | Self::PasskeyStationOwner => false,
             Self::NodeShareSettlement => node_share_activation_ready(node_genesis_hash),
             Self::DomainSeparatedPreimages
             | Self::AccountAuthorizationDispatch
@@ -1970,6 +2003,9 @@ impl ConsensusFeature {
             // The registrar shape rule, the registrar apply arm, the per-block
             // slot and producer selection read it.
             Self::StationRegistrarWebV1 => true,
+            // The registration step (owner proof + preimage) and the
+            // set_submitter_key owner-action check read it.
+            Self::PasskeyStationOwner => true,
             // The contribution reward reads it (late-data reduction).
             Self::LateDataPay => true,
             // The owner-action extractor, admission, apply and the commit check read it.
@@ -2093,11 +2129,13 @@ mod forecast_skill_baseline_tests {
             (45, ConsensusFeature::PqHybridSigV1),
             // Website-class station registrar, appended at 46.
             (46, ConsensusFeature::StationRegistrarWebV1),
+            // Passkey station owner, appended at 47.
+            (47, ConsensusFeature::PasskeyStationOwner),
         ] {
             assert_eq!(ConsensusFeature::ALL[ordinal as usize], feature);
             assert_eq!(bincode::serialize(&feature).unwrap(), ordinal.to_le_bytes());
         }
-        assert_eq!(ConsensusFeature::ALL.len(), 47);
+        assert_eq!(ConsensusFeature::ALL.len(), 48);
         assert_eq!(
             ConsensusFeature::ALL[13],
             ConsensusFeature::ScheduleExtension

@@ -561,6 +561,22 @@ impl VerifyCost for Transaction {
         {
             work.ecdsa = work.ecdsa.saturating_add(1);
         }
+        // `passkey_station_owner`: a station registration or owner action
+        // (both ride `StationRegistration`) carrying a well-formed
+        // `owner_passkey` member is charged one P-256 verification.
+        // Fail-expensive: charged whenever the member is present, even where an
+        // ed25519 proof wins or verification refuses it. Below activation this
+        // is exactly `verify_work`.
+        if self.tx_type == TransactionType::StationRegistration
+            && crate::crypto::chain_binding::passkey_station_owner_active(height)
+            && self
+                .data
+                .as_deref()
+                .and_then(crate::accounts::passkey_station::owner_passkey_member)
+                .is_some()
+        {
+            work.ecdsa = work.ecdsa.saturating_add(1);
+        }
         work
     }
 }

@@ -41,8 +41,8 @@ fn feature_is_registered_at_ordinal_45_unscheduled_and_held_in_stage_2a() {
     assert_eq!(ConsensusFeature::parse(NAME), Some(feature));
     assert_eq!(bincode::serialize(&feature).unwrap(), 45u32.to_le_bytes());
     assert_eq!(ConsensusFeature::ALL.get(45), Some(&feature));
-    // `station_registrar_web_v1` (46) is appended last.
-    assert_eq!(ConsensusFeature::ALL.len(), 47);
+    // `station_registrar_web_v1` (46) and `passkey_station_owner` (47) are appended last.
+    assert_eq!(ConsensusFeature::ALL.len(), 48);
     assert!(feature.has_behaviour());
     assert_eq!(KNOWN_FEATURES.get(45), Some(&NAME));
     assert_eq!(KNOWN_FEATURES.len(), ConsensusFeature::ALL.len());
