@@ -394,6 +394,49 @@ pub const REGISTRAR_ROUTES: &[(&str, &str)] = &[
     ("GET", "/transactions/oracle/pending"),
 ];
 
+/// The same list matched against a raw method and path (no query), for code
+/// that runs before routing (the rate limiter): each `{param}` in a pattern
+/// matches exactly one non-empty path segment.
+pub fn registrar_path_allowed(method: &str, path: &str) -> bool {
+    REGISTRAR_ROUTES.iter().any(|(allowed_method, pattern)| {
+        if *allowed_method != method {
+            return false;
+        }
+        let mut want = pattern.split('/');
+        let mut have = path.split('/');
+        loop {
+            match (want.next(), have.next()) {
+                (None, None) => return true,
+                (Some(w), Some(h)) if w.starts_with('{') && w.ends_with('}') => {
+                    if h.is_empty() {
+                        return false;
+                    }
+                },
+                (Some(w), Some(h)) if w == h => {},
+                _ => return false,
+            }
+        }
+    })
+}
+
+/// Does this bearer earn the authenticated rate budget on this request? Any
+/// configured token does, except the registrar's scoped token, which earns it
+/// only on its own routes and is counted as anonymous everywhere else.
+pub fn bearer_earns_authenticated_budget(
+    store: &FxHashMap<String, AuthPrincipal>,
+    token: &str,
+    method: &str,
+    path: &str,
+) -> bool {
+    match principal_for_token(store, token) {
+        Some(principal) if principal.role == ApiRole::Registrar => {
+            registrar_path_allowed(method, path)
+        },
+        Some(_) => true,
+        None => false,
+    }
+}
+
 fn registrar_route_allowed(req: &HttpRequest) -> bool {
     let Some(pattern) = req.match_pattern() else {
         return false;

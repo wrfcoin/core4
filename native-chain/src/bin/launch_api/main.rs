@@ -19432,6 +19432,10 @@ mod tests {
         assert!(routes.len() >= 150, "route parse looks blind: {} routes", routes.len());
         for allowed in crate::helpers::REGISTRAR_ROUTES {
             assert!(
+                crate::helpers::registrar_path_allowed(allowed.0, &registrar_sweep_uri(allowed.1)),
+                "the rate limiter's path matcher must admit {allowed:?}"
+            );
+            assert!(
                 routes.iter().any(|(m, p)| m == allowed.0 && p == allowed.1),
                 "REGISTRAR_ROUTES names {allowed:?}, which routes/mod.rs does not register"
             );
@@ -19447,6 +19451,10 @@ mod tests {
             }
             swept += 1;
             let uri = registrar_sweep_uri(pattern);
+            assert!(
+                !crate::helpers::registrar_path_allowed(method, &uri),
+                "{method} {pattern}: the rate limiter's path matcher must agree with REGISTRAR_ROUTES"
+            );
             let body = if method == "GET" { "" } else { "{}" };
             let anon = registrar_sweep_call!(&app, method, &uri, None, body);
             let reg = registrar_sweep_call!(&app, method, &uri, Some(TEST_REGISTRAR_TOKEN), body); // secret-leak-ok: test-only constant token
