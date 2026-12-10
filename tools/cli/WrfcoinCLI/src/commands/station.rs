@@ -209,6 +209,13 @@ pub enum StationCommands {
         /// Output artifact path.
         #[clap(long, required_unless_present = "check")]
         out: Option<PathBuf>,
+
+        /// `station_registrar_web_v1`: the row is a NEW website station
+        /// (`personal-weather-station`, a `pws-` id) and is checked by the
+        /// website rule. Without it only phone rows are accepted, as before.
+        /// A website registration applies only once that feature is active.
+        #[clap(long)]
+        web: bool,
     },
 
     /// Build the commit and reveal request bodies for one observation.
@@ -770,6 +777,7 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
             key_file,
             submitted_at,
             out,
+            web,
         } => {
             super::station_registrar::registrar_sign(super::station_registrar::RegistrarSignArgs {
                 row_file,
@@ -781,6 +789,7 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
                 key_file: key_file.as_ref(),
                 submitted_at: *submitted_at,
                 out: out.as_ref(),
+                web: *web,
             })
         },
         StationCommands::BuildObservation {

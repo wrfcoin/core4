@@ -26,7 +26,8 @@ fn feature_is_registered_at_ordinal_43_unscheduled_and_held_from_live_scheduling
     assert_eq!(bincode::serialize(&feature).unwrap(), 43u32.to_le_bytes());
     assert_eq!(ConsensusFeature::ALL.get(43), Some(&feature));
     // `bft_finality_v1` (44) and `pq_hybrid_sig_v1` (45) follow `crypto_agility_v1` (43).
-    assert_eq!(ConsensusFeature::ALL.len(), 46);
+    // `station_registrar_web_v1` (46) is appended last.
+    assert_eq!(ConsensusFeature::ALL.len(), 47);
     assert!(feature.has_behaviour());
     assert_eq!(KNOWN_FEATURES.get(43), Some(&NAME));
     assert_eq!(KNOWN_FEATURES.len(), ConsensusFeature::ALL.len());

@@ -4405,6 +4405,26 @@ impl Transaction {
         network_id: &str,
         genesis_hash: &str,
     ) -> bool {
+        self.verify_station_registrar_authorization_for_class(
+            chain_id,
+            network_id,
+            genesis_hash,
+            false,
+        )
+    }
+
+    /// [`Self::verify_station_registrar_authorization_with_domain`], with
+    /// `web` choosing the rule set: `true` checks the payload as consensus
+    /// does once `station_registrar_web_v1` is in force (a website station by
+    /// the website rule, a phone by the phone rule); `false` is the phone-only
+    /// rule. Offline (CLI) only; no node calls it.
+    pub fn verify_station_registrar_authorization_for_class(
+        &self,
+        chain_id: &str,
+        network_id: &str,
+        genesis_hash: &str,
+        web: bool,
+    ) -> bool {
         let registrar_keys =
             crate::governance::schedule_extension::station_registrar_keys(genesis_hash);
         if registrar_keys.is_empty() {
@@ -4423,7 +4443,8 @@ impl Transaction {
             return false;
         }
         self.parse_station_registration().is_some_and(|payload| {
-            crate::consensus::station_registrar::registrar_shape_refusal(&payload, false).is_none()
+            crate::consensus::station_registrar::registrar_shape_refusal_at(&payload, false, web)
+                .is_none()
         })
     }
 
@@ -4573,9 +4594,15 @@ impl Transaction {
             return None;
         }
         let payload = self.parse_station_registration()?;
-        crate::consensus::station_registrar::registrar_shape_refusal(&payload, fixed)
-            .is_none()
-            .then_some(StationRegistrationAuthority::Registrar)
+        // Below `station_registrar_web_v1` this is `registrar_shape_refusal`
+        // exactly as before (phones only).
+        crate::consensus::station_registrar::registrar_shape_refusal_at(
+            &payload,
+            fixed,
+            crate::consensus::station_registrar::station_registrar_web_active(block_height),
+        )
+        .is_none()
+        .then_some(StationRegistrationAuthority::Registrar)
     }
 
     /// The ONE entry point every extractor uses for a station-registration tx

@@ -6329,6 +6329,17 @@ impl State {
                 {
                     return Err(StateError::InvalidTransition);
                 }
+                // `station_registrar_web_v1`: a website-class registrar
+                // transition is never extracted below its activation; refuse
+                // one there for the same reason.
+                if crate::consensus::station_registrar::RegistrarClass::of(&station.hardware_model)
+                    == crate::consensus::station_registrar::RegistrarClass::Web
+                    && !crate::consensus::station_registrar::station_registrar_web_active(
+                        block_height,
+                    )
+                {
+                    return Err(StateError::InvalidTransition);
+                }
                 let station_id = station.station_id.clone();
                 let refusal =
                     crate::consensus::station_registrar::registrar_state_refusal(self, &station);

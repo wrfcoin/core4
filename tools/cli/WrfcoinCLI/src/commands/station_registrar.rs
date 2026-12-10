@@ -28,7 +28,9 @@ use serde_json::{Value, json};
 
 use wrfcoin_cli::constants::MAX_STATION_ARTIFACT_BYTES;
 use wrfcoin_shared_protocol::blockchain::transaction::Transaction;
-use wrfcoin_shared_protocol::consensus::station_registrar::registrar_shape_refusal;
+use wrfcoin_shared_protocol::consensus::station_registrar::{
+    registrar_shape_refusal, web_shape_refusal,
+};
 use wrfcoin_shared_protocol::crypto::chain_binding::ConsensusFeature;
 use wrfcoin_shared_protocol::crypto::domain_signing::is_authorized_oracle_governance;
 use wrfcoin_shared_protocol::crypto::signature::PublicKey;
@@ -69,6 +71,8 @@ pub(crate) struct RegistrarSignArgs<'a> {
     pub key_file: Option<&'a PathBuf>,
     pub submitted_at: Option<i64>,
     pub out: Option<&'a PathBuf>,
+    /// `station_registrar_web_v1`: a website row, checked by the website rule.
+    pub web: bool,
 }
 
 pub(crate) fn registrar_sign(args: RegistrarSignArgs<'_>) -> Result<Value> {
@@ -95,6 +99,11 @@ pub(crate) fn registrar_sign(args: RegistrarSignArgs<'_>) -> Result<Value> {
         return Err(anyhow!(
             "this build pins no station registrar key for chain instance {genesis}; \
              nothing it signs could apply there"
+        ));
+    }
+    if args.web && !ConsensusFeature::StationRegistrarWebV1.schedulable(Some(genesis)) {
+        return Err(anyhow!(
+            "this build cannot register website stations on chain instance {genesis}"
         ));
     }
     let (check, key_file, submitted_at, out) =
@@ -133,8 +142,14 @@ pub(crate) fn registrar_sign(args: RegistrarSignArgs<'_>) -> Result<Value> {
     // Owner proof verified and bound to the address, or refused.
     let prepared = prepare_registration(&registration, None, args.chain_id, args.network_id)?;
     // The chain's own rule, on the exact payload that would be signed. The
-    // f64 form: the fixed-point form is not built here.
-    if let Some(reason) = registrar_shape_refusal(&prepared.payload, false) {
+    // f64 form: the fixed-point form is not built here. `--web` takes the
+    // website rule and nothing else; without it, the phone rule as before.
+    let refusal = if args.web {
+        web_shape_refusal(&prepared.payload, false)
+    } else {
+        registrar_shape_refusal(&prepared.payload, false)
+    };
+    if let Some(reason) = refusal {
         return Err(anyhow!("outside the station registrar limits: {reason}"));
     }
     let station_id = prepared.payload.station_id.clone();
@@ -171,10 +186,11 @@ pub(crate) fn registrar_sign(args: RegistrarSignArgs<'_>) -> Result<Value> {
         .ok_or_else(|| anyhow!("submitted_at is outside the supported timestamp range"))?;
     tx.set_id();
     // The consensus predicate over this build's pins, on the signed bytes.
-    if !tx.verify_station_registrar_authorization_with_domain(
+    if !tx.verify_station_registrar_authorization_for_class(
         args.chain_id,
         args.network_id,
         genesis,
+        args.web,
     ) {
         return Err(anyhow!(
             "this key is not a station registrar key pinned for chain instance {genesis}; \
@@ -304,6 +320,7 @@ mod tests {
             key_file: None,
             submitted_at: None,
             out: None,
+            web: false,
         })
     }
     fn sign(row_file: &Path, genesis: &str, key_file: &PathBuf, out: &PathBuf) -> Result<Value> {
@@ -317,8 +334,91 @@ mod tests {
             key_file: Some(key_file),
             submitted_at: Some(NOW),
             out: Some(out),
+            web: false,
         })
     }
+    /// `station_registrar_web_v1`: a website row signed by `owner`.
+    fn web_row(owner: &PrivateKey, station_id: &str) -> Value {
+        let pk = PublicKey::from_private_key(owner);
+        let owner_address = format!("0x{}", pk.to_address().trim_start_matches("wrf")); // secret-leak-ok: a public address from a test key's public key
+        let message =
+            station_ownership_message_with_domain(CHAIN, NETWORK, station_id, &owner_address);
+        json!({
+            "station_id": station_id,
+            "owner_address": owner_address,
+            "owner_pubkey": pk.to_hex(),
+            "owner_signature": owner.sign(&message).to_hex(),
+            "latitude": 37.4,
+            "longitude": -122.1,
+            "hardware_model": "personal-weather-station",
+            "provenance_class": "real",
+            "data_quality_tier": "unverified",
+        })
+    }
+
+    fn args<'a>(
+        row_file: &'a Path,
+        genesis: &'a str,
+        key_file: Option<&'a PathBuf>,
+        out: Option<&'a PathBuf>,
+        web: bool,
+    ) -> RegistrarSignArgs<'a> {
+        RegistrarSignArgs {
+            row_file,
+            chain_id: CHAIN,
+            network_id: NETWORK,
+            genesis_hash: genesis,
+            expected_nonce: 0,
+            check: key_file.is_none(),
+            key_file,
+            submitted_at: key_file.map(|_| NOW),
+            out,
+            web,
+        }
+    }
+
+    #[test]
+    fn web_flag_checks_and_signs_website_rows_only() {
+        let _domain = pin();
+        let d = dir("web");
+        let owner = key(0xB7);
+        let web_file = write_row(&d, &web_row(&owner, "pws-0123456789abcdef"));
+        // Without --web a website row is outside the (phone) rule, as before.
+        let err = registrar_sign(args(&web_file, &genesis(), None, None, false)).unwrap_err();
+        assert!(err.to_string().contains("phone-barometer"), "{err}");
+        // With --web it passes the check, and signs a tx the website rule accepts.
+        let checked = registrar_sign(args(&web_file, &genesis(), None, None, true)).unwrap();
+        assert_eq!(checked["station_id"], "pws-0123456789abcdef");
+        let out = d.0.join("web.json");
+        let key_file = write_key(&d, REGISTRAR);
+        registrar_sign(args(
+            &web_file,
+            &genesis(),
+            Some(&key_file),
+            Some(&out),
+            true,
+        ))
+        .unwrap();
+        let tx = tx_of(&out);
+        assert!(tx.verify_station_registrar_authorization_for_class(
+            CHAIN,
+            NETWORK,
+            &genesis(),
+            true
+        ));
+        assert!(!tx.verify_station_registrar_authorization_with_domain(CHAIN, NETWORK, &genesis()));
+        // --web refuses a phone row, and any free-text id.
+        let phone_file = d.0.join("phone.json");
+        fs::write(&phone_file, row(&owner).to_string()).unwrap();
+        assert!(registrar_sign(args(&phone_file, &genesis(), None, None, true)).is_err());
+        let named = web_row(&owner, "my-backyard");
+        let named_file = d.0.join("named.json");
+        fs::write(&named_file, named.to_string()).unwrap();
+        assert!(registrar_sign(args(&named_file, &genesis(), None, None, true)).is_err());
+        // An unpinned chain is refused before anything else.
+        assert!(registrar_sign(args(&web_file, &unpinned_genesis(), None, None, true)).is_err());
+    }
+
     fn tx_of(out: &Path) -> Transaction {
         let artifact: Value = serde_json::from_str(&fs::read_to_string(out).unwrap()).unwrap();
         assert_eq!(artifact["chain_id"], CHAIN);
@@ -520,6 +620,7 @@ mod tests {
             key_file: None,
             submitted_at: None,
             out: None,
+            web: false,
         };
         assert!(
             registrar_sign(base(1, NETWORK))

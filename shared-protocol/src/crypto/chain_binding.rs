@@ -180,6 +180,10 @@ pub fn validate_testnet_genesis(block: &crate::blockchain::block::Block) -> Resu
         && !ConsensusFeature::StationRegistrarKey.schedulable(Some(&block.calculate_hash().to_hex())) {
         return Err("station_registrar_key needs a pinned key for this genesis".into());
     }
+    if parsed.features.iter().any(|(name, _)| name == ConsensusFeature::StationRegistrarWebV1.name())
+        && !ConsensusFeature::StationRegistrarWebV1.schedulable(Some(&block.calculate_hash().to_hex())) {
+        return Err("station_registrar_web_v1 needs a pinned registrar key for this genesis".into());
+    }
     // The late score pays the key-bound forecaster: a genesis naming it must
     // name `forecaster_key_binding` at least the lead earlier, the same rule
     // a schedule extension is admitted under.
@@ -1437,6 +1441,23 @@ pub enum ConsensusFeature {
     /// (`schedulable = false`) until Stage 2B account-upgrade / block-apply
     /// wiring and determinism crossing tests land.
     PqHybridSigV1,
+    /// The station registrar key may also register a NEW website-class
+    /// station (`station_registrar_web_v1`,
+    /// [`crate::consensus::station_registrar`]): `hardware_model`
+    /// `personal-weather-station`, a neutral `pws-` + 16 hex id, owner proof
+    /// bound to the address, the 0.1 degree grid, its own compiled ceiling and
+    /// per-owner limit, and its own one-per-block slot, separate from phones.
+    ///
+    /// Read only where `station_registrar_key` is also in force (the
+    /// registrar keys are empty before it). Below this feature's activation a
+    /// registrar-signed website registration is unauthorized exactly as
+    /// before, and blocks, WAL and `state_root` are byte-identical.
+    ///
+    /// Appended LAST at wire ordinal 46 so every earlier ordinal (0..=45) is
+    /// unchanged. Ships UNSCHEDULED: in no genesis, default schedule or pin.
+    /// Schedulable only on a chain instance with a pinned registrar key, like
+    /// `station_registrar_key`. Scheduling is the owner's signature only.
+    StationRegistrarWebV1,
 }
 
 /// The retirement feature for each slot of a `BOND_ADMISSION_KEY_PINS` row,
@@ -1663,6 +1684,7 @@ impl ConsensusFeature {
         Self::CryptoAgilityV1,
         Self::BftFinalityV1,
         Self::PqHybridSigV1,
+        Self::StationRegistrarWebV1,
     ];
 
     /// The stable name the genesis schedule carries.
@@ -1714,6 +1736,7 @@ impl ConsensusFeature {
             Self::CryptoAgilityV1 => "crypto_agility_v1",
             Self::BftFinalityV1 => "bft_finality_v1",
             Self::PqHybridSigV1 => "pq_hybrid_sig_v1",
+            Self::StationRegistrarWebV1 => "station_registrar_web_v1",
         }
     }
 
@@ -1768,9 +1791,14 @@ impl ConsensusFeature {
             Self::BondAdmissionKeyRetire1 => has_slot(bond_admission_keys, 1),
             Self::StationRegistrarKeyRetire0 => has_slot(station_registrar_keys, 0),
             Self::StationRegistrarKeyRetire1 => has_slot(station_registrar_keys, 1),
-            Self::StationRegistrarKey => node_genesis_hash.is_some_and(|genesis| {
-                !crate::governance::schedule_extension::station_registrar_keys(genesis).is_empty()
-            }),
+            // `station_registrar_web_v1` widens the same pinned key, so it is
+            // schedulable exactly where `station_registrar_key` is.
+            Self::StationRegistrarKey | Self::StationRegistrarWebV1 => {
+                node_genesis_hash.is_some_and(|genesis| {
+                    !crate::governance::schedule_extension::station_registrar_keys(genesis)
+                        .is_empty()
+                })
+            },
             Self::BondAdmissionKey => node_genesis_hash.is_some_and(|genesis| {
                 !crate::governance::schedule_extension::bond_admission_keys(genesis).is_empty()
             }),
@@ -1939,6 +1967,9 @@ impl ConsensusFeature {
             Self::BftFinalityV1 => true,
             // Stage 2A hybrid Ed25519 + ML-DSA-65/87 consensus verification reads it.
             Self::PqHybridSigV1 => true,
+            // The registrar shape rule, the registrar apply arm, the per-block
+            // slot and producer selection read it.
+            Self::StationRegistrarWebV1 => true,
             // The contribution reward reads it (late-data reduction).
             Self::LateDataPay => true,
             // The owner-action extractor, admission, apply and the commit check read it.
@@ -2060,11 +2091,13 @@ mod forecast_skill_baseline_tests {
             (44, ConsensusFeature::BftFinalityV1),
             // Hybrid PQ signatures v1 (Stage 2A), appended at 45.
             (45, ConsensusFeature::PqHybridSigV1),
+            // Website-class station registrar, appended at 46.
+            (46, ConsensusFeature::StationRegistrarWebV1),
         ] {
             assert_eq!(ConsensusFeature::ALL[ordinal as usize], feature);
             assert_eq!(bincode::serialize(&feature).unwrap(), ordinal.to_le_bytes());
         }
-        assert_eq!(ConsensusFeature::ALL.len(), 46);
+        assert_eq!(ConsensusFeature::ALL.len(), 47);
         assert_eq!(
             ConsensusFeature::ALL[13],
             ConsensusFeature::ScheduleExtension

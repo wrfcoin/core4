@@ -22,6 +22,27 @@
 //! These add no state: the ceiling is counted from the station registry, the
 //! per-block slot from the block's own transaction order.
 //!
+//! # Website-class stations (`station_registrar_web_v1`)
+//!
+//! From [`ConsensusFeature::StationRegistrarWebV1`]'s activation (and only
+//! while `station_registrar_key` is in force) the same keys may also register
+//! a NEW website-connected station, under its own limits:
+//!
+//! | Rule | Where |
+//! |---|---|
+//! | `hardware_model == personal-weather-station`, tier `unverified`, provenance `real` | [`web_shape_refusal`] |
+//! | Owner proof present AND bound to `owner_address` | [`web_shape_refusal`] |
+//! | `station_id` is a neutral `pws-` + 16 lowercase hex id | [`web_shape_refusal`] |
+//! | v2 with `expected_nonce` 0, no elevation, the 0.1 degree grid | [`web_shape_refusal`] |
+//! | Station not already registered, owner-ledger nonce 0 | the apply arm (`State`) |
+//! | Fewer than [`WEB_STATION_CEILING`] website stations holding a slot | the apply arm (`State`) |
+//! | Fewer than [`WEB_STATIONS_PER_OWNER`] website stations of this owner holding a slot | the apply arm (`State`) |
+//! | At most one website registrar registration per block, separate from the phone slot | [`RegistrarBlockSlot`] |
+//!
+//! Below that activation nothing here is reached: a registrar-signed website
+//! registration has no authority, exactly as before, and the phone rule,
+//! ceiling and slot are unchanged.
+//!
 //! # Not consensus
 //!
 //! The daily total (20), per-IP and per-cell limits (3 each), the 24 h hold and
@@ -49,6 +70,78 @@ pub const MOBILE_STATION_ID_DOMAIN: &[u8] = b"wrfcoin_mobile_station_v1";
 
 /// The only slot a registrar key may register: one station per wallet.
 pub const MOBILE_STATION_SLOT: u8 = 0;
+
+/// `station_registrar_web_v1`: the only hardware model a registrar key may
+/// register as a website-class station. The value the backend's website
+/// export writes (`WEBSITE_EXPORT_HARDWARE_MODEL`).
+pub const WEB_HARDWARE_MODEL: &str = "personal-weather-station";
+
+/// Compiled ceiling on website stations holding a slot
+/// ([`holds_web_slot`]), however registered. Separate from
+/// [`PHONE_STATION_CEILING`]. A registrar registration that would reach past
+/// it is an inert no-op.
+pub const WEB_STATION_CEILING: usize = 128;
+
+/// Compiled limit on website stations one owner address holds a slot for
+/// (compared on the 20 address bytes), however registered. A registrar
+/// registration past it is an inert no-op.
+pub const WEB_STATIONS_PER_OWNER: usize = 4;
+
+/// Prefix of the neutral website station id the backend issues
+/// (`pws-` + 16 lowercase hex, nothing personal in it).
+pub const WEB_STATION_ID_PREFIX: &str = "pws-";
+
+/// Which registrar class a station record belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistrarClass {
+    /// `phone-barometer` (`station_registrar_key`).
+    Phone,
+    /// `personal-weather-station` (`station_registrar_web_v1`).
+    Web,
+}
+
+impl RegistrarClass {
+    /// The class of a registrar registration's station. Every registrar
+    /// transition carries one of the two hardware models (the shape rules
+    /// admit nothing else); anything that is not the website model is
+    /// treated as a phone, which is exactly the pre-`station_registrar_web_v1`
+    /// behaviour.
+    pub fn of(hardware_model: &str) -> Self {
+        if hardware_model == WEB_HARDWARE_MODEL {
+            Self::Web
+        } else {
+            Self::Phone
+        }
+    }
+}
+
+/// Whether [`ConsensusFeature::StationRegistrarWebV1`] is in force at `height`.
+pub fn station_registrar_web_active(height: u64) -> bool {
+    feature_active(ConsensusFeature::StationRegistrarWebV1, height)
+}
+
+/// Is `station_id` a neutral website id: `pws-` + exactly 16 lowercase hex?
+pub fn is_neutral_web_station_id(station_id: &str) -> bool {
+    station_id
+        .strip_prefix(WEB_STATION_ID_PREFIX)
+        .is_some_and(|rest| {
+            rest.len() == 16
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+/// The 20 address bytes of `owner_address` (`0x`/`wrf`-prefixed or bare
+/// hex), or `None`. The same parse as [`mobile_station_id`], so two
+/// presentations of one address are one owner.
+pub fn owner_address_bytes(owner_address: &str) -> Option<[u8; 20]> {
+    let bare = owner_address
+        .trim_start_matches("0x")
+        .trim_start_matches("wrf");
+    let bytes = hex::decode(bare).ok()?;
+    bytes.try_into().ok()
+}
 
 /// Whether [`ConsensusFeature::StationRegistrarKey`] is in force at `height`.
 pub fn station_registrar_key_active(height: u64) -> bool {
@@ -117,6 +210,68 @@ pub fn on_tenth_degree_grid_e7(value_e7: i64) -> bool {
     value_e7 % 1_000_000 == 0
 }
 
+/// The registrar's stateless rule at a height: with `web_active`
+/// (`station_registrar_web_v1` in force) a `personal-weather-station` payload
+/// is checked by [`web_shape_refusal`]; everything else, and everything when
+/// `web_active` is false, by [`registrar_shape_refusal`] exactly as before.
+pub fn registrar_shape_refusal_at(
+    payload: &StationRegistrationPayload,
+    fixed_point: bool,
+    web_active: bool,
+) -> Option<&'static str> {
+    if web_active && payload.hardware_model == WEB_HARDWARE_MODEL {
+        web_shape_refusal(payload, fixed_point)
+    } else {
+        registrar_shape_refusal(payload, fixed_point)
+    }
+}
+
+/// The grid rule both classes share: exactly on 0.1 degree, as f64 bits or
+/// (fixed point) as signed integers.
+fn on_grid(payload: &StationRegistrationPayload, fixed_point: bool) -> bool {
+    if fixed_point {
+        matches!(
+            (payload.latitude_e7, payload.longitude_e7),
+            (Some(lat), Some(lon)) if on_tenth_degree_grid_e7(lat) && on_tenth_degree_grid_e7(lon)
+        )
+    } else {
+        on_tenth_degree_grid(payload.latitude) && on_tenth_degree_grid(payload.longitude)
+    }
+}
+
+/// `station_registrar_web_v1`: why a registrar-signed WEBSITE payload is
+/// outside the stateless limits, or `None` when it is inside them.
+pub fn web_shape_refusal(
+    payload: &StationRegistrationPayload,
+    fixed_point: bool,
+) -> Option<&'static str> {
+    if payload.hardware_model != WEB_HARDWARE_MODEL {
+        return Some("hardware_model must be personal-weather-station");
+    }
+    if payload.data_quality_tier != DataQualityTier::Unverified {
+        return Some("data_quality_tier must be unverified");
+    }
+    if payload.provenance_class != ContributionProvenanceClass::Real {
+        return Some("provenance_class must be real");
+    }
+    if !payload.owner_address_is_bound_to_owner_pubkey() {
+        return Some("owner proof must be bound to owner_address");
+    }
+    if !is_neutral_web_station_id(&payload.station_id) {
+        return Some("station_id must be pws- and 16 lowercase hex");
+    }
+    if !payload.is_v2() || payload.expected_nonce != Some(0) {
+        return Some("must be v2 with expected_nonce 0");
+    }
+    if payload.elevation_meters.is_some() || payload.elevation_mm.is_some() {
+        return Some("elevation must be absent");
+    }
+    if !on_grid(payload, fixed_point) {
+        return Some("coordinates must be on the 0.1 degree grid");
+    }
+    None
+}
+
 /// Why a registrar-signed payload is outside the registrar's stateless limits,
 /// or `None` when it is inside them. `fixed_point` is whether
 /// `station_coordinates_fixed_point` is active at the carrying height: the
@@ -148,15 +303,7 @@ pub fn registrar_shape_refusal(
     if payload.elevation_meters.is_some() || payload.elevation_mm.is_some() {
         return Some("elevation must be absent");
     }
-    let on_grid = if fixed_point {
-        matches!(
-            (payload.latitude_e7, payload.longitude_e7),
-            (Some(lat), Some(lon)) if on_tenth_degree_grid_e7(lat) && on_tenth_degree_grid_e7(lon)
-        )
-    } else {
-        on_tenth_degree_grid(payload.latitude) && on_tenth_degree_grid(payload.longitude)
-    };
-    if !on_grid {
+    if !on_grid(payload, fixed_point) {
         return Some("coordinates must be on the 0.1 degree grid");
     }
     None
@@ -190,6 +337,41 @@ pub fn phone_station_count(state: &State) -> usize {
         .count()
 }
 
+/// Does `station` hold a website ceiling slot in `state`? The
+/// [`holds_ceiling_slot`] test with the website hardware model.
+pub fn holds_web_slot(state: &State, station: &WeatherStation) -> bool {
+    station.is_active
+        && station.hardware_model == WEB_HARDWARE_MODEL
+        && !state
+            .station_owner_ledger
+            .get(&station.station_id)
+            .is_some_and(|entry| entry.suspends_rewards())
+}
+
+/// Number of website stations holding a slot ([`holds_web_slot`]).
+pub fn web_station_count(state: &State) -> usize {
+    // determinism-ok: a count of matching entries does not depend on iteration order.
+    state
+        .station_registry
+        .entries()
+        .filter(|(_, s)| holds_web_slot(state, s))
+        .count()
+}
+
+/// Number of website stations holding a slot whose owner is `owner` (the 20
+/// address bytes). An owner string that does not parse matches nothing.
+pub fn web_station_count_for_owner(state: &State, owner: &[u8; 20]) -> usize {
+    // determinism-ok: a count of matching entries does not depend on iteration order.
+    state
+        .station_registry
+        .entries()
+        .filter(|(_, s)| {
+            owner_address_bytes(&s.owner_address).as_ref() == Some(owner)
+                && holds_web_slot(state, s)
+        })
+        .count()
+}
+
 /// Why a registrar registration that passed the stateless checks does not
 /// apply to a state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,13 +383,17 @@ pub enum RegistrarStateRefusal {
     /// [`PHONE_STATION_CEILING`] phone stations hold a slot. May apply once
     /// one is deactivated or frozen.
     CeilingReached,
+    /// `station_registrar_web_v1`: this owner already holds
+    /// [`WEB_STATIONS_PER_OWNER`] website slots. May apply once one of them
+    /// is deactivated or frozen.
+    OwnerLimitReached,
 }
 
 impl RegistrarStateRefusal {
     /// Whether the same registration could apply to a later state: only a
     /// full ceiling can clear.
     pub fn may_clear(self) -> bool {
-        matches!(self, Self::CeilingReached)
+        matches!(self, Self::CeilingReached | Self::OwnerLimitReached)
     }
 }
 
@@ -230,8 +416,28 @@ pub fn registrar_state_refusal(
     {
         return Some(RegistrarStateRefusal::NonceNotZero);
     }
-    if phone_station_count(state) >= PHONE_STATION_CEILING {
-        return Some(RegistrarStateRefusal::CeilingReached);
+    match RegistrarClass::of(&station.hardware_model) {
+        RegistrarClass::Phone => {
+            if phone_station_count(state) >= PHONE_STATION_CEILING {
+                return Some(RegistrarStateRefusal::CeilingReached);
+            }
+        },
+        // Only ever reached from `station_registrar_web_v1`'s activation: no
+        // website-class registrar transition is extracted below it, and the
+        // apply arm refuses one there.
+        RegistrarClass::Web => {
+            if web_station_count(state) >= WEB_STATION_CEILING {
+                return Some(RegistrarStateRefusal::CeilingReached);
+            }
+            let Some(owner) = owner_address_bytes(&station.owner_address) else {
+                // Unreachable through the shape rule (the owner proof binds a
+                // 20-byte address); refused as a full owner, never applied.
+                return Some(RegistrarStateRefusal::OwnerLimitReached);
+            };
+            if web_station_count_for_owner(state, &owner) >= WEB_STATIONS_PER_OWNER {
+                return Some(RegistrarStateRefusal::OwnerLimitReached);
+            }
+        },
     }
     None
 }
@@ -241,9 +447,15 @@ pub fn registrar_state_refusal(
 /// of these: the FIRST registrar registration in the block keeps its
 /// transition, whether or not it later applies; every later one yields none.
 /// Pure over the block, so producer == applier == WAL replay.
+///
+/// `station_registrar_web_v1`: phones and website stations each have their
+/// own slot, so a block may carry one of each. Below that activation no
+/// website-class registrar transition exists and only the phone slot is
+/// ever used, exactly as before.
 #[derive(Debug, Default)]
 pub struct RegistrarBlockSlot {
     used: bool,
+    web_used: bool,
 }
 
 impl RegistrarBlockSlot {
@@ -255,9 +467,18 @@ impl RegistrarBlockSlot {
     /// this block already had one.
     pub fn admit(&mut self, transition: Option<StateTransition>) -> Option<StateTransition> {
         match transition {
-            Some(StateTransition::ApplyStationRegistrarRegistration { .. }) if self.used => None,
             Some(t @ StateTransition::ApplyStationRegistrarRegistration { .. }) => {
-                self.used = true;
+                let StateTransition::ApplyStationRegistrarRegistration { station, .. } = &t else {
+                    unreachable!("matched above")
+                };
+                let used = match RegistrarClass::of(&station.hardware_model) {
+                    RegistrarClass::Phone => &mut self.used,
+                    RegistrarClass::Web => &mut self.web_used,
+                };
+                if *used {
+                    return None;
+                }
+                *used = true;
                 Some(t)
             },
             other => other,
@@ -327,10 +548,17 @@ pub fn select_registrar_registrations(
         return selection;
     }
     let mut replay = state.clone();
-    let mut slot_used = false;
+    let mut phone_slot_used = false;
+    let mut web_slot_used = false;
     for (index, step) in steps.into_iter().enumerate() {
         let Some(transition) = step else { continue };
         if let StateTransition::ApplyStationRegistrarRegistration { station, .. } = &transition {
+            // One slot per class (`station_registrar_web_v1`); below it only
+            // phone registrations are ever extracted.
+            let slot_used = match RegistrarClass::of(&station.hardware_model) {
+                RegistrarClass::Phone => &mut phone_slot_used,
+                RegistrarClass::Web => &mut web_slot_used,
+            };
             // A registration that can never apply is evicted whatever the
             // slot says; one that may apply later waits.
             match registrar_state_refusal(&replay, station) {
@@ -342,11 +570,11 @@ pub fn select_registrar_registrations(
                     selection.defer.push(index);
                     continue;
                 },
-                None if slot_used => {
+                None if *slot_used => {
                     selection.defer.push(index);
                     continue;
                 },
-                None => slot_used = true,
+                None => *slot_used = true,
             }
         }
         // A refused step is an inert no-op on chain too; ignore it here.

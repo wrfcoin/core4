@@ -99,6 +99,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "crypto_agility_v1",
     "bft_finality_v1",
     "pq_hybrid_sig_v1",
+    "station_registrar_web_v1",
 ];
 
 /// One entry of the known-vulnerable registry: a version that must never be
@@ -201,6 +202,7 @@ pub fn upgrade_required_in_feature_schedule(
     let unpinned: Vec<&str> = [
         ConsensusFeature::BondAdmissionKey,
         ConsensusFeature::StationRegistrarKey,
+        ConsensusFeature::StationRegistrarWebV1,
         ConsensusFeature::BondAdmissionKeyRetire0,
         ConsensusFeature::BondAdmissionKeyRetire1,
         ConsensusFeature::StationRegistrarKeyRetire0,
@@ -373,7 +375,8 @@ mod tests {
                 "attester_pay_v2",
                 "crypto_agility_v1",
                 "bft_finality_v1",
-                "pq_hybrid_sig_v1"
+                "pq_hybrid_sig_v1",
+                "station_registrar_web_v1"
             ]
         );
     }
