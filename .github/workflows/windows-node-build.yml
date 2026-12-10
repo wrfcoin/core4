@@ -152,6 +152,26 @@ jobs:
             "/DOutputDir=$PWD\target\installer" packaging\windows\wrfcoin-node.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
           Get-ChildItem target\installer
+      # Code-signing programmes require each signed file to carry a product name and
+      # version. The installer's Windows version info (Properties > Details) must
+      # name the product and carry VERSION, not Inno's 0.0.0.0 default.
+      - name: Installer version info
+        shell: pwsh
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $base = (Get-Content VERSION -Raw).Trim()
+          $text = "$base-g$($env:HEAD_SHA.Substring(0, 8))"
+          $vi = (Get-Item (Get-ChildItem target\installer\*-setup.exe).FullName).VersionInfo
+          $vi | Format-List ProductName, ProductVersion, FileVersion, FileVersionRaw, ProductVersionRaw, CompanyName, FileDescription
+          $raw = $vi.FileVersionRaw; $praw = $vi.ProductVersionRaw
+          # Inno pads the version-info strings with spaces, so compare them trimmed.
+          $name = "$($vi.ProductName)".Trim(); $ptext = "$($vi.ProductVersion)".Trim()
+          if ($name -ne 'WRFCoin Node') { throw "ProductName is '$name'" }
+          if ("$($raw.Major).$($raw.Minor).$($raw.Build)" -ne $base) { throw "FileVersion is $raw, expected $base" }
+          if ("$($praw.Major).$($praw.Minor).$($praw.Build)" -ne $base) { throw "ProductVersion (numeric) is $praw, expected $base" }
+          if ($ptext -ne $text) { throw "ProductVersion text is '$ptext', expected $text" }
+          Write-Host "installer version info: OK ($text)"
       - name: SHA256SUMS
         shell: bash
         working-directory: target/installer
