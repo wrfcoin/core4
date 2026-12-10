@@ -1025,7 +1025,7 @@ async fn node_checkpoints_lists_held_heights_and_writes_usable_archive_checkpoin
     let fixture = build_fixture("nodecp").await;
     assert_eq!(fixture.blocks, 8, "the fixture is 8 blocks with checkpoints at 4 and 8");
     let governance_hex = {
-        let mut rng = StdRng::seed_from_u64(2_055_216);
+        let mut rng = StdRng::seed_from_u64(2_055_215);
         PublicKey::from_private_key(&PrivateKey::generate(&mut rng)).to_hex()
     };
     let root = std::env::temp_dir().join(format!("wrfcoin-r48-nodecp-{}", fastrand::u64(..)));
