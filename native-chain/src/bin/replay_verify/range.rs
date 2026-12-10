@@ -168,19 +168,38 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
 }
 
-/// Refuse an output directory that contains the input DB (after resolving
-/// both paths), so no file this tool writes can replace the input. Creates
-/// `out` first so a path that does not exist yet resolves too.
+/// Refuse an output directory that overlaps the input DB, so no file this
+/// tool writes can replace the input. Two things are checked against the
+/// resolved output directory: the input's resolved TARGET (symlinks followed)
+/// and the input's own directory ENTRY (its parent resolved, its file name
+/// kept), because a final rename replaces an entry, symlink or not. An output
+/// directory that resolves to the DB or below it is refused too. Creates `out`
+/// first so a path that does not exist yet resolves.
 fn refuse_input_inside_output(db: &Path, out: &Path) -> Result<(), String> {
-    let db_real = std::fs::canonicalize(db).map_err(|e| format!("open {}: {e}", db.display()))?;
+    let db_target = std::fs::canonicalize(db).map_err(|e| format!("open {}: {e}", db.display()))?;
+    let name = db
+        .file_name()
+        .ok_or_else(|| format!("open {}: not a file path", db.display()))?;
+    let parent = match db.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let db_entry = std::fs::canonicalize(parent)
+        .map_err(|e| format!("resolve {}: {e}", parent.display()))?
+        .join(name);
     std::fs::create_dir_all(out).map_err(|e| format!("mkdir {}: {e}", out.display()))?;
     let out_real =
         std::fs::canonicalize(out).map_err(|e| format!("resolve {}: {e}", out.display()))?;
-    if db_real.starts_with(&out_real) {
+    if db_target.starts_with(&out_real)
+        || db_entry.starts_with(&out_real)
+        || out_real.starts_with(&db_target)
+        || out_real.starts_with(&db_entry)
+    {
         return Err(format!(
-            "refused: the input DB {} is inside the output directory {}; write the output \
-             elsewhere",
-            db_real.display(),
+            "refused: the input DB {} (resolving to {}) is inside the output directory {}; \
+             write the output elsewhere",
+            db.display(),
+            db_target.display(),
             out_real.display()
         ));
     }

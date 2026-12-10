@@ -1151,3 +1151,49 @@ async fn an_unreadable_checkpoint_is_named_and_fails_the_run() {
     let _ = std::fs::remove_dir_all(&out_dir);
     let _ = std::fs::remove_file(&fixture.db_path);
 }
+
+/// Codex round 22 (#273): the input given as a SYMLINK inside OUT, named like a
+/// file the writer produces, whose target is outside OUT. Resolving the target
+/// alone would let the final rename replace the input's directory entry. It
+/// must be refused, and both the symlink and its target must stay intact.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_input_symlink_inside_the_output_directory_is_refused() {
+    let fixture = build_fixture("symlink").await;
+    let governance_hex = {
+        let mut rng = StdRng::seed_from_u64(2_055_215);
+        PublicKey::from_private_key(&PrivateKey::generate(&mut rng)).to_hex()
+    };
+    let root = std::env::temp_dir().join(format!("wrfcoin-r48-symlink-{}", fastrand::u64(..)));
+    let out_dir = root.join("out");
+    std::fs::create_dir_all(&out_dir).expect("mkdir");
+    let original = std::fs::read(&fixture.db_path).expect("read fixture db");
+
+    for (name, mode) in [
+        ("cp-8.ckpt", "--range-node-checkpoints"),
+        ("block-1.bin", "--range-export"),
+    ] {
+        let link = out_dir.join(name);
+        std::os::unix::fs::symlink(&fixture.db_path, &link).expect("symlink");
+        let (l, o) = (link.to_str().expect("utf8"), out_dir.to_str().expect("utf8"));
+        let args: Vec<&str> = if mode == "--range-export" {
+            vec![mode, l, o, "4", "8"]
+        } else {
+            vec![mode, l, o, "8"]
+        };
+        let (code, out) = range_cli(&args, &governance_hex);
+        assert_ne!(code, 0, "{mode}: {out}");
+        assert!(out.contains("inside the output directory"), "{mode}: {out}");
+        let meta = std::fs::symlink_metadata(&link).expect("link still there");
+        assert!(meta.file_type().is_symlink(), "{mode}: the input symlink was replaced");
+        assert_eq!(std::fs::read_link(&link).expect("read link"), fixture.db_path);
+        assert!(
+            std::fs::read(&fixture.db_path).expect("read db") == original,
+            "{mode}: target changed"
+        );
+        std::fs::remove_file(&link).expect("unlink");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&fixture.db_path);
+}
