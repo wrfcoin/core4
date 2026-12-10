@@ -19530,8 +19530,8 @@ mod tests {
 
     /// Unset = no registrar token. Set = one Registrar principal. Too short, or
     /// equal to a configured token = ignored, and the other token keeps its role.
-    #[test]
-    fn registrar_token_env_is_off_when_unset_and_never_overrides_another_token() {
+    #[tokio::test]
+    async fn registrar_token_env_is_off_when_unset_and_never_overrides_another_token() {
         let operator = "o".repeat(64);
         let mut base = FxHashMap::default();
         base.insert(operator.clone(), AuthPrincipal::with_role(ApiRole::Operator));
@@ -19573,8 +19573,8 @@ mod tests {
         assert_eq!(set.get(&operator).map(|p| p.role), Some(ApiRole::Operator));
     }
 
-    #[test]
-    fn principal_lookup_is_exact() {
+    #[tokio::test]
+    async fn principal_lookup_is_exact() {
         let store = test_token_store();
         assert_eq!(crate::helpers::principal_for_token(&store, TEST_OPERATOR_TOKEN).map(|p| p.role), Some(ApiRole::Operator)); // secret-leak-ok: test-only constant tokens, never a real credential
         assert!(crate::helpers::principal_for_token(&store, "test-operator-toke").is_none()); // secret-leak-ok: test-only constant tokens, never a real credential
