@@ -18127,6 +18127,65 @@ mod tests {
         assert_eq!(body["state_root_hex"], expected_root);
     }
 
+    /// The list carries each station's hardware model, owner-ledger suspension
+    /// and the registrar ceiling slot it holds by the chain's own rule, so the
+    /// station registrar counts its soft ceilings exactly as the chain does.
+    #[actix_web::test]
+    async fn station_list_carries_the_registrar_ceiling_slot() {
+        use wrfcoin_shared_protocol::blockchain::station_owner::StationOwnerLedgerEntry;
+        use wrfcoin_shared_protocol::station_registry::ContributionProvenanceClass;
+        let state = test_state(None);
+        {
+            let mut blockchain = state.blockchain.write().await;
+            blockchain.height = 150;
+            for (id, model, active) in [
+                ("mob-a", "phone-barometer", true),
+                ("mob-b", "phone-barometer", true),
+                ("mob-c", "phone-barometer", false),
+                ("mob-d", "Ambient WS-2902", true),
+                ("pws-a", "personal-weather-station", true),
+            ] {
+                let mut station = canonical_station_2780(
+                    "0x465230af3383c16d024c5f4b87ed2d1b595be148",
+                    ContributionProvenanceClass::Real,
+                    active,
+                );
+                station.station_id = id.to_string();
+                station.hardware_model = model.to_string();
+                blockchain
+                    .apply_state_transition(StateTransition::ApplyStationRegistration { station })
+                    .expect("canonical station transition should apply");
+            }
+            blockchain.state.station_owner_ledger.insert(
+                "mob-b".to_string(),
+                StationOwnerLedgerEntry { owner_deactivated: true, ..Default::default() },
+            );
+        }
+        let app = test::init_service(test_app(state)).await;
+        let (status, body) = get_station_list_3342!(
+            &app,
+            "/transactions/station/registrations",
+            Some(TEST_OPERATOR_TOKEN), // secret-leak-ok: a test-only constant token, never a real credential
+        );
+        assert_eq!(status, StatusCode::OK);
+        let rows = body["stations"].as_array().expect("stations array");
+        let row = |id: &str| rows.iter().find(|r| r["station_id"] == id).expect("row").clone();
+        assert_eq!(row("mob-a")["hardware_model"], "phone-barometer");
+        assert_eq!(row("mob-a")["owner_suspended"], false);
+        assert_eq!(row("mob-a")["ceiling_slot"], "phone");
+        // Registry-active but owner-deactivated: no slot.
+        assert_eq!(row("mob-b")["is_active"], true);
+        assert_eq!(row("mob-b")["owner_suspended"], true);
+        assert!(row("mob-b")["ceiling_slot"].is_null());
+        assert!(row("mob-b").get("ceiling_slot").is_some(), "always present, null when no slot");
+        // Inactive: no slot.
+        assert!(row("mob-c")["ceiling_slot"].is_null());
+        // A mob- id on another model: no slot.
+        assert_eq!(row("mob-d")["hardware_model"], "Ambient WS-2902");
+        assert!(row("mob-d")["ceiling_slot"].is_null());
+        assert_eq!(row("pws-a")["ceiling_slot"], "web");
+    }
+
     /// #3342: keyset pagination walks the registry exactly once.
     #[actix_web::test]
     async fn station_list_paginates_by_keyset_3342() {

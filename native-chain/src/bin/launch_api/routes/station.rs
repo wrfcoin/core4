@@ -37,6 +37,7 @@ use wrfcoin_native_chain::blockchain::chain::MAX_REORG_DEPTH;
 use wrfcoin_native_chain::blockchain::transaction::{Transaction, TransactionType};
 use wrfcoin_native_chain::crypto::domain_signing::{signing_chain_id, signing_network_id};
 use wrfcoin_native_chain::weather::public_location::tenth_degree;
+use wrfcoin_shared_protocol::consensus::station_registrar::{holds_ceiling_slot, holds_web_slot};
 use wrfcoin_shared_protocol::station_registry::validate_station_id;
 
 use crate::helpers::{envelope_error, require_role};
@@ -1124,6 +1125,19 @@ pub struct CanonicalStationListEntry {
     #[serde(default)]
     // determinism-ok: read-only API echo of the registry's Option<f64> elevation; nothing here is consensus arithmetic
     pub elevation_meters: Option<f64>,
+    /// The registered hardware model.
+    #[serde(default)]
+    pub hardware_model: String,
+    /// Frozen or owner-deactivated in the station owner ledger. Such a station
+    /// holds no registrar ceiling slot even while registry-active.
+    #[serde(default)]
+    pub owner_suspended: bool,
+    /// The registrar ceiling slot this station holds right now, by the chain's
+    /// own rule (`holds_ceiling_slot` / `holds_web_slot`): `"phone"`, `"web"`,
+    /// or `null`. Always present, so a client can tell this node from an older
+    /// one. The station registrar service counts its soft ceilings from it.
+    #[serde(default)]
+    pub ceiling_slot: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1230,6 +1244,19 @@ pub async fn list_station_registrations(
                 tenth_degree(station.location.longitude).unwrap_or(f64::NAN)
             },
             elevation_meters: if exact_location { station.location.elevation_meters } else { None },
+            hardware_model: station.hardware_model.clone(),
+            owner_suspended: blockchain
+                .state
+                .station_owner_ledger
+                .get(&station.station_id)
+                .is_some_and(|entry| entry.suspends_rewards()),
+            ceiling_slot: if holds_ceiling_slot(&blockchain.state, station) {
+                Some("phone".to_string())
+            } else if holds_web_slot(&blockchain.state, station) {
+                Some("web".to_string())
+            } else {
+                None
+            },
         })
         .collect();
     let next_cursor = if has_more {
