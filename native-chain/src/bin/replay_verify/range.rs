@@ -304,7 +304,11 @@ fn check_contiguous(blocks: &[Block], lo: u64, hi: u64) -> Result<(), String> {
     }
     for (i, block) in blocks.iter().enumerate() {
         if block.height != lo + i as u64 {
-            return Err(format!("gap: expected height {}, found {}", lo + i as u64, block.height));
+            return Err(format!(
+                "gap: expected height {}, found {}",
+                lo + i as u64,
+                block.height
+            ));
         }
     }
     Ok(())
@@ -357,7 +361,9 @@ fn start_chain(
             Some(_) => anchor = "header",
             None => anchor = "none",
         }
-        let tip = tip_block.hash.ok_or_else(|| format!("block {from} has no hash"))?;
+        let tip = tip_block
+            .hash
+            .ok_or_else(|| format!("block {from} has no hash"))?;
         let window: BTreeMap<u64, Block> = window.into_iter().map(|b| (b.height, b)).collect();
         Blockchain::from_persisted(from, tip, state, window, from, 0)
     };
@@ -394,7 +400,11 @@ fn run_range_inner(archive: &Path, from: u64, to: u64, mode: Mode) -> Result<Ran
     result.start_anchor = anchor.to_string();
     result.error = None;
 
-    let inner: Vec<u64> = boundaries.iter().copied().filter(|&b| b >= from && b <= to).collect();
+    let inner: Vec<u64> = boundaries
+        .iter()
+        .copied()
+        .filter(|&b| b >= from && b <= to)
+        .collect();
     let mut noop = |_: u64, _: &mut State| {};
     for pair in inner.windows(2) {
         let (a, b) = (pair[0], pair[1]);
@@ -429,7 +439,10 @@ fn run_range_inner(archive: &Path, from: u64, to: u64, mode: Mode) -> Result<Ran
     // the seam lines show WHICH of file, digest and root disagree instead of
     // a bare failure with every fact blank.
     result.error = if end_root != result.final_root {
-        Some(format!("cp-{to} root {end_root} differs from the replayed root {}", result.final_root))
+        Some(format!(
+            "cp-{to} root {end_root} differs from the replayed root {}",
+            result.final_root
+        ))
     } else if result.end_checkpoint_digest != result.final_digest {
         Some(format!(
             "cp-{to}: same root, but the full-state digest differs (checkpoint {}, replayed {}): \
@@ -437,7 +450,11 @@ fn run_range_inner(archive: &Path, from: u64, to: u64, mode: Mode) -> Result<Ran
             result.end_checkpoint_digest, result.final_digest
         ))
     } else if result.blocks_replayed != to - from {
-        Some(format!("replayed {} blocks, expected {}", result.blocks_replayed, to - from))
+        Some(format!(
+            "replayed {} blocks, expected {}",
+            result.blocks_replayed,
+            to - from
+        ))
     } else {
         None
     };
@@ -459,13 +476,19 @@ fn seed_boundary(archive: &Path, b: u64, state: &State) -> Result<(), String> {
             return Err(format!("existing cp-{b} does not match the seed replay"));
         }
     } else {
-        let bytes = encode_checkpoint_archive_bytes(state, b).map_err(|e| format!("encode cp-{b}: {e}"))?;
-        let back = decode_checkpoint_archive_bytes(&bytes, b).map_err(|e| format!("cp-{b}: {e}"))?;
+        let bytes =
+            encode_checkpoint_archive_bytes(state, b).map_err(|e| format!("encode cp-{b}: {e}"))?;
+        let back =
+            decode_checkpoint_archive_bytes(&bytes, b).map_err(|e| format!("cp-{b}: {e}"))?;
         if canonical_digest(&back)? != live {
             return Err(format!("cp-{b} does not read back to the replayed state"));
         }
         write_atomic(&path, &bytes)?;
-        println!("SEED_WROTE h={b} file_sha3={} root={}", sha3_hex(&bytes), state.state_root);
+        println!(
+            "SEED_WROTE h={b} file_sha3={} root={}",
+            sha3_hex(&bytes),
+            state.state_root
+        );
     }
     Ok(())
 }
@@ -488,23 +511,35 @@ pub fn check_seams(target: u64, results: &[RangeResult]) -> Vec<String> {
         ));
     }
     if sorted[sorted.len() - 1].to != target {
-        failures.push(format!("last range ends at {}, not at {target}", sorted[sorted.len() - 1].to));
+        failures.push(format!(
+            "last range ends at {}, not at {target}",
+            sorted[sorted.len() - 1].to
+        ));
     }
     let is_digest = |s: &str| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit());
     for r in &sorted {
         let id = format!("range {}..={}", r.from, r.to);
         if !r.ok {
-            failures.push(format!("{id}: FAILED: {}", r.error.as_deref().unwrap_or("no reason given")));
+            failures.push(format!(
+                "{id}: FAILED: {}",
+                r.error.as_deref().unwrap_or("no reason given")
+            ));
             continue;
         }
         if r.to <= r.from || r.blocks_replayed != r.to - r.from {
-            failures.push(format!("{id}: replayed {} blocks, expected {}", r.blocks_replayed, r.to.saturating_sub(r.from)));
+            failures.push(format!(
+                "{id}: replayed {} blocks, expected {}",
+                r.blocks_replayed,
+                r.to.saturating_sub(r.from)
+            ));
         }
         // Vacuity guard: a range that applied nothing ends where it began.
         // (Chain 888 blocks carry no root commitment, so `roots_asserted` is
         // 0 there; the end-checkpoint digest is the range's assertion.)
         if r.final_digest == r.start_digest {
-            failures.push(format!("{id}: the state did not change across the range; nothing was applied"));
+            failures.push(format!(
+                "{id}: the state did not change across the range; nothing was applied"
+            ));
         }
         for (name, v) in [
             ("start_file_sha3", &r.start_file_sha3),
@@ -518,7 +553,9 @@ pub fn check_seams(target: u64, results: &[RangeResult]) -> Vec<String> {
             }
         }
         if r.final_digest != r.end_checkpoint_digest {
-            failures.push(format!("{id}: replayed state digest differs from its end checkpoint"));
+            failures.push(format!(
+                "{id}: replayed state digest differs from its end checkpoint"
+            ));
         }
     }
     for pair in sorted.windows(2) {
@@ -528,12 +565,17 @@ pub fn check_seams(target: u64, results: &[RangeResult]) -> Vec<String> {
             failures.push(if k.to < n.from {
                 format!("gap: heights {}..={} are in no range", k.to + 1, n.from)
             } else {
-                format!("overlap: ranges {}..={} and {}..={}", k.from, k.to, n.from, n.to)
+                format!(
+                    "overlap: ranges {}..={} and {}..={}",
+                    k.from, k.to, n.from, n.to
+                )
             });
             continue;
         }
         if k.end_file_sha3 != n.start_file_sha3 {
-            failures.push(format!("{seam}: range ended on a different checkpoint file than the next started from"));
+            failures.push(format!(
+                "{seam}: range ended on a different checkpoint file than the next started from"
+            ));
         }
         if k.final_digest != n.start_digest {
             failures.push(format!("{seam}: full-state digest differs across the seam"));
@@ -574,41 +616,59 @@ fn parallel(archive: &Path, jobs: usize, to: Option<u64>) -> Result<bool, String
     let results = Arc::new(Mutex::new(Vec::new()));
     let mut handles = Vec::new();
     for _ in 0..jobs.max(1) {
-        let (queue, results, exe, archive) =
-            (Arc::clone(&queue), Arc::clone(&results), exe.clone(), archive.to_path_buf());
-        handles.push(std::thread::spawn(move || loop {
-            let next = queue.lock().map(|mut q| q.pop()).unwrap_or(None);
-            let Some((a, b)) = next else { break };
-            let out = std::process::Command::new(&exe)
-                .arg("--range-worker")
-                .arg(&archive)
-                .arg(a.to_string())
-                .arg(b.to_string())
-                .output();
-            let report = match out {
-                Ok(out) => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    parse_result_line(&stdout).unwrap_or_else(|| {
-                        let err = String::from_utf8_lossy(&out.stderr);
-                        let tail: String = err.lines().rev().take(3).collect::<Vec<_>>().join(" | ");
-                        RangeResult::failed(a, b, format!("worker printed no RANGE_RESULT (exit {:?}): {tail}", out.status.code()))
-                    })
-                },
-                Err(e) => RangeResult::failed(a, b, format!("could not start worker: {e}")),
-            };
-            println!(
-                "RANGE {}..={} ok={} anchor={} blocks={} roots={} secs={:.1}{}",
-                report.from,
-                report.to,
-                report.ok,
-                report.start_anchor,
-                report.blocks_replayed,
-                report.roots_asserted,
-                report.wall_secs,
-                report.error.as_deref().map(|e| format!(" error={e}")).unwrap_or_default()
-            );
-            if let Ok(mut r) = results.lock() {
-                r.push(report);
+        let (queue, results, exe, archive) = (
+            Arc::clone(&queue),
+            Arc::clone(&results),
+            exe.clone(),
+            archive.to_path_buf(),
+        );
+        handles.push(std::thread::spawn(move || {
+            loop {
+                let next = queue.lock().map(|mut q| q.pop()).unwrap_or(None);
+                let Some((a, b)) = next else { break };
+                let out = std::process::Command::new(&exe)
+                    .arg("--range-worker")
+                    .arg(&archive)
+                    .arg(a.to_string())
+                    .arg(b.to_string())
+                    .output();
+                let report = match out {
+                    Ok(out) => {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        parse_result_line(&stdout).unwrap_or_else(|| {
+                            let err = String::from_utf8_lossy(&out.stderr);
+                            let tail: String =
+                                err.lines().rev().take(3).collect::<Vec<_>>().join(" | ");
+                            RangeResult::failed(
+                                a,
+                                b,
+                                format!(
+                                    "worker printed no RANGE_RESULT (exit {:?}): {tail}",
+                                    out.status.code()
+                                ),
+                            )
+                        })
+                    },
+                    Err(e) => RangeResult::failed(a, b, format!("could not start worker: {e}")),
+                };
+                println!(
+                    "RANGE {}..={} ok={} anchor={} blocks={} roots={} secs={:.1}{}",
+                    report.from,
+                    report.to,
+                    report.ok,
+                    report.start_anchor,
+                    report.blocks_replayed,
+                    report.roots_asserted,
+                    report.wall_secs,
+                    report
+                        .error
+                        .as_deref()
+                        .map(|e| format!(" error={e}"))
+                        .unwrap_or_default()
+                );
+                if let Ok(mut r) = results.lock() {
+                    r.push(report);
+                }
             }
         }));
     }
@@ -618,7 +678,11 @@ fn parallel(archive: &Path, jobs: usize, to: Option<u64>) -> Result<bool, String
     let wall = started.elapsed().as_secs_f64();
     let results = results.lock().map(|r| r.clone()).unwrap_or_default();
     if results.len() != plan.len() {
-        println!("SEAM_BROKEN: {} of {} ranges reported", results.len(), plan.len());
+        println!(
+            "SEAM_BROKEN: {} of {} ranges reported",
+            results.len(),
+            plan.len()
+        );
         return Ok(false);
     }
     let mut sorted = results.clone();
@@ -628,9 +692,21 @@ fn parallel(archive: &Path, jobs: usize, to: Option<u64>) -> Result<bool, String
         println!(
             "SEAM h={} file={} digest={} root={}",
             k.to,
-            if k.end_file_sha3 == n.start_file_sha3 { "same" } else { "DIFFERENT" },
-            if !k.final_digest.is_empty() && k.final_digest == n.start_digest { "same" } else { "DIFFERENT" },
-            if !k.final_root.is_empty() && k.final_root == n.start_root { "same" } else { "DIFFERENT" },
+            if k.end_file_sha3 == n.start_file_sha3 {
+                "same"
+            } else {
+                "DIFFERENT"
+            },
+            if !k.final_digest.is_empty() && k.final_digest == n.start_digest {
+                "same"
+            } else {
+                "DIFFERENT"
+            },
+            if !k.final_root.is_empty() && k.final_root == n.start_root {
+                "same"
+            } else {
+                "DIFFERENT"
+            },
         );
     }
     let failures = check_seams(target, &results);
@@ -676,7 +752,9 @@ fn corrupt(archive: &Path, h: u64, kind: &str) -> Result<(), String> {
         },
         // Outside the state root: invisible to every root comparison.
         "nonroot" => {
-            state.spent_oracle_nonces_height.insert("r48-corrupt".into(), 0);
+            state
+                .spent_oracle_nonces_height
+                .insert("r48-corrupt".into(), 0);
         },
         other => return Err(format!("unknown corruption kind {other:?}")),
     }
@@ -695,7 +773,9 @@ pub fn main(args: &[String]) -> i32 {
     let num = |i: usize| arg(i).and_then(|v| v.parse::<u64>().ok());
     let outcome: Result<i32, String> = match (arg(0), arg(1)) {
         (Some("--range-export"), Some(db)) => match (arg(2), num(3), num(4)) {
-            (Some(a), Some(every), Some(to)) => export(Path::new(db), Path::new(a), every, to).map(|_| 0),
+            (Some(a), Some(every), Some(to)) => {
+                export(Path::new(db), Path::new(a), every, to).map(|_| 0)
+            },
             _ => Err(USAGE.into()),
         },
         (Some("--range-seed"), Some(a)) => {
@@ -703,8 +783,17 @@ pub fn main(args: &[String]) -> i32 {
             read_boundaries(archive).and_then(|b| {
                 let to = num(2).unwrap_or(*b.last().unwrap_or(&0));
                 let r = run_range(archive, 0, to, Mode::Seed);
-                println!("SEED 0..={to} ok={} blocks={} roots={} secs={:.1}{}", r.ok, r.blocks_replayed, r.roots_asserted, r.wall_secs,
-                    r.error.as_deref().map(|e| format!(" error={e}")).unwrap_or_default());
+                println!(
+                    "SEED 0..={to} ok={} blocks={} roots={} secs={:.1}{}",
+                    r.ok,
+                    r.blocks_replayed,
+                    r.roots_asserted,
+                    r.wall_secs,
+                    r.error
+                        .as_deref()
+                        .map(|e| format!(" error={e}"))
+                        .unwrap_or_default()
+                );
                 Ok(if r.ok { 0 } else { 1 })
             })
         },
@@ -818,8 +907,16 @@ mod tests {
         let v = vec![r(0, 12, D1, D2), r(10, 20, D2, D3)];
         assert!(check_seams(20, &v).iter().any(|f| f.starts_with("overlap")));
         let v = vec![r(10, 20, D2, D3)];
-        assert!(check_seams(20, &v).iter().any(|f| f.contains("genesis anchor")));
-        assert!(check_seams(30, &good()).iter().any(|f| f.contains("not at 30")));
+        assert!(
+            check_seams(20, &v)
+                .iter()
+                .any(|f| f.contains("genesis anchor"))
+        );
+        assert!(
+            check_seams(30, &good())
+                .iter()
+                .any(|f| f.contains("not at 30"))
+        );
     }
 
     #[test]
@@ -829,7 +926,11 @@ mod tests {
         v[1].start_digest = D1.into();
         assert_eq!(v[0].final_root, v[1].start_root, "roots still agree");
         let f = check_seams(20, &v);
-        assert!(f.iter().any(|f| f.contains("full-state digest differs across the seam")), "{f:?}");
+        assert!(
+            f.iter()
+                .any(|f| f.contains("full-state digest differs across the seam")),
+            "{f:?}"
+        );
     }
 
     #[test]
@@ -837,7 +938,10 @@ mod tests {
         let mut v = good();
         v[1].start_file_sha3 = D1.into();
         let f = check_seams(20, &v);
-        assert!(f.iter().any(|f| f.contains("different checkpoint file")), "{f:?}");
+        assert!(
+            f.iter().any(|f| f.contains("different checkpoint file")),
+            "{f:?}"
+        );
     }
 
     #[test]
@@ -853,6 +957,9 @@ mod tests {
         v[0].final_digest = String::new();
         v[1].start_digest = String::new();
         let f = check_seams(20, &v);
-        assert!(f.iter().any(|f| f.contains("final_digest is missing")), "{f:?}");
+        assert!(
+            f.iter().any(|f| f.contains("final_digest is missing")),
+            "{f:?}"
+        );
     }
 }

@@ -423,16 +423,25 @@ mod tests {
     fn insertion_order_does_not_change_the_digest() {
         let one = sample(&[("k1", 1), ("k2", 2), ("k3", 3)]);
         let two = sample(&[("k3", 3), ("k1", 1), ("k2", 2)]);
-        assert_eq!(canonical_digest(&one).unwrap(), canonical_digest(&two).unwrap());
+        assert_eq!(
+            canonical_digest(&one).unwrap(),
+            canonical_digest(&two).unwrap()
+        );
     }
 
     #[test]
     fn any_content_change_changes_the_digest() {
         let base = canonical_digest(&sample(&[("k1", 1), ("k2", 2)])).unwrap();
         // a value
-        assert_ne!(base, canonical_digest(&sample(&[("k1", 1), ("k2", 3)])).unwrap());
+        assert_ne!(
+            base,
+            canonical_digest(&sample(&[("k1", 1), ("k2", 3)])).unwrap()
+        );
         // a key
-        assert_ne!(base, canonical_digest(&sample(&[("k1", 1), ("k9", 2)])).unwrap());
+        assert_ne!(
+            base,
+            canonical_digest(&sample(&[("k1", 1), ("k9", 2)])).unwrap()
+        );
         // an extra entry
         assert_ne!(
             base,
@@ -461,16 +470,26 @@ mod tests {
         let mut state = State::new();
         for i in 0..50u64 {
             state.spent_oracle_nonces.insert(format!("nonce-{i}"));
-            state.spent_oracle_nonces_height.insert(format!("nonce-{i}"), i);
+            state
+                .spent_oracle_nonces_height
+                .insert(format!("nonce-{i}"), i);
         }
         let bytes = encode_checkpoint_archive_bytes(&state, 7).expect("encode");
         let decoded = decode_checkpoint_archive_bytes(&bytes, 7).expect("decode");
-        assert_eq!(canonical_digest(&state).unwrap(), canonical_digest(&decoded).unwrap());
+        assert_eq!(
+            canonical_digest(&state).unwrap(),
+            canonical_digest(&decoded).unwrap()
+        );
 
         // A field OUTSIDE the state root changes the digest but not the root.
         let mut tampered = decoded.clone();
-        tampered.spent_oracle_nonces_height.insert("nonce-0".into(), 99);
+        tampered
+            .spent_oracle_nonces_height
+            .insert("nonce-0".into(), 99);
         assert_eq!(tampered.state_root, decoded.state_root);
-        assert_ne!(canonical_digest(&tampered).unwrap(), canonical_digest(&decoded).unwrap());
+        assert_ne!(
+            canonical_digest(&tampered).unwrap(),
+            canonical_digest(&decoded).unwrap()
+        );
     }
 }
