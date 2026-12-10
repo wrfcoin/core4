@@ -23,6 +23,7 @@ pub mod pedersen;
 pub mod range_proof;
 pub mod ring_signatures;
 pub mod stealth_addresses;
+pub mod stealth_indexed;
 pub mod types;
 
 #[cfg(test)]
@@ -52,6 +53,7 @@ pub use pedersen::{ConfidentialAsset, PedersenCommitment};
 pub use range_proof::{AggregatedRangeProof, RangeProof};
 pub use ring_signatures::{KeyImage, MLSAGSignature, RingMember, RingSignatureParams};
 pub use stealth_addresses::{StealthAddress, StealthKeys};
+pub use stealth_indexed::IndexedStealthOutput;
 pub use types::{PrivacyLevel, PrivacySettings};
 
 /// Re-export `Scalar` so downstream crates can construct blinding factors
