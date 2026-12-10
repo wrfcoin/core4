@@ -168,38 +168,79 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
 }
 
-/// Refuse an output directory that overlaps the input DB, so no file this
-/// tool writes can replace the input. Two things are checked against the
-/// resolved output directory: the input's resolved TARGET (symlinks followed)
-/// and the input's own directory ENTRY (its parent resolved, its file name
-/// kept), because a final rename replaces an entry, symlink or not. An output
-/// directory that resolves to the DB or below it is refused too. Creates `out`
-/// first so a path that does not exist yet resolves.
-fn refuse_input_inside_output(db: &Path, out: &Path) -> Result<(), String> {
-    let db_target = std::fs::canonicalize(db).map_err(|e| format!("open {}: {e}", db.display()))?;
-    let name = db
-        .file_name()
-        .ok_or_else(|| format!("open {}: not a file path", db.display()))?;
-    let parent = match db.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
+/// Resolve `path` the way the kernel does, one component at a time, following
+/// every symlink hop (at most 40). Returns every directory ENTRY the lookup
+/// passed through (each as its symlink-free parent joined with its name;
+/// intermediate symlinks at any depth included) and the final real path.
+fn resolution_chain(path: &Path) -> Result<(Vec<PathBuf>, PathBuf), String> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+    let mut cur = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::fs::canonicalize(".").map_err(|e| format!("resolve the working directory: {e}"))?
     };
-    let db_entry = std::fs::canonicalize(parent)
-        .map_err(|e| format!("resolve {}: {e}", parent.display()))?
-        .join(name);
+    // Each queued item is one component; a symlink's target is spliced in
+    // front of the components still to walk, as the kernel does.
+    let mut queue: VecDeque<PathBuf> = path
+        .components()
+        .map(|c| PathBuf::from(c.as_os_str()))
+        .collect();
+    let (mut entries, mut hops) = (Vec::new(), 0u32);
+    while let Some(part) = queue.pop_front() {
+        match part.components().next() {
+            None | Some(Component::CurDir) => {},
+            Some(Component::RootDir) | Some(Component::Prefix(_)) => cur = PathBuf::from("/"),
+            Some(Component::ParentDir) => {
+                cur.pop();
+            },
+            Some(Component::Normal(name)) => {
+                let entry = cur.join(name);
+                entries.push(entry.clone());
+                let meta = std::fs::symlink_metadata(&entry)
+                    .map_err(|e| format!("open {}: {e}", entry.display()))?;
+                if meta.file_type().is_symlink() {
+                    hops += 1;
+                    if hops > 40 {
+                        return Err(format!("open {}: too many symlink hops", path.display()));
+                    }
+                    let target = std::fs::read_link(&entry)
+                        .map_err(|e| format!("read link {}: {e}", entry.display()))?;
+                    for c in target.components().rev() {
+                        queue.push_front(PathBuf::from(c.as_os_str()));
+                    }
+                } else {
+                    cur = entry;
+                }
+            },
+        }
+    }
+    Ok((entries, cur))
+}
+
+/// Refuse an output directory that overlaps the input DB, so no file this
+/// tool writes or renames can change what the input path opens. Every
+/// directory entry the input path resolves through (its own entry, every
+/// parent, and every symlink hop at any depth, see [`resolution_chain`]) and
+/// its final target must lie outside the resolved output directory, and the
+/// output directory must not lie at or below the target. Creates `out` first
+/// so a path that does not exist yet resolves.
+fn refuse_input_inside_output(db: &Path, out: &Path) -> Result<(), String> {
+    let (entries, target) = resolution_chain(db)?;
     std::fs::create_dir_all(out).map_err(|e| format!("mkdir {}: {e}", out.display()))?;
     let out_real =
         std::fs::canonicalize(out).map_err(|e| format!("resolve {}: {e}", out.display()))?;
-    if db_target.starts_with(&out_real)
-        || db_entry.starts_with(&out_real)
-        || out_real.starts_with(&db_target)
-        || out_real.starts_with(&db_entry)
-    {
+    let hit = entries
+        .iter()
+        .chain(std::iter::once(&target))
+        .find(|e| e.starts_with(&out_real))
+        .or_else(|| out_real.starts_with(&target).then_some(&target));
+    if let Some(hit) = hit {
         return Err(format!(
-            "refused: the input DB {} (resolving to {}) is inside the output directory {}; \
-             write the output elsewhere",
+            "refused: the input DB {} resolves through {}, which is inside the output \
+             directory {} (or contains it); write the output elsewhere",
             db.display(),
-            db_target.display(),
+            hit.display(),
             out_real.display()
         ));
     }

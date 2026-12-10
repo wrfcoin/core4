@@ -1197,3 +1197,75 @@ async fn an_input_symlink_inside_the_output_directory_is_refused() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_file(&fixture.db_path);
 }
+
+/// Codex round 23 (#273): every entry the input path RESOLVES THROUGH is
+/// protected, not only the first and last. Two shapes, for both writers:
+/// (a) a symlink chain alias (outside OUT) -> OUT/<generated name> (symlink)
+///     -> the DB outside OUT;
+/// (b) a symlinked parent directory: outside/dirlink -> OUT/<generated name>
+///     (symlink) -> a directory outside OUT holding the DB, input
+///     outside/dirlink/<db>.
+/// Each run is refused, and every link and the DB bytes stay as they were.
+#[cfg(unix)]
+#[tokio::test]
+async fn every_entry_in_the_input_resolution_chain_is_protected() {
+    use std::os::unix::fs::symlink;
+    let fixture = build_fixture("chain").await;
+    let governance_hex = {
+        let mut rng = StdRng::seed_from_u64(2_055_215);
+        PublicKey::from_private_key(&PrivateKey::generate(&mut rng)).to_hex()
+    };
+    let root = std::env::temp_dir().join(format!("wrfcoin-r48-chain-{}", fastrand::u64(..)));
+    let out_dir = root.join("out");
+    let outside = root.join("outside");
+    let real_dir = root.join("real");
+    for d in [&out_dir, &outside, &real_dir] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+    let real_db = real_dir.join("chain.redb");
+    std::fs::copy(&fixture.db_path, &real_db).expect("copy db");
+    let original = std::fs::read(&real_db).expect("read db");
+    let o = out_dir.to_str().expect("utf8").to_string();
+
+    for (name, mode) in [
+        ("cp-8.ckpt", "--range-node-checkpoints"),
+        ("block-1.bin", "--range-export"),
+    ] {
+        let hop = out_dir.join(name);
+        for shape in ["chain", "parent"] {
+            let input = if shape == "chain" {
+                symlink(&real_db, &hop).expect("hop -> db");
+                let alias = outside.join("alias.redb");
+                symlink(&hop, &alias).expect("alias -> hop");
+                alias
+            } else {
+                symlink(&real_dir, &hop).expect("hop -> dir");
+                let dirlink = outside.join("dirlink");
+                symlink(&hop, &dirlink).expect("dirlink -> hop");
+                dirlink.join("chain.redb")
+            };
+            let i = input.to_str().expect("utf8");
+            let args: Vec<&str> = if mode == "--range-export" {
+                vec![mode, i, &o, "4", "8"]
+            } else {
+                vec![mode, i, &o, "8"]
+            };
+            let (code, out) = range_cli(&args, &governance_hex);
+            assert_ne!(code, 0, "{mode} {shape}: {out}");
+            assert!(out.contains("inside the output directory"), "{mode} {shape}: {out}");
+            let meta = std::fs::symlink_metadata(&hop).expect("hop still there");
+            assert!(meta.file_type().is_symlink(), "{mode} {shape}: OUT/{name} was replaced");
+            assert!(
+                std::fs::read(&input).expect("input still opens") == original,
+                "{mode} {shape}: the input path no longer opens the DB"
+            );
+            std::fs::remove_file(&hop).expect("unlink hop");
+            for l in ["alias.redb", "dirlink"] {
+                let _ = std::fs::remove_file(outside.join(l));
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&fixture.db_path);
+}
