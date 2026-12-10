@@ -1673,10 +1673,14 @@ pub fn passkey_station_owner_active(height: u64) -> bool {
 }
 
 /// Whether `weather_contract_v1` (native parametric weather contracts) is in
-/// force at `height`. Always `false` on every chain today: the feature is
-/// registration only and refused by genesis resolution and live scheduling.
-pub fn weather_contract_v1_active(height: u64) -> bool {
-    feature_active(ConsensusFeature::WeatherContractV1, height)
+/// force at `height`. **Always `false` in this proof of concept, by
+/// construction:** it does not consult [`feature_active`], so it stays false
+/// whatever schedule data names the feature. The wiring slice replaces this
+/// body with
+/// `feature_active(ConsensusFeature::WeatherContractV1, height)` together with
+/// `has_behaviour` and its crossing test.
+pub const fn weather_contract_v1_active(_height: u64) -> bool {
+    false
 }
 
 impl ConsensusFeature {

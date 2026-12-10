@@ -65,9 +65,10 @@ pub const MAX_WINDOW_SECS: i64 = 92 * 24 * 60 * 60;
 /// How long after `window_end` a trigger can still be settled before the
 /// policy may be expired: readings reach quorum some blocks after they land.
 pub const SETTLE_GRACE_SECS: i64 = 24 * 60 * 60;
-/// Most live (offered or active) policies the book holds. A bound on state
-/// growth until real storage rent exists.
-pub const MAX_LIVE_POLICIES: usize = 10_000;
+/// Most records (live and finished) the book holds at once. Finished records
+/// leave through [`WeatherContractBook::prune_finished`], so this bounds the
+/// state and the root material until real storage rent exists.
+pub const MAX_BOOK_RECORDS: usize = 10_000;
 
 /// How the reading is compared with the threshold. Inclusive both ways.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,8 +252,10 @@ pub enum WeatherContractError {
     UnknownPolicy,
     #[error("policy already exists")]
     DuplicatePolicy,
-    #[error("too many live policies")]
+    #[error("the book holds the maximum number of records")]
     BookFull,
+    #[error("the station is not a registered station")]
+    UnknownStation,
     #[error("sender is not allowed to do this")]
     WrongSender,
     #[error("policy is not in the required state")]
@@ -454,23 +457,29 @@ impl TriggerAttestation {
     }
 }
 
+/// Chain facts a step reads. In the wiring slice `State` implements this
+/// from `oracle_set`, `commit_reveal_state`, `attestations` and the station
+/// registry.
+pub trait ChainFacts {
+    /// Whether `oracle` is in the chain's oracle set.
+    fn in_oracle_set(&self, oracle: &str) -> bool;
+    /// Resolves a commit id to an applied reading.
+    fn reading(&self, commit_id: &str) -> Option<CitedReading>;
+    /// Whether `station_id` is a registered station.
+    fn station_registered(&self, station_id: &str) -> bool;
+}
+
 /// Everything a step reads from the block and chain besides the book and the
-/// ledger. In the wiring slice `State` builds this from its own fields.
-pub struct ChainView<'a, R, O>
-where
-    R: Fn(&str) -> Option<CitedReading>,
-    O: Fn(&str) -> bool,
-{
+/// ledger.
+pub struct ChainView<'a, F: ChainFacts> {
     pub chain_id: &'a str,
     pub network_id: &'a str,
     pub height: u64,
     /// Block time, unix seconds.
     pub block_time: i64,
     pub registry: &'a SigningKeyRegistry,
-    pub in_oracle_set: O,
     pub oracle_quorum: usize,
-    /// Resolves a commit id to an applied reading.
-    pub reading: R,
+    pub facts: F,
 }
 
 /// All policies, by id. Empty until the feature is in force; an empty book
@@ -485,27 +494,59 @@ pub struct WeatherContractBook {
 }
 
 impl WeatherContractBook {
-    /// Apply one action by `sender` at this block. Checks everything first,
+    /// Apply one action by `sender` at this block. Refused with
+    /// [`WeatherContractError::Inactive`] unless
+    /// `chain_binding::weather_contract_v1_active` holds at the block height,
+    /// which in this proof of concept is never (it fails closed even if an
+    /// applied schedule overlay names the feature). Checks everything first,
     /// writes last.
-    pub fn apply<L, R, O>(
+    pub fn apply<L: Ledger, F: ChainFacts>(
         &mut self,
         ledger: &mut L,
         sender: &Address,
         action: &WeatherContractAction,
-        chain: &ChainView<'_, R, O>,
-    ) -> Result<String, WeatherContractError>
-    where
-        L: Ledger,
-        R: Fn(&str) -> Option<CitedReading>,
-        O: Fn(&str) -> bool,
-    {
+        chain: &ChainView<'_, F>,
+    ) -> Result<String, WeatherContractError> {
+        if !crate::crypto::chain_binding::weather_contract_v1_active(chain.height) {
+            return Err(WeatherContractError::Inactive);
+        }
+        self.apply_ungated(ledger, sender, action, chain)
+    }
+
+    /// Drop finished (paid, expired, withdrawn) records whose
+    /// `window_end + SETTLE_GRACE_SECS` is before `block_time`. Called once per
+    /// block by the wiring slice, never inside an action, so a refused action
+    /// still changes nothing. Safe for duplicate ids: identical terms can
+    /// never be offered again once their window has opened, so a pruned id
+    /// cannot come back. Returns how many records were dropped.
+    pub fn prune_finished(&mut self, block_time: i64) -> usize {
+        let before = self.policies.len();
+        self.policies.retain(|_, record| {
+            record.status.holds_escrow()
+                || block_time
+                    <= record
+                        .terms
+                        .trigger
+                        .window_end
+                        .saturating_add(SETTLE_GRACE_SECS)
+        });
+        before - self.policies.len()
+    }
+
+    fn apply_ungated<L: Ledger, F: ChainFacts>(
+        &mut self,
+        ledger: &mut L,
+        sender: &Address,
+        action: &WeatherContractAction,
+        chain: &ChainView<'_, F>,
+    ) -> Result<String, WeatherContractError> {
         match action {
             WeatherContractAction::Offer { terms } => self.offer(ledger, sender, terms, chain),
             WeatherContractAction::Withdraw { policy_id } => {
                 self.withdraw(ledger, sender, policy_id, chain.height)
             },
             WeatherContractAction::Accept { policy_id } => {
-                self.accept(ledger, sender, policy_id, chain.height, chain.block_time)
+                self.accept(ledger, sender, policy_id, chain)
             },
             WeatherContractAction::Settle {
                 policy_id,
@@ -518,20 +559,19 @@ impl WeatherContractBook {
         }
     }
 
-    fn offer<L: Ledger, R, O>(
+    fn offer<L: Ledger, F: ChainFacts>(
         &mut self,
         ledger: &mut L,
         sender: &Address,
         terms: &PolicyTerms,
-        chain: &ChainView<'_, R, O>,
-    ) -> Result<String, WeatherContractError>
-    where
-        R: Fn(&str) -> Option<CitedReading>,
-        O: Fn(&str) -> bool,
-    {
+        chain: &ChainView<'_, F>,
+    ) -> Result<String, WeatherContractError> {
         terms.validate()?;
         if *sender != terms.insurer {
             return Err(WeatherContractError::WrongSender);
+        }
+        if !chain.facts.station_registered(&terms.trigger.station_id) {
+            return Err(WeatherContractError::UnknownStation);
         }
         if chain.block_time >= terms.trigger.window_start {
             return Err(WeatherContractError::WindowOpened);
@@ -540,7 +580,7 @@ impl WeatherContractBook {
         if self.policies.contains_key(&id) {
             return Err(WeatherContractError::DuplicatePolicy);
         }
-        if self.live >= MAX_LIVE_POLICIES {
+        if self.policies.len() >= MAX_BOOK_RECORDS {
             return Err(WeatherContractError::BookFull);
         }
         if ledger.spendable(sender) < terms.payout {
@@ -589,14 +629,14 @@ impl WeatherContractBook {
         )
     }
 
-    fn accept<L: Ledger>(
+    fn accept<L: Ledger, F: ChainFacts>(
         &mut self,
         ledger: &mut L,
         sender: &Address,
         id: &str,
-        height: u64,
-        block_time: i64,
+        chain: &ChainView<'_, F>,
     ) -> Result<String, WeatherContractError> {
+        let (height, block_time) = (chain.height, chain.block_time);
         let record = self
             .policies
             .get(id)
@@ -610,6 +650,10 @@ impl WeatherContractBook {
         }
         if block_time >= terms.trigger.window_start {
             return Err(WeatherContractError::WindowOpened);
+        }
+        // A station deregistered after the offer cannot be bought.
+        if !chain.facts.station_registered(&terms.trigger.station_id) {
+            return Err(WeatherContractError::UnknownStation);
         }
         if ledger.spendable(sender) < terms.premium {
             return Err(WeatherContractError::InsufficientFunds);
@@ -629,18 +673,14 @@ impl WeatherContractBook {
         Ok(id.to_string())
     }
 
-    fn settle<L: Ledger, R, O>(
+    fn settle<L: Ledger, F: ChainFacts>(
         &mut self,
         ledger: &mut L,
         id: &str,
         attestation: &TriggerAttestation,
         signatures: &[ObservationSignature],
-        chain: &ChainView<'_, R, O>,
-    ) -> Result<String, WeatherContractError>
-    where
-        R: Fn(&str) -> Option<CitedReading>,
-        O: Fn(&str) -> bool,
-    {
+        chain: &ChainView<'_, F>,
+    ) -> Result<String, WeatherContractError> {
         let record = self
             .policies
             .get(id)
@@ -665,7 +705,9 @@ impl WeatherContractBook {
         if !trigger.met_by(attestation.observed) {
             return Err(WeatherContractError::NotTriggered);
         }
-        let cited = (chain.reading)(&attestation.reading_commit_id)
+        let cited = chain
+            .facts
+            .reading(&attestation.reading_commit_id)
             .filter(|r| {
                 r.has_quorum
                     && r.is_weather_reading
@@ -681,7 +723,7 @@ impl WeatherContractBook {
             chain.chain_id,
             chain.network_id,
             chain.registry,
-            &chain.in_oracle_set,
+            |oracle: &str| chain.facts.in_oracle_set(oracle),
             chain.oracle_quorum,
             chain.block_time,
         )?;
@@ -910,33 +952,37 @@ mod tests {
             .collect()
     }
 
-    fn reading(landed: u64) -> impl Fn(&str) -> Option<CitedReading> {
-        move |id: &str| {
-            (id == "reveal-abc").then(|| CitedReading {
+    struct TestFacts {
+        landed: u64,
+    }
+
+    impl ChainFacts for TestFacts {
+        fn in_oracle_set(&self, oracle: &str) -> bool {
+            oracle.starts_with("oracle-")
+        }
+        fn reading(&self, commit_id: &str) -> Option<CitedReading> {
+            (commit_id == "reveal-abc").then(|| CitedReading {
                 station_id: "station-frost-01".into(),
-                landed_at_height: landed,
+                landed_at_height: self.landed,
                 has_quorum: true,
                 synthetic: false,
                 is_weather_reading: true,
             })
         }
+        fn station_registered(&self, station_id: &str) -> bool {
+            station_id == "station-frost-01"
+        }
     }
 
-    fn view<'a>(
-        o: &'a Oracles,
-        height: u64,
-        block_time: i64,
-        landed: u64,
-    ) -> ChainView<'a, impl Fn(&str) -> Option<CitedReading>, impl Fn(&str) -> bool> {
+    fn view(o: &Oracles, height: u64, block_time: i64, landed: u64) -> ChainView<'_, TestFacts> {
         ChainView {
             chain_id: CHAIN,
             network_id: NET,
             height,
             block_time,
             registry: &o.registry,
-            in_oracle_set: |id: &str| id.starts_with("oracle-"),
             oracle_quorum: 2,
-            reading: reading(landed),
+            facts: TestFacts { landed },
         }
     }
 
@@ -962,7 +1008,7 @@ mod tests {
         let mut book = WeatherContractBook::default();
         let mut ledger = funded();
         let id = book
-            .apply(
+            .apply_ungated(
                 &mut ledger,
                 &insurer(),
                 &WeatherContractAction::Offer {
@@ -971,7 +1017,7 @@ mod tests {
                 &view(o, 10, T0, 0),
             )
             .expect("offer");
-        book.apply(
+        book.apply_ungated(
             &mut ledger,
             &insured(),
             &WeatherContractAction::Accept {
@@ -1020,7 +1066,7 @@ mod tests {
             attestation: a.clone(),
             signatures: sign(&o, &a, 2),
         };
-        book.apply(
+        book.apply_ungated(
             &mut ledger,
             &stranger(),
             &settle,
@@ -1038,7 +1084,7 @@ mod tests {
         // A second settle and an expiry are both refused.
         let before = (book.clone(), ledger.0.clone());
         assert_eq!(
-            book.apply(
+            book.apply_ungated(
                 &mut ledger,
                 &stranger(),
                 &settle,
@@ -1047,7 +1093,7 @@ mod tests {
             Err(WeatherContractError::WrongStatus)
         );
         assert_eq!(
-            book.apply(
+            book.apply_ungated(
                 &mut ledger,
                 &stranger(),
                 &WeatherContractAction::Expire { policy_id: id },
@@ -1112,7 +1158,7 @@ mod tests {
                 attestation: a,
             };
             assert_eq!(
-                book.apply(
+                book.apply_ungated(
                     &mut ledger,
                     &stranger(),
                     &action,
@@ -1131,7 +1177,7 @@ mod tests {
             attestation: wrong,
         };
         assert_eq!(
-            book.apply(
+            book.apply_ungated(
                 &mut ledger,
                 &stranger(),
                 &action,
@@ -1148,7 +1194,7 @@ mod tests {
             attestation: ok.clone(),
         };
         assert_eq!(
-            book.apply(
+            book.apply_ungated(
                 &mut ledger,
                 &stranger(),
                 &action,
@@ -1165,7 +1211,7 @@ mod tests {
             attestation: ok.clone(),
         };
         assert_eq!(
-            book.apply(
+            book.apply_ungated(
                 &mut ledger,
                 &stranger(),
                 &action,
@@ -1180,7 +1226,7 @@ mod tests {
             signatures: sign(&o, &edge, 3),
             attestation: edge,
         };
-        book.apply(
+        book.apply_ungated(
             &mut ledger,
             &stranger(),
             &action,
@@ -1198,7 +1244,7 @@ mod tests {
         };
         let end = frost_terms().trigger.window_end;
         assert_eq!(
-            book.apply(
+            book.apply_ungated(
                 &mut ledger,
                 &stranger(),
                 &expire,
@@ -1206,7 +1252,7 @@ mod tests {
             ),
             Err(WeatherContractError::TooEarly)
         );
-        book.apply(
+        book.apply_ungated(
             &mut ledger,
             &stranger(),
             &expire,
@@ -1232,7 +1278,7 @@ mod tests {
         // One second after the deadline: settle refused, expire allowed.
         let before = (book.clone(), ledger.0.clone());
         assert_eq!(
-            book.apply(
+            book.apply_ungated(
                 &mut ledger,
                 &insured(),
                 &settle,
@@ -1243,7 +1289,7 @@ mod tests {
         assert_eq!((book.clone(), ledger.0.clone()), before);
         // At the deadline: expire refused, settle allowed.
         assert_eq!(
-            book.apply(
+            book.apply_ungated(
                 &mut ledger,
                 &insurer(),
                 &expire,
@@ -1251,7 +1297,7 @@ mod tests {
             ),
             Err(WeatherContractError::TooEarly)
         );
-        book.apply(
+        book.apply_ungated(
             &mut ledger,
             &insured(),
             &settle,
@@ -1270,11 +1316,11 @@ mod tests {
         };
         // Only the insurer can offer, only before the window, only with funds.
         assert_eq!(
-            book.apply(&mut ledger, &stranger(), &offer, &view(&o, 1, T0, 0)),
+            book.apply_ungated(&mut ledger, &stranger(), &offer, &view(&o, 1, T0, 0)),
             Err(WeatherContractError::WrongSender)
         );
         assert_eq!(
-            book.apply(
+            book.apply_ungated(
                 &mut ledger,
                 &insurer(),
                 &offer,
@@ -1285,7 +1331,7 @@ mod tests {
         let mut rich = frost_terms();
         rich.payout = 10_000_000;
         assert_eq!(
-            book.apply(
+            book.apply_ungated(
                 &mut ledger,
                 &insurer(),
                 &WeatherContractAction::Offer { terms: rich },
@@ -1294,10 +1340,10 @@ mod tests {
             Err(WeatherContractError::InsufficientFunds)
         );
         let id = book
-            .apply(&mut ledger, &insurer(), &offer, &view(&o, 1, T0, 0))
+            .apply_ungated(&mut ledger, &insurer(), &offer, &view(&o, 1, T0, 0))
             .expect("offer");
         assert_eq!(
-            book.apply(&mut ledger, &insurer(), &offer, &view(&o, 2, T0, 0)),
+            book.apply_ungated(&mut ledger, &insurer(), &offer, &view(&o, 2, T0, 0)),
             Err(WeatherContractError::DuplicatePolicy)
         );
         // Only the insured accepts; never after the window opened.
@@ -1305,11 +1351,11 @@ mod tests {
             policy_id: id.clone(),
         };
         assert_eq!(
-            book.apply(&mut ledger, &stranger(), &accept, &view(&o, 2, T0, 0)),
+            book.apply_ungated(&mut ledger, &stranger(), &accept, &view(&o, 2, T0, 0)),
             Err(WeatherContractError::WrongSender)
         );
         assert_eq!(
-            book.apply(
+            book.apply_ungated(
                 &mut ledger,
                 &insured(),
                 &accept,
@@ -1322,14 +1368,14 @@ mod tests {
             policy_id: id.clone(),
         };
         assert_eq!(
-            book.apply(&mut ledger, &insured(), &withdraw, &view(&o, 3, T0, 0)),
+            book.apply_ungated(&mut ledger, &insured(), &withdraw, &view(&o, 3, T0, 0)),
             Err(WeatherContractError::WrongSender)
         );
-        book.apply(&mut ledger, &insurer(), &withdraw, &view(&o, 3, T0, 0))
+        book.apply_ungated(&mut ledger, &insurer(), &withdraw, &view(&o, 3, T0, 0))
             .expect("withdraw");
         assert_eq!(ledger.spendable(&insurer()), 5_000_000);
         assert_eq!(
-            book.apply(&mut ledger, &insured(), &accept, &view(&o, 4, T0, 0)),
+            book.apply_ungated(&mut ledger, &insured(), &accept, &view(&o, 4, T0, 0)),
             Err(WeatherContractError::WrongStatus)
         );
     }
@@ -1377,6 +1423,123 @@ mod tests {
         assert_eq!(
             WeatherContractAction::parse(&"x".repeat(MAX_ACTION_BYTES + 1)),
             None
+        );
+    }
+
+    #[test]
+    fn public_apply_is_inert_in_the_proof_of_concept() {
+        let o = oracles(2);
+        let mut book = WeatherContractBook::default();
+        let mut ledger = funded();
+        let before = ledger.0.clone();
+        let offer = WeatherContractAction::Offer {
+            terms: frost_terms(),
+        };
+        for height in [0, 1, 60_000, u64::MAX] {
+            assert_eq!(
+                book.apply(&mut ledger, &insurer(), &offer, &view(&o, height, T0, 0)),
+                Err(WeatherContractError::Inactive)
+            );
+        }
+        assert_eq!(book, WeatherContractBook::default());
+        assert_eq!(ledger.0, before);
+    }
+
+    #[test]
+    fn an_unregistered_station_cannot_be_offered_and_nothing_moves() {
+        let o = oracles(2);
+        let mut book = WeatherContractBook::default();
+        let mut ledger = funded();
+        let before = ledger.0.clone();
+        let mut terms = frost_terms();
+        terms.trigger.station_id = "station-typo-01".into();
+        assert_eq!(
+            book.apply_ungated(
+                &mut ledger,
+                &insurer(),
+                &WeatherContractAction::Offer { terms },
+                &view(&o, 1, T0, 0)
+            ),
+            Err(WeatherContractError::UnknownStation)
+        );
+        assert_eq!(book, WeatherContractBook::default());
+        assert_eq!(ledger.0, before);
+    }
+
+    #[test]
+    fn finished_records_are_pruned_after_the_deadline_and_cannot_return() {
+        let o = oracles(2);
+        let (mut book, mut ledger, id) = active(&o);
+        let deadline = frost_terms().trigger.window_end + SETTLE_GRACE_SECS;
+        // A live policy is never pruned, however late.
+        assert_eq!(book.prune_finished(i64::MAX), 0);
+        let expire = WeatherContractAction::Expire {
+            policy_id: id.clone(),
+        };
+        book.apply_ungated(
+            &mut ledger,
+            &stranger(),
+            &expire,
+            &view(&o, 99, deadline + 1, 0),
+        )
+        .expect("expire");
+        // A finished record stays until its deadline has passed, then goes.
+        assert_eq!(book.prune_finished(deadline), 0);
+        assert_eq!(book.prune_finished(deadline + 1), 1);
+        assert!(book.policies.is_empty());
+        assert_eq!(book.root_material(), None);
+        // The same terms can never be offered again: the window has opened.
+        let offer = WeatherContractAction::Offer {
+            terms: frost_terms(),
+        };
+        assert_eq!(
+            book.apply_ungated(
+                &mut ledger,
+                &insurer(),
+                &offer,
+                &view(&o, 100, deadline + 2, 0)
+            ),
+            Err(WeatherContractError::WindowOpened)
+        );
+    }
+
+    #[test]
+    fn the_book_caps_total_records() {
+        let o = oracles(2);
+        let mut book = WeatherContractBook::default();
+        let mut ledger = TestLedger::default();
+        ledger.credit(&insurer(), u128::from(u64::MAX));
+        for nonce in 0..MAX_BOOK_RECORDS as u64 {
+            let mut terms = frost_terms();
+            terms.nonce = nonce;
+            terms.payout = 1;
+            let id = book
+                .apply_ungated(
+                    &mut ledger,
+                    &insurer(),
+                    &WeatherContractAction::Offer { terms },
+                    &view(&o, 1, T0, 0),
+                )
+                .expect("offer");
+            // Withdrawn records still count until pruned.
+            book.apply_ungated(
+                &mut ledger,
+                &insurer(),
+                &WeatherContractAction::Withdraw { policy_id: id },
+                &view(&o, 1, T0, 0),
+            )
+            .expect("withdraw");
+        }
+        let mut terms = frost_terms();
+        terms.nonce = u64::MAX;
+        assert_eq!(
+            book.apply_ungated(
+                &mut ledger,
+                &insurer(),
+                &WeatherContractAction::Offer { terms },
+                &view(&o, 1, T0, 0)
+            ),
+            Err(WeatherContractError::BookFull)
         );
     }
 }
