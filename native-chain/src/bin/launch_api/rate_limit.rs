@@ -348,7 +348,12 @@ where
                     .and_then(|h| h.strip_prefix("Bearer "))
                     .filter(|t| !t.is_empty());
                 match token {
-                    Some(t) => state.token_store.contains_key(t),
+                    Some(t) => crate::helpers::bearer_earns_authenticated_budget(
+                        &state.token_store,
+                        t,
+                        req.method().as_str(),
+                        req.path(),
+                    ),
                     None => false,
                 }
             };
@@ -525,6 +530,34 @@ mod tests {
             assert!(state.check("2.2.2.2", false, true).await.is_ok());
         }
         assert!(state.check("2.2.2.2", false, true).await.is_err());
+    }
+
+    /// The registrar's scoped token earns the authenticated budget only on its
+    /// own routes; anywhere else it counts as anonymous. Other tokens unchanged.
+    #[test]
+    fn registrar_token_earns_the_authenticated_budget_only_on_its_routes() {
+        use wrfcoin_native_chain::security::api_auth::{ApiRole, AuthPrincipal};
+        let mut store = FxHashMap::default();
+        store.insert("reg".to_string(), AuthPrincipal::with_role(ApiRole::Registrar));
+        store.insert("op".to_string(), AuthPrincipal::with_role(ApiRole::Operator));
+        let earns = |t: &str, m: &str, p: &str| {
+            crate::helpers::bearer_earns_authenticated_budget(&store, t, m, p)
+        };
+        assert!(earns("reg", "GET", "/transactions/station/registrations"));
+        assert!(earns("reg", "POST", "/transactions/station/registrations"));
+        assert!(earns("reg", "GET", "/transactions/station/registrations/PWS-A"));
+        assert!(earns("reg", "GET", "/transactions/station/registrations/PWS-A/owner-ledger"));
+        assert!(earns("reg", "GET", "/transactions/oracle/pending"));
+        assert!(!earns("reg", "GET", "/network/audit-log"));
+        assert!(!earns("reg", "GET", "/network/info"));
+        assert!(!earns("reg", "POST", "/transactions/oracle/pending"));
+        assert!(!earns("reg", "GET", "/transactions/station/registrations/"));
+        assert!(!earns("reg", "GET", "/transactions/station/registrations/a/b"));
+        assert!(!earns("reg", "GET", "/transactions/station/registrations/PWS-A/owner-ledger/x"));
+        assert!(!earns("reg", "POST", "/node/shutdown"));
+        assert!(earns("op", "GET", "/network/audit-log"));
+        assert!(earns("op", "POST", "/node/shutdown"));
+        assert!(!earns("nope", "GET", "/transactions/oracle/pending"));
     }
 
     // --- resolve_client_ip unit tests ---
