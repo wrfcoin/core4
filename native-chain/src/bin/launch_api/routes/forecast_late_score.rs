@@ -85,6 +85,7 @@ fn limits() -> serde_json::Value {
             .flat_map(|v| late::LEAD_HOURS.iter().map(move |l| (*v, *l)))
             .filter(|(v, l)| late::is_paid(*v, *l))
             .map(|(v, l)| serde_json::json!({ "data_key": late::data_key(v), "lead_hours": l }))
+            // panic-ok: bounded by two constants (2 variables x 2 leads), no input reaches it
             .collect::<Vec<_>>(),
         "track_record_min_sum": late::TRACK_RECORD_MIN_SUM,
         "score_opens_after_secs": late::SCORE_OPENS_AFTER_SECS,
