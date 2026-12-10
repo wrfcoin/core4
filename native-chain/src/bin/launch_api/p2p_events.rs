@@ -12487,8 +12487,7 @@ mod tests {
         applier_chain
     }
 
-    /// Mine an ordinary block, or assemble a historical privacy block outside
-    /// admission policy (Refs #3408), then apply identical bytes to an applier B
+    /// Mine an ordinary block, then apply identical bytes to an applier B
     /// (seeded identically, ZK-accepting). Asserts the tx is actually included
     /// and that producer/applier reach height 1 with identical state_root.
     /// Returns `(producer_chain, applier_chain)` for per-test ledger checks.
@@ -12502,23 +12501,14 @@ mod tests {
         let producer_chain = Arc::new(RwLock::new(producer_genesis));
         let producer_mempool = Arc::new(RwLock::new(Mempool::new(&Config::default())));
         let tx_id = protocol_tx.id;
-        let historical_privacy = matches!(
-            protocol_tx.tx_type,
-            TransactionType::ConfidentialTransfer | TransactionType::RewardClaim
-        );
         {
             let mut mp = producer_mempool.write().await;
-            if historical_privacy {
-                mp.add_transaction(protocol_tx.clone())
-                    .expect_err("local policy refuses privacy admission, not historical blocks");
-            } else {
-                mp.add_transaction(protocol_tx.clone())
-                    .unwrap_or_else(|e| panic!("[{label}] mempool must admit protocol tx: {e}"));
-            }
+            mp.add_transaction(protocol_tx.clone())
+                .unwrap_or_else(|e| panic!("[{label}] mempool must admit protocol tx: {e}"));
         }
 
         let producer_consensus = test_consensus();
-        let mut block_1 = producer_consensus
+        let block_1 = producer_consensus
             .create_pop_block_with_state(
                 Arc::clone(&producer_chain),
                 Arc::clone(&producer_mempool),
@@ -12526,39 +12516,6 @@ mod tests {
             )
             .await
             .unwrap_or_else(|e| panic!("[{label}] producer must mine block: {e}"));
-
-        if historical_privacy {
-            // These two fixtures move no transparent value and have no oracle
-            // effects, so their governance transition commutes with the empty
-            // block's reward/finalization. Retain the old incoming-block parity
-            // coverage without providing a production mempool bypass.
-            let mut producer = producer_chain.write().await;
-            producer.state.apply_transition(
-                wrfcoin_shared_protocol::blockchain::state::StateTransition::ProcessGovernanceTransaction {
-                    tx: protocol_tx.clone(),
-                    current_block: block_1.height,
-                },
-            ).expect("historical privacy transition");
-            producer.state.recalculate_state_root();
-            block_1.transactions.push(protocol_tx);
-            if block_1.metadata.contains_key("state_root") {
-                block_1.metadata.insert(
-                    "state_root".into(),
-                    producer.state.state_root.to_string(),
-                );
-            }
-            let hash = block_1.calculate_hash();
-            block_1.set_hash(hash);
-            // Install the historical fixture through the existing replay sink
-            // so its block index and tip also correspond to these exact bytes.
-            let mut replayed = Blockchain::default();
-            seed_genesis(&mut replayed);
-            wrfcoin_shared_protocol::consensus::proof_of_publishing::ProofOfPublishing::new(1, 60, 0, 10)
-                .replay_received_block_for_test_support(&mut replayed, &mut block_1)
-                .expect("historical privacy replay");
-            assert_eq!(replayed.state.state_root, producer.state.state_root);
-            *producer = replayed;
-        }
 
         assert!(
             block_1.transactions.iter().any(|t| t.id == tx_id),
@@ -12635,6 +12592,71 @@ mod tests {
         );
     }
 
+    /// `ConfidentialTransfer` / `RewardClaim` are refused at every height:
+    /// producer/applier parity means neither side processes them. Asserts
+    ///   * producer-side **mempool admission** refuses the tx;
+    ///   * the **protocol sink** refuses it with `SP_PRIVACY_TRANSFERS_INACTIVE`
+    ///     and leaves the seeded state root unchanged; and
+    ///   * applier-side **block validation** (`verify_block`) refuses a block
+    ///     carrying it, even with a ZK verifier that accepts every proof.
+    async fn assert_privacy_tx_refused(
+        label: &str,
+        seed: &(dyn Fn(&mut Blockchain) + Send + Sync),
+        tx: Transaction,
+    ) {
+        use rustc_hash::FxHashSet;
+        use wrfcoin_shared_protocol::blockchain::state::PopLivenessPolicy;
+        use wrfcoin_shared_protocol::consensus::proof_of_publishing::{
+            ProofOfPublishing, adjusted_block_reward,
+        };
+
+        let mut mempool = Mempool::new(&Config::default());
+        assert!(
+            mempool.add_transaction(tx.clone()).is_err(),
+            "[{label}] mempool must refuse the privacy tx at admission"
+        );
+
+        let mut chain = Blockchain::default();
+        seed(&mut chain);
+        let root_before = chain.state.state_root;
+        let err = chain
+            .state
+            .apply_transition(
+                wrfcoin_shared_protocol::blockchain::state::StateTransition::ProcessGovernanceTransaction {
+                    tx: tx.clone(),
+                    current_block: 1,
+                },
+            )
+            .expect_err("the protocol sink must refuse a privacy tx at every height")
+            .to_string();
+        assert!(err.contains("SP_PRIVACY_TRANSFERS_INACTIVE"), "[{label}] {err}");
+        assert_eq!(chain.state.state_root, root_before, "[{label}] refusal must not move the root");
+
+        let height = 1u64;
+        let mut block_txs = vec![Transaction::new_coinbase(
+            "privacy-refusal-miner",
+            adjusted_block_reward(height),
+            height,
+        )];
+        block_txs.push(tx);
+        let mut pop = ProofOfPublishing::new(1, 60, 0, 10);
+        pop.set_pop_liveness_policy(PopLivenessPolicy {
+            useful_work_activation_height: 0,
+        })
+        .expect("liveness policy");
+        pop.set_zk_verifier(Arc::new(AlwaysOkZkVerifier));
+        let score = pop.calculate_block_publishing_score(&block_txs, height);
+        let mut block = Block::new(3, CryptoHash::default(), block_txs, 1, height);
+        block
+            .metadata
+            .insert("publishing_score".to_string(), format!("{score}"));
+        let accepted = pop
+            .verify_block(&block, &FxHashSet::default(), 2, &[])
+            .await
+            .unwrap_or_else(|e| panic!("[{label}] verify_block returned Err: {e}"));
+        assert!(!accepted, "[{label}] verify_block must REFUSE a block carrying the privacy tx");
+    }
+
     /// #1758 + #1762 — ShieldedDeposit is disabled at the consensus layer.
     /// Producer/applier parity under the disabled surface means neither side
     /// processes it: mempool admission AND block validation both reject.
@@ -12679,9 +12701,9 @@ mod tests {
         assert_disabled_shielded_tx_rejected("shielded-deposit", tx).await;
     }
 
-    /// #1758 — ConfidentialTransfer producer/applier parity. A Standard-level
-    /// confidential transfer registers an output commitment and advances the
-    /// sender nonce; it must apply exactly once through the governance sink.
+    /// #1758 — ConfidentialTransfer producer/applier parity: the type is refused
+    /// at every height, so neither side processes it (admission, sink and
+    /// block validation all refuse).
     #[tokio::test]
     async fn producer_applier_block_apply_parity_confidential_transfer() {
         use wrfcoin_native_chain::blockchain::transaction::{
@@ -12731,25 +12753,8 @@ mod tests {
         tx.data = Some(serde_json::to_string(&payload).unwrap());
         tx.set_id();
 
-        let (producer_chain, applier_chain) =
-            mine_and_apply_protocol_tx_parity("confidential-transfer", &seed, tx).await;
-
-        let producer = producer_chain.read().await;
-        let applier = applier_chain.read().await;
-        assert!(
-            producer.state.privacy_commitments.contains(&commitment),
-            "producer must register the confidential output commitment"
-        );
-        assert!(
-            applier.state.privacy_commitments.contains(&commitment),
-            "applier must register the confidential output commitment exactly as producer"
-        );
-        // Sender nonce advanced once (no double-apply).
-        assert_eq!(
-            producer.state.get_account(&sender).map(|a| a.nonce),
-            applier.state.get_account(&sender).map(|a| a.nonce),
-            "sender nonce must match across producer/applier"
-        );
+        let _ = &commitment;
+        assert_privacy_tx_refused("confidential-transfer", &seed, tx).await;
     }
 
     /// #1758 + #1762 — ShieldedWithdrawal is disabled at the consensus layer.
@@ -12802,13 +12807,10 @@ mod tests {
         assert_disabled_shielded_tx_rejected("shielded-withdrawal", tx).await;
     }
 
-    /// #1758 — RewardClaim producer/applier parity. The anonymized claim is
-    /// authorized by a real MLSAG ring signature over active ring-key stations
-    /// (replicating the shared-protocol `setup_reward_claim` fixture). On apply
-    /// it records the epoch key image and registers the amount commitment
-    /// exactly once. Stations + the signature are generated once and seeded
-    /// identically into both genesis states so the ring members resolve on the
-    /// applier too. (`wrfcoin-privacy` is a dev-dependency so this runs under
+    /// #1758 — RewardClaim producer/applier parity: the type is refused at every
+    /// height, so neither side processes it. The fixture is still a fully valid
+    /// claim (real MLSAG ring signature over active ring-key stations, seeded
+    /// into the chain), so the refusal is the gate's, not a malformed payload's. (`wrfcoin-privacy` is a dev-dependency so this runs under
     /// `--features p2p` without the optional `privacy` feature.)
     #[tokio::test]
     async fn producer_applier_block_apply_parity_reward_claim() {
@@ -12912,25 +12914,8 @@ mod tests {
         tx.data = Some(serde_json::to_string(&payload).unwrap());
         tx.set_id();
 
-        let (producer_chain, applier_chain) =
-            mine_and_apply_protocol_tx_parity("reward-claim", &seed, tx).await;
-
-        let producer = producer_chain.read().await;
-        let applier = applier_chain.read().await;
-        let ki_entry = format!("{epoch}:{key_image_hex}");
-        assert!(
-            producer.state.reward_claim_key_images.contains(&ki_entry),
-            "producer must record the reward-claim key image"
-        );
-        assert!(
-            applier.state.reward_claim_key_images.contains(&ki_entry),
-            "applier must record the reward-claim key image exactly as producer"
-        );
-        assert!(
-            producer.state.privacy_commitments.contains(&commitment)
-                && applier.state.privacy_commitments.contains(&commitment),
-            "both sides must register the claim's amount commitment exactly once"
-        );
+        let _ = (&key_image_hex, &commitment);
+        assert_privacy_tx_refused("reward-claim", &seed, tx).await;
     }
 
     /// mobile#215 — end-to-end producer/applier parity for an authorized
