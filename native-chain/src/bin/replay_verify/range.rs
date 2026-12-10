@@ -226,6 +226,22 @@ fn resolution_chain(path: &Path) -> Result<(Vec<PathBuf>, PathBuf), String> {
 /// output directory must not lie at or below the target. Creates `out` first
 /// so a path that does not exist yet resolves.
 fn refuse_input_inside_output(db: &Path, out: &Path) -> Result<(), String> {
+    output_guard(cfg!(unix), db, out)
+}
+
+/// Why every writing mode refuses off Unix: the resolver above walks Unix
+/// paths only (a Windows drive or UNC prefix would be lost, and the overlap
+/// check with it), so it fails closed instead of guessing.
+pub const NON_UNIX_OUTPUT_REFUSAL: &str = "refused: --range-export and \
+     --range-node-checkpoints run on Unix only (the input/output overlap guard \
+     does not handle Windows path prefixes)";
+
+/// [`refuse_input_inside_output`] for an explicit platform, so the fail-closed
+/// branch is tested on the Unix hosts that run the tests.
+fn output_guard(unix: bool, db: &Path, out: &Path) -> Result<(), String> {
+    if !unix {
+        return Err(NON_UNIX_OUTPUT_REFUSAL.into());
+    }
     let (entries, target) = resolution_chain(db)?;
     std::fs::create_dir_all(out).map_err(|e| format!("mkdir {}: {e}", out.display()))?;
     let out_real =
@@ -1108,6 +1124,28 @@ pub fn main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Codex round 25 (#273): off Unix the overlap guard cannot be trusted
+    /// (Windows prefixes), so every writing mode refuses with a fixed error,
+    /// before creating anything. On Unix the same inputs pass.
+    #[test]
+    fn the_output_guard_fails_closed_off_unix() {
+        let root = std::env::temp_dir().join(format!("wrfcoin-r48-guard-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let db = root.join("chain.redb");
+        std::fs::write(&db, b"db").expect("db");
+        let out = root.join("archive");
+        assert_eq!(
+            output_guard(false, &db, &out),
+            Err(NON_UNIX_OUTPUT_REFUSAL.to_string())
+        );
+        assert!(
+            !out.exists(),
+            "the refused guard created the output directory"
+        );
+        assert_eq!(output_guard(true, &db, &out), Ok(()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     const D1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const D2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
