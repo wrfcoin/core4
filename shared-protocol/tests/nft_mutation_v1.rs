@@ -315,18 +315,34 @@ fn oracle_with_a_rotated_key_that_owns_the_nft_cannot_verify_it() {
     assert_refused(&mut state, action, H, T + 2, "the rotated oracle key owns the NFT");
 }
 
-/// With the feature scheduled, a snapshot of a state holding weather NFTs
-/// round-trips: the provenance set and the root come back exactly.
+/// A snapshot carrying `weather_nft_ids` with the feature scheduled at H:
+/// imported as the state after block H or later it round-trips exactly; as
+/// the state after block H - 1 (scheduled, not yet active) or with no height
+/// it gets main's verdict for a field it does not know, verbatim. The gate
+/// is the block path's predicate at the snapshot's height, not the schedule.
 #[test]
-fn scheduled_snapshot_round_trip_keeps_weather_nft_ids() {
-    use wrfcoin_shared_protocol::blockchain::state_snapshot::{export_state_entries, import_state_entries};
+fn snapshot_weather_nft_ids_are_accepted_only_at_an_active_height() {
+    use wrfcoin_shared_protocol::blockchain::state_snapshot::{
+        export_state_entries, import_state_entries, import_state_entries_at_height,
+    };
     let _g = install();
     let (mut state, id) = minted();
     apply(&mut state, verify_by(&oracle(), &id, true, 8_000, T as u64), H, T + 1).unwrap();
     let entries = export_state_entries(&state).expect("export");
-    assert!(entries.iter().any(|(k, _)| k.starts_with(b"state/weather_nft_ids")), "carried while non-empty");
-    let mut back = import_state_entries(&State::new(), &entries).expect("import while scheduled");
-    back.recalculate_state_root();
-    assert_eq!(back.weather_nft_ids, state.weather_nft_ids);
-    assert_eq!(back.state_root_material(), state.state_root_material());
+    assert!(entries.iter().any(|(k, _)| k.as_slice() == b"state/weather_nft_ids"), "carried while non-empty");
+
+    // Main f6676ab's verdict on this entry (pinned in nft_mutation_v1_golden_roots).
+    const MAINS_VERDICT: &str = "UnsupportedEntryType(\"state/weather_nft_ids\")";
+    for refused in [
+        import_state_entries_at_height(&State::new(), &entries, H - 1),
+        import_state_entries(&State::new(), &entries),
+    ] {
+        assert_eq!(format!("{:?}", refused.map(|_| ()).expect_err("not active")), MAINS_VERDICT);
+    }
+    for height in [H, H + 1] {
+        let mut back = import_state_entries_at_height(&State::new(), &entries, height).expect("active");
+        back.recalculate_state_root();
+        assert_eq!(back.weather_nft_ids, state.weather_nft_ids);
+        assert_eq!(back.state_root_material(), state.state_root_material());
+    }
 }

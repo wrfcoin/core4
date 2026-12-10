@@ -544,6 +544,27 @@ pub fn import_state_entries(
     local: &State,
     entries: &[(Vec<u8>, Vec<u8>)],
 ) -> Result<State, ApplySnapshotError> {
+    import_state_entries_inner(local, entries, None)
+}
+
+/// [`import_state_entries`] for a snapshot of the state after block
+/// `height`. The height decides only whether fields of features that are
+/// active at it may be carried: `weather_nft_ids` is accepted only where
+/// `nft_mutation_v1` is active at `height`, the same predicate the block path
+/// uses (a weather NFT id can exist after block `height` only then).
+pub fn import_state_entries_at_height(
+    local: &State,
+    entries: &[(Vec<u8>, Vec<u8>)],
+    height: u64,
+) -> Result<State, ApplySnapshotError> {
+    import_state_entries_inner(local, entries, Some(height))
+}
+
+fn import_state_entries_inner(
+    local: &State,
+    entries: &[(Vec<u8>, Vec<u8>)],
+    height: Option<u64>,
+) -> Result<State, ApplySnapshotError> {
     use std::collections::BTreeMap;
 
     let malformed = |key: &str, why: String| ApplySnapshotError::MalformedValue(key.to_string(), why);
@@ -575,11 +596,14 @@ pub fn import_state_entries(
         if !known.contains_key(field) || is_node_local(field) {
             return Err(ApplySnapshotError::UnsupportedEntryType(key.to_string()));
         }
-        // `nft_mutation_v1`: until the feature is scheduled at any height,
-        // `weather_nft_ids` is a field this node does not know, refused exactly
-        // as a binary without it refuses it (no weather NFT id can exist
-        // before the activation, so no honest snapshot carries one).
-        if field == "weather_nft_ids" && !crate::nft::mutation::nft_mutation_v1_active(u64::MAX) {
+        // `nft_mutation_v1`: unless the feature is active at the snapshot's
+        // height (unknown height: never), `weather_nft_ids` is a field this
+        // node does not know, refused exactly as a binary without it refuses
+        // it. No weather NFT id can exist after a block below the activation,
+        // so no honest snapshot of such a state carries one.
+        if field == "weather_nft_ids"
+            && !height.is_some_and(crate::nft::mutation::nft_mutation_v1_active)
+        {
             return Err(ApplySnapshotError::UnsupportedEntryType(key.to_string()));
         }
         let value = read_value(raw_value).map_err(|e| malformed(key, e))?;

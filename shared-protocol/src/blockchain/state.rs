@@ -4179,6 +4179,19 @@ impl State {
         Ok(())
     }
 
+    /// [`Self::apply_snapshot_entries`] for a snapshot of the state after
+    /// block `height` (see `state_snapshot::import_state_entries_at_height`).
+    pub fn apply_snapshot_entries_at_height(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        height: u64,
+    ) -> Result<(), ApplySnapshotError> {
+        let installed =
+            crate::blockchain::state_snapshot::import_state_entries_at_height(self, entries, height)?;
+        *self = installed;
+        Ok(())
+    }
+
     /// #3288: the `#[serde(skip)]` runtime handles are not snapshot content.
     /// An installed snapshot keeps the importing node's, as the v1 in-place
     /// apply did. `runtime_fields_are_exactly_the_serde_skipped_ones_3288`
