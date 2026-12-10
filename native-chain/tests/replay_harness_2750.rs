@@ -1306,6 +1306,8 @@ async fn off_unix_the_writing_modes_refuse_and_write_nothing() {
 /// A node checkpoint at an extra height is exported (the use: a shutdown or
 /// collected producer checkpoint as a seam), a non-checkpoint extra height is
 /// seeded, the uneven ranges still join, and bad heights are refused.
+// The writing modes are Unix-only (they fail closed elsewhere).
+#[cfg(unix)]
 #[tokio::test]
 async fn export_extra_boundaries_become_seams() {
     let fixture = build_fixture("extra").await;
