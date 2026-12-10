@@ -16,6 +16,8 @@ const fs = require('fs');
 const path = require('path');
 
 const pipeline = require('./lib/ambient-pipeline.cjs');
+const { createEcowittReader } = require('./lib/ecowitt-reader.cjs');
+const ecowittFixture = require('./fixtures/ecowitt-real-time.json');
 const multi = require('./fetch-ambient-weather-multi.cjs');
 const single = require('./fetch-ambient-weather.cjs');
 const TEST_MINER_ADDRESS = '0x680d51f7543ca70029866956376306d47ce60ed0';
@@ -3014,6 +3016,148 @@ async function run() {
         assert.strictEqual(results[0].skipped, true);
         assert.strictEqual(results[0].reason, 'auth');
         assert.strictEqual(results[1].dryRun, true);
+    });
+
+    const ecowittStation = backendEntry(14, { provider: 'ecowitt' });
+    const observationNow = 1765000200 * 1000;
+    const fixtureResponse = (payload) => ({ ok: true, json: async () => payload });
+
+    await test('Ecowitt opt-in reads the separate roster, validates provider tags and clears revoked entries', async () => {
+        const paths = [];
+        let ecowittStatus = 200;
+        const options = {
+            backendRoster: true,
+            memory: {},
+            ecowittMemory: {},
+            getJson: async (url) => {
+                paths.push(url);
+                if (!url.includes('?provider=ecowitt')) return backendAnswer([backendEntry(11), ecowittStation]);
+                const { data } = backendAnswer([ecowittStation, backendEntry(12)]);
+                return { status: ecowittStatus, data: { ...data, provider: 'ecowitt' } };
+            },
+        };
+        const { result, printed } = await capturing(async () => {
+            const off = await multi.loadRoster({ ...options, ecowittEnabled: false });
+            const on = await multi.loadRoster({ ...options, ecowittEnabled: true });
+            ecowittStatus = 503;
+            const cached = await multi.loadRoster({ ...options, ecowittEnabled: true });
+            ecowittStatus = 404;
+            const revoked = await multi.loadRoster({ ...options, ecowittEnabled: true });
+            return [off, on, cached, revoked].map((roster) => roster.entries.map((entry) => entry.provider));
+        });
+        assert.deepStrictEqual(result, [['ambient'], ['ambient', 'ecowitt'], ['ambient', 'ecowitt'], ['ambient']]);
+        assert.strictEqual(paths.filter((url) => url.endsWith('?provider=ecowitt')).length, 3);
+        assert.ok(!printed.includes('SECRET'));
+    });
+
+    await test('Ecowitt routing submits the normalized fixture as the roster owner and requires opt-in', async () => {
+        let requestCount = 0;
+        const reader = createEcowittReader({
+            now: () => observationNow,
+            fetchFn: async (url, options) => {
+                requestCount += 1;
+                assert.strictEqual(url.origin + url.pathname, 'https://api.ecowitt.net/api/v3/device/real_time');
+                assert.strictEqual(url.searchParams.get('mac'), ecowittStation.mac);
+                assert.strictEqual(url.searchParams.get('application_key'), ecowittStation.appKey);
+                assert.strictEqual(url.searchParams.get('api_key'), ecowittStation.apiKey);
+                assert.deepStrictEqual(
+                    ['temp', 'pressure', 'wind_speed', 'rainfall', 'solar_irradiance'].map((key) => url.searchParams.get(key + '_unitid')),
+                    ['1', '3', '6', '12', '16'],
+                );
+                assert.strictEqual(options.redirect, 'error');
+                return fixtureResponse(ecowittFixture.metric);
+            },
+        });
+        let submitted;
+        const context = {
+            fetchEcowittReadings: reader,
+            fetchStationReadings: async () => { throw new Error('Ambient called for Ecowitt'); },
+            emitCycleOutcome: () => {},
+            submitStationReadings: async (readings, stationId, owner) => {
+                submitted = { readings, stationId, owner };
+                return { committed: 1, stationCycleOutcome: { outcome: 'paid', reason: 'fixture' } };
+            },
+        };
+        const { result, printed } = await capturing(async () => {
+            const off = await multi.processContributor(ecowittStation, { ...context, ecowittEnabled: false });
+            assert.strictEqual(off.reason, 'unsupported_provider');
+            assert.strictEqual(requestCount, 0);
+            return multi.processContributor(ecowittStation, { ...context, ecowittEnabled: true });
+        });
+        assert.strictEqual(requestCount, 1);
+        assert.strictEqual(result.committed, 1);
+        assert.strictEqual(submitted.stationId, ecowittStation.stationId);
+        assert.strictEqual(submitted.owner, ecowittStation.ownerAddress);
+        const [reading] = submitted.readings;
+        assert.strictEqual(reading.recorded_at, new Date(1765000160 * 1000).toISOString());
+        assert.strictEqual(reading.source, 'ecowitt');
+        assert.strictEqual(reading.source_verification.device_model_binding, 'operator_asserted');
+        assert.deepStrictEqual(
+            [reading.temperature_c, reading.humidity_pct, reading.dew_point_c, reading.pressure_hpa,
+                reading.pressure_sea_level_hpa, reading.pressure_kind, reading.absolute_pressure_hpa,
+                reading.wind_speed_ms, reading.wind_gust_ms, reading.wind_direction_deg,
+                reading.precipitation_mm, reading.uv_index, reading.solar_radiation_wm2],
+            [3.1, 80, -1.2, 1012, 1012, 'relative', 984.1, 2.5, 4.5, 180, 0, 1, 85.1],
+        );
+        assert.ok(!printed.includes('SECRET'));
+    });
+
+    await test('Ecowitt converts imperial fields, excludes stale and future fields and uses registered elevation', async () => {
+        let now = observationNow;
+        const reader = createEcowittReader({
+            fetchFn: async () => fixtureResponse(ecowittFixture.imperial),
+            now: () => now,
+        });
+        const result = await reader(ecowittStation, {
+            lookupRegisteredElevation: async () => ({ elevation_m: 250 }),
+        });
+        const [reading] = result.normalized;
+        assert.deepStrictEqual(
+            [reading.temperature_c, reading.humidity_pct, reading.pressure_hpa, reading.wind_speed_ms,
+                reading.wind_gust_ms, reading.precipitation_mm, reading.pressure_kind, reading.elevation_m],
+            [20, null, 985.4, 4.5, null, 2.5, 'station', 250],
+        );
+        assert.ok(reading.pressure_sea_level_hpa > reading.pressure_hpa);
+        now += 31 * 60_000;
+        const stale = await reader(ecowittStation);
+        assert.strictEqual(stale.stale, true);
+        assert.deepStrictEqual(stale.normalized, []);
+    });
+
+    await test('Ecowitt spaces requests and backs off on HTTP, provider and transport errors', async () => {
+        let now = observationNow;
+        const requestTimes = [];
+        const other = backendEntry(15, { provider: 'ecowitt' });
+        const reader = createEcowittReader({
+            now: () => now,
+            sleep: async (ms) => { now += ms; },
+            fetchFn: async (url) => {
+                requestTimes.push(now - observationNow);
+                switch (requestTimes.length) {
+                    case 1: throw new Error(url.toString());
+                    case 2: return { ok: false, status: 429, headers: new Headers({ 'Retry-After': '90' }) };
+                    case 3: return fixtureResponse(ecowittFixture.throttled);
+                    case 4: return fixtureResponse(ecowittFixture.refused);
+                    default: return fixtureResponse(ecowittFixture.metric);
+                }
+            },
+        });
+        const failed = await reader(ecowittStation);
+        assert.ok(!JSON.stringify(failed).includes('SECRET'));
+        assert.match((await reader(ecowittStation)).detail, /backoff/);
+        await reader(other);
+        now += 89_999;
+        assert.match((await reader(ecowittStation)).detail, /backoff/);
+        now += 1;
+        await reader(ecowittStation);
+        now += 119_999;
+        assert.match((await reader(other)).detail, /backoff/);
+        now += 1;
+        await reader(other);
+        assert.match((await reader(other)).detail, /backoff/);
+        now += 120_000;
+        assert.strictEqual((await reader(other)).ok, true);
+        assert.deepStrictEqual(requestTimes, [0, 1100, 91100, 211100, 331100]);
     });
 
     await test('--loop-seconds: cycles keep running after one throws, wait at least a minute, and the error text is redacted', async () => {

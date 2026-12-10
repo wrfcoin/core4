@@ -149,8 +149,10 @@ function upstreamDeviceIdHash(stationMeta = {}) {
 }
 
 function derivePressureNormalization(raw, stationMeta = {}) {
-    const relativePressureHpa = toHpa(raw.baromrelin);
-    const absolutePressureHpa = toHpa(raw.baromabsin);
+    return normalizePressure(toHpa(raw.baromrelin), toHpa(raw.baromabsin), stationMeta);
+}
+
+function normalizePressure(relativePressureHpa, absolutePressureHpa, stationMeta, provider = 'ambient') {
     const submissionPressureHpa = relativePressureHpa ?? absolutePressureHpa;
     const hasDistinctRelativePressure =
         relativePressureHpa != null &&
@@ -170,15 +172,15 @@ function derivePressureNormalization(raw, stationMeta = {}) {
         };
     }
 
-    if (hasDistinctRelativePressure) {
+    if (hasDistinctRelativePressure || (provider === 'ecowitt' && relativePressureHpa != null && absolutePressureHpa == null)) {
         // The owner set a sea-level offset in the Ambient app, so the relative
         // value already is sea-level pressure (Steven). Submitted as-is.
         return {
             submissionPressureHpa,
             comparisonPressureHpa: relativePressureHpa,
-            pressureComparisonMethod: 'ambient_relative_pressure',
+            pressureComparisonMethod: `${provider}_relative_pressure`,
             seaLevelPressureHpa: relativePressureHpa,
-            seaLevelPressureMethod: 'ambient_relative_pressure',
+            seaLevelPressureMethod: `${provider}_relative_pressure`,
             // pressure_hpa is this relative value: already sea-level, and the
             // attester must never reduce it again (#3285).
             pressureKind: 'relative',
@@ -237,11 +239,26 @@ function normalizeReading(raw, stationMeta) {
     const rainIn = raw.hourlyrainin ?? 0;
     const dewF = raw.dewPoint ?? raw.dewpoint;
     const dewC = dewF != null ? roundTo((dewF - 32) * 5 / 9, 1) : null;
-    const sourceVerification = buildSourceVerificationEnvelope(stationMeta);
-
-    return {
+    return normalizeMetricReading({
         temperature_c: tempC,
         humidity_pct: raw.humidity ?? null,
+        wind_speed_ms: windMs,
+        wind_direction_deg: raw.winddir ?? null,
+        wind_gust_ms: raw.windgustmph != null ? roundTo(raw.windgustmph * MPH_TO_MS, 1) : null,
+        precipitation_mm: roundTo(rainIn * IN_TO_MM, 1),
+        dew_point_c: dewC,
+        uv_index: raw.uv ?? null,
+        solar_radiation_wm2: raw.solarradiation ?? null,
+        indoor_temperature_c: raw.tempinf != null ? roundTo((raw.tempinf - 32) * 5 / 9, 1) : null,
+        indoor_humidity_pct: raw.humidityin ?? null,
+        recorded_at: raw.dateutc || raw.date || null,
+    }, pressure, stationMeta);
+}
+
+function normalizeMetricReading(reading, pressure, stationMeta, source = 'ambient_weather_network') {
+    return {
+        temperature_c: reading.temperature_c,
+        humidity_pct: reading.humidity_pct,
         pressure_hpa: pressure.submissionPressureHpa,
         // #3285: present only when a sea-level value exists; an absent key
         // (not null) is what the attester reads as "no claim".
@@ -257,25 +274,25 @@ function normalizeReading(raw, stationMeta) {
         pressure_comparison_method: pressure.pressureComparisonMethod,
         absolute_pressure_hpa: pressure.absolutePressureHpa,
         relative_pressure_hpa: pressure.relativePressureHpa,
-        wind_speed_ms: windMs,
-        wind_direction_deg: raw.winddir ?? null,
-        wind_gust_ms: raw.windgustmph != null ? roundTo(raw.windgustmph * MPH_TO_MS, 1) : null,
-        precipitation_mm: roundTo(rainIn * IN_TO_MM, 1),
-        dew_point_c: dewC,
-        uv_index: raw.uv ?? null,
-        solar_radiation_wm2: raw.solarradiation ?? null,
-        indoor_temperature_c: raw.tempinf != null ? roundTo((raw.tempinf - 32) * 5 / 9, 1) : null,
-        indoor_humidity_pct: raw.humidityin ?? null,
-        source: 'ambient_weather_network',
+        wind_speed_ms: reading.wind_speed_ms,
+        wind_direction_deg: reading.wind_direction_deg,
+        wind_gust_ms: reading.wind_gust_ms,
+        precipitation_mm: reading.precipitation_mm,
+        dew_point_c: reading.dew_point_c,
+        uv_index: reading.uv_index,
+        solar_radiation_wm2: reading.solar_radiation_wm2,
+        indoor_temperature_c: reading.indoor_temperature_c,
+        indoor_humidity_pct: reading.indoor_humidity_pct,
+        source,
         source_id: stableSourceId(stationMeta),
         source_device: stationMeta.device_model || 'WS-5000',
         upstream_device_id_hash: upstreamDeviceIdHash(stationMeta),
-        source_verification: sourceVerification,
-        location: stationMeta.location || 'Duluth, MN',
+        source_verification: buildSourceVerificationEnvelope(stationMeta),
+        location: stationMeta.location || (source === 'ambient_weather_network' ? 'Duluth, MN' : null),
         latitude: stationMeta.lat,
         longitude: stationMeta.lon,
         elevation_m: stationMeta.elevation_m ?? null,
-        recorded_at: raw.dateutc || raw.date || null,
+        recorded_at: reading.recorded_at,
     };
 }
 
@@ -581,6 +598,8 @@ module.exports = {
     computeReadingQualityTier,
     derivePressureNormalization,
     loadReplayBundle,
+    normalizeMetricReading,
+    normalizePressure,
     normalizeReading,
     pairReadings,
     prepareReplayReadings,
