@@ -510,6 +510,8 @@ pub fn configure_launch_routes(cfg: &mut web::ServiceConfig) {
         // NFT routes
         .route("/nft/mint", web::post().to(nft::mint_nft))
         .route("/nft/list", web::get().to(nft::list_nfts))
+        // nft_mutation_v1: signed actions go into blocks (refused until active).
+        .route("/nft/action", web::post().to(nft::submit_nft_action))
         .route("/nft/{id}", web::get().to(nft::get_nft))
         .route("/nft/{id}/verify", web::post().to(nft::verify_nft))
         .route("/nft/{id}/transfer", web::post().to(nft::transfer_nft));

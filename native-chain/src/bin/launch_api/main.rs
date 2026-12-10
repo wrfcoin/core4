@@ -4519,6 +4519,8 @@ mod tests {
     mod tagged_key_route;
     #[path = "forecast_late_score_route.rs"]
     mod forecast_late_score_route;
+    #[path = "nft_action_route.rs"]
+    mod nft_action_route;
 
     #[cfg(unix)]
     #[path = "payout_signer_3499.rs"]

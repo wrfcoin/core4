@@ -194,6 +194,8 @@ impl State {
             | LeaveMiningPool { .. }
             | SetLowQualityStreak { .. }
             | ApplySessionKeyAction { .. }
+            // Writes only `nfts`; never an account.
+            | ApplyNftAction { .. }
             // A score writes no account. A bucket close mints to forecasters
             // it reads from state; it refuses a protected account itself
             // (`State::close_forecast_buckets`).

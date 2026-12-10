@@ -696,9 +696,10 @@ fn web_feature_is_pinned_like_the_registrar_key() {
         "station_registrar_web_v1"
     );
     // Appended last at wire ordinal 46: every earlier ordinal is unchanged
-    // (`passkey_station_owner` follows at 47, `weather_contract_v1` at 48).
+    // (`passkey_station_owner` follows at 47, `weather_contract_v1` at 48,
+    // `nft_mutation_v1` at 49).
     let f = ConsensusFeature::StationRegistrarWebV1;
-    assert_eq!(ConsensusFeature::ALL.len(), 49);
+    assert_eq!(ConsensusFeature::ALL.len(), 50);
     assert_eq!(ConsensusFeature::ALL[46], f);
     assert_eq!(bincode::serialize(&f).unwrap(), 46u32.to_le_bytes());
     assert_eq!(ConsensusFeature::parse("station_registrar_web_v1"), Some(f));

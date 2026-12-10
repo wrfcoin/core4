@@ -152,9 +152,11 @@ pub const CHECKPOINT_ENVELOPE_MAGIC: [u8; 8] = *b"WRFCKPT\0";
 /// written only when non-empty; while empty the format-18 or older writer is kept).
 /// Version20 appends the attester payout bond map (`attester_pay_v2`; written
 /// only when non-empty; while empty the format-19 or older writer is kept).
+/// Version21 appends the weather NFT id set (`nft_mutation_v1`; written only
+/// when non-empty; while empty the format-20 or older writer is kept).
 /// Version-3 through version-11 checkpoints
 /// migrate through registered, frozen layouts before decoding.
-pub const CHECKPOINT_FORMAT_VERSION: u32 = 20;
+pub const CHECKPOINT_FORMAT_VERSION: u32 = 21;
 
 /// Maximum number of decoded blocks [`Storage::scan_persisted_blocks`] holds in
 /// memory at once.
@@ -2505,19 +2507,40 @@ fn decode_state_checkpoint_migrating(
             }
             .into());
         }
+        // Format 20 is what the format-20 reader read as its CURRENT format:
+        // read it exactly that way (trailing bytes allowed, the older NFT
+        // codec, no migration and no rewrite), with the same anchor check and
+        // error mapping as the current-format branch below.
+        if found == 20 {
+            return decode_format20_lenient(&bytes[header_len..])
+                .and_then(|state| { state.validate_node_bond_anchor(height).map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?; Ok((state, None)) })
+                .map_err(|e| {
+                    StorageCorruptionError::SnapshotUnreadable {
+                        height,
+                        error: e.to_string(),
+                    }
+                    .into()
+                });
+        }
         if found < CHECKPOINT_FORMAT_VERSION {
             // #3091: an OLDER supported format migrates in place — or refuses
             // by name when no path is registered. A body that does not decode
             // as a complete State of the version it claims is corruption of
             // the row, not a format gap, and says so.
-            let migrated = migrations::migrate_to_current(found, &bytes[header_len..])
+            //
+            // `nft_mutation_v1`: exactly as the format-20 reader did it. The
+            // body migrates to format 20 along that reader's chain, with its
+            // errors and its `supported` format (20), and is then decoded the
+            // way it decoded format 20 (`decode_format20_lenient`), so every
+            // refusal and diagnostic is the one that reader gave.
+            let migrated = migrations::migrate_to_format20(found, &bytes[header_len..])
                 .map_err(|e| -> StorageError {
                     match e {
                         migrations::MigrationError::NoPath { .. } => {
                             StorageCorruptionError::CheckpointMigrationUnavailable {
                                 height,
                                 found,
-                                supported: CHECKPOINT_FORMAT_VERSION,
+                                supported: migrations::PRE_NFT_CURRENT_FORMAT,
                             }
                             .into()
                         },
@@ -2533,10 +2556,11 @@ fn decode_state_checkpoint_migrating(
                         },
                     }
                 })?;
-            let state = bounded_state_decode(&migrated[header_len..]).map_err(|e| {
+            let state = decode_format20_lenient(&migrated[header_len..]).map_err(|e| {
                 StorageError::Serialization(format!(
-                    "migrated checkpoint (format {found} -> {CHECKPOINT_FORMAT_VERSION}) at \
-                     height {height} does not decode: {e}"
+                    "migrated checkpoint (format {found} -> {}) at \
+                     height {height} does not decode: {e}",
+                    migrations::PRE_NFT_CURRENT_FORMAT
                 ))
             })?;
             state.validate_node_bond_anchor(height).map_err(|e| StorageError::Serialization(format!("node bond checkpoint anchor: {e}")))?;
@@ -2552,6 +2576,8 @@ fn decode_state_checkpoint_migrating(
             // appends it empty (five empty maps, 40 zero bytes).
             // Likewise the station submitter state (format 19): two empty maps.
             // Likewise the attester payout bond map (format 20): one empty map.
+            // `migrated` is a format-20 envelope (the weather NFT id set is
+            // never part of a migrated checkpoint: it is always empty there).
             let v19_body = &migrated[header_len..migrated.len() - migrations::EMPTY_ATTESTER_PAYOUT_BONDS_BYTES];
             let v18_body = &v19_body[..v19_body.len() - migrations::EMPTY_STATION_SUBMITTERS_BYTES];
             let v17_body = &v18_body[..v18_body.len() - migrations::EMPTY_FORECAST_LATE_SCORE_BYTES];
@@ -2586,7 +2612,8 @@ fn decode_state_checkpoint_migrating(
             });
             return Ok((state, pending));
         }
-        return bounded_state_decode(&bytes[header_len..])
+        // Current format: NFT properties are JSON text (format 21).
+        return bounded_state_decode(&bytes[header_len..], true)
             .and_then(|state| { state.validate_node_bond_anchor(height).map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?; Ok((state, None)) })
             .map_err(|e| {
                 StorageCorruptionError::SnapshotUnreadable {
@@ -2614,12 +2641,16 @@ fn decode_state_checkpoint_migrating(
         }
         .into());
     }
-    bounded_state_decode(bytes)
+    // Raw (un-enveloped) bytes: read exactly as the format-20 reader did,
+    // as a format-20 `State` (trailing bytes allowed) with that writer's NFT
+    // codec, then the deployed format10 fallback below.
+    decode_format20_lenient(bytes)
         .or_else(|current_error| {
             // Same deployed format10 without the historical envelope remains
             // readable, using the strict frozen decoder before appending.
-            match migrations::migrate_to_current(10, bytes) {
-                Ok(migrated) => bounded_state_decode(&migrated[12..]),
+            // The format-20 reader's chain to 20, then its decode.
+            match migrations::migrate_to_format20(10, bytes) {
+                Ok(migrated) => decode_format20_lenient(&migrated[12..]),
                 Err(_) => Err(current_error),
             }
         })
@@ -2633,6 +2664,20 @@ fn decode_state_checkpoint_migrating(
         })
 }
 
+/// A format-20 body (enveloped, or raw un-enveloped bytes), read the way the
+/// format-20 reader read its current format: as the format-20 `State` layout
+/// with trailing bytes allowed and NFT properties read as the JSON value. The
+/// bytes that layout consumes are then taken as the body, the empty weather
+/// NFT id set is appended (format 21), and the result is decoded with the
+/// same codec. Anything the format-20 reader ignored after that layout stays
+/// ignored.
+fn decode_format20_lenient(bytes: &[u8]) -> Result<State, bincode::Error> {
+    let consumed = migrations::format20_layout_len(bytes)?;
+    let mut body = bytes[..consumed].to_vec();
+    body.extend_from_slice(&[0u8; migrations::EMPTY_WEATHER_NFT_IDS_BYTES]);
+    bounded_state_decode(&body, false)
+}
+
 /// Decode a `State` with bincode's size limit set to the input length (#2881
 /// review, blocker 1 defense-in-depth): the leading-prefix check above stops
 /// the demonstrated top-level wild allocation, and the limit bounds every
@@ -2640,20 +2685,28 @@ fn decode_state_checkpoint_migrating(
 /// error instead of attempting the allocation. Wire-compatible with
 /// `bincode::serialize`'s default config (fixint + trailing bytes allowed);
 /// valid data reads at most its own length, so the limit never binds on it.
-fn bounded_state_decode(bytes: &[u8]) -> Result<State, bincode::Error> {
+///
+/// `nft_properties_as_text` is true only for a body in the current format
+/// (21, written when a weather NFT id exists): `NFTMetadata::properties` is
+/// JSON text there. Every older body is read with the codec its writer used,
+/// the JSON value itself, exactly as before `nft_mutation_v1`.
+fn bounded_state_decode(bytes: &[u8], nft_properties_as_text: bool) -> Result<State, bincode::Error> {
     use bincode::Options;
+    use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::{
+        with_nft_properties_as_value, with_positional_codec,
+    };
     // Positional checkpoint bytes: audit details are JSON text inside them
     // (see `audit_details_codec`).
-    let mut state: State =
-        wrfcoin_shared_protocol::blockchain::state::audit_details_codec::with_positional_codec(
-            || {
-                bincode::DefaultOptions::new()
-                    .with_fixint_encoding()
-                    .allow_trailing_bytes()
-                    .with_limit(bytes.len() as u64)
-                    .deserialize(bytes)
-            },
-        )?;
+    let decode = || {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(bytes.len() as u64)
+            .deserialize(bytes)
+    };
+    let mut state: State = with_positional_codec(|| {
+        if nft_properties_as_text { decode() } else { with_nft_properties_as_value(decode) }
+    })?;
     state.restore_node_emission_runtime()
         .map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?;
     Ok(state)
@@ -4398,6 +4451,13 @@ mod tests {
                     assert!(none.is_none(), "a migrated checkpoint needs no second migration");
                     assert_eq!(again.state_root, state.state_root);
                 },
+                // Format 20 was the current format before `nft_mutation_v1`:
+                // it is read exactly as that reader read it, never rewritten.
+                Ok((state, None)) if version == 20 => {
+                    assert_eq!(state.oracle_quorum, 1);
+                    assert_eq!(state.pending_commits.len(), 1);
+                    assert!(state.weather_nft_ids.is_empty());
+                },
                 Ok((state, None)) => {
                     assert_eq!(
                         version, 10,
@@ -4418,7 +4478,7 @@ mod tests {
                         "v{version} has a registered path but refused"
                     );
                     assert_eq!(found, version);
-                    assert_eq!(supported, CHECKPOINT_FORMAT_VERSION);
+                    assert_eq!(supported, migrations::PRE_NFT_CURRENT_FORMAT);
                 },
                 other => panic!(
                     "v{version} fixture must migrate or refuse with the named migration gap \

@@ -110,6 +110,7 @@ pub static MIGRATIONS: &[&dyn CheckpointMigration] = &[
     &MigrationV17ToV18,
     &MigrationV18ToV19,
     &MigrationV19ToV20,
+    &MigrationV20ToV21,
 ];
 
 /// The registered migration that reads `version`, if any.
@@ -168,20 +169,108 @@ pub fn migrate_to_current(found: u32, body: &[u8]) -> Result<Vec<u8>, MigrationE
     Ok(envelope(version, &current))
 }
 
+/// The checkpoint format the reader before `nft_mutation_v1` treated as
+/// current. Older checkpoints are read exactly as that reader read them:
+/// migrated to this format with its steps and its error targets, then
+/// decoded the way it decoded its current format.
+pub const PRE_NFT_CURRENT_FORMAT: u32 = 20;
+
+/// Whether a complete chain of migrations exists from `found` up to
+/// [`PRE_NFT_CURRENT_FORMAT`] (the format-20 reader's `has_path`).
+pub fn has_path_to_format20(found: u32) -> bool {
+    let mut version = found;
+    while version < PRE_NFT_CURRENT_FORMAT {
+        match migration_from(version) {
+            Some(m) => version = m.to_version(),
+            None => return false,
+        }
+    }
+    version == PRE_NFT_CURRENT_FORMAT
+}
+
+/// How many leading bytes of `bytes` the frozen format-20 layout occupies,
+/// read the way the format-20 reader read its current format: its own slice
+/// decoder and options (fixint, trailing bytes allowed, limit = input
+/// length) with NFT properties as the JSON value, so a refusal carries
+/// exactly that reader's diagnostic. Only after acceptance does a second,
+/// reader-based pass measure the consumed length.
+pub(super) fn format20_layout_len(bytes: &[u8]) -> Result<usize, bincode::Error> {
+    use bincode::Options;
+    use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::{
+        with_nft_properties_as_value, with_positional_codec,
+    };
+    let options = || {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(bytes.len() as u64)
+    };
+    let _: legacy::state_v20::State = with_positional_codec(|| {
+        with_nft_properties_as_value(|| options().deserialize(bytes))
+    })?;
+    let mut cursor = std::io::Cursor::new(bytes);
+    let _: legacy::state_v20::State = with_positional_codec(|| {
+        with_nft_properties_as_value(|| options().deserialize_from(&mut cursor))
+    })?;
+    usize::try_from(cursor.position()).map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))
+}
+
+/// The format-20 reader's `migrate_to_current`, unchanged: walk `found` → …
+/// → 20 with the same steps and the same errors (naming format 20), and
+/// return a complete format-20 envelope.
+pub fn migrate_to_format20(found: u32, body: &[u8]) -> Result<Vec<u8>, MigrationError> {
+    if found > PRE_NFT_CURRENT_FORMAT || !has_path_to_format20(found) {
+        return Err(MigrationError::NoPath {
+            from: found,
+            to: PRE_NFT_CURRENT_FORMAT,
+        });
+    }
+    let mut version = found;
+    let mut current = body.to_vec();
+    while version < PRE_NFT_CURRENT_FORMAT {
+        let migration = migration_from(version).ok_or(MigrationError::NoPath {
+            from: found,
+            to: PRE_NFT_CURRENT_FORMAT,
+        })?;
+        current = migration.migrate(&current)?;
+        version = migration.to_version();
+    }
+    Ok(envelope(version, &current))
+}
+
 /// Decode a body as exactly one value of `T`, with the size limit bound to
 /// the input (#2881 defence in depth) and trailing bytes REJECTED — a
 /// migration must know that the body ends where the frozen layout says it
 /// ends, or an appended field would land at the wrong offset.
 fn decode_exact<'de, T: serde::Deserialize<'de>>(body: &'de [u8]) -> Result<T, bincode::Error> {
+    // Every body decoded here is in a format-20-or-older layout (a frozen
+    // layout, a migration's output, or the encoder's truncated payload), so
+    // NFT properties are read with the codec those writers used: the JSON
+    // value itself, exactly as before `nft_mutation_v1`.
+    decode_exact_with(body, false)
+}
+
+/// [`decode_exact`] for a body in a given layout: `nft_properties_as_text`
+/// only for a format-21 body (one holding a weather NFT id).
+pub(super) fn decode_exact_with<'de, T: serde::Deserialize<'de>>(
+    body: &'de [u8],
+    nft_properties_as_text: bool,
+) -> Result<T, bincode::Error> {
     use bincode::Options;
+    use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::{
+        with_nft_properties_as_value, with_positional_codec,
+    };
     // Every layout decoded here is a checkpoint layout, current or frozen:
     // audit details are JSON text inside it (see `audit_details_codec`).
-    wrfcoin_shared_protocol::blockchain::state::audit_details_codec::with_positional_codec(|| {
+    let decode = || {
         bincode::DefaultOptions::new()
             .with_fixint_encoding()
             .reject_trailing_bytes()
             .with_limit(body.len() as u64)
             .deserialize(body)
+    };
+    with_positional_codec(|| {
+        if nft_properties_as_text { decode() } else { with_nft_properties_as_value(decode) }
     })
 }
 
@@ -644,8 +733,29 @@ impl CheckpointMigration for MigrationV19ToV20 {
         let _: legacy::state_v19::State = decode_exact(body).map_err(|e| MigrationError::Decode { version: 19, error: e.to_string() })?;
         let mut migrated = body.to_vec();
         migrated.extend_from_slice(&[0u8; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES]);
-        let current: State = decode_exact(&migrated).map_err(|e| MigrationError::Encode { version: 20, error: e.to_string() })?;
-        debug_assert!(current.attester_payout_bonds.is_empty());
+        let _: legacy::state_v20::State = decode_exact(&migrated).map_err(|e| MigrationError::Encode { version: 20, error: e.to_string() })?;
+        Ok(migrated)
+    }
+}
+
+/// Bytes of an empty weather NFT id set in the checkpoint codec: one u64 zero
+/// length.
+pub(super) const EMPTY_WEATHER_NFT_IDS_BYTES: usize = 8;
+
+/// Format 21 appends the weather NFT id set
+/// (`ConsensusFeature::NftMutationV1`). A format-20 checkpoint predates the
+/// feature, so the set is empty: append exactly its u64 zero length. No
+/// legacy NFT is ever promoted to a weather NFT.
+pub struct MigrationV20ToV21;
+impl CheckpointMigration for MigrationV20ToV21 {
+    fn from_version(&self) -> u32 { 20 }
+    fn to_version(&self) -> u32 { 21 }
+    fn migrate(&self, body: &[u8]) -> Result<Vec<u8>, MigrationError> {
+        let _: legacy::state_v20::State = decode_exact(body).map_err(|e| MigrationError::Decode { version: 20, error: e.to_string() })?;
+        let mut migrated = body.to_vec();
+        migrated.extend_from_slice(&[0u8; EMPTY_WEATHER_NFT_IDS_BYTES]);
+        let current: State = decode_exact(&migrated).map_err(|e| MigrationError::Encode { version: 21, error: e.to_string() })?;
+        debug_assert!(current.weather_nft_ids.is_empty());
         Ok(migrated)
     }
 }
@@ -657,13 +767,33 @@ pub(super) fn encode_compatible(state: &State) -> Result<Vec<u8>, bincode::Error
     // The checkpoint is positional: audit details go in as JSON text so they
     // read back (see `audit_details_codec`). A state without details encodes
     // to the same bytes as before.
-    let mut payload =
-        wrfcoin_shared_protocol::blockchain::state::audit_details_codec::with_positional_codec(
-            || bincode::serialize(state),
-        )?;
-    // Format 20: any attester payout binding needs the full current layout.
-    if !state.attester_payout_bonds.is_empty() {
+    use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::{
+        with_nft_properties_as_value, with_positional_codec,
+    };
+    // Format 21: any weather NFT id needs the full current layout, with NFT
+    // properties as JSON text so the checkpoint reads back.
+    if !state.weather_nft_ids.is_empty() {
+        let payload = with_positional_codec(|| bincode::serialize(state))?;
         return Ok(envelope(CHECKPOINT_FORMAT_VERSION, &payload));
+    }
+    // No weather NFT: NFT properties keep the layout every older writer
+    // emits (the JSON value itself), so a format-20 or older checkpoint
+    // holding legacy NFTs is byte-identical to the older writer's.
+    let mut payload =
+        with_positional_codec(|| with_nft_properties_as_value(|| bincode::serialize(state)))?;
+    // Empty (always, until `nft_mutation_v1`): drop the set's u64 zero length
+    // and continue with the format-20 writer.
+    // These are exactly the bytes and checks of the format-20 writer: it
+    // returns a binding state's body without a frozen-layout decode, which
+    // matters for a state holding legacy NFTs (their properties cannot be
+    // decoded positionally, so a decode check would refuse a write the
+    // format-20 writer makes).
+    let suffix = [0u8; EMPTY_WEATHER_NFT_IDS_BYTES];
+    assert!(payload.ends_with(&suffix), "empty weather NFT ids must be the final field");
+    payload.truncate(payload.len() - suffix.len());
+    // Format 20: any attester payout binding needs the format-20 layout.
+    if !state.attester_payout_bonds.is_empty() {
+        return Ok(envelope(20, &payload));
     }
     // Empty (always, until `attester_pay_v2`): drop the map's u64 zero length
     // and continue with the format-19 writer.
@@ -786,6 +916,7 @@ mod tests {
             vec![0; EMPTY_FORECAST_LATE_SCORE_BYTES],
             vec![0; EMPTY_STATION_SUBMITTERS_BYTES],
             vec![0; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES],
+            vec![0; EMPTY_WEATHER_NFT_IDS_BYTES],
         ]
         .concat()
     }
@@ -969,6 +1100,7 @@ mod tests {
                 &[0; EMPTY_FORECAST_LATE_SCORE_BYTES], // empty forecast late-score state (format 18)
                 &[0; EMPTY_STATION_SUBMITTERS_BYTES], // empty station submitter state (format 19)
                 &[0; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES], // empty attester payout bond map (format 20)
+                &[0; EMPTY_WEATHER_NFT_IDS_BYTES], // empty weather NFT id set (format 21)
             ].concat()
         );
     }
@@ -1010,6 +1142,7 @@ mod tests {
                 &[0; EMPTY_FORECAST_LATE_SCORE_BYTES], // empty forecast late-score state (format 18)
                 &[0; EMPTY_STATION_SUBMITTERS_BYTES], // empty station submitter state (format 19)
                 &[0; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES], // empty attester payout bond map (format 20)
+                &[0; EMPTY_WEATHER_NFT_IDS_BYTES], // empty weather NFT id set (format 21)
             ]
             .concat()
         );
@@ -1089,7 +1222,7 @@ mod tests {
         assert_eq!(&body(&migrated)[..body(&v9).len()], body(&v9));
         assert_eq!(
             &body(&migrated)[body(&v9).len()..],
-            [appended_station_block_time(), appended_owner_ledger(), vec![0, 0, 0, 0], vec![0; 8], vec![0; 8], vec![0; EMPTY_FORECAST_LATE_SCORE_BYTES], vec![0; EMPTY_STATION_SUBMITTERS_BYTES], vec![0; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES]]
+            [appended_station_block_time(), appended_owner_ledger(), vec![0, 0, 0, 0], vec![0; 8], vec![0; 8], vec![0; EMPTY_FORECAST_LATE_SCORE_BYTES], vec![0; EMPTY_STATION_SUBMITTERS_BYTES], vec![0; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES], vec![0; EMPTY_WEATHER_NFT_IDS_BYTES]]
                 .concat()
                 .as_slice()
         );
@@ -1116,7 +1249,7 @@ mod tests {
         assert_eq!(frozen.station_weather_accepted_block_unix, weather);
         let migrated = migrate_to_current(10, &v10_body).unwrap();
         assert_eq!(&body(&migrated)[..v10_body.len()], &v10_body);
-        assert_eq!(&body(&migrated)[v10_body.len()..], &[0; 28 + EMPTY_FORECAST_LATE_SCORE_BYTES + EMPTY_STATION_SUBMITTERS_BYTES + EMPTY_ATTESTER_PAYOUT_BONDS_BYTES]);
+        assert_eq!(&body(&migrated)[v10_body.len()..], &[0; 28 + EMPTY_FORECAST_LATE_SCORE_BYTES + EMPTY_STATION_SUBMITTERS_BYTES + EMPTY_ATTESTER_PAYOUT_BONDS_BYTES + EMPTY_WEATHER_NFT_IDS_BYTES]);
         let current: State = decode_exact(body(&migrated)).unwrap();
         assert_eq!(current.station_weather_accepted_block_unix, weather);
         assert!(current.station_owner_ledger.is_empty());
@@ -1146,14 +1279,14 @@ mod tests {
         assert_eq!(&body(&v11)[..body(&v10).len()], body(&v10));
         assert_eq!(&body(&v11)[body(&v10).len()..], 0u64.to_le_bytes());
         assert_eq!(MigrationV10ToV11.migrate(body(&v10)).unwrap(), body(&v11));
-        assert_eq!(migrate_to_current(11, body(&v11)).unwrap(), golden(20));
-        assert_eq!(&body(&golden(20))[body(&v11).len()..], &[0; 20 + EMPTY_FORECAST_LATE_SCORE_BYTES + EMPTY_STATION_SUBMITTERS_BYTES + EMPTY_ATTESTER_PAYOUT_BONDS_BYTES]);
+        assert_eq!(migrate_to_current(11, body(&v11)).unwrap(), golden(21));
+        assert_eq!(&body(&golden(21))[body(&v11).len()..], &[0; 20 + EMPTY_FORECAST_LATE_SCORE_BYTES + EMPTY_STATION_SUBMITTERS_BYTES + EMPTY_ATTESTER_PAYOUT_BONDS_BYTES + EMPTY_WEATHER_NFT_IDS_BYTES]);
     }
 
     #[test]
     fn v13_off_migrates_exactly_and_prior_node_activation_is_refused() {
         let v13=golden(13);
-        assert_eq!(migrate_to_current(13,body(&v13)).unwrap(),golden(20));
+        assert_eq!(migrate_to_current(13,body(&v13)).unwrap(),golden(21));
         for receipt_marker in [false,true] {
             // Independent frozen suffix: bond Option tag/body, then the S3
             // receipt Option tag and its original three-field empty body.
@@ -1185,7 +1318,7 @@ mod tests {
         assert_eq!(&body(&v16)[..body(&v15).len()], body(&v15));
         assert_eq!(&body(&v16)[body(&v15).len()..], &[0; 8]);
         let migrated = migrate_to_current(15, body(&v15)).unwrap();
-        assert_eq!(migrated, golden(20));
+        assert_eq!(migrated, golden(21));
         let state: State = decode_exact(body(&migrated)).unwrap();
         assert!(state.send_allowlists.is_empty());
         // Empty maps: the writer never emits format 16 or 17 (byte-identical
@@ -1216,7 +1349,7 @@ mod tests {
         assert_eq!(&body(&v17)[..body(&v16).len()], body(&v16));
         assert_eq!(&body(&v17)[body(&v16).len()..], &[0; 8]);
         let migrated = migrate_to_current(16, body(&v16)).unwrap();
-        assert_eq!(migrated, golden(20));
+        assert_eq!(migrated, golden(21));
         let state: State = decode_exact(body(&migrated)).unwrap();
         assert!(state.advisory_proposals.is_empty());
         let mut with_proposal = state.clone();
@@ -1257,11 +1390,11 @@ mod tests {
         let v17 = golden(17);
         let _: legacy::state_v17::State = decode_exact(body(&v17)).unwrap();
         let migrated = migrate_to_current(17, body(&v17)).unwrap();
-        assert_eq!(migrated, golden(20));
+        assert_eq!(migrated, golden(21));
         assert_eq!(&body(&migrated)[..body(&v17).len()], body(&v17));
         assert_eq!(
             &body(&migrated)[body(&v17).len()..],
-            &[0; EMPTY_FORECAST_LATE_SCORE_BYTES + EMPTY_STATION_SUBMITTERS_BYTES + EMPTY_ATTESTER_PAYOUT_BONDS_BYTES]
+            &[0; EMPTY_FORECAST_LATE_SCORE_BYTES + EMPTY_STATION_SUBMITTERS_BYTES + EMPTY_ATTESTER_PAYOUT_BONDS_BYTES + EMPTY_WEATHER_NFT_IDS_BYTES]
         );
         assert_eq!(
             bincode::serialize(&ForecastLateScoreState::default()).unwrap(),
@@ -1309,9 +1442,9 @@ mod tests {
         let _: legacy::state_v18::State = decode_exact(body(&v18)).unwrap();
         assert_eq!(MigrationV18ToV19.migrate(body(&v18)).unwrap(), body(&golden(19)));
         let migrated = migrate_to_current(18, body(&v18)).unwrap();
-        assert_eq!(migrated, golden(20));
+        assert_eq!(migrated, golden(21));
         assert_eq!(&body(&migrated)[..body(&v18).len()], body(&v18));
-        assert_eq!(&body(&migrated)[body(&v18).len()..], &[0; EMPTY_STATION_SUBMITTERS_BYTES + EMPTY_ATTESTER_PAYOUT_BONDS_BYTES]);
+        assert_eq!(&body(&migrated)[body(&v18).len()..], &[0; EMPTY_STATION_SUBMITTERS_BYTES + EMPTY_ATTESTER_PAYOUT_BONDS_BYTES + EMPTY_WEATHER_NFT_IDS_BYTES]);
         assert_eq!(
             bincode::serialize(&StationSubmitterState::default()).unwrap(),
             vec![0u8; EMPTY_STATION_SUBMITTERS_BYTES],
@@ -1352,9 +1485,9 @@ mod tests {
         let _: legacy::state_v19::State = decode_exact(body(&v19)).unwrap();
         assert_eq!(MigrationV19ToV20.migrate(body(&v19)).unwrap(), body(&golden(20)));
         let migrated = migrate_to_current(19, body(&v19)).unwrap();
-        assert_eq!(migrated, golden(20));
+        assert_eq!(migrated, golden(21));
         assert_eq!(&body(&migrated)[..body(&v19).len()], body(&v19));
-        assert_eq!(&body(&migrated)[body(&v19).len()..], &[0; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES]);
+        assert_eq!(&body(&migrated)[body(&v19).len()..], &[0; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES + EMPTY_WEATHER_NFT_IDS_BYTES]);
         assert_eq!(
             bincode::serialize(&BTreeMap::<String, [u8; 32]>::new()).unwrap(),
             vec![0u8; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES],
@@ -1365,19 +1498,53 @@ mod tests {
         // Empty: the writer keeps the deployed format (byte-identical).
         let written = encode_compatible(&state).unwrap();
         assert!(u32::from_le_bytes(written[8..12].try_into().unwrap()) < 16);
-        // A binding: format 20, full layout, exact round trip.
+        // A binding: format 20, exact round trip through the frozen layout.
         let mut bound = state.clone();
         bound.attester_payout_bonds.insert("ab".repeat(32), [0x5a; 32]);
         bound.attester_payout_bonds.insert("cd".repeat(32), [0x11; 32]);
         let written = encode_compatible(&bound).unwrap();
-        assert_eq!(u32::from_le_bytes(written[8..12].try_into().unwrap()), CHECKPOINT_FORMAT_VERSION);
-        assert_eq!(CHECKPOINT_FORMAT_VERSION, 20);
-        let back: State = decode_exact(body(&written)).unwrap();
+        assert_eq!(u32::from_le_bytes(written[8..12].try_into().unwrap()), 20);
+        let frozen: legacy::state_v20::State = decode_exact(body(&written)).unwrap();
+        assert_eq!(frozen.attester_payout_bonds, bound.attester_payout_bonds);
+        let back: State = decode_exact(body(&migrate_to_current(20, body(&written)).unwrap())).unwrap();
         assert_eq!(back.attester_payout_bonds, bound.attester_payout_bonds);
         assert_eq!(encode_compatible(&back).unwrap(), written, "the format-20 writer round-trips");
         // A format-19 body cannot be mislabelled as 20 or vice versa.
-        assert!(migrate_to_current(19, body(&migrated)).is_err());
-        assert!(decode_exact::<State>(body(&v19)).is_err());
+        assert!(migrate_to_current(19, body(&golden(20))).is_err());
+        assert!(decode_exact::<legacy::state_v20::State>(body(&v19)).is_err());
+    }
+
+    #[test]
+    fn v20_golden_appends_only_the_empty_weather_nft_id_set() {
+        let v20 = golden(20);
+        let _: legacy::state_v20::State = decode_exact(body(&v20)).unwrap();
+        assert_eq!(MigrationV20ToV21.migrate(body(&v20)).unwrap(), body(&golden(21)));
+        let migrated = migrate_to_current(20, body(&v20)).unwrap();
+        assert_eq!(migrated, golden(21));
+        assert_eq!(&body(&migrated)[..body(&v20).len()], body(&v20));
+        assert_eq!(&body(&migrated)[body(&v20).len()..], &[0; EMPTY_WEATHER_NFT_IDS_BYTES]);
+        assert_eq!(
+            bincode::serialize(&std::collections::BTreeSet::<String>::new()).unwrap(),
+            vec![0u8; EMPTY_WEATHER_NFT_IDS_BYTES],
+            "the empty set must be exactly the bytes the migration appends"
+        );
+        let state: State = decode_exact(body(&migrated)).unwrap();
+        assert!(state.weather_nft_ids.is_empty());
+        // Empty: the writer keeps the deployed format (byte-identical).
+        let written = encode_compatible(&state).unwrap();
+        assert!(u32::from_le_bytes(written[8..12].try_into().unwrap()) < 16);
+        // Weather NFT ids: format 21, full layout, exact round trip.
+        let mut minted = state.clone();
+        minted.weather_nft_ids.insert("wx1-0123456789abcdef0123456789abcdef01234567".into());
+        minted.weather_nft_ids.insert("wx1-fedcba9876543210fedcba9876543210fedcba98".into());
+        let written = encode_compatible(&minted).unwrap();
+        assert_eq!(u32::from_le_bytes(written[8..12].try_into().unwrap()), CHECKPOINT_FORMAT_VERSION);
+        let back: State = decode_exact(body(&written)).unwrap();
+        assert_eq!(back.weather_nft_ids, minted.weather_nft_ids);
+        assert_eq!(encode_compatible(&back).unwrap(), written, "the format-21 writer round-trips");
+        // A format-20 body cannot be mislabelled as 21 or vice versa.
+        assert!(migrate_to_current(20, body(&migrated)).is_err());
+        assert!(decode_exact::<State>(body(&v20)).is_err());
     }
 
     #[test]
@@ -1433,5 +1600,342 @@ mod tests {
             Err(MigrationError::Decode { version: 3, .. }) => {},
             other => panic!("expected Decode (trailing bytes), got {other:?}"),
         }
+    }
+
+    /// With no weather NFT id, the checkpoint writer does exactly what
+    /// `origin/main` a08aa32 (format 20, before `nft_mutation_v1`; re-verified on f6676ab) does: the
+    /// same bytes for the deployed layout and for a format-20 state with
+    /// payout bindings, and the same outcome for states holding legacy NFTs
+    /// (one of them shaped like a weather NFT). The pins were computed by
+    /// running this same test on that tree. Version-agnostic: it never names
+    /// the current format number.
+    #[test]
+    fn empty_weather_nft_ids_keep_the_pre_feature_checkpoint_bytes() {
+        use sha3::{Digest, Sha3_256};
+        let [base, bound, legacy, marker, bound_legacy] = pre_feature_states();
+        let got: Vec<String> = [&base, &bound, &legacy, &marker, &bound_legacy]
+            .iter()
+            .map(|state| match encode_compatible(state) {
+                Ok(bytes) => hex::encode(Sha3_256::digest(bytes)),
+                Err(e) => format!("err: {e}"),
+            })
+            .collect();
+        println!("CHECKPOINT_WRITER={got:?}");
+        assert_eq!(
+            got,
+            [
+                "2a140642aae6617f99e3de989426c5f26284bc1ab97bec5fc42d85a1f7769900", // pragma: allowlist secret -- checkpoint digest, not a secret
+                "c19ccda313bc10207cf5a3332cceb7f795e6af53a98e22c4ae065b4c16a0c7b8", // pragma: allowlist secret -- checkpoint digest, not a secret
+                // The format-20 writer refuses these (its frozen-layout check
+                // cannot decode NFT properties); so does this one.
+                "err: io error: ",
+                "err: io error: ",
+                "e1f80d2db813b230214cd6970e810647b5e6d79cf41a86ed28ec5149dba7b500", // pragma: allowlist secret -- checkpoint digest, not a secret
+            ]
+        );
+    }
+
+    /// A format-20 checkpoint holding legacy NFTs, written by the format-20
+    /// writer of `origin/main` a08aa32 (fixture `checkpoint_state_v20_legacy_nfts_main.bin`,
+    /// produced by running this test there with `WRITE_LEGACY_NFT_FIXTURE=1`;
+    /// legacy NFTs plus payout bindings, the one legacy-NFT state that writer
+    /// writes). The checkpoint reader must read it with the codec that writer
+    /// used, so it fails exactly where main's reader fails: on the NFT
+    /// properties `Value`, which bincode cannot decode. Pinned with main's
+    /// own error text.
+    #[test]
+    fn legacy_nft_checkpoint_written_by_main_reads_as_on_main() {
+        use sha3::{Digest, Sha3_256};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/checkpoint_state_v20_legacy_nfts_main.bin");
+        if std::env::var_os("WRITE_LEGACY_NFT_FIXTURE").is_some() {
+            let [.., bound_legacy] = pre_feature_states();
+            std::fs::write(&path, encode_compatible(&bound_legacy).unwrap()).unwrap();
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            hex::encode(Sha3_256::digest(&bytes)),
+            "e1f80d2db813b230214cd6970e810647b5e6d79cf41a86ed28ec5149dba7b500", // pragma: allowlist secret -- checkpoint digest, not a secret
+            "the fixture is the format-20 writer's bytes for legacy NFTs with bindings"
+        );
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 20);
+        let outcome = match super::super::decode_state_checkpoint(&bytes, 53_000) {
+            Ok(state) => format!("ok nfts={}", state.nfts.len()),
+            Err(e) => format!("err {e}"),
+        };
+        println!("LEGACY_NFT_READER={outcome}");
+        // Main a08aa32 on these bytes: "err EXIT_CORRUPT_SNAPSHOT: checkpoint/snapshot
+        // at height 53000 is unreadable: Bincode does not support the
+        // serde::Deserializer::deserialize_any method".
+        assert!(outcome.starts_with("err EXIT_CORRUPT_SNAPSHOT"), "{outcome}");
+        assert!(
+            outcome.contains("Bincode does not support the serde::Deserializer::deserialize_any method"),
+            "read with the format-20 writer's NFT codec, as main reads it: {outcome}"
+        );
+    }
+
+    /// The deployed layout, payout bindings, legacy NFTs, a legacy NFT shaped
+    /// like a weather NFT, and legacy NFTs with payout bindings: states that
+    /// exist before `nft_mutation_v1`.
+    fn pre_feature_states() -> [State; 5] {
+        use wrfcoin_shared_protocol::blockchain::state::ComputationalNFT;
+        use wrfcoin_shared_protocol::common::types::{Address, Balance, NFTId, NFTMetadata};
+        fn legacy_nft(id: &str, data_type: &str, properties: serde_json::Value) -> ComputationalNFT {
+            ComputationalNFT {
+                id: NFTId::new(id.to_string()),
+                owner: Address([0x11; 20]),
+                creator: Address([0x12; 20]),
+                metadata: NFTMetadata {
+                    name: format!("legacy {id}"),
+                    description: Some("legacy".into()),
+                    data_type: data_type.into(),
+                    region: None,
+                    accuracy: Some(0.5),
+                    creation_time: serde_json::from_value(serde_json::json!(1_700_000_000u64)).unwrap(),
+                    creator: Address([0x12; 20]),
+                    metadata_uri: None,
+                    properties,
+                },
+                price: Some(Balance::new(7)),
+                verified: true,
+                verification_count: 2,
+                avg_confidence: Some(0.75),
+                created_at: 1_700_000_000,
+                updated_at: 1_700_000_010,
+            }
+        }
+        let v20 = golden(20);
+        let base: State = decode_exact(body(&migrate_to_current(20, body(&v20)).unwrap())).unwrap();
+        let mut bound = base.clone();
+        bound.attester_payout_bonds.insert("ab".repeat(32), [0x5a; 32]);
+        bound.attester_payout_bonds.insert("cd".repeat(32), [0x11; 32]);
+        let mut legacy = base.clone();
+        legacy.add_nft(legacy_nft("nft-a", "weather_model_output", serde_json::json!({"k": [1, 2, {"deep": true}]})));
+        legacy.add_nft(legacy_nft("nft-b", "weather_model_output", serde_json::json!(null)));
+        let mut marker = legacy.clone();
+        marker.add_nft(legacy_nft(
+            "wx1-0123456789abcdef0123456789abcdef01234567",
+            "weather_nft_v1",
+            serde_json::json!({"station_id": "PWS-LEGACY", "observed_at_unix": 1_700_000_000u64, "verifications": []}),
+        ));
+        let mut bound_legacy = marker.clone();
+        bound_legacy.attester_payout_bonds = bound.attester_payout_bonds.clone();
+        [base, bound, legacy, marker, bound_legacy]
+    }
+
+    /// Raw (un-enveloped) checkpoint bodies written by `origin/main` f6676ab's
+    /// raw path (`bincode(State)` in the positional checkpoint scope, format
+    /// 20): one with payout bindings and no NFT, one with legacy NFTs and
+    /// bindings. Produced by running this test there with
+    /// `WRITE_RAW_FORMAT20_FIXTURES=1`. The reader must read them exactly as
+    /// main's reader does: the same state (same recomputed root, bindings,
+    /// NFTs) for the first, the same codec error for the second.
+    #[test]
+    fn raw_format20_checkpoints_written_by_main_read_as_on_main() {
+        use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::with_positional_codec;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let names = ["checkpoint_raw_v20_bindings_main.bin", "checkpoint_raw_v20_legacy_nfts_main.bin"];
+        if std::env::var_os("WRITE_RAW_FORMAT20_FIXTURES").is_some() {
+            let [_, bound, _, _, bound_legacy] = pre_feature_states();
+            for (name, state) in names.iter().zip([&bound, &bound_legacy]) {
+                let bytes = with_positional_codec(|| bincode::serialize(state)).unwrap();
+                std::fs::write(dir.join(name), bytes).unwrap();
+            }
+        }
+        let outcomes: Vec<String> = names
+            .iter()
+            .map(|name| {
+                let bytes = std::fs::read(dir.join(name)).unwrap();
+                assert_ne!(bytes[..8], CHECKPOINT_ENVELOPE_MAGIC, "raw, not enveloped");
+                match super::super::decode_state_checkpoint(&bytes, 53_000) {
+                    Ok(mut state) => {
+                        state.recalculate_state_root();
+                        format!(
+                            "ok root={:?} nfts={} bonds={} accounts={}",
+                            state.state_root,
+                            state.nfts.len(),
+                            state.attester_payout_bonds.len(),
+                            state.accounts.len()
+                        )
+                    },
+                    Err(e) => format!("err {e}"),
+                }
+            })
+            .collect();
+        println!("RAW_FORMAT20_READER={outcomes:?}");
+        // Main f6676ab's reader on these bytes, verbatim.
+        assert_eq!(
+            outcomes,
+            [
+                "ok root=Hash([233, 7, 141, 104, 102, 124, 71, 238, 29, 49, 43, 231, 14, 44, 138, 172, 24, 146, 90, 194, 82, 192, 77, 236, 201, 198, 12, 216, 171, 199, 50, 138]) nfts=0 bonds=2 accounts=0",
+                "err EXIT_INCOMPATIBLE_CHECKPOINT_FORMAT: the pre-envelope (unversioned) checkpoint/snapshot at height 53000 cannot be decoded with this binary's persistence layout (decode detail: Bincode does not support the serde::Deserializer::deserialize_any method). If this volume was written by an OLDER binary, this is a persistence-format gap, not damage — the layout changed between builds (#2727; e.g. #2508 inserted State/CommitRecord fields mid-struct) and the binary that wrote the volume can still read it. Refusing to start rather than misread persisted state. Operator options, decided BEFORE restarting: (1) roll the image back to the binary that wrote this volume — if that reads the volume fine, this was the format gap, not corruption; (2) reset the data volume and rejoin via snapshot (infra/testnet: test_reset_node_from_genesis.sh); (3) point the node at a fresh data directory. There is no in-place migration.",
+            ]
+        );
+    }
+
+    /// Enveloped format-20 checkpoints written by `origin/main` f6676ab's
+    /// writer (`encode_compatible`) with suffix bytes appended after the body:
+    /// payout bindings, and legacy NFTs with bindings. Produced by running this
+    /// test there with `WRITE_ENVELOPED_SUFFIX_FIXTURES=1`. The format-20
+    /// reader read its current format with trailing bytes allowed, so the
+    /// reader must too: the same state for the first, the same refusal for the
+    /// second, both verbatim.
+    #[test]
+    fn enveloped_format20_checkpoints_with_a_suffix_read_as_on_main() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let names = [
+            "checkpoint_v20_bindings_suffix_main.bin",
+            "checkpoint_v20_legacy_nfts_suffix_main.bin",
+        ];
+        if std::env::var_os("WRITE_ENVELOPED_SUFFIX_FIXTURES").is_some() {
+            let [_, bound, _, _, bound_legacy] = pre_feature_states();
+            for (name, state) in names.iter().zip([&bound, &bound_legacy]) {
+                let mut bytes = encode_compatible(state).unwrap();
+                bytes.extend_from_slice(b"\x01trailing suffix bytes");
+                std::fs::write(dir.join(name), bytes).unwrap();
+            }
+        }
+        let outcomes: Vec<String> = names
+            .iter()
+            .map(|name| {
+                let bytes = std::fs::read(dir.join(name)).unwrap();
+                assert_eq!(bytes[..8], CHECKPOINT_ENVELOPE_MAGIC, "enveloped");
+                assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 20);
+                match super::super::decode_state_checkpoint(&bytes, 53_000) {
+                    Ok(mut state) => {
+                        state.recalculate_state_root();
+                        format!(
+                            "ok root={:?} nfts={} bonds={} accounts={}",
+                            state.state_root,
+                            state.nfts.len(),
+                            state.attester_payout_bonds.len(),
+                            state.accounts.len()
+                        )
+                    },
+                    Err(e) => format!("err {e}"),
+                }
+            })
+            .collect();
+        println!("ENVELOPED_SUFFIX_READER={outcomes:?}");
+        // Main f6676ab's reader on these bytes, verbatim.
+        assert_eq!(
+            outcomes,
+            [
+                "ok root=Hash([233, 7, 141, 104, 102, 124, 71, 238, 29, 49, 43, 231, 14, 44, 138, 172, 24, 146, 90, 194, 82, 192, 77, 236, 201, 198, 12, 216, 171, 199, 50, 138]) nfts=0 bonds=2 accounts=0",
+                "err EXIT_CORRUPT_SNAPSHOT: checkpoint/snapshot at height 53000 is unreadable: Bincode does not support the serde::Deserializer::deserialize_any method",
+            ]
+        );
+    }
+
+    /// Damaged legacy checkpoints: deterministic truncations and byte flips of
+    /// the main-written raw and enveloped format-20 fixtures. The reader must
+    /// accept or refuse each exactly as `origin/main` f6676ab's reader does,
+    /// with the same diagnostic text (node logs and runbooks grep it). The
+    /// pattern is pinned in the clear and the texts by digest; both were
+    /// produced by running this same test on main.
+    #[test]
+    fn damaged_legacy_checkpoints_refuse_with_mains_diagnostics() {
+        use sha3::{Digest, Sha3_256};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let fixtures = [
+            "checkpoint_raw_v20_bindings_main.bin",
+            "checkpoint_raw_v20_legacy_nfts_main.bin",
+            "checkpoint_v20_bindings_suffix_main.bin",
+            "checkpoint_state_v20_legacy_nfts_main.bin",
+        ];
+        let mut pattern = String::new();
+        let mut texts = Sha3_256::new();
+        for name in fixtures {
+            let original = std::fs::read(dir.join(name)).unwrap();
+            let n = original.len();
+            let mut variants: Vec<Vec<u8>> = Vec::new();
+            for cut in [12, 20, 64, n / 3, n / 2, n - 9, n - 1] {
+                variants.push(original[..cut.min(n)].to_vec());
+            }
+            for (at, value) in [(13, 0xff), (24, 0x7f), (n / 4, 0xff), (n / 2, 0x00), (n - 3, 0xff)] {
+                let mut v = original.clone();
+                v[at] = value;
+                variants.push(v);
+            }
+            for bytes in variants {
+                let outcome = match super::super::decode_state_checkpoint(&bytes, 53_000) {
+                    Ok(mut state) => {
+                        state.recalculate_state_root();
+                        format!("ok {:?}", state.state_root)
+                    },
+                    Err(e) => format!("err {e}"),
+                };
+                pattern.push(if outcome.starts_with("ok") { 'A' } else { 'R' });
+                texts.update(outcome.as_bytes());
+                texts.update([0u8]);
+            }
+            pattern.push('|');
+        }
+        let digest = hex::encode(texts.finalize());
+        println!("DAMAGED_PATTERN={pattern} DAMAGED_TEXTS_SHA3={digest}");
+        assert_eq!(pattern, "RRRRRRRRRAAA|RRRRRRRRRRRR|RRRRRAARRAAA|RRRRRRRRRRRR|");
+        assert_eq!(
+            digest,
+            "1890629c9cedb03d127522ce0bf3be3e494b603ea1a96ebc133539452c039098" // pragma: allowlist secret -- digest of error texts, not a secret
+        );
+    }
+
+    /// Older-format checkpoints (every committed golden fixture below format
+    /// 20, which are main-era bytes, plus deterministic truncations and byte
+    /// flips of four of them, plus an envelope naming a format with no path)
+    /// read through the reader: each outcome, accepted state and pending
+    /// rewrite version or refusal text, must equal `origin/main` f6676ab's
+    /// (this same test run there). Pattern in the clear, texts by digest.
+    #[test]
+    fn older_format_checkpoints_migrate_and_refuse_as_on_main() {
+        use sha3::{Digest, Sha3_256};
+        let mut inputs: Vec<Vec<u8>> = Vec::new();
+        for version in 2..20u32 {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(format!("checkpoint_state_v{version}_golden.bin"));
+            if let Ok(bytes) = std::fs::read(&path) {
+                inputs.push(bytes);
+            }
+        }
+        for version in [10u32, 12, 15, 19] {
+            let original = golden(version);
+            let n = original.len();
+            for cut in [16, n / 2, n - 1] {
+                inputs.push(original[..cut].to_vec());
+            }
+            for (at, value) in [(20, 0xff), (n / 3, 0xff), (n - 2, 0x7f)] {
+                let mut v = original.clone();
+                v[at] = value;
+                inputs.push(v);
+            }
+        }
+        let mut no_path = golden(10);
+        no_path[8..12].copy_from_slice(&1u32.to_le_bytes());
+        inputs.push(no_path);
+        let mut pattern = String::new();
+        let mut texts = Sha3_256::new();
+        for bytes in &inputs {
+            let outcome = match super::super::decode_state_checkpoint_migrating(bytes, 47_474) {
+                Ok((mut state, pending)) => {
+                    state.recalculate_state_root();
+                    let rewrite = pending.map(|p| {
+                        (p.from_version, u32::from_le_bytes(p.bytes[8..12].try_into().unwrap()), hex::encode(Sha3_256::digest(&p.bytes)))
+                    });
+                    format!("ok {:?} rewrite={rewrite:?}", state.state_root)
+                },
+                Err(e) => format!("err {e}"),
+            };
+            pattern.push(if outcome.starts_with("ok") { 'A' } else { 'R' });
+            texts.update(outcome.as_bytes());
+            texts.update([0u8]);
+        }
+        let digest = hex::encode(texts.finalize());
+        println!("OLDER_PATTERN={pattern} OLDER_TEXTS_SHA3={digest}");
+        assert_eq!(pattern, "RAAAAAAAAAAAAAAAAARRRRRRRRRRRRRRRRRRRRRRRRR");
+        assert_eq!(
+            digest,
+            "76c1f100147f41c329f137adbd59e1ea4dde856c8a8252db2d35b647be5d6e8c" // pragma: allowlist secret -- digest of outcome texts, not a secret
+        );
     }
 }

@@ -34,7 +34,8 @@ fn owner_ledger_checkpoint_allocation_preserves_deployed_weather_format() {
     // Format 18 appends the forecast late-score state (written only when non-empty).
     // Format 19 appends the station submitter state (written only when non-empty).
     // Format 20 appends the attester payout bond map (written only when non-empty).
-    assert_eq!(CHECKPOINT_FORMAT_VERSION, 20);
+    // Format 21 appends the weather NFT id set (written only when non-empty).
+    assert_eq!(CHECKPOINT_FORMAT_VERSION, 21);
     let bonded = fixture("checkpoint_state_v12_golden.bin");
     assert_eq!(u32::from_le_bytes(bonded[8..12].try_into().unwrap()), 12);
     assert!(migrations::has_path(12));
@@ -473,7 +474,9 @@ async fn a_v2_row_refuses_with_the_named_migration_gap() {
             found,
             supported,
         }) => {
-            assert_eq!((height, found, supported), (2, 2, CHECKPOINT_FORMAT_VERSION));
+            // The format-20 reader's refusal, unchanged: it names format 20
+            // (`nft_mutation_v1` reads older formats exactly as that reader did).
+            assert_eq!((height, found, supported), (2, 2, migrations::PRE_NFT_CURRENT_FORMAT));
         },
         other => panic!("expected CheckpointMigrationUnavailable, got {other}"),
     }

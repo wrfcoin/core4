@@ -503,7 +503,9 @@ pub fn export_state_entries(state: &State) -> Result<Vec<(Vec<u8>, Vec<u8>)>, St
             // Station submitter keys: absent while empty (always, until `station_submitter_key`).
             || (name == "station_submitters" && state.station_submitters.is_empty())
             // Attester payout bonds: absent while empty (always, until `attester_pay_v2`).
-            || (name == "attester_payout_bonds" && state.attester_payout_bonds.is_empty()) {
+            || (name == "attester_payout_bonds" && state.attester_payout_bonds.is_empty())
+            // Weather NFT ids: absent while empty (always, until `nft_mutation_v1`).
+            || (name == "weather_nft_ids" && state.weather_nft_ids.is_empty()) {
             continue;
         }
         match value {
@@ -542,6 +544,27 @@ pub fn import_state_entries(
     local: &State,
     entries: &[(Vec<u8>, Vec<u8>)],
 ) -> Result<State, ApplySnapshotError> {
+    import_state_entries_inner(local, entries, None)
+}
+
+/// [`import_state_entries`] for a snapshot of the state after block
+/// `height`. The height decides only whether fields of features that are
+/// active at it may be carried: `weather_nft_ids` is accepted only where
+/// `nft_mutation_v1` is active at `height`, the same predicate the block path
+/// uses (a weather NFT id can exist after block `height` only then).
+pub fn import_state_entries_at_height(
+    local: &State,
+    entries: &[(Vec<u8>, Vec<u8>)],
+    height: u64,
+) -> Result<State, ApplySnapshotError> {
+    import_state_entries_inner(local, entries, Some(height))
+}
+
+fn import_state_entries_inner(
+    local: &State,
+    entries: &[(Vec<u8>, Vec<u8>)],
+    height: Option<u64>,
+) -> Result<State, ApplySnapshotError> {
     use std::collections::BTreeMap;
 
     let malformed = |key: &str, why: String| ApplySnapshotError::MalformedValue(key.to_string(), why);
@@ -571,6 +594,16 @@ pub fn import_state_entries(
             None => (rest, None),
         };
         if !known.contains_key(field) || is_node_local(field) {
+            return Err(ApplySnapshotError::UnsupportedEntryType(key.to_string()));
+        }
+        // `nft_mutation_v1`: unless the feature is active at the snapshot's
+        // height (unknown height: never), `weather_nft_ids` is a field this
+        // node does not know, refused exactly as a binary without it refuses
+        // it. No weather NFT id can exist after a block below the activation,
+        // so no honest snapshot of such a state carries one.
+        if field == "weather_nft_ids"
+            && !height.is_some_and(crate::nft::mutation::nft_mutation_v1_active)
+        {
             return Err(ApplySnapshotError::UnsupportedEntryType(key.to_string()));
         }
         let value = read_value(raw_value).map_err(|e| malformed(key, e))?;
@@ -622,6 +655,9 @@ pub fn import_state_entries(
         } else if (name == "send_allowlists" || name == "advisory_proposals" || name == "forecast_late_score" || name == "station_submitters" || name == "attester_payout_bonds") && !carried.contains_key(name) {
             // Omitted by the exporter while empty; any format version.
             Value::Map(Vec::new())
+        } else if name == "weather_nft_ids" && !carried.contains_key(name) {
+            // A set, so an empty array; omitted by the exporter while empty.
+            Value::Array(Vec::new())
         } else if is_node_local(name) {
             (*local_value).clone()
         } else {
@@ -743,7 +779,10 @@ mod tests {
     /// value, so the full round trip does not exercise their populated form.
     /// Kept honest by `fixture_populates_every_field_not_listed_default_3288`
     /// in BOTH directions.
-    const FIXTURE_DEFAULT_FIELDS: &[&str] = &[];
+    // `weather_nft_ids`: an import refuses it until `nft_mutation_v1` is
+    // scheduled, and nothing schedules it in this unit-test process; the
+    // scheduled round trip is `shared-protocol/tests/nft_mutation_v1.rs`.
+    const FIXTURE_DEFAULT_FIELDS: &[&str] = &["weather_nft_ids"];
 
     fn a(byte: u8) -> Address {
         Address::new([byte; 20])
@@ -1445,7 +1484,7 @@ mod tests {
         // Activated layout must carry the new field; the legacy OFF export
         // is separately pinned to omit the absent Node marker byte-for-byte.
         let entries = export_state_entries(&rich_state()).expect("export");
-        for name in names.iter().filter(|n| !is_node_local(n)) {
+        for name in names.iter().filter(|n| !is_node_local(n) && !FIXTURE_DEFAULT_FIELDS.contains(&n.as_str())) {
             let key = format!("{FIELD_PREFIX}{name}");
             assert!(entries.iter().any(|(k, _)| k == key.as_bytes()), "field `{name}` is not exported");
         }

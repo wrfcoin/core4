@@ -30,8 +30,9 @@ fn feature_is_registered_last_unscheduled_and_fail_closed() {
         bincode::serialize(&feature).unwrap(),
         (ordinal as u32).to_le_bytes()
     );
-    assert_eq!(*ConsensusFeature::ALL.last().unwrap(), feature);
-    assert_eq!(ConsensusFeature::ALL.len(), ordinal + 1);
+    // Only features appended after it follow it.
+    const APPENDED_AFTER: &[ConsensusFeature] = &[ConsensusFeature::NftMutationV1];
+    assert_eq!(&ConsensusFeature::ALL[ordinal + 1..], APPENDED_AFTER);
     // Every earlier ordinal is where it was.
     for (ordinal, earlier) in ConsensusFeature::ALL.iter().enumerate().take(ordinal) {
         assert_eq!(
@@ -44,7 +45,7 @@ fn feature_is_registered_last_unscheduled_and_fail_closed() {
         !feature.has_behaviour(),
         "proof of concept: nothing reads the gate yet"
     );
-    assert_eq!(KNOWN_FEATURES.last(), Some(&NAME));
+    assert_eq!(KNOWN_FEATURES.get(ordinal), Some(&NAME));
     assert_eq!(KNOWN_FEATURES.len(), ConsensusFeature::ALL.len());
 
     // Never live-schedulable with this binary, on any chain.
@@ -79,8 +80,8 @@ fn older_binaries_without_weather_contract_v1_halt_at_its_activation_height() {
         upgrade_required_in_schedule(&format!("0:v1,{at}:{NAME}")),
         None
     );
-    // A binary that knows every feature except this one (it is appended last).
-    let earlier: Vec<&str> = KNOWN_FEATURES[..KNOWN_FEATURES.len() - 1].to_vec();
+    // A binary that knows every feature except this one.
+    let earlier: Vec<&str> = KNOWN_FEATURES.iter().copied().filter(|f| *f != NAME).collect();
     assert!(!earlier.contains(&NAME));
     let halt =
         upgrade_required_in_schedule_with(&format!("0:v1,{at}:{NAME}"), &earlier).expect("halts");

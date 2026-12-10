@@ -142,6 +142,12 @@ const UNREGISTERED: &[(&str, &str)] = &[
          (both pinned and exercised in shared-protocol/tests/pq_hybrid_sig_v1_stage2b.rs)",
     ),
     (
+        "NftAction",
+        "signature container (nft_mutation_v1, TransactionType::NftAction): mint, transfer and \
+         oracle verify each sign nft::mutation::signing_message under wrfcoin.nft_action.v1 || \
+         chain_id || kind byte; preimages pinned in shared-protocol/tests/nft_mutation_v1_preimage.rs",
+    ),
+    (
         "NodeBondLifecycle",
         "transport signature container (Node S2): owner, governance and payout keys sign \
          the registered NodeBondAuthorization; dedicated online keys sign the registered \

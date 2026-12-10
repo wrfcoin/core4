@@ -172,6 +172,7 @@ that exploitation is currently demonstrated.
 | `POST /bridge/safety/scan-stuck` | `http` | `native-chain/src/bin/launch_api/routes/bridge.rs:bridge::scan_bridge_stuck` | `admin` | yes | no | global-write |
 | `POST /nft/mint` | `http` | `native-chain/src/bin/launch_api/routes/nft.rs:nft::mint_nft` | `admin` | yes | no | global-write |
 | `GET /nft/list` | `http` | `native-chain/src/bin/launch_api/routes/nft.rs:nft::list_nfts` | `authenticated` | no | no | global-read |
+| `POST /nft/action` | `http` | `native-chain/src/bin/launch_api/routes/nft.rs:nft::submit_nft_action` | `authenticated` | yes | no | global-write + legacy-submit (failed authorization) |
 | `GET /nft/{id}` | `http` | `native-chain/src/bin/launch_api/routes/nft.rs:nft::get_nft` | `authenticated` | no | no | global-read |
 | `POST /nft/{id}/verify` | `http` | `native-chain/src/bin/launch_api/routes/nft.rs:nft::verify_nft` | `authenticated` | yes | no | global-write |
 | `POST /nft/{id}/transfer` | `http` | `native-chain/src/bin/launch_api/routes/nft.rs:nft::transfer_nft` | `admin` | yes | no | global-write |

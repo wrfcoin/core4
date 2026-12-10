@@ -174,6 +174,20 @@ fn scenario() -> Vec<Transaction> {
     ]
 }
 
+/// `bincode(State)` in the layout `State` had at `7322bab`. Fields appended
+/// to `State` after this proof was written are stripped from the end, each
+/// only after asserting it holds its empty encoding (it is empty in every
+/// state this scenario builds): `weather_nft_ids` (`nft_mutation_v1`, one empty
+/// set, 8 zero bytes). Nothing else is touched, so GOLDEN stays the bytes
+/// main produced.
+fn state_bytes_as_of_7322bab(state: &State) -> Vec<u8> {
+    let mut bytes = bincode::serialize(state).unwrap();
+    const APPENDED_EMPTY: [u8; 8] = [0; 8]; // weather_nft_ids
+    assert!(bytes.ends_with(&APPENDED_EMPTY), "an appended State field is not empty");
+    bytes.truncate(bytes.len() - APPENDED_EMPTY.len());
+    bytes
+}
+
 fn digest() -> String {
     install();
     let txs = scenario();
@@ -200,7 +214,7 @@ fn digest() -> String {
         }
         state.recalculate_state_root();
         hasher.update(format!("{:?}", state.state_root).as_bytes());
-        hasher.update(bincode::serialize(&state).unwrap());
+        hasher.update(state_bytes_as_of_7322bab(&state));
     }
     hex::encode(hasher.finalize())
 }

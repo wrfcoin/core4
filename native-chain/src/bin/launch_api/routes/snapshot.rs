@@ -1411,7 +1411,7 @@ pub fn verify_and_apply_snapshot_at(
         }
     }
     local
-        .apply_snapshot_entries(&state_entries)
+        .apply_snapshot_entries_at_height(&state_entries, payload.height)
         .map_err(|e| SnapshotApplyRefusal::ApplyFailed(e.to_string()))?;
     local.recalculate_state_root();
     let recomputed = hex::encode(local.state_root.0);

@@ -394,6 +394,8 @@ impl VerifyCost for Transaction {
             // Register: owner signature + session-key possession proof
             // (charged for the larger case; revoke verifies one).
             TransactionType::SessionKeyAction => 2,
+            // One ed25519 (mint / transfer) or one oracle-key signature (verify).
+            TransactionType::NftAction => 1,
             TransactionType::NodeBondLifecycle => crate::consensus::node_bond_registry::NodeBondLifecycle::parse(self)
                 .map(|p| if matches!(p.signed.authorization.action,
                     crate::consensus::node_share_contracts::NodeBondAction::Deposit | crate::consensus::node_share_contracts::NodeBondAction::Update) { 5 } else { 1 })

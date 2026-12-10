@@ -959,6 +959,7 @@ pub mod audit_details_codec {
 
     thread_local! {
         static POSITIONAL: Cell<bool> = const { Cell::new(false) };
+        static NFT_PROPERTIES_AS_VALUE: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Run `f` with audit details encoded as JSON text. For the positional
@@ -987,6 +988,35 @@ pub mod audit_details_codec {
         }
         let _restore = Restore(POSITIONAL.with(|mode| mode.replace(true)));
         f()
+    }
+
+    /// Whether the calling thread is inside [`with_positional_codec`].
+    pub fn positional_codec_active() -> bool {
+        POSITIONAL.with(Cell::get)
+    }
+
+    /// Run `f` with `NFTMetadata::properties` written as the JSON value
+    /// itself even inside [`with_positional_codec`]: the layout every
+    /// checkpoint writer before format 21 (`nft_mutation_v1`) emits. The
+    /// checkpoint encoder uses it for every state without a weather NFT id,
+    /// so those checkpoints stay byte-identical to the older writer's.
+    /// Restored on return and on unwind, like [`with_positional_codec`].
+    pub fn with_nft_properties_as_value<T>(f: impl FnOnce() -> T) -> T {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                NFT_PROPERTIES_AS_VALUE.with(|mode| mode.set(self.0));
+            }
+        }
+        let _restore = Restore(NFT_PROPERTIES_AS_VALUE.with(|mode| mode.replace(true)));
+        f()
+    }
+
+    /// Whether `NFTMetadata::properties` is written as JSON text: inside the
+    /// positional checkpoint scope, unless [`with_nft_properties_as_value`]
+    /// asked for the pre-format-21 layout.
+    pub fn nft_properties_as_text() -> bool {
+        POSITIONAL.with(Cell::get) && !NFT_PROPERTIES_AS_VALUE.with(Cell::get)
     }
 
     pub fn serialize<S: Serializer>(
@@ -1187,6 +1217,7 @@ pub const STATE_ROOT_MATERIAL_FIELD_NAMES: &[&str] = &[
     "forecast_late_score",
     "station_submitters",
     "attester_payout_bonds",
+    "weather_nft_ids",
 ];
 
 /// Global state of the blockchain.
@@ -1658,6 +1689,18 @@ pub struct State {
     /// `#[serde(default)]` so older JSON snapshots deserialize.
     #[serde(default)]
     pub attester_payout_bonds: BTreeMap<String, [u8; 32]>,
+    /// `nft_mutation_v1`: the ids of the weather NFTs minted by an applied
+    /// `NftAction` (`nft::mutation`). The only provenance a weather NFT has:
+    /// legacy NFT data can carry any id, data type or properties, so only an
+    /// id in this set is a weather NFT for transfer, verify, the mint cap and
+    /// the `wrfcoin_nft_mutation_v1` root section. Written only by a mint
+    /// applied while the feature is active; never removed. Empty on every
+    /// chain that has not scheduled the feature; while empty it is absent
+    /// from `state_root_material`, from checkpoints (written at format 20 or
+    /// older) and from snapshots. Appended at checkpoint format 21;
+    /// `#[serde(default)]` so older JSON snapshots deserialize.
+    #[serde(default)]
+    pub weather_nft_ids: BTreeSet<String>,
 }
 
 /// The debit seam's consensus view. A missing wrapper is deliberately
@@ -1774,6 +1817,7 @@ impl State {
             forecast_late_score: Default::default(),
             station_submitters: Default::default(),
             attester_payout_bonds: BTreeMap::new(),
+            weather_nft_ids: BTreeSet::new(),
         }
     }
 
@@ -4094,6 +4138,16 @@ impl State {
                 push_bytes(&mut material, deployment_id);
             }
         }
+        // --- weather_nft_ids (ConsensusFeature::NftMutationV1) ---
+        //
+        // CONDITIONAL: absent from the pre-image (not even a tag) while
+        // `weather_nft_ids` is empty. Only `ApplyNftAction` mint adds an id,
+        // and it is refused below the activation, so every root before it is
+        // byte-identical to a binary without this field, whatever legacy NFTs
+        // the state holds. Covers what the legacy `nfts` section leaves out.
+        if let Some(section) = crate::nft::mutation::state_root_section(self) {
+            material.extend_from_slice(&section);
+        }
         material
     }
 
@@ -4121,6 +4175,19 @@ impl State {
         entries: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<(), ApplySnapshotError> {
         let installed = crate::blockchain::state_snapshot::import_state_entries(self, entries)?;
+        *self = installed;
+        Ok(())
+    }
+
+    /// [`Self::apply_snapshot_entries`] for a snapshot of the state after
+    /// block `height` (see `state_snapshot::import_state_entries_at_height`).
+    pub fn apply_snapshot_entries_at_height(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        height: u64,
+    ) -> Result<(), ApplySnapshotError> {
+        let installed =
+            crate::blockchain::state_snapshot::import_state_entries_at_height(self, entries, height)?;
         *self = installed;
         Ok(())
     }
@@ -6311,6 +6378,16 @@ impl State {
             },
             StateTransition::ApplyForecastScore { payload, block_height, block_timestamp } => {
                 self.apply_forecast_score(&payload, block_height, block_timestamp)?;
+            },
+            StateTransition::ApplyNftAction { action, block_height, block_timestamp } => {
+                crate::nft::mutation::apply(
+                    self,
+                    &action,
+                    block_height,
+                    block_timestamp,
+                    &crate::crypto::chain_binding::ChainIdentity::active().chain_id,
+                )
+                .map_err(|e| StateError::Governance(format!("SP_NFT_ACTION_REFUSED: {e}")))?;
             },
             StateTransition::CloseForecastBuckets { block_height, block_timestamp } => {
                 self.close_forecast_buckets(block_height, block_timestamp)?;
@@ -8929,6 +9006,10 @@ impl State {
             // Session-key register/revoke derive only from launch extraction
             // (`StateTransition::ApplySessionKeyAction`), never from this sink.
             TransactionType::SessionKeyAction => Err(StateError::InvalidTransition),
+            // An NFT action derives only from launch extraction
+            // (`StateTransition::ApplyNftAction`, which carries the block
+            // timestamp), never from this sink.
+            TransactionType::NftAction => Err(StateError::InvalidTransition),
             // A forecast score derives only from launch extraction
             // (`StateTransition::ApplyForecastScore`, which carries the block
             // timestamp), never from this sink.
@@ -12108,6 +12189,16 @@ pub enum StateTransition {
         payout_bond: Option<String>,
         block_height: u64,
     },
+    /// `nft_mutation_v1`: one weather NFT mint / transfer / oracle verify,
+    /// with the carrying block's own height and header timestamp. Refused
+    /// below the activation; all logic lives in `crate::nft::mutation::apply`.
+    /// APPENDED LAST (bincode is positional) and never emitted while the
+    /// feature is inactive.
+    ApplyNftAction {
+        action: crate::nft::mutation::NftAction,
+        block_height: u64,
+        block_timestamp: i64,
+    },
 }
 
 /// #3345: do two registered `owner_address` strings name the same owner?
@@ -12268,7 +12359,8 @@ mod tests {
     fn protocol_dispatch_intent(tx_type: TransactionType) -> ProtocolDispatchIntent {
         match tx_type {
             TransactionType::SlashEvidenceReport | TransactionType::NodeBondLifecycle | TransactionType::NodeServiceBatch | TransactionType::NodeFraudReport | TransactionType::SessionKeyAction
-            | TransactionType::ForecastScore => ProtocolDispatchIntent::Refused,
+            | TransactionType::ForecastScore
+            | TransactionType::NftAction => ProtocolDispatchIntent::Refused,
             TransactionType::Transfer
             | TransactionType::GovernanceProposal
             | TransactionType::GovernanceVote
@@ -22671,6 +22763,7 @@ mod tests {
     "forecast_late_score",
     "station_submitters",
     "attester_payout_bonds",
+    "weather_nft_ids",
         ];
 
         let actual = State::state_root_material_field_names();

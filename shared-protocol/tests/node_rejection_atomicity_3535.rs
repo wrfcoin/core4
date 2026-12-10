@@ -562,6 +562,7 @@ fn transition_name(t: &StateTransition) -> &'static str {
         StateTransition::ApplyOracleRegistrationWithPayoutBond { .. } => {
             "ApplyOracleRegistrationWithPayoutBond"
         },
+        StateTransition::ApplyNftAction { .. } => "ApplyNftAction",
     }
 }
 
@@ -832,6 +833,18 @@ fn sweep_transition(ordinal: u32) -> StateTransition {
             payout_bond: None,
             block_height: fixture::A,
         },
+        // `nft_mutation_v1` (unscheduled here, so refused).
+        64 => StateTransition::ApplyNftAction {
+            action: wrfcoin_shared_protocol::nft::mutation::NftAction::Transfer {
+                nft_id: "sweep".into(),
+                to: fixture::address(30).to_string(),
+                expected_updated_at: 0,
+                public_key: hex::encode(fixture::pk(20)),
+                signature: String::new(),
+            },
+            block_height: fixture::A,
+            block_timestamp: 0,
+        },
         _ => {
             // Synthetic zero-value fixtures, preserving the original sweep inputs.
             // StateTransition is not a protocol bincode boundary; keep fixtures JSON.
@@ -912,6 +925,7 @@ fn funded_rejection_sweep_covers_every_transition_variant() {
         "CloseForecastBuckets",
         "ApplyStationSubmitterKey",
         "ApplyOracleRegistrationWithPayoutBond",
+        "ApplyNftAction",
     ];
     let mut late_rejections = 0;
     for (ordinal, name) in names.into_iter().enumerate() {

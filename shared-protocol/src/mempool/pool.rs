@@ -376,6 +376,13 @@ impl Mempool {
                     _ => Unauthenticated,
                 }
             },
+            // `nft::mutation::verify_stateless`: a mint or transfer is signed by
+            // the key whose address is the bucket. A verify is checked against
+            // the oracle's registered key only at apply, so it is not proof
+            // here and goes to the unauthenticated lane.
+            TransactionType::NftAction => crate::nft::mutation::NftActionPayload::parse(tx)
+                .and_then(|a| crate::nft::mutation::admission_identity(&a))
+                .map_or(Unauthenticated, Signed),
             // `SignedSendAllowlistAction::verify` / `SignedAdvisoryAction::verify`:
             // the signing key's (or passkey's) address is `account`, and
             // `parse` requires `account == sender_address`.
@@ -865,6 +872,17 @@ impl Mempool {
             let chain_id = &crate::crypto::chain_binding::ChainIdentity::active().chain_id;
             verify_stateless(&action, chain_id)
                 .map_err(|e| anyhow!("SP_SESSION_KEYS_AUTHORIZATION: {e}"))?;
+        }
+        if tx.tx_type == TransactionType::NftAction {
+            use crate::nft::mutation::{NftActionPayload, nft_mutation_v1_active, verify_stateless};
+            let height = current_height.ok_or_else(|| anyhow!("SP_NFT_ACTION_HEIGHT_REQUIRED"))?;
+            // Admitted for the block it would be mined in (tip + 1).
+            if !nft_mutation_v1_active(height.saturating_add(1)) {
+                return Err(anyhow!("SP_NFT_MUTATION_INACTIVE"));
+            }
+            let action = NftActionPayload::parse(&tx).ok_or_else(|| anyhow!("SP_NFT_ACTION_PAYLOAD"))?;
+            let chain_id = &crate::crypto::chain_binding::ChainIdentity::active().chain_id;
+            verify_stateless(&action, chain_id).map_err(|e| anyhow!("SP_NFT_ACTION_AUTHORIZATION: {e}"))?;
         }
         if tx.tx_type == TransactionType::SlashEvidenceReport {
             return Err(anyhow!("SP_SLASH_EVIDENCE_NOT_SUPPORTED"));

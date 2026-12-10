@@ -8215,6 +8215,8 @@ mod tests {
             field!("station_submitters", |s| field_json(&s.station_submitters)),
             // A BTreeMap: compared as one ordered value.
             field!("attester_payout_bonds", |s| field_json(&s.attester_payout_bonds)),
+            // A BTreeSet: compared as one ordered value.
+            field!("weather_nft_ids", |s| field_json(&s.weather_nft_ids)),
         ]
     }
 
@@ -12159,6 +12161,10 @@ mod tests {
             // Producer/applier/WAL parity with a bound attester paid for a
             // reject vote: native-chain/tests/attester_pay_v2_parity.rs.
             "attester_payout_bonds",
+            // Producer/applier/WAL parity across the activation with minted,
+            // transferred and verified weather NFTs:
+            // native-chain/tests/nft_mutation_v1_parity.rs.
+            "weather_nft_ids",
         ]
         .into_iter()
         .collect();
