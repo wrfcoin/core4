@@ -2364,6 +2364,21 @@ fn decode_state_checkpoint_migrating(
             }
             .into());
         }
+        // Format 20 is what the format-20 reader read as its CURRENT format:
+        // read it exactly that way (trailing bytes allowed, the older NFT
+        // codec, no migration and no rewrite), with the same anchor check and
+        // error mapping as the current-format branch below.
+        if found == 20 {
+            return decode_format20_lenient(&bytes[header_len..])
+                .and_then(|state| { state.validate_node_bond_anchor(height).map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?; Ok((state, None)) })
+                .map_err(|e| {
+                    StorageCorruptionError::SnapshotUnreadable {
+                        height,
+                        error: e.to_string(),
+                    }
+                    .into()
+                });
+        }
         if found < CHECKPOINT_FORMAT_VERSION {
             // #3091: an OLDER supported format migrates in place — or refuses
             // by name when no path is registered. A body that does not decode
@@ -2483,7 +2498,7 @@ fn decode_state_checkpoint_migrating(
     // Raw (un-enveloped) bytes: read exactly as the format-20 reader did,
     // as a format-20 `State` (trailing bytes allowed) with that writer's NFT
     // codec, then the deployed format10 fallback below.
-    decode_raw_format20(bytes)
+    decode_format20_lenient(bytes)
         .or_else(|current_error| {
             // Same deployed format10 without the historical envelope remains
             // readable, using the strict frozen decoder before appending.
@@ -2502,13 +2517,14 @@ fn decode_state_checkpoint_migrating(
         })
 }
 
-/// Raw (un-enveloped) checkpoint bytes, read the way the format-20 reader
-/// read them: as the format-20 `State` layout with trailing bytes allowed and
-/// NFT properties read as the JSON value. The bytes that layout consumes are
-/// then taken as a format-20 body, the empty weather NFT id set is appended
-/// (format 21), and the result is decoded with the same codec. Anything the
-/// format-20 reader ignored after that layout stays ignored.
-fn decode_raw_format20(bytes: &[u8]) -> Result<State, bincode::Error> {
+/// A format-20 body (enveloped, or raw un-enveloped bytes), read the way the
+/// format-20 reader read its current format: as the format-20 `State` layout
+/// with trailing bytes allowed and NFT properties read as the JSON value. The
+/// bytes that layout consumes are then taken as the body, the empty weather
+/// NFT id set is appended (format 21), and the result is decoded with the
+/// same codec. Anything the format-20 reader ignored after that layout stays
+/// ignored.
+fn decode_format20_lenient(bytes: &[u8]) -> Result<State, bincode::Error> {
     use bincode::Options;
     use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::{
         with_nft_properties_as_value, with_positional_codec,
@@ -4302,6 +4318,13 @@ mod tests {
                         .expect("migrated bytes decode on the current path");
                     assert!(none.is_none(), "a migrated checkpoint needs no second migration");
                     assert_eq!(again.state_root, state.state_root);
+                },
+                // Format 20 was the current format before `nft_mutation_v1`:
+                // it is read exactly as that reader read it, never rewritten.
+                Ok((state, None)) if version == 20 => {
+                    assert_eq!(state.oracle_quorum, 1);
+                    assert_eq!(state.pending_commits.len(), 1);
+                    assert!(state.weather_nft_ids.is_empty());
                 },
                 Ok((state, None)) => {
                     assert_eq!(

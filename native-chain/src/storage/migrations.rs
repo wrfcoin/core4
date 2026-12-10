@@ -1703,4 +1703,58 @@ mod tests {
             ]
         );
     }
+
+    /// Enveloped format-20 checkpoints written by `origin/main` f6676ab's
+    /// writer (`encode_compatible`) with suffix bytes appended after the body:
+    /// payout bindings, and legacy NFTs with bindings. Produced by running this
+    /// test there with `WRITE_ENVELOPED_SUFFIX_FIXTURES=1`. The format-20
+    /// reader read its current format with trailing bytes allowed, so the
+    /// reader must too: the same state for the first, the same refusal for the
+    /// second, both verbatim.
+    #[test]
+    fn enveloped_format20_checkpoints_with_a_suffix_read_as_on_main() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let names = [
+            "checkpoint_v20_bindings_suffix_main.bin",
+            "checkpoint_v20_legacy_nfts_suffix_main.bin",
+        ];
+        if std::env::var_os("WRITE_ENVELOPED_SUFFIX_FIXTURES").is_some() {
+            let [_, bound, _, _, bound_legacy] = pre_feature_states();
+            for (name, state) in names.iter().zip([&bound, &bound_legacy]) {
+                let mut bytes = encode_compatible(state).unwrap();
+                bytes.extend_from_slice(b"\x01trailing suffix bytes");
+                std::fs::write(dir.join(name), bytes).unwrap();
+            }
+        }
+        let outcomes: Vec<String> = names
+            .iter()
+            .map(|name| {
+                let bytes = std::fs::read(dir.join(name)).unwrap();
+                assert_eq!(bytes[..8], CHECKPOINT_ENVELOPE_MAGIC, "enveloped");
+                assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 20);
+                match super::super::decode_state_checkpoint(&bytes, 53_000) {
+                    Ok(mut state) => {
+                        state.recalculate_state_root();
+                        format!(
+                            "ok root={:?} nfts={} bonds={} accounts={}",
+                            state.state_root,
+                            state.nfts.len(),
+                            state.attester_payout_bonds.len(),
+                            state.accounts.len()
+                        )
+                    },
+                    Err(e) => format!("err {e}"),
+                }
+            })
+            .collect();
+        println!("ENVELOPED_SUFFIX_READER={outcomes:?}");
+        // Main f6676ab's reader on these bytes, verbatim.
+        assert_eq!(
+            outcomes,
+            [
+                "ok root=Hash([233, 7, 141, 104, 102, 124, 71, 238, 29, 49, 43, 231, 14, 44, 138, 172, 24, 146, 90, 194, 82, 192, 77, 236, 201, 198, 12, 216, 171, 199, 50, 138]) nfts=0 bonds=2 accounts=0",
+                "err EXIT_CORRUPT_SNAPSHOT: checkpoint/snapshot at height 53000 is unreadable: Bincode does not support the serde::Deserializer::deserialize_any method",
+            ]
+        );
+    }
 }
