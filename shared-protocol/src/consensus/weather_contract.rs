@@ -1003,9 +1003,9 @@ mod tests {
     // Derived independently from the encoding spec (a separate Python
     // implementation of `push`/SHA3-256), not copied from this code's output.
     const GOLDEN_POLICY_ID: &str =
-        "53cba688803c995be4bba8422aa7d528917c294c11ccfbdbb1efbae6cf9a55d9";
+        "53cba688803c995be4bba8422aa7d528917c294c11ccfbdbb1efbae6cf9a55d9"; // pragma: allowlist secret -- public SHA3-256 golden vector, not key material
     const GOLDEN_TRIGGER_MESSAGE_SHA3: &str =
-        "2bdae2b37e197d6ba515f24f811d14a3670ea4aaef626c0cd1593ec1fdfe44b3";
+        "2bdae2b37e197d6ba515f24f811d14a3670ea4aaef626c0cd1593ec1fdfe44b3"; // pragma: allowlist secret -- public SHA3-256 golden vector, not key material
 
     #[test]
     fn trigger_pays_the_insured_once_and_conserves_value() {
