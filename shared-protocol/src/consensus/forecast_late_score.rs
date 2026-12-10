@@ -22,8 +22,8 @@
 //!    [`TrackRecord`] for that station, variable and lead: the signed skills
 //!    of the last [`TRACK_RECORD_LEN`] scored forecasts. A forecaster is paid
 //!    in a bucket only when that record is full and its sum is above
-//!    [`TRACK_RECORD_MIN_SUM`], so payment requires a positive signed average
-//!    skill over the last 20 scored forecasts, not one good bucket. A
+//!    [`TRACK_RECORD_MIN_SUM`], so payment requires a signed average skill
+//!    above 0.40 over the last 20 scored forecasts, not one good bucket. A
 //!    forecast that could have been scored (its commit block has an
 //!    observation in the bucket) but was not enters the record at the
 //!    minimum when its bucket closes.
@@ -113,7 +113,23 @@ pub const MAX_ID_BYTES: usize = 128;
 ///
 /// Every paid lead's reference has a same-hour-yesterday (lag-24) term from a
 /// 48 h window (`late_score::reference_for_lead`).
+///
+/// Pressure is paid at 12 h only ([`is_paid`]).
 pub const LEAD_HOURS: [u32; 2] = [6, 12];
+
+/// Whether forecasts of `variable` at `lead_hours` are recorded, scored and
+/// paid: temperature at 6 h and 12 h, pressure at 12 h.
+///
+/// No 6 h pressure: in a backtest on 30 days of 8 public stations in four
+/// climate bands, a 3 h pressure trend extrapolated 6 h still passed 10 % of
+/// 20-forecast track records at margin 0.50, while a forecaster twice as good
+/// as the reference passed only 86 %. No margin separates them there.
+pub const fn is_paid(variable: LateScoreVariable, lead_hours: u32) -> bool {
+    matches!(
+        (variable, lead_hours),
+        (LateScoreVariable::TemperatureC, 6 | 12) | (LateScoreVariable::PressureHpa, 12)
+    )
+}
 /// A forecast may be scored from its target time plus this many seconds:
 /// 15 minutes of readings plus 20 minutes for them to land and reach quorum.
 pub const SCORE_OPENS_AFTER_SECS: i64 = SCORE_DELAY_SECS;
@@ -130,8 +146,15 @@ pub const PAID_PER_BUCKET: usize = 3;
 /// station, variable and lead.
 pub const TRACK_RECORD_LEN: usize = 20;
 /// A forecaster is paid in a bucket only when its full track record sums to
-/// more than this (signed millionths). Zero: a positive signed average skill.
-pub const TRACK_RECORD_MIN_SUM: i64 = 0;
+/// more than this (signed millionths): margin 0.40, a signed average skill
+/// above 0.40 over [`TRACK_RECORD_LEN`] forecasts (0.40 x 20 x 10^6).
+///
+/// From the same backtest: at 0.40 the best cheap baseline (same hour
+/// yesterday or persistence, nudged past the copy tolerance) passes 5-9 % of
+/// track records at the paid (variable, lead) pairs, and a forecaster twice
+/// as good as the reference passes 99-100 %. At margin 0 the cheap baselines
+/// passed 28-36 %.
+pub const TRACK_RECORD_MIN_SUM: i64 = 8_000_000;
 /// Lowest signed skill a forecast adds to a track record: one forecast can
 /// take away at most as much as a perfect one adds.
 pub const SIGNED_SKILL_FLOOR: i64 = -(SKILL_PRECISION as i64);
@@ -986,6 +1009,10 @@ impl ForecastLateScoreState {
         let Some((variable, value)) = forecast_value(&payload.data) else {
             return false;
         };
+        // An unpaid (variable, lead) is not recorded, like an unpaid lead.
+        if !is_paid(variable, lead_hours) {
+            return false;
+        }
         let Some(target) = target_for(commit_time, lead_hours) else {
             return false;
         };
@@ -2462,7 +2489,8 @@ mod tests {
             assert!(play_round(&mut state, round, &[(4, LAST + 10)], LAST + 310).is_empty());
         }
         // Then wins of 800_000. After k wins the sum is
-        // 800_000·k − 1_000_000·(20 − k): positive from k = 12.
+        // 800_000·k − 1_000_000·(20 − k) = 1_800_000·k − 20_000_000: above
+        // TRACK_RECORD_MIN_SUM (8_000_000, margin 0.40) from k = 16.
         let mut first_paid = None;
         for k in 1..=20u64 {
             let paid = play_round(&mut state, 19 + k, &[(4, LAST + 10)], LAST + 30);
@@ -2473,9 +2501,10 @@ mod tests {
                 assert_eq!(paid.len(), 1, "stays eligible after win {k}");
             }
         }
-        assert_eq!(first_paid, Some(12));
+        assert_eq!(first_paid, Some(16));
         // A losing bucket pays nothing (paid skill 0); the record of 19 wins
-        // and that loss is still positive, so the next win is paid.
+        // and that loss sums to 14_200_000, still above the margin, so the
+        // next win is paid.
         assert!(play_round(&mut state, 41, &[(4, LAST + 10)], LAST + 310).is_empty());
         assert_eq!(
             play_round(&mut state, 42, &[(4, LAST + 10)], LAST + 30).len(),
@@ -2764,30 +2793,38 @@ mod tests {
     }
 
     #[test]
-    fn the_track_record_pays_only_above_a_zero_sum() {
-        assert_eq!(TRACK_RECORD_MIN_SUM, 0, "the margin is set later, from real data");
+    fn the_track_record_pays_only_above_the_0_40_margin() {
+        // Margin 0.40 (owner, 2026-12-10, from the public CWOP backtest): the
+        // last 20 signed skills must average above 0.40, i.e. sum to more
+        // than 0.40 x 20 x 10^6.
+        assert_eq!(TRACK_RECORD_MIN_SUM, 8_000_000);
+        assert_eq!(TRACK_RECORD_MIN_SUM, 2 * SKILL_PRECISION as i64 * TRACK_RECORD_LEN as i64 / 5);
         let at = |skills: Vec<i64>| TrackRecord { skills, last_scored_at: 0 }.is_eligible();
-        // Average exactly 0: not paid. Average just above 0: paid.
-        let mut zero = vec![500_000; 10];
-        zero.extend(vec![-500_000; 10]);
-        assert!(!at(zero.clone()));
-        zero[0] += 1;
-        assert!(at(zero));
+        // Average exactly 0.40: not paid. Just above: paid.
+        let mut edge = vec![600_000; 10];
+        edge.extend(vec![200_000; 10]);
+        assert_eq!(edge.iter().sum::<i64>(), TRACK_RECORD_MIN_SUM);
+        assert!(!at(edge.clone()));
+        edge[0] += 1;
+        assert!(at(edge));
+        // A positive average below the margin is no longer enough.
+        assert!(!at(vec![390_000; TRACK_RECORD_LEN]));
+        assert!(!at(vec![1; TRACK_RECORD_LEN]));
         // 19 scored forecasts, however good: not paid.
         assert!(!at(vec![1_000_000; TRACK_RECORD_LEN - 1]));
-        assert!(at(vec![1; TRACK_RECORD_LEN]));
-        assert!(!at(vec![0; TRACK_RECORD_LEN]));
+        assert!(at(vec![1_000_000; TRACK_RECORD_LEN]));
 
         // Through a real round at each paid lead: 19 earlier entries summing
-        // to −800_000 − 1 + d, then a round of skill 800_000. The 20 sum to
-        // d − 1: d = 1 (sum 0) is not paid, d = 2 (sum 1) is.
+        // to MIN_SUM - 800_000 - 1 + d, then a round of skill 800_000. The 20
+        // sum to MIN_SUM + d - 1: d = 1 is not paid, d = 2 is.
         for lead in [6u32, 12] {
             for (d, expect_paid) in [(1i64, false), (2, true)] {
                 let mut state = ForecastLateScoreState::default();
                 let f = 0x23;
-                let mut skills = vec![-40_000; TRACK_RECORD_LEN - 2];
-                skills.push(-80_000 - 1 + d);
-                assert_eq!(skills.iter().sum::<i64>(), -800_000 - 1 + d);
+                let target = TRACK_RECORD_MIN_SUM - 800_000 - 1 + d;
+                let mut skills = vec![400_000; TRACK_RECORD_LEN - 2];
+                skills.push(target - 400_000 * (TRACK_RECORD_LEN as i64 - 2));
+                assert_eq!(skills.iter().sum::<i64>(), target);
                 state
                     .track_records
                     .insert(track_key_at(addr(f), lead), TrackRecord { skills, last_scored_at: 0 });
@@ -2795,7 +2832,38 @@ mod tests {
                 assert_eq!(!paid.is_empty(), expect_paid, "lead {lead} d {d}");
                 let record = &state.track_records[&track_key_at(addr(f), lead)];
                 assert_eq!(record.skills.len(), TRACK_RECORD_LEN);
-                assert_eq!(record.skills.iter().sum::<i64>(), d - 1);
+                assert_eq!(record.skills.iter().sum::<i64>(), TRACK_RECORD_MIN_SUM + d - 1);
+            }
+        }
+    }
+
+    fn reveal_of(id: &str, data: serde_json::Value, lead: u32, commit_time: i64) -> RevealPayload {
+        let mut reveal = reveal_at_lead(id, lead, commit_time);
+        reveal.data = data;
+        reveal
+    }
+
+    #[test]
+    fn pressure_is_not_recorded_at_the_6_hour_lead() {
+        // Public CWOP backtest (2026-12-10): at 6 h a 3 h pressure trend
+        // passes 10 % of track records even at margin 0.50, so 6 h pressure
+        // is not paid. 12 h pressure and both temperature leads are.
+        let commit_time = 1_000_000;
+        let cases = [
+            ("t6", serde_json::json!({ "temp_c_centi": LAST + 10 }), 6u32, true),
+            ("t12", serde_json::json!({ "temp_c_centi": LAST + 10 }), 12, true),
+            ("p6", serde_json::json!({ "pressure_pa": 101_300 }), 6, false),
+            ("p12", serde_json::json!({ "pressure_pa": 101_300 }), 12, true),
+        ];
+        for (id, data, lead, recorded) in cases {
+            let mut state = ForecastLateScoreState::default();
+            state.note_commit(id, addr(0x26), 10, 15);
+            state.close_due(10, commit_time, |_| Some(addr(OWNER)));
+            let got = state.note_reveal(&reveal_of(id, data, lead, commit_time), 11, commit_time + 77, Some(addr(OWNER)));
+            assert_eq!(got, recorded, "{id}");
+            assert_eq!(state.records.len(), usize::from(recorded), "{id}");
+            if !recorded {
+                assert!(state.is_empty(), "{id}: nothing at all is written");
             }
         }
     }

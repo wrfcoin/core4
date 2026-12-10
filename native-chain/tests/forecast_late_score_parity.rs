@@ -130,7 +130,8 @@ const STATION: &str = "st-parity-1";
 const START: i64 = 1_800_000_000 - 1_800_000_000 % 3_600;
 const HOUR: i64 = 3_600;
 /// The lead every forecast here uses (the chain scores and pays 6 h and 12 h).
-const LEAD: u32 = 6;
+/// 12 h: the one lead both variables are paid at (pressure is not paid at 6 h).
+const LEAD: u32 = 12;
 const LEAD_SECS: i64 = LEAD as i64 * HOUR;
 
 struct ManualClock(AtomicI64);
@@ -804,7 +805,7 @@ async fn run() {
     }
     assert_eq!(height, ACTIVE + 2 + WARMUP_BLOCKS);
 
-    // ---- Three forecasters, 6 h lead, temperature and pressure: two
+    // ---- Three forecasters, 12 h lead, temperature and pressure: two
     // buckets, all six commits in one block. ----
     now += 60;
     let forecast = |who: &PrivateKey, data: serde_json::Value, tag: &str| {
