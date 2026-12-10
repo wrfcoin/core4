@@ -932,6 +932,8 @@ fn range_cli(args: &[&str], governance_hex: &str) -> (i32, String) {
 /// ranges in parallel and require every seam equal. Then tamper one
 /// checkpoint, outside the state root and inside it, and require the seam
 /// check to fail each time — a check never seen failing is not evidence.
+// The writing modes are Unix-only (they fail closed elsewhere).
+#[cfg(unix)]
 #[tokio::test]
 async fn parallel_ranges_join_and_a_tampered_checkpoint_breaks_the_seam() {
     let fixture = build_fixture("range").await;
@@ -1020,6 +1022,8 @@ async fn parallel_ranges_join_and_a_tampered_checkpoint_breaks_the_seam() {
 /// checkpoints at 4 and 8): it lists what the DB holds without being told a
 /// tip, writes only the multiples of EVERY, never changes or creates the DB,
 /// and the files it writes are archive checkpoints the range replay accepts.
+// The writing modes are Unix-only (they fail closed elsewhere).
+#[cfg(unix)]
 #[tokio::test]
 async fn node_checkpoints_lists_held_heights_and_writes_usable_archive_checkpoints() {
     let fixture = build_fixture("nodecp").await;
@@ -1082,6 +1086,8 @@ async fn node_checkpoints_lists_held_heights_and_writes_usable_archive_checkpoin
 /// Codex round 21 (#273), finding 1: an output directory that holds the input
 /// DB under a name the writer produces (`cp-H.ckpt`, `block-1.bin`, ...) must be
 /// refused before anything is written, and the input bytes must survive.
+// The writing modes are Unix-only (they fail closed elsewhere).
+#[cfg(unix)]
 #[tokio::test]
 async fn an_output_directory_holding_the_input_db_is_refused() {
     let fixture = build_fixture("alias").await;
@@ -1119,6 +1125,8 @@ async fn an_output_directory_holding_the_input_db_is_refused() {
 /// Codex round 21 (#273), finding 2: a damaged newest checkpoint must not end
 /// the listing silently. The older readable one is still listed and written,
 /// the damaged height is named, and the exit is non-zero.
+// The writing modes are Unix-only (they fail closed elsewhere).
+#[cfg(unix)]
 #[tokio::test]
 async fn an_unreadable_checkpoint_is_named_and_fails_the_run() {
     let fixture = build_fixture("unreadable").await;
@@ -1267,5 +1275,29 @@ async fn every_entry_in_the_input_resolution_chain_is_protected() {
     }
 
     let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&fixture.db_path);
+}
+
+/// Off Unix both writing modes refuse with the fixed error (review rounds 25
+/// and 27 on #273) and create no output. Runs on non-Unix test hosts only.
+#[cfg(not(unix))]
+#[tokio::test]
+async fn off_unix_the_writing_modes_refuse_and_write_nothing() {
+    let fixture = build_fixture("nonunix").await;
+    let db = fixture.db_path.to_str().expect("utf8 path");
+    for mode in ["--range-export", "--range-node-checkpoints"] {
+        let out_dir =
+            std::env::temp_dir().join(format!("wrfcoin-r48-nonunix-{}", fastrand::u64(..)));
+        let o = out_dir.to_str().expect("utf8 path");
+        let args: Vec<&str> = if mode == "--range-export" {
+            vec![mode, db, o, "4", "8"]
+        } else {
+            vec![mode, db, o, "8"]
+        };
+        let (code, out) = range_cli(&args, "00");
+        assert_ne!(code, 0, "{mode}: {out}");
+        assert!(out.contains("run on Unix only"), "{mode}: {out}");
+        assert!(!out_dir.exists(), "{mode}: created the output directory");
+    }
     let _ = std::fs::remove_file(&fixture.db_path);
 }
