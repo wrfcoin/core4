@@ -169,6 +169,75 @@ pub fn migrate_to_current(found: u32, body: &[u8]) -> Result<Vec<u8>, MigrationE
     Ok(envelope(version, &current))
 }
 
+/// The checkpoint format the reader before `nft_mutation_v1` treated as
+/// current. Older checkpoints are read exactly as that reader read them:
+/// migrated to this format with its steps and its error targets, then
+/// decoded the way it decoded its current format.
+pub const PRE_NFT_CURRENT_FORMAT: u32 = 20;
+
+/// Whether a complete chain of migrations exists from `found` up to
+/// [`PRE_NFT_CURRENT_FORMAT`] (the format-20 reader's `has_path`).
+pub fn has_path_to_format20(found: u32) -> bool {
+    let mut version = found;
+    while version < PRE_NFT_CURRENT_FORMAT {
+        match migration_from(version) {
+            Some(m) => version = m.to_version(),
+            None => return false,
+        }
+    }
+    version == PRE_NFT_CURRENT_FORMAT
+}
+
+/// How many leading bytes of `bytes` the frozen format-20 layout occupies,
+/// read the way the format-20 reader read its current format: its own slice
+/// decoder and options (fixint, trailing bytes allowed, limit = input
+/// length) with NFT properties as the JSON value, so a refusal carries
+/// exactly that reader's diagnostic. Only after acceptance does a second,
+/// reader-based pass measure the consumed length.
+pub(super) fn format20_layout_len(bytes: &[u8]) -> Result<usize, bincode::Error> {
+    use bincode::Options;
+    use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::{
+        with_nft_properties_as_value, with_positional_codec,
+    };
+    let options = || {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(bytes.len() as u64)
+    };
+    let _: legacy::state_v20::State = with_positional_codec(|| {
+        with_nft_properties_as_value(|| options().deserialize(bytes))
+    })?;
+    let mut cursor = std::io::Cursor::new(bytes);
+    let _: legacy::state_v20::State = with_positional_codec(|| {
+        with_nft_properties_as_value(|| options().deserialize_from(&mut cursor))
+    })?;
+    usize::try_from(cursor.position()).map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))
+}
+
+/// The format-20 reader's `migrate_to_current`, unchanged: walk `found` → …
+/// → 20 with the same steps and the same errors (naming format 20), and
+/// return a complete format-20 envelope.
+pub fn migrate_to_format20(found: u32, body: &[u8]) -> Result<Vec<u8>, MigrationError> {
+    if found > PRE_NFT_CURRENT_FORMAT || !has_path_to_format20(found) {
+        return Err(MigrationError::NoPath {
+            from: found,
+            to: PRE_NFT_CURRENT_FORMAT,
+        });
+    }
+    let mut version = found;
+    let mut current = body.to_vec();
+    while version < PRE_NFT_CURRENT_FORMAT {
+        let migration = migration_from(version).ok_or(MigrationError::NoPath {
+            from: found,
+            to: PRE_NFT_CURRENT_FORMAT,
+        })?;
+        current = migration.migrate(&current)?;
+        version = migration.to_version();
+    }
+    Ok(envelope(version, &current))
+}
+
 /// Decode a body as exactly one value of `T`, with the size limit bound to
 /// the input (#2881 defence in depth) and trailing bytes REJECTED — a
 /// migration must know that the body ends where the frozen layout says it
@@ -1808,6 +1877,65 @@ mod tests {
         assert_eq!(
             digest,
             "1890629c9cedb03d127522ce0bf3be3e494b603ea1a96ebc133539452c039098" // pragma: allowlist secret -- digest of error texts, not a secret
+        );
+    }
+
+    /// Older-format checkpoints (every committed golden fixture below format
+    /// 20, which are main-era bytes, plus deterministic truncations and byte
+    /// flips of four of them, plus an envelope naming a format with no path)
+    /// read through the reader: each outcome, accepted state and pending
+    /// rewrite version or refusal text, must equal `origin/main` f6676ab's
+    /// (this same test run there). Pattern in the clear, texts by digest.
+    #[test]
+    fn older_format_checkpoints_migrate_and_refuse_as_on_main() {
+        use sha3::{Digest, Sha3_256};
+        let mut inputs: Vec<Vec<u8>> = Vec::new();
+        for version in 2..20u32 {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(format!("checkpoint_state_v{version}_golden.bin"));
+            if let Ok(bytes) = std::fs::read(&path) {
+                inputs.push(bytes);
+            }
+        }
+        for version in [10u32, 12, 15, 19] {
+            let original = golden(version);
+            let n = original.len();
+            for cut in [16, n / 2, n - 1] {
+                inputs.push(original[..cut].to_vec());
+            }
+            for (at, value) in [(20, 0xff), (n / 3, 0xff), (n - 2, 0x7f)] {
+                let mut v = original.clone();
+                v[at] = value;
+                inputs.push(v);
+            }
+        }
+        let mut no_path = golden(10);
+        no_path[8..12].copy_from_slice(&1u32.to_le_bytes());
+        inputs.push(no_path);
+        let mut pattern = String::new();
+        let mut texts = Sha3_256::new();
+        for bytes in &inputs {
+            let outcome = match super::super::decode_state_checkpoint_migrating(bytes, 47_474) {
+                Ok((mut state, pending)) => {
+                    state.recalculate_state_root();
+                    let rewrite = pending.map(|p| {
+                        (p.from_version, u32::from_le_bytes(p.bytes[8..12].try_into().unwrap()), hex::encode(Sha3_256::digest(&p.bytes)))
+                    });
+                    format!("ok {:?} rewrite={rewrite:?}", state.state_root)
+                },
+                Err(e) => format!("err {e}"),
+            };
+            pattern.push(if outcome.starts_with("ok") { 'A' } else { 'R' });
+            texts.update(outcome.as_bytes());
+            texts.update([0u8]);
+        }
+        let digest = hex::encode(texts.finalize());
+        println!("OLDER_PATTERN={pattern} OLDER_TEXTS_SHA3={digest}");
+        assert_eq!(pattern, "RAAAAAAAAAAAAAAAAARRRRRRRRRRRRRRRRRRRRRRRRR");
+        assert_eq!(
+            digest,
+            "76c1f100147f41c329f137adbd59e1ea4dde856c8a8252db2d35b647be5d6e8c" // pragma: allowlist secret -- digest of outcome texts, not a secret
         );
     }
 }

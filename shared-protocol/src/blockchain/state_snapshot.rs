@@ -575,6 +575,13 @@ pub fn import_state_entries(
         if !known.contains_key(field) || is_node_local(field) {
             return Err(ApplySnapshotError::UnsupportedEntryType(key.to_string()));
         }
+        // `nft_mutation_v1`: until the feature is scheduled at any height,
+        // `weather_nft_ids` is a field this node does not know, refused exactly
+        // as a binary without it refuses it (no weather NFT id can exist
+        // before the activation, so no honest snapshot carries one).
+        if field == "weather_nft_ids" && !crate::nft::mutation::nft_mutation_v1_active(u64::MAX) {
+            return Err(ApplySnapshotError::UnsupportedEntryType(key.to_string()));
+        }
         let value = read_value(raw_value).map_err(|e| malformed(key, e))?;
         let slot = carried.entry(field.to_string()).or_default();
         match item {
@@ -748,7 +755,10 @@ mod tests {
     /// value, so the full round trip does not exercise their populated form.
     /// Kept honest by `fixture_populates_every_field_not_listed_default_3288`
     /// in BOTH directions.
-    const FIXTURE_DEFAULT_FIELDS: &[&str] = &[];
+    // `weather_nft_ids`: an import refuses it until `nft_mutation_v1` is
+    // scheduled, and nothing schedules it in this unit-test process; the
+    // scheduled round trip is `shared-protocol/tests/nft_mutation_v1.rs`.
+    const FIXTURE_DEFAULT_FIELDS: &[&str] = &["weather_nft_ids"];
 
     fn a(byte: u8) -> Address {
         Address::new([byte; 20])
@@ -1173,8 +1183,6 @@ mod tests {
         );
         // Attester payout bonds (`attester_pay_v2`): one bound identity.
         s.attester_payout_bonds.insert("cd".repeat(32), [0x5a; 32]);
-        // Weather NFT ids (`nft_mutation_v1`): one minted id.
-        s.weather_nft_ids.insert("wx1-0123456789abcdef0123456789abcdef01234567".into());
         s
     }
 
@@ -1452,7 +1460,7 @@ mod tests {
         // Activated layout must carry the new field; the legacy OFF export
         // is separately pinned to omit the absent Node marker byte-for-byte.
         let entries = export_state_entries(&rich_state()).expect("export");
-        for name in names.iter().filter(|n| !is_node_local(n)) {
+        for name in names.iter().filter(|n| !is_node_local(n) && !FIXTURE_DEFAULT_FIELDS.contains(&n.as_str())) {
             let key = format!("{FIELD_PREFIX}{name}");
             assert!(entries.iter().any(|(k, _)| k == key.as_bytes()), "field `{name}` is not exported");
         }

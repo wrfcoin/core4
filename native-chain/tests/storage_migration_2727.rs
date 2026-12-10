@@ -474,7 +474,9 @@ async fn a_v2_row_refuses_with_the_named_migration_gap() {
             found,
             supported,
         }) => {
-            assert_eq!((height, found, supported), (2, 2, CHECKPOINT_FORMAT_VERSION));
+            // The format-20 reader's refusal, unchanged: it names format 20
+            // (`nft_mutation_v1` reads older formats exactly as that reader did).
+            assert_eq!((height, found, supported), (2, 2, migrations::PRE_NFT_CURRENT_FORMAT));
         },
         other => panic!("expected CheckpointMigrationUnavailable, got {other}"),
     }

@@ -2384,14 +2384,20 @@ fn decode_state_checkpoint_migrating(
             // by name when no path is registered. A body that does not decode
             // as a complete State of the version it claims is corruption of
             // the row, not a format gap, and says so.
-            let migrated = migrations::migrate_to_current(found, &bytes[header_len..])
+            //
+            // `nft_mutation_v1`: exactly as the format-20 reader did it. The
+            // body migrates to format 20 along that reader's chain, with its
+            // errors and its `supported` format (20), and is then decoded the
+            // way it decoded format 20 (`decode_format20_lenient`), so every
+            // refusal and diagnostic is the one that reader gave.
+            let migrated = migrations::migrate_to_format20(found, &bytes[header_len..])
                 .map_err(|e| -> StorageError {
                     match e {
                         migrations::MigrationError::NoPath { .. } => {
                             StorageCorruptionError::CheckpointMigrationUnavailable {
                                 height,
                                 found,
-                                supported: CHECKPOINT_FORMAT_VERSION,
+                                supported: migrations::PRE_NFT_CURRENT_FORMAT,
                             }
                             .into()
                         },
@@ -2407,12 +2413,11 @@ fn decode_state_checkpoint_migrating(
                         },
                     }
                 })?;
-            // Migrated bytes are the older writer's body plus empty appends:
-            // NFT properties are read with that writer's codec.
-            let state = bounded_state_decode(&migrated[header_len..], false).map_err(|e| {
+            let state = decode_format20_lenient(&migrated[header_len..]).map_err(|e| {
                 StorageError::Serialization(format!(
-                    "migrated checkpoint (format {found} -> {CHECKPOINT_FORMAT_VERSION}) at \
-                     height {height} does not decode: {e}"
+                    "migrated checkpoint (format {found} -> {}) at \
+                     height {height} does not decode: {e}",
+                    migrations::PRE_NFT_CURRENT_FORMAT
                 ))
             })?;
             state.validate_node_bond_anchor(height).map_err(|e| StorageError::Serialization(format!("node bond checkpoint anchor: {e}")))?;
@@ -2428,17 +2433,15 @@ fn decode_state_checkpoint_migrating(
             // appends it empty (five empty maps, 40 zero bytes).
             // Likewise the station submitter state (format 19): two empty maps.
             // Likewise the attester payout bond map (format 20): one empty map.
-            // Likewise the weather NFT id set (format 21): one empty set.
-            let v20_body = &migrated[header_len..migrated.len() - migrations::EMPTY_WEATHER_NFT_IDS_BYTES];
-            let v19_body = &v20_body[..v20_body.len() - migrations::EMPTY_ATTESTER_PAYOUT_BONDS_BYTES];
+            // `migrated` is a format-20 envelope (the weather NFT id set is
+            // never part of a migrated checkpoint: it is always empty there).
+            let v19_body = &migrated[header_len..migrated.len() - migrations::EMPTY_ATTESTER_PAYOUT_BONDS_BYTES];
             let v18_body = &v19_body[..v19_body.len() - migrations::EMPTY_STATION_SUBMITTERS_BYTES];
             let v17_body = &v18_body[..v18_body.len() - migrations::EMPTY_FORECAST_LATE_SCORE_BYTES];
             let v16_body = &v17_body[..v17_body.len() - 8];
             let v15_body = &v16_body[..v16_body.len() - 8];
-            let compatible = if !state.weather_nft_ids.is_empty() {
+            let compatible = if !state.attester_payout_bonds.is_empty() {
                 migrated.clone()
-            } else if !state.attester_payout_bonds.is_empty() {
-                migrations::envelope(20, v20_body)
             } else if !state.station_submitters.is_empty() {
                 migrations::envelope(19, v19_body)
             } else if !state.forecast_late_score.is_empty() {
@@ -2502,8 +2505,9 @@ fn decode_state_checkpoint_migrating(
         .or_else(|current_error| {
             // Same deployed format10 without the historical envelope remains
             // readable, using the strict frozen decoder before appending.
-            match migrations::migrate_to_current(10, bytes) {
-                Ok(migrated) => bounded_state_decode(&migrated[12..], false),
+            // The format-20 reader's chain to 20, then its decode.
+            match migrations::migrate_to_format20(10, bytes) {
+                Ok(migrated) => decode_format20_lenient(&migrated[12..]),
                 Err(_) => Err(current_error),
             }
         })
@@ -2525,29 +2529,7 @@ fn decode_state_checkpoint_migrating(
 /// same codec. Anything the format-20 reader ignored after that layout stays
 /// ignored.
 fn decode_format20_lenient(bytes: &[u8]) -> Result<State, bincode::Error> {
-    use bincode::Options;
-    use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::{
-        with_nft_properties_as_value, with_positional_codec,
-    };
-    let options = || {
-        bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .allow_trailing_bytes()
-            .with_limit(bytes.len() as u64)
-    };
-    // Accept or refuse with the format-20 reader's own slice decoder and
-    // options, so a refusal carries exactly the diagnostic it carried.
-    let _: legacy::state_v20::State = with_positional_codec(|| {
-        with_nft_properties_as_value(|| options().deserialize(bytes))
-    })?;
-    // Accepted: a second, reader-based pass only measures how many bytes the
-    // format-20 layout consumed (anything after it is the ignored suffix).
-    let mut cursor = std::io::Cursor::new(bytes);
-    let _: legacy::state_v20::State = with_positional_codec(|| {
-        with_nft_properties_as_value(|| options().deserialize_from(&mut cursor))
-    })?;
-    let consumed = usize::try_from(cursor.position())
-        .map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?;
+    let consumed = migrations::format20_layout_len(bytes)?;
     let mut body = bytes[..consumed].to_vec();
     body.extend_from_slice(&[0u8; migrations::EMPTY_WEATHER_NFT_IDS_BYTES]);
     bounded_state_decode(&body, false)
@@ -4353,7 +4335,7 @@ mod tests {
                         "v{version} has a registered path but refused"
                     );
                     assert_eq!(found, version);
-                    assert_eq!(supported, CHECKPOINT_FORMAT_VERSION);
+                    assert_eq!(supported, migrations::PRE_NFT_CURRENT_FORMAT);
                 },
                 other => panic!(
                     "v{version} fixture must migrate or refuse with the named migration gap \

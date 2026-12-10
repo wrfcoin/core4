@@ -144,3 +144,49 @@ fn legacy_nft_json_bytes_are_unchanged_from_pre_feature_tree() {
     println!("LEGACY_MARKER_JSON_SHA3={got}");
     assert_eq!(got, LEGACY_MARKER_JSON_SHA3);
 }
+
+/// A snapshot export pinned to main's bytes (the marker state), with a
+/// crafted `weather_nft_ids` entry added: empty, holding an id, and as a
+/// per-item entry. With the feature unscheduled, import must answer exactly
+/// as main does for an entry it does not know. The outcomes are main's
+/// (this same test run there).
+#[test]
+fn crafted_weather_nft_ids_snapshot_entries_import_as_on_main() {
+    use wrfcoin_shared_protocol::blockchain::state_snapshot::import_state_entries;
+    fn cbor(value: &ciborium::value::Value) -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::ser::into_writer(value, &mut out).unwrap();
+        out
+    }
+    use ciborium::value::Value;
+    let base = export_state_entries(&marker_state()).expect("export");
+    assert_eq!(snapshot_digest(&marker_state()), LEGACY_MARKER_SNAPSHOT_SHA3, "main's export bytes");
+    let id = Value::Text("wx1-0123456789abcdef0123456789abcdef01234567".into());
+    let crafted: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        (b"state/weather_nft_ids".to_vec(), cbor(&Value::Array(vec![]))),
+        (b"state/weather_nft_ids".to_vec(), cbor(&Value::Array(vec![id.clone()]))),
+        (format!("state/weather_nft_ids/{}", hex::encode(cbor(&id))).into_bytes(), cbor(&Value::Null)),
+    ];
+    let outcomes: Vec<String> = crafted
+        .into_iter()
+        .map(|extra| {
+            let mut entries = base.clone();
+            entries.push(extra);
+            entries.sort();
+            match import_state_entries(&State::new(), &entries) {
+                Ok(state) => format!("ok {}", digest(&state)),
+                Err(e) => format!("err {e:?}"),
+            }
+        })
+        .collect();
+    println!("CRAFTED_SNAPSHOT={outcomes:?}");
+    // Main f6676ab, verbatim: an entry for a field it does not know.
+    assert_eq!(
+        outcomes,
+        [
+            "err UnsupportedEntryType(\"state/weather_nft_ids\")",
+            "err UnsupportedEntryType(\"state/weather_nft_ids\")",
+            "err UnsupportedEntryType(\"state/weather_nft_ids/782c7778312d30313233343536373839616263646566303132333435363738396162636465663031323334353637\")",
+        ]
+    );
+}

@@ -314,3 +314,19 @@ fn oracle_with_a_rotated_key_that_owns_the_nft_cannot_verify_it() {
     sign_into(&mut action, &bob());
     assert_refused(&mut state, action, H, T + 2, "the rotated oracle key owns the NFT");
 }
+
+/// With the feature scheduled, a snapshot of a state holding weather NFTs
+/// round-trips: the provenance set and the root come back exactly.
+#[test]
+fn scheduled_snapshot_round_trip_keeps_weather_nft_ids() {
+    use wrfcoin_shared_protocol::blockchain::state_snapshot::{export_state_entries, import_state_entries};
+    let _g = install();
+    let (mut state, id) = minted();
+    apply(&mut state, verify_by(&oracle(), &id, true, 8_000, T as u64), H, T + 1).unwrap();
+    let entries = export_state_entries(&state).expect("export");
+    assert!(entries.iter().any(|(k, _)| k.starts_with(b"state/weather_nft_ids")), "carried while non-empty");
+    let mut back = import_state_entries(&State::new(), &entries).expect("import while scheduled");
+    back.recalculate_state_root();
+    assert_eq!(back.weather_nft_ids, state.weather_nft_ids);
+    assert_eq!(back.state_root_material(), state.state_root_material());
+}
