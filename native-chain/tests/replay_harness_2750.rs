@@ -1301,3 +1301,66 @@ async fn off_unix_the_writing_modes_refuse_and_write_nothing() {
     }
     let _ = std::fs::remove_file(&fixture.db_path);
 }
+
+/// `--range-export ... EVERY TO H,H`: extra boundaries off the EVERY grid.
+/// A node checkpoint at an extra height is exported (the use: a shutdown or
+/// collected producer checkpoint as a seam), a non-checkpoint extra height is
+/// seeded, the uneven ranges still join, and bad heights are refused.
+// The writing modes are Unix-only (they fail closed elsewhere).
+#[cfg(unix)]
+#[tokio::test]
+async fn export_extra_boundaries_become_seams() {
+    let fixture = build_fixture("extra").await;
+    assert_eq!(fixture.blocks, 8, "the fixture is 8 blocks with checkpoints at 4 and 8");
+    let governance_hex = {
+        let mut rng = StdRng::seed_from_u64(2_055_215);
+        PublicKey::from_private_key(&PrivateKey::generate(&mut rng)).to_hex()
+    };
+    let root = std::env::temp_dir().join(format!("wrfcoin-r48-extra-{}", fastrand::u64(..)));
+    let db = fixture.db_path.to_str().expect("utf8 path");
+    let boundaries = |dir: &std::path::Path| {
+        std::fs::read_to_string(dir.join("boundaries.txt")).expect("read boundaries")
+    };
+
+    // EVERY=8 alone would be [0, 8]; extra 4 is the node's own checkpoint.
+    let grid = root.join("grid");
+    let g = grid.to_str().expect("utf8 path");
+    let (code, out) = range_cli(&["--range-export", db, g, "8", "8", "4"], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("node_checkpoints=[4, 8]"), "{out}");
+    assert_eq!(boundaries(&grid), "0\n4\n8\n");
+
+    for bad in ["9", "0", "4,x"] {
+        let dir = root.join(format!("bad-{}", bad.replace(',', "_")));
+        let d = dir.to_str().expect("utf8 path");
+        let (code, out) = range_cli(&["--range-export", db, d, "4", "8", bad], &governance_hex);
+        assert_ne!(code, 0, "extra {bad} accepted: {out}");
+        assert!(!dir.join("boundaries.txt").exists(), "extra {bad} wrote an archive");
+    }
+    // A space-separated list must not silently drop the heights after the
+    // first (review round 23 on #274): anything after the list is refused.
+    let dir = root.join("bad-spaces");
+    let d = dir.to_str().expect("utf8 path");
+    let (code, out) = range_cli(&["--range-export", db, d, "4", "8", "3", "5"], &governance_hex);
+    assert_ne!(code, 0, "a trailing argument was accepted: {out}");
+    assert!(!dir.join("boundaries.txt").exists(), "a trailing argument wrote an archive");
+
+    // Uneven ranges 0..=3, 3..=4, 4..=8 seed, check the node's checkpoints in
+    // full state, and join.
+    let uneven = root.join("uneven");
+    let a = uneven.to_str().expect("utf8 path");
+    let (code, out) = range_cli(&["--range-export", db, a, "4", "8", "3"], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(boundaries(&uneven), "0\n3\n4\n8\n");
+    let (code, out) = range_cli(&["--range-seed", a], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("SEED_WROTE h=3"), "{out}");
+    assert!(out.contains("SEED_CHECK h=4") && out.contains("SEED_CHECK h=8"), "{out}");
+    assert!(!out.contains("match=false"), "{out}");
+    let (code, out) = range_cli(&["--range-parallel", a, "3"], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("SEAMS_OK: 0..=8 in 3 ranges, 8 blocks"), "{out}");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&fixture.db_path);
+}

@@ -65,8 +65,10 @@ use crate::replay_core::apply_and_assert_block;
 const WINDOW: u64 = 200;
 
 pub const USAGE: &str = "usage:
-  replay_verify --range-export DB ARCHIVE EVERY TO     write blocks, windows, block 1 and the
+  replay_verify --range-export DB ARCHIVE EVERY TO [H,H,..]
+                                                       write blocks, windows, block 1 and the
                                                        node's own checkpoints at boundaries
+                                                       (every EVERY, TO, and each extra H)
   replay_verify --range-node-checkpoints DB OUT EVERY  list the checkpoints DB holds; write each
                                                        one at a multiple of EVERY as OUT/cp-H.ckpt
   replay_verify --range-seed ARCHIVE [TO]              one process from genesis: write missing
@@ -430,9 +432,17 @@ pub fn node_checkpoints(db: &Path, out: &Path, every: u64) -> Result<(Vec<u64>, 
 /// Write the archive's blocks, windows, block 1, the genesis anchor, and any
 /// checkpoint the node itself stored at a boundary. `db` is opened read-only
 /// ([`Storage::open_read_only`]): export never creates or changes it.
-pub fn export(db: &Path, archive: &Path, every: u64, to: u64) -> Result<(), String> {
+///
+/// Boundaries are every `every` blocks, `to`, and each height in `extra`
+/// (`1..=to`). Extra heights let a checkpoint the node stored at a height
+/// off the grid (a shutdown checkpoint, or a collected producer checkpoint)
+/// be a seam: nothing downstream assumes evenly spaced boundaries.
+pub fn export(db: &Path, archive: &Path, every: u64, to: u64, extra: &[u64]) -> Result<(), String> {
     if every == 0 || to == 0 {
         return Err("EVERY and TO must be positive".into());
+    }
+    if let Some(bad) = extra.iter().find(|&&h| h == 0 || h > to) {
+        return Err(format!("extra boundary {bad} is outside 1..={to}"));
     }
     refuse_input_inside_output(db, archive)?;
     // Read-only by construction: a missing path is refused (never created)
@@ -442,6 +452,9 @@ pub fn export(db: &Path, archive: &Path, every: u64, to: u64) -> Result<(), Stri
     if *boundaries.last().unwrap_or(&0) != to {
         boundaries.push(to);
     }
+    boundaries.extend_from_slice(extra);
+    boundaries.sort_unstable();
+    boundaries.dedup();
 
     let block1 = storage
         .load_blocks_range(1, 1)
@@ -1053,15 +1066,35 @@ fn corrupt(archive: &Path, h: u64, kind: &str) -> Result<(), String> {
 // ----------------------------------------------------------------- cli
 
 /// `replay_verify --range-*` entry point. Returns the process exit code.
+/// An optional comma-separated height list (`53100,53142`); absent = none.
+fn parse_heights(arg: Option<&str>) -> Result<Vec<u64>, String> {
+    let Some(list) = arg else {
+        return Ok(Vec::new());
+    };
+    list.split(',')
+        .map(|h| {
+            h.trim()
+                .parse::<u64>()
+                .map_err(|_| format!("not a height: {h:?}"))
+        })
+        .collect()
+}
+
 pub fn main(args: &[String]) -> i32 {
     let _ = env_logger::try_init();
     let arg = |i: usize| args.get(i).map(String::as_str);
     let num = |i: usize| arg(i).and_then(|v| v.parse::<u64>().ok());
     let outcome: Result<i32, String> = match (arg(0), arg(1)) {
         (Some("--range-export"), Some(db)) => match (arg(2), num(3), num(4)) {
-            (Some(a), Some(every), Some(to)) => {
-                export(Path::new(db), Path::new(a), every, to).map(|_| 0)
-            },
+            // Nothing may follow the optional list: a space-separated list
+            // would otherwise apply only its first height.
+            (Some(_), Some(_), Some(_)) if arg(6).is_some() => Err(format!(
+                "unexpected argument after the extra heights: {:?}\n{USAGE}",
+                arg(6).unwrap_or("")
+            )),
+            (Some(a), Some(every), Some(to)) => parse_heights(arg(5))
+                .and_then(|extra| export(Path::new(db), Path::new(a), every, to, &extra))
+                .map(|_| 0),
             _ => Err(USAGE.into()),
         },
         (Some("--range-node-checkpoints"), Some(db)) => match (arg(2), num(3)) {
