@@ -1126,6 +1126,10 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "station_owner_tagged_key_upgrade"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "pinned_key_retirement"
     },
     {
