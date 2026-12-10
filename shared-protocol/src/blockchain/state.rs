@@ -13364,7 +13364,7 @@ mod tests {
             s
         };
         let ok = vec![
-            StateTransition::BalanceTransfer { from: alice, to: bob, amount: Balance::new(1_200), nonce: None, current_block: 7 },
+            StateTransition::ApplyReward { address: alice, amount: Balance::new(1_200), reason: "contribution".to_string() },
             StateTransition::ApplyReward { address: bob, amount: Balance::new(70), reason: "contribution".to_string() },
         ];
         let mut with_root = build();
