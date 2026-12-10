@@ -1086,6 +1086,12 @@ pub fn main(args: &[String]) -> i32 {
     let num = |i: usize| arg(i).and_then(|v| v.parse::<u64>().ok());
     let outcome: Result<i32, String> = match (arg(0), arg(1)) {
         (Some("--range-export"), Some(db)) => match (arg(2), num(3), num(4)) {
+            // Nothing may follow the optional list: a space-separated list
+            // would otherwise apply only its first height.
+            (Some(_), Some(_), Some(_)) if arg(6).is_some() => Err(format!(
+                "unexpected argument after the extra heights: {:?}\n{USAGE}",
+                arg(6).unwrap_or("")
+            )),
             (Some(a), Some(every), Some(to)) => parse_heights(arg(5))
                 .and_then(|extra| export(Path::new(db), Path::new(a), every, to, &extra))
                 .map(|_| 0),

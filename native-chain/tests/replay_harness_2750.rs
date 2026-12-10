@@ -1335,6 +1335,13 @@ async fn export_extra_boundaries_become_seams() {
         assert_ne!(code, 0, "extra {bad} accepted: {out}");
         assert!(!dir.join("boundaries.txt").exists(), "extra {bad} wrote an archive");
     }
+    // A space-separated list must not silently drop the heights after the
+    // first (review round 23 on #274): anything after the list is refused.
+    let dir = root.join("bad-spaces");
+    let d = dir.to_str().expect("utf8 path");
+    let (code, out) = range_cli(&["--range-export", db, d, "4", "8", "3", "5"], &governance_hex);
+    assert_ne!(code, 0, "a trailing argument was accepted: {out}");
+    assert!(!dir.join("boundaries.txt").exists(), "a trailing argument wrote an archive");
 
     // Uneven ranges 0..=3, 3..=4, 4..=8 seed, check the node's checkpoints in
     // full state, and join.
