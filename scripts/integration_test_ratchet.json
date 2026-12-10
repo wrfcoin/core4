@@ -1218,6 +1218,18 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "station_registrar_web_v1"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "station_registrar_web_v1_inactive"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "station_registrar_web_v1_preactivation_digest"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "producer_reprune_guard"
     }
   ],
