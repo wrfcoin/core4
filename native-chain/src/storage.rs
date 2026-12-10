@@ -699,6 +699,21 @@ fn encode_verified_checkpoint(state: &State, height: u64) -> Result<Vec<u8>, Str
     Ok(bytes)
 }
 
+/// Encode `state` as checkpoint bytes for an off-node checkpoint archive
+/// (`replay_verify --range-*`, r4.8 parallel range replay). The bytes are the
+/// same envelope the node writes to its own `checkpoints` table, read back and
+/// checked before they are returned, so an archive file and a node checkpoint
+/// row are interchangeable. Not used by the node.
+pub fn encode_checkpoint_archive_bytes(state: &State, height: u64) -> Result<Vec<u8>, String> {
+    encode_verified_checkpoint(state, height)
+}
+
+/// Decode checkpoint bytes from an off-node archive with the node's own
+/// decoder (format-version check and supported migrations included).
+pub fn decode_checkpoint_archive_bytes(bytes: &[u8], height: u64) -> Result<State, StorageError> {
+    decode_state_checkpoint(bytes, height)
+}
+
 /// Test builds only: the subject id of an audit event that makes
 /// [`encode_verified_checkpoint`] refuse the state, so the safety-net tests can
 /// drive the "does not read back" path without a real codec defect. Per state,

@@ -274,6 +274,86 @@ pub struct CheckpointAssertion {
     pub matched: bool,
 }
 
+/// One block through the follower apply sequence, byte-for-byte the calls
+/// `apply_p2p_block_at` makes (minus p2p-only fork/orphan handling):
+/// extract → batch apply → observer → finalization → root comparison against
+/// the block's committed root. `Ok(true)`: a committed root was asserted and
+/// matched. `Ok(false)`: the block carries no commitment and its height does
+/// not require one. `Err((committed, applied))`: divergence, described.
+///
+/// Shared by the from-genesis replay below and the r4.8 range replay
+/// (`range.rs`), so both run one apply path.
+pub fn apply_and_assert_block<F>(
+    chain: &mut Blockchain,
+    block: &Block,
+    observe: &mut F,
+) -> Result<bool, (String, String)>
+where
+    F: FnMut(u64, &mut State),
+{
+    let height = block.height;
+    let transitions = extract_transitions(&chain.state, block, height, block.timestamp.timestamp());
+    if let Err(e) = chain
+        .state
+        .apply_transitions_batch_at_height(height, transitions.into_iter())
+    {
+        return Err((
+            block
+                .metadata
+                .get(STATE_ROOT_METADATA_KEY)
+                .cloned()
+                .unwrap_or_else(|| "<no committed root>".to_string()),
+            format!("<transitions failed to apply: {e}>"),
+        ));
+    }
+    // Observer runs BEFORE finalization so a test perturbation is folded
+    // into THIS block's recomputed root — the RED control must diverge at
+    // the perturbed height itself, not one block later.
+    observe(height, &mut chain.state);
+    chain.state.apply_block_finalization(height);
+
+    // Root comparison done explicitly rather than via
+    // `apply_block_finalization_checked_at`: the checked variant skips the
+    // comparison below protocol V2, and a replay whose every comparison
+    // was version-skipped would read green while asserting nothing —
+    // exactly the vacuity this harness exists to forbid. Blocks without a
+    // commitment are replayed (they still feed later state) but assert
+    // nothing, and a run with zero assertions ends Unverified.
+    if let Some(committed) = block.metadata.get(STATE_ROOT_METADATA_KEY) {
+        let applied = chain.state.state_root.to_string();
+        if *committed != applied {
+            return Err((committed.clone(), applied));
+        }
+        Ok(true)
+    } else if protocol_version_at(height) >= SigningProtocolVersion::V2 {
+        // V2+ finalization requires a commitment even if another height has
+        // a matching checkpoint. Signing semantics come from the chain's
+        // installed schedule, not the block header's version (#3317).
+        Err((
+            format!(
+                "<mandatory {} state-root commitment missing>",
+                protocol_version_at(height)
+            ),
+            chain.state.state_root.to_string(),
+        ))
+    } else {
+        Ok(false)
+    }
+}
+
+/// Append an applied block to the chain and refresh the effective feature
+/// schedule, as `apply_p2p_block_at` does after `add_block` (#3332), so the
+/// next block is extracted and applied under the schedule this one left in
+/// force. `Err` names a chain-continuity failure.
+pub fn commit_replayed_block(chain: &mut Blockchain, block: Block) -> Result<(), String> {
+    let height = block.height;
+    chain
+        .add_block(block)
+        .map_err(|e| format!("block {height} failed chain-continuity validation: {e}"))?;
+    refresh_schedule_from_canonical_state(&chain.state, "replay_verify applied block");
+    Ok(())
+}
+
 /// Replay with an observer for every stored checkpoint comparison (#3317).
 /// Diagnostics use this even when the final verdict is not per-block verified.
 pub fn replay_persisted_chain_with_checkpoint_observer<F>(
@@ -442,62 +522,19 @@ where
 
         precheck(&chain.state, &block);
 
-        // The follower apply sequence, byte-for-byte the same calls
-        // `apply_p2p_block_at` makes (minus p2p-only fork/orphan handling).
-        let transitions =
-            extract_transitions(&chain.state, &block, height, block.timestamp.timestamp());
-        if let Err(e) = chain
-            .state
-            .apply_transitions_batch_at_height(height, transitions.into_iter())
-        {
-            return ReplayVerdict::Diverged {
-                height,
-                committed: block
-                    .metadata
-                    .get(STATE_ROOT_METADATA_KEY)
-                    .cloned()
-                    .unwrap_or_else(|| "<no committed root>".to_string()),
-                applied: format!("<transitions failed to apply: {e}>"),
-                blocks_replayed,
-            };
-        }
-        // Observer runs BEFORE finalization so a test perturbation is folded
-        // into THIS block's recomputed root — the RED control must diverge at
-        // the perturbed height itself, not one block later.
-        observe(height, &mut chain.state);
-        chain.state.apply_block_finalization(height);
-
-        // Root comparison done explicitly rather than via
-        // `apply_block_finalization_checked_at`: the checked variant skips the
-        // comparison below protocol V2, and a replay whose every comparison
-        // was version-skipped would read green while asserting nothing —
-        // exactly the vacuity this harness exists to forbid. Blocks without a
-        // commitment are replayed (they still feed later state) but assert
-        // nothing, and a run with zero assertions ends Unverified below.
-        if let Some(committed) = block.metadata.get(STATE_ROOT_METADATA_KEY) {
-            let applied = chain.state.state_root.to_string();
-            if *committed != applied {
+        let asserted = match apply_and_assert_block(&mut chain, &block, &mut observe) {
+            Ok(asserted) => asserted,
+            Err((committed, applied)) => {
                 return ReplayVerdict::Diverged {
                     height,
-                    committed: committed.clone(),
+                    committed,
                     applied,
                     blocks_replayed,
                 };
-            }
+            },
+        };
+        if asserted {
             roots_asserted += 1;
-        } else if protocol_version_at(height) >= SigningProtocolVersion::V2 {
-            // V2+ finalization requires a commitment even if another height has
-            // a matching checkpoint. Signing semantics come from the chain's
-            // installed schedule, not the block header's version (#3317).
-            return ReplayVerdict::Diverged {
-                height,
-                committed: format!(
-                    "<mandatory {} state-root commitment missing>",
-                    protocol_version_at(height)
-                ),
-                applied: chain.state.state_root.to_string(),
-                blocks_replayed,
-            };
         }
 
         // Checkpoint anchor: where the archive stored a full state checkpoint
@@ -526,15 +563,9 @@ where
             }
         }
 
-        if let Err(e) = chain.add_block(block) {
-            return ReplayVerdict::Unverified {
-                reason: format!("block {height} failed chain-continuity validation: {e}"),
-            };
+        if let Err(reason) = commit_replayed_block(&mut chain, block) {
+            return ReplayVerdict::Unverified { reason };
         }
-        // #3332: the canonical state changed — the same refresh
-        // `apply_p2p_block_at` runs after `add_block`, so the next block is
-        // extracted and applied under the schedule this block left in force.
-        refresh_schedule_from_canonical_state(&chain.state, "replay_verify applied block");
 
         blocks_replayed += 1;
         last_height = height;

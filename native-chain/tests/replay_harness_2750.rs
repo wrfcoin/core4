@@ -907,3 +907,82 @@ async fn mandatory_root_history_is_not_checkpoint_evidence_3317() {
         let _ = std::fs::remove_file(db_path);
     }
 }
+
+// --- r4.8 parallel range replay (`replay_verify --range-*`) -------------------
+
+fn range_cli(args: &[&str], governance_hex: &str) -> (i32, String) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_replay_verify"))
+        .args(args)
+        .env(GOVERNANCE_ENV, governance_hex)
+        .env_remove("WRFCOIN_PROTOCOL_FEATURE_SCHEDULE_JSON")
+        .output()
+        .expect("execute replay_verify");
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.code().unwrap_or(-1), text)
+}
+
+/// GREEN then RED on the producer-built fixture chain: export an archive with
+/// boundaries every 2 blocks (the node's own checkpoints at 4 and 8 included),
+/// seed the missing checkpoints with one from-genesis run (which must also
+/// match the node's checkpoints in FULL state, not just root), replay the four
+/// ranges in parallel and require every seam equal. Then tamper one
+/// checkpoint, outside the state root and inside it, and require the seam
+/// check to fail each time — a check never seen failing is not evidence.
+#[tokio::test]
+async fn parallel_ranges_join_and_a_tampered_checkpoint_breaks_the_seam() {
+    let fixture = build_fixture("range").await;
+    assert_eq!(fixture.blocks, 8, "the fixture is 8 blocks with checkpoints at 4 and 8");
+    let governance_hex = {
+        let mut rng = StdRng::seed_from_u64(2_055_215);
+        PublicKey::from_private_key(&PrivateKey::generate(&mut rng)).to_hex()
+    };
+    let archive = std::env::temp_dir().join(format!("wrfcoin-r48-range-{}", fastrand::u64(..)));
+    let a = archive.to_str().expect("utf8 path");
+    let db = fixture.db_path.to_str().expect("utf8 path");
+
+    let (code, out) = range_cli(&["--range-export", db, a, "2", "8"], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("node_checkpoints=[4, 8]"), "{out}");
+
+    let (code, out) = range_cli(&["--range-seed", a], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("SEED_WROTE h=2"), "{out}");
+    assert!(out.contains("SEED_WROTE h=6"), "{out}");
+    // The producer's own checkpoints equal a follower replay in full state.
+    assert!(out.contains("SEED_CHECK h=4") && out.contains("SEED_CHECK h=8"), "{out}");
+    assert!(!out.contains("match=false"), "{out}");
+
+    let (code, out) = range_cli(&["--range-parallel", a, "4"], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("SEAMS_OK: 0..=8 in 4 ranges, 8 blocks"), "{out}");
+    assert_eq!(out.matches("SEAM h=").count(), 3, "{out}");
+    assert!(!out.contains("DIFFERENT"), "{out}");
+
+    // RED 1: a field OUTSIDE the state root. Every root check still agrees;
+    // only the full-state digest can see it.
+    let (code, out) = range_cli(&["--range-corrupt", a, "4", "nonroot"], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = range_cli(&["--range-parallel", a, "4"], &governance_hex);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("SEAM_BROKEN"), "{out}");
+    assert!(out.contains("SEAM h=4 file=same digest=DIFFERENT root=same"), "{out}");
+    assert!(out.contains("same root, but the full-state digest differs"), "{out}");
+
+    // RED 2: a field INSIDE the state root, stored root left unchanged.
+    std::fs::rename(archive.join("cp-4.ckpt.orig"), archive.join("cp-4.ckpt")).expect("restore");
+    let (code, out) = range_cli(&["--range-parallel", a, "4"], &governance_hex);
+    assert_eq!(code, 0, "restored archive must pass again: {out}");
+    let (code, out) = range_cli(&["--range-corrupt", a, "4", "root"], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = range_cli(&["--range-parallel", a, "4"], &governance_hex);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("recomputed root"), "{out}");
+    assert!(out.contains("SEAM_BROKEN"), "{out}");
+
+    let _ = std::fs::remove_dir_all(&archive);
+    let _ = std::fs::remove_file(&fixture.db_path);
+}
