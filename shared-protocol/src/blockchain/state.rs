@@ -1718,6 +1718,19 @@ fn default_zk_verifier() -> std::sync::Arc<dyn crate::consensus::zk_verification
     std::sync::Arc::new(crate::consensus::zk_verification::RejectAllZkVerifier)
 }
 
+// Test-only count of full `recalculate_state_root` runs on this thread, so
+// tests can pin how many O(state) roots a path pays (r4.8 replay speed).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static STATE_ROOT_RECOMPUTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Full state-root recomputes on this thread since the last call (test only).
+#[cfg(test)]
+pub(crate) fn take_state_root_recomputes() -> u64 {
+    STATE_ROOT_RECOMPUTES.with(|count| count.replace(0))
+}
+
 impl Default for State {
     fn default() -> Self {
         Self::new()
@@ -2901,6 +2914,8 @@ impl State {
     }
 
     pub fn recalculate_state_root(&mut self) {
+        #[cfg(test)]
+        STATE_ROOT_RECOMPUTES.with(|count| count.set(count.get() + 1));
         let material = self.state_root_material();
         let mut hasher = Sha3_256::new();
         hasher.update(&material);
@@ -13332,6 +13347,49 @@ mod tests {
         assert_eq!(account.stake_locked, Balance::new(100));
         assert_eq!(account.spendable_balance, Balance::new(20));
         assert_eq!(account.balance, Balance::new(120));
+    }
+
+    /// r4.8: `apply_transitions_batch_deferring_root` mutates exactly like
+    /// `apply_transitions_batch` and only skips the root; after finalization
+    /// (which every block applier runs next) the two are byte-identical, and a
+    /// failing batch fails the same way.
+    #[test]
+    fn deferring_root_batch_then_finalization_matches_batch_r48() {
+        let (alice, bob) = (addr(1), addr(2));
+        let build = || {
+            let mut s = State::new();
+            s.create_account(alice, Balance::new(5_000));
+            s.create_account(bob, Balance::new(0));
+            s.recalculate_state_root();
+            s
+        };
+        let ok = vec![
+            StateTransition::BalanceTransfer { from: alice, to: bob, amount: Balance::new(1_200), nonce: None, current_block: 7 },
+            StateTransition::ApplyReward { address: bob, amount: Balance::new(70), reason: "contribution".to_string() },
+        ];
+        let mut with_root = build();
+        let mut deferred = build();
+        let root_before = deferred.state_root;
+        super::take_state_root_recomputes();
+        with_root.apply_transitions_batch_at_height(7, ok.clone()).unwrap();
+        assert_eq!(super::take_state_root_recomputes(), 1);
+        deferred.apply_transitions_batch_at_height_deferring_root(7, ok).unwrap();
+        assert_eq!(super::take_state_root_recomputes(), 0, "deferring batch pays no root");
+        assert_eq!(deferred.state_root, root_before, "root left stale");
+        assert_ne!(with_root.state_root, root_before, "the batch changed state");
+        assert_eq!(deferred.state_root_material(), with_root.state_root_material());
+        with_root.apply_block_finalization(7);
+        deferred.apply_block_finalization(7);
+        assert_eq!(deferred.state_root, with_root.state_root);
+        assert_eq!(deferred.state_root_material(), with_root.state_root_material());
+
+        let overdraw = vec![StateTransition::BalanceTransfer {
+            from: bob, to: alice, amount: Balance::new(999_999), nonce: None, current_block: 8,
+        }];
+        let a = with_root.clone().apply_transitions_batch(overdraw.clone()).map_err(|e| e.to_string());
+        let b = deferred.clone().apply_transitions_batch_deferring_root(overdraw).map_err(|e| e.to_string());
+        assert!(a.is_err());
+        assert_eq!(a, b);
     }
 
     #[test]

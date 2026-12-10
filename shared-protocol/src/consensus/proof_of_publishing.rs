@@ -11813,6 +11813,91 @@ mod tests {
         }
     }
 
+    /// r4.8: the follower's validation and extraction replays run on scratch
+    /// states whose root nobody reads, so they must not pay an O(state) root
+    /// recompute. Before the fix each replay paid one per batch (and one per
+    /// receipt-carrying reveal in the reward pass).
+    #[test]
+    fn scratch_replays_recompute_no_state_root_r48() {
+        use crate::blockchain::state::take_state_root_recomputes;
+        for height in [10, STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT] {
+            for quality in [0.20, 0.95] {
+                let (chain, block) = streak_recipient_fixture(height, quality);
+                let mut pop = ProofOfPublishing::new(1, 60, 0, 40);
+                take_state_root_recomputes();
+
+                ProofOfPublishing::verify_launch_state_invariants(&chain, &block)
+                    .expect("fixture block passes the launch replay");
+                assert_eq!(take_state_root_recomputes(), 0, "h{height} q{quality} launch invariants");
+
+                let _ = pop.producer_metadata_mismatches(&chain.state, &block);
+                assert_eq!(take_state_root_recomputes(), 0, "h{height} q{quality} metadata recompute");
+
+                let governance = chain.state.governance_transitions_for_block(
+                    &block.transactions,
+                    block.height,
+                    block.timestamp.timestamp(),
+                );
+                ProofOfPublishing::pre_reward_state_for_replay(&chain.state, &block, &governance)
+                    .expect("fixture block replays to the pre-reward state");
+                assert_eq!(take_state_root_recomputes(), 0, "h{height} q{quality} pre-reward replay");
+            }
+        }
+    }
+
+    /// r4.8: staging with the root deferred and finalizing gives the producer
+    /// exactly what staging with a root after every step did: the same block
+    /// metadata, the same finalized root and the same root pre-image. Also
+    /// pins the cost: one root (finalization's) instead of one per step.
+    #[test]
+    fn deferred_root_staging_matches_per_step_roots_r48() {
+        use crate::blockchain::state::take_state_root_recomputes;
+        for height in [10, STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT] {
+            for quality in [0.20, 0.95] {
+                let (chain, block) = streak_recipient_fixture(height, quality);
+
+                // Per-step roots: the pre-r4.8 sequence, step by step.
+                let pop = ProofOfPublishing::new(1, 60, 0, 40);
+                let mut per_step = chain.state.clone();
+                let mut per_step_block = block.clone();
+                let had_quorum = ProofOfPublishing::commits_with_quorum_before_block(&per_step, &per_step_block);
+                pop.apply_governance_transitions(&mut per_step, &mut per_step_block).unwrap();
+                let revealed =
+                    ProofOfPublishing::apply_launch_state_transitions_on_state(&mut per_step, &per_step_block).unwrap();
+                pop.process_contribution_rewards(&mut per_step, &mut per_step_block, &revealed, &had_quorum)
+                    .unwrap();
+                let per_step_pre_final_root = per_step.state_root;
+                per_step.apply_block_finalization(height);
+
+                // Deferred: the producer's shared staging function.
+                let mut pop = ProofOfPublishing::new(1, 60, 0, 40);
+                let mut deferred = chain.state.clone();
+                let mut deferred_block = block.clone();
+                take_state_root_recomputes();
+                pop.stage_block_on(&mut deferred, &mut deferred_block)
+                    .map_err(|(code, err)| format!("{code}: {err}"))
+                    .unwrap();
+                assert_eq!(take_state_root_recomputes(), 0, "h{height} q{quality} staging pays no root");
+                assert_eq!(
+                    deferred.state_root, chain.state.state_root,
+                    "h{height} q{quality} the deferred root is the untouched pre-block root"
+                );
+                assert_ne!(per_step_pre_final_root, chain.state.state_root, "h{height} q{quality} the fixture changes state");
+                deferred.apply_block_finalization(height);
+                assert_eq!(take_state_root_recomputes(), 1, "h{height} q{quality} finalization pays one root");
+
+                assert_eq!(deferred.state_root, per_step.state_root, "h{height} q{quality} finalized root");
+                assert_eq!(
+                    deferred.state_root_material(),
+                    per_step.state_root_material(),
+                    "h{height} q{quality} root pre-image"
+                );
+                assert_eq!(deferred_block.metadata, per_step_block.metadata, "h{height} q{quality} block metadata");
+                assert_eq!(deferred_block.calculate_hash(), per_step_block.calculate_hash(), "h{height} q{quality} block hash");
+            }
+        }
+    }
+
     /// Legacy rule below the binding height: an unparsable first output falls
     /// back to the sender, and with a zero sender to a hash of the string.
     #[test]
