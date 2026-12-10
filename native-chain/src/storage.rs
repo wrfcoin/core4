@@ -1301,8 +1301,9 @@ impl Storage {
             if pending_height.is_some_and(|h| h != entry.block_height) {
                 let h = pending_height.expect("checked is_some_and above");
                 validate_node_inputs(&state, h, &block_transitions)?;
+                // Root deferred: `apply_block_finalization` next recomputes it (r4.8).
                 state
-                    .apply_transitions_batch_at_height(
+                    .apply_transitions_batch_at_height_deferring_root(
                         h,
                         std::mem::take(&mut block_transitions),
                     )
@@ -1320,8 +1321,9 @@ impl Storage {
 
         if let Some(h) = pending_height {
             validate_node_inputs(&state, h, &block_transitions)?;
+            // Root deferred: `apply_block_finalization` next recomputes it (r4.8).
             state
-                .apply_transitions_batch_at_height(h, block_transitions)
+                .apply_transitions_batch_at_height_deferring_root(h, block_transitions)
                 .map_err(|e| {
                     StorageError::Serialization(format!("WAL replay batch error: {e}"))
                 })?;

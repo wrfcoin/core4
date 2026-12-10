@@ -2924,6 +2924,48 @@ fn held_after_first_prune_for_tests() -> Vec<Hash> {
     HELD_AFTER_FIRST_PRUNE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Whether a PoP staging step recomputes the full state root after its batch
+/// (r4.8 replay speed).
+///
+/// One `recalculate_state_root` is `O(state)` (about 0.1 s at h53k on chain
+/// 888) and the follower used to run 6–8 per block, of which only the one in
+/// `apply_block_finalization` is ever read. `Deferred` skips the recompute and
+/// leaves `state_root` stale; it is only for states that are dropped, read
+/// for non-root views, or finalized next. The mutations are identical in both
+/// modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootRecompute {
+    Now,
+    Deferred,
+}
+
+impl RootRecompute {
+    fn apply_batch<I>(self, state: &mut State, transitions: I) -> std::result::Result<(), crate::blockchain::state::StateError>
+    where
+        I: IntoIterator<Item = StateTransition>,
+    {
+        match self {
+            Self::Now => state.apply_transitions_batch(transitions),
+            Self::Deferred => state.apply_transitions_batch_deferring_root(transitions),
+        }
+    }
+
+    fn apply_batch_at_height<I>(
+        self,
+        state: &mut State,
+        height: u64,
+        transitions: I,
+    ) -> std::result::Result<(), crate::blockchain::state::StateError>
+    where
+        I: IntoIterator<Item = StateTransition>,
+    {
+        match self {
+            Self::Now => state.apply_transitions_batch_at_height(height, transitions),
+            Self::Deferred => state.apply_transitions_batch_at_height_deferring_root(height, transitions),
+        }
+    }
+}
+
 impl ProofOfPublishing {
     fn verify_attestation_signature(
         &self,
@@ -5217,6 +5259,28 @@ impl ProofOfPublishing {
         // from it. See `commits_with_quorum_before_block`.
         had_quorum_before_block: &FxHashSet<String>,
     ) -> Result<()> {
+        self.process_contribution_rewards_inner(
+            state,
+            block,
+            revealed_commit_ids,
+            had_quorum_before_block,
+            RootRecompute::Now,
+        )
+    }
+
+    /// [`Self::process_contribution_rewards`] with the trailing state-root
+    /// recompute chosen by the caller. [`RootRecompute::Deferred`] is only for
+    /// [`Self::stage_block_on`], whose callers either finalize next (the
+    /// producer: `apply_block_finalization` recomputes the root) or drop the
+    /// staged state (the follower's metadata recompute).
+    fn process_contribution_rewards_inner(
+        &self,
+        state: &mut State,
+        block: &mut Block,
+        revealed_commit_ids: &FxHashSet<String>,
+        had_quorum_before_block: &FxHashSet<String>,
+        root: RootRecompute,
+    ) -> Result<()> {
         let attested_commit_ids: FxHashSet<String> = revealed_commit_ids
             .iter()
             .filter_map(|commit_id| {
@@ -5393,8 +5457,7 @@ impl ProofOfPublishing {
             // mints no contribution reward can still settle attesters. It is
             // still the SAME shared sink, so the root is recomputed once here
             // exactly as the applier does.
-            state
-                .apply_transitions_batch(attester_settlement_transitions)
+            root.apply_batch(state, attester_settlement_transitions)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
             return Ok(());
         }
@@ -5666,8 +5729,10 @@ impl ProofOfPublishing {
                             quality_policy.low_quality_slash_streak
                         ),
                     };
+                    // `reward_state` is a scratch copy read only for views; its
+                    // root is never read, so skip the O(state) recompute.
                     match reward_state
-                        .apply_transitions_batch(std::iter::once(slash_transition.clone()))
+                        .apply_transitions_batch_deferring_root(std::iter::once(slash_transition.clone()))
                     {
                         Ok(_) => {
                             reward_transitions.push(slash_transition);
@@ -5981,8 +6046,9 @@ impl ProofOfPublishing {
                         score_bps,
                         window: self.reward_config.hyper_local_policy.window_size,
                     };
+                    // Scratch copy, root never read (see the slash above).
                     let _ = reward_state
-                        .apply_transitions_batch(std::iter::once(transition.clone()));
+                        .apply_transitions_batch_deferring_root(std::iter::once(transition.clone()));
                     reward_transitions.push(transition);
                     oracle_local_accuracy_entries.push((
                         oracle_id.clone(),
@@ -6435,8 +6501,7 @@ impl ProofOfPublishing {
             .filter(|(id, _)| !state.finalized_contribution_rewards.contains(id))
             .collect();
 
-        state
-            .apply_transitions_batch(reward_transitions)
+        root.apply_batch(state, reward_transitions)
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
         // MINTED = what the state actually credited (#3021), read back from
@@ -6895,6 +6960,16 @@ impl ProofOfPublishing {
         state: &mut State,
         block: &Block,
     ) -> std::result::Result<FxHashSet<String>, ConsensusInvariantError> {
+        Self::apply_launch_state_transitions_with_root(state, block, RootRecompute::Now)
+    }
+
+    /// [`Self::apply_launch_state_transitions_on_state`] with the state-root
+    /// recompute chosen by the caller ([`RootRecompute`]).
+    fn apply_launch_state_transitions_with_root(
+        state: &mut State,
+        block: &Block,
+        root: RootRecompute,
+    ) -> std::result::Result<FxHashSet<String>, ConsensusInvariantError> {
         state.begin_node_service_block(block.height, *block.prev_block_hash.as_bytes())
             .map_err(|e| ConsensusInvariantError::PopStateTransitionFailed { height: block.height, tx_index: 0, tx_type: TransactionType::NodeBondLifecycle, reason: e.to_string() })?;
         let mut revealed_commit_ids = FxHashSet::default();
@@ -6944,8 +7019,8 @@ impl ProofOfPublishing {
         // The coinbase and any gamification payout are in THIS batch, so both
         // are charged before `process_contribution_rewards` sizes the
         // contribution budget from what is left of the contribution slice.
-        state
-            .apply_transitions_batch_at_height(
+        root.apply_batch_at_height(
+                state,
                 block.height,
                 transitions.iter().map(|(_, _, transition)| transition.clone()),
             )
@@ -6975,11 +7050,15 @@ impl ProofOfPublishing {
     ) -> Result<(State, FxHashSet<String>)> {
         let mut replay = state.clone();
         replay.begin_node_service_block(block.height, *block.prev_block_hash.as_bytes())?;
+        // The returned state is a view: its `state_root` is stale (never
+        // recomputed here) and must not be read. Callers read only streak,
+        // attestation and policy state from it.
         replay
-            .apply_transitions_batch(governance_transitions.iter().cloned())
+            .apply_transitions_batch_deferring_root(governance_transitions.iter().cloned())
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        let revealed = Self::apply_launch_state_transitions_on_state(&mut replay, block)
-            .map_err(anyhow::Error::from)?;
+        let revealed =
+            Self::apply_launch_state_transitions_with_root(&mut replay, block, RootRecompute::Deferred)
+                .map_err(anyhow::Error::from)?;
         if let Some(record) = replay.derive_producer_settlement(block.height, &block.producer_pubkey) {
             replay.apply_transition_without_root_recompute(StateTransition::ApplyProducerSettlement {
                 producer_pubkey: block.producer_pubkey,
@@ -7058,16 +7137,23 @@ impl ProofOfPublishing {
         block: &mut Block,
     ) -> std::result::Result<(), (&'static str, anyhow::Error)> {
         self.sync_engine_from_state(staged)?;
+        // No step recomputes the state root: `staged.state_root` is stale on
+        // return. Both callers are sound with that: `create_next_block` runs
+        // `apply_block_finalization` next (which recomputes it before the
+        // root is committed), and `producer_metadata_mismatches` drops the
+        // staged state. Nothing written to `block` here reads the root.
         let had_quorum_before_block = Self::commits_with_quorum_before_block(staged, block);
-        self.apply_governance_transitions(staged, block)
+        self.apply_governance_transitions_with_root(staged, block, RootRecompute::Deferred)
             .map_err(|err| ("SP_CONS_GOVERNANCE_TRANSITIONS", err))?;
-        let revealed_commit_ids = Self::apply_launch_state_transitions_on_state(staged, block)
-            .map_err(|err| ("SP_CONS_LAUNCH_STATE_TRANSITIONS", err.into()))?;
-        self.process_contribution_rewards(
+        let revealed_commit_ids =
+            Self::apply_launch_state_transitions_with_root(staged, block, RootRecompute::Deferred)
+                .map_err(|err| ("SP_CONS_LAUNCH_STATE_TRANSITIONS", err.into()))?;
+        self.process_contribution_rewards_inner(
             staged,
             block,
             &revealed_commit_ids,
             &had_quorum_before_block,
+            RootRecompute::Deferred,
         )
         .map_err(|err| ("SP_CONS_CONTRIBUTION_REWARDS", err))
     }
@@ -7186,10 +7272,11 @@ impl ProofOfPublishing {
                 block.timestamp.timestamp(),
             );
             replay_state
-                .apply_transitions_batch(governance)
+                .apply_transitions_batch_deferring_root(governance)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         }
-        Self::apply_launch_state_transitions_on_state(&mut replay_state, block)
+        // `replay_state` is dropped below and its root is never read.
+        Self::apply_launch_state_transitions_with_root(&mut replay_state, block, RootRecompute::Deferred)
             .map_err(anyhow::Error::from)?;
         Self::verify_real_reveal_quorum_after_replay(&replay_state, block)
             .map_err(anyhow::Error::from)
@@ -7261,6 +7348,17 @@ impl ProofOfPublishing {
     /// discarded when a later step (notably the fallible producer signature)
     /// fails.
     fn apply_governance_transitions(&self, state: &mut State, block: &mut Block) -> Result<()> {
+        self.apply_governance_transitions_with_root(state, block, RootRecompute::Now)
+    }
+
+    /// [`Self::apply_governance_transitions`] with the state-root recompute
+    /// chosen by the caller ([`RootRecompute`]).
+    fn apply_governance_transitions_with_root(
+        &self,
+        state: &mut State,
+        block: &mut Block,
+        root: RootRecompute,
+    ) -> Result<()> {
         state.begin_node_service_block(block.height, *block.prev_block_hash.as_bytes())?;
         let transitions = state.governance_transitions_for_block(
             &block.transactions,
@@ -7279,8 +7377,7 @@ impl ProofOfPublishing {
             }
         }
 
-        state
-            .apply_transitions_batch(transitions)
+        root.apply_batch(state, transitions)
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
         Ok(())
@@ -8229,7 +8326,7 @@ impl ProofOfPublishing {
             let mut governed = replay_state.clone();
             // A governance batch that does not apply fails the block on its
             // own account; the screen then keeps the pre-governance view.
-            if governed.apply_transitions_batch(governance).is_ok() {
+            if governed.apply_transitions_batch_deferring_root(governance).is_ok() {
                 replay_state = governed;
             }
         }
@@ -8486,8 +8583,10 @@ impl ProofOfPublishing {
         if let Some(transition) =
             Self::launch_transition_for_transaction(tx, block_height, block_timestamp, tx_index)?
         {
+            // Both callers run this on a scratch copy for screening and never
+            // read its root; recomputing it per transaction was pure cost.
             state
-                .apply_transitions_batch(std::iter::once(transition))
+                .apply_transitions_batch_deferring_root(std::iter::once(transition))
                 .map_err(|e| Self::map_launch_transition_error(tx, tx_index, block_height, e))?;
         }
 

@@ -1182,9 +1182,12 @@ where
     // required (#1979: replaces eager pre-clone/restore with copy-on-commit).
     let mut staged_chain = chain.clone();
     let working_state = &mut staged_chain.state;
-    if let Err(e) = working_state
-        .apply_transitions_batch_at_height(block.height, applied_transitions.iter().cloned())
-    {
+    // Root deferred: `apply_block_finalization_checked_at` below recomputes it
+    // after its own mutations, and nothing reads it in between (r4.8).
+    if let Err(e) = working_state.apply_transitions_batch_at_height_deferring_root(
+        block.height,
+        applied_transitions.iter().cloned(),
+    ) {
         log::error!(
             "P2P block {} state transition failed ({e}) — rejecting block",
             block.height
@@ -1974,8 +1977,9 @@ where
                 blk.height,
                 blk.timestamp.timestamp(),
             );
+            // Root deferred: the checked finalization below recomputes it (r4.8).
             if let Err(e) = evolving_state
-                .apply_transitions_batch_at_height(blk.height, transitions.iter().cloned())
+                .apply_transitions_batch_at_height_deferring_root(blk.height, transitions.iter().cloned())
             {
                 log::error!(
                     "Reorg persist preparation rejected: state transition batch failed at \

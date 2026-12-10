@@ -6734,11 +6734,56 @@ impl State {
     where
         I: IntoIterator<Item = StateTransition>,
     {
+        self.apply_transitions_batch_deferring_root(transitions)?;
+        self.recalculate_state_root();
+        Ok(())
+    }
+
+    /// [`Self::apply_transitions_batch`] WITHOUT the trailing
+    /// `recalculate_state_root` (r4.8 replay speed).
+    ///
+    /// The transitions mutate the state exactly as `apply_transitions_batch`
+    /// does, and fail the same way; only the `O(state_size)` SHA3 root is
+    /// skipped, so `state_root` is left STALE. That is sound only where the
+    /// caller never reads `state_root` before something recomputes it:
+    ///
+    /// - a throwaway / scratch `State` that is dropped, or kept only to read
+    ///   non-root views (validation replays, the extractor's streak replay,
+    ///   producer metadata recompute);
+    /// - a block apply that runs [`Self::apply_block_finalization`] (or a
+    ///   `_checked` variant) next, which recomputes the root after its own
+    ///   mutations and overwrote this batch's root in every case before.
+    ///
+    /// No transition reads `state_root`; the only writers are
+    /// `recalculate_state_root` and `TransitionUndo` restoring the before-image
+    /// on a rejected transition. Callers that need the root afterwards use
+    /// [`Self::apply_transitions_batch`].
+    pub fn apply_transitions_batch_deferring_root<I>(
+        &mut self,
+        transitions: I,
+    ) -> Result<(), StateError>
+    where
+        I: IntoIterator<Item = StateTransition>,
+    {
         for transition in transitions {
             self.apply_transition_inner(transition)?;
         }
-        self.recalculate_state_root();
         Ok(())
+    }
+
+    /// Height-scoped [`Self::apply_transitions_batch_deferring_root`]: opens the
+    /// emission ledger exactly like [`Self::apply_transitions_batch_at_height`].
+    /// Only for block appliers that finalize next (see the root caveat there).
+    pub fn apply_transitions_batch_at_height_deferring_root<I>(
+        &mut self,
+        height: u64,
+        transitions: I,
+    ) -> Result<(), StateError>
+    where
+        I: IntoIterator<Item = StateTransition>,
+    {
+        self.open_emission_block(height);
+        self.apply_transitions_batch_deferring_root(transitions)
     }
 
     /// Height-scoped [`Self::apply_transitions_batch`] (#2846).
