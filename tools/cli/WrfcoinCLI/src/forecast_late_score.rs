@@ -651,6 +651,12 @@ mod tests {
             let error = attest_observation(&samples, &bad_lead).unwrap_err().to_string();
             assert!(error.contains("lead must be"), "{lead}: {error}");
         }
+        // Pressure is not scored at 6 h (the chain does not record it).
+        let mut pressure_6h = block.clone();
+        pressure_6h.variable = LateScoreVariable::PressureHpa;
+        pressure_6h.lead_hours = 6;
+        let error = attest_observation(&samples, &pressure_6h).unwrap_err().to_string();
+        assert!(error.contains("pressure is not scored at the 6 h lead"), "{error}");
     }
 
     /// Two days of hourly readings ending just before `commit_time`, all

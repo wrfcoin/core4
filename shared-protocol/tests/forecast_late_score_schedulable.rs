@@ -52,7 +52,7 @@ fn extension(entries: &[(&str, u64)]) -> FeatureScheduleExtension {
 #[test]
 fn v2_is_schedulable_on_every_chain_but_unscheduled() {
     assert_eq!(LEAD_HOURS, [6, 12], "only the 6 h and 12 h leads are paid");
-    assert_eq!(TRACK_RECORD_MIN_SUM, 0, "the margin is set later");
+    assert_eq!(TRACK_RECORD_MIN_SUM, 8_000_000, "margin 0.40 over 20 forecasts (owner, 2026-12-10)");
     let v2 = ConsensusFeature::ForecastLateScoreV2;
     assert_eq!(v2.name(), V2);
     assert_eq!(ConsensusFeature::parse(V2), Some(v2));
