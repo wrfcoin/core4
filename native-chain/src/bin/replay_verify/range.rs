@@ -151,10 +151,40 @@ fn sha3_hex(bytes: &[u8]) -> String {
     hex::encode(Sha3_256::digest(bytes))
 }
 
+/// Write `bytes` to `path` through a temporary file that must not exist yet
+/// (`create_new`), so the write can never truncate an existing file, whatever
+/// its name; then rename it into place.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("partial");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    use std::io::Write;
+    let tmp = path.with_extension(format!("partial-{}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    drop(file);
     std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+}
+
+/// Refuse an output directory that contains the input DB (after resolving
+/// both paths), so no file this tool writes can replace the input. Creates
+/// `out` first so a path that does not exist yet resolves too.
+fn refuse_input_inside_output(db: &Path, out: &Path) -> Result<(), String> {
+    let db_real = std::fs::canonicalize(db).map_err(|e| format!("open {}: {e}", db.display()))?;
+    std::fs::create_dir_all(out).map_err(|e| format!("mkdir {}: {e}", out.display()))?;
+    let out_real =
+        std::fs::canonicalize(out).map_err(|e| format!("resolve {}: {e}", out.display()))?;
+    if db_real.starts_with(&out_real) {
+        return Err(format!(
+            "refused: the input DB {} is inside the output directory {}; write the output \
+             elsewhere",
+            db_real.display(),
+            out_real.display()
+        ));
+    }
+    Ok(())
 }
 
 fn read_blocks(path: &Path) -> Result<Vec<Block>, String> {
@@ -262,14 +292,16 @@ fn install_protocol_from(block1: &Block) -> Result<(), String> {
 /// only the few checkpoints the node has not yet pruned, at heights the tip
 /// alone decides; no block range or tip has to be known in advance.
 ///
-/// `db` is opened read-only ([`Storage::open_read_only`]): this never creates
-/// or changes it. Prints one `NODE_CHECKPOINTS held=[..] written=[..]` line.
-/// A checkpoint the node's decoder refuses reads as absent (the storage
-/// reader's own rule), which ends the walk; the line says so.
+/// `db` is opened read-only ([`Storage::open_read_only`]) and must not lie
+/// inside `out`. Heights are listed from the table's keys, so a checkpoint
+/// that does not decode is named (`NODE_CHECKPOINT_UNREADABLE h=H`), the
+/// readable ones are still written, and the run fails. Prints one
+/// `NODE_CHECKPOINTS held=[..] written=[..] unreadable=[..]` line.
 pub fn node_checkpoints(db: &Path, out: &Path, every: u64) -> Result<(Vec<u64>, Vec<u64>), String> {
     if every == 0 {
         return Err("EVERY must be positive".into());
     }
+    refuse_input_inside_output(db, out)?;
     let storage = Storage::open_read_only(db).map_err(|e| format!("open {}: {e}", db.display()))?;
     let block1 = storage
         .load_blocks_range(1, 1)
@@ -279,15 +311,17 @@ pub fn node_checkpoints(db: &Path, out: &Path, every: u64) -> Result<(Vec<u64>, 
         .ok_or("block 1 missing")?;
     install_protocol_from(&block1)?;
 
-    let (mut held, mut written) = (Vec::new(), Vec::new());
-    let mut cursor = u64::MAX;
-    loop {
-        match storage.load_checkpoint_at_or_before(cursor) {
-            Ok(Some((h, state))) if h > 0 => {
+    let mut heights = storage
+        .checkpoint_heights()
+        .map_err(|e| format!("list checkpoints: {e}"))?;
+    heights.retain(|&h| h > 0);
+    heights.reverse();
+    let (mut held, mut written, mut unreadable) = (Vec::new(), Vec::new(), Vec::new());
+    for h in heights {
+        match storage.load_checkpoint_at(h) {
+            Ok(Some(state)) => {
                 held.push(h);
                 if h % every == 0 {
-                    std::fs::create_dir_all(out)
-                        .map_err(|e| format!("mkdir {}: {e}", out.display()))?;
                     write_atomic(
                         &cp_path(out, h),
                         &encode_checkpoint_archive_bytes(&state, h)
@@ -295,16 +329,23 @@ pub fn node_checkpoints(db: &Path, out: &Path, every: u64) -> Result<(Vec<u64>, 
                     )?;
                     written.push(h);
                 }
-                cursor = h - 1;
             },
-            Ok(_) => break,
-            Err(e) => return Err(format!("checkpoint at or below {cursor}: {e}")),
+            Ok(None) => return Err(format!("checkpoint {h} vanished while listing")),
+            Err(e) => {
+                println!("NODE_CHECKPOINT_UNREADABLE h={h}: {e}");
+                unreadable.push(h);
+            },
         }
     }
     println!(
-        "NODE_CHECKPOINTS held={held:?} written={written:?} every={every} \
-         (an undecodable checkpoint reads as absent and ends the list)"
+        "NODE_CHECKPOINTS held={held:?} written={written:?} unreadable={unreadable:?} every={every}"
     );
+    if !unreadable.is_empty() {
+        return Err(format!(
+            "{} checkpoint(s) could not be read: {unreadable:?}",
+            unreadable.len()
+        ));
+    }
     Ok((held, written))
 }
 
@@ -317,7 +358,7 @@ pub fn export(db: &Path, archive: &Path, every: u64, to: u64) -> Result<(), Stri
     if every == 0 || to == 0 {
         return Err("EVERY and TO must be positive".into());
     }
-    std::fs::create_dir_all(archive).map_err(|e| format!("mkdir {}: {e}", archive.display()))?;
+    refuse_input_inside_output(db, archive)?;
     // Read-only by construction: a missing path is refused (never created)
     // and the file is opened read-only by the OS.
     let storage = Storage::open_read_only(db).map_err(|e| format!("open {}: {e}", db.display()))?;

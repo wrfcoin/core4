@@ -1053,12 +1053,12 @@ async fn node_checkpoints_lists_held_heights_and_writes_usable_archive_checkpoin
 
     let (code, out) = range_cli(&["--range-node-checkpoints", db, a, "4"], &governance_hex);
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("NODE_CHECKPOINTS held=[8, 4] written=[8, 4] every=4"), "{out}");
+    assert!(out.contains("NODE_CHECKPOINTS held=[8, 4] written=[8, 4] unreadable=[] every=4"), "{out}");
 
     let o8 = only8.to_str().expect("utf8 path");
     let (code, out) = range_cli(&["--range-node-checkpoints", db, o8, "8"], &governance_hex);
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("NODE_CHECKPOINTS held=[8, 4] written=[8] every=8"), "{out}");
+    assert!(out.contains("NODE_CHECKPOINTS held=[8, 4] written=[8] unreadable=[] every=8"), "{out}");
     let mut names: Vec<String> = std::fs::read_dir(&only8)
         .expect("read only8")
         .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
@@ -1076,5 +1076,78 @@ async fn node_checkpoints_lists_held_heights_and_writes_usable_archive_checkpoin
     assert!(out.contains("SEAMS_OK: 0..=8 in 2 ranges, 8 blocks"), "{out}");
 
     let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&fixture.db_path);
+}
+
+/// Codex round 21 (#273), finding 1: an output directory that holds the input
+/// DB under a name the writer produces (`cp-H.ckpt`, `block-1.bin`, ...) must be
+/// refused before anything is written, and the input bytes must survive.
+#[tokio::test]
+async fn an_output_directory_holding_the_input_db_is_refused() {
+    let fixture = build_fixture("alias").await;
+    let governance_hex = {
+        let mut rng = StdRng::seed_from_u64(2_055_215);
+        PublicKey::from_private_key(&PrivateKey::generate(&mut rng)).to_hex()
+    };
+    let root = std::env::temp_dir().join(format!("wrfcoin-r48-alias-{}", fastrand::u64(..)));
+    std::fs::create_dir_all(&root).expect("mkdir");
+    let original = std::fs::read(&fixture.db_path).expect("read fixture db");
+
+    // The DB named like the checkpoint the mode would write, in OUT itself.
+    let db = root.join("cp-8.ckpt");
+    std::fs::write(&db, &original).expect("place db");
+    let (d, o) = (db.to_str().expect("utf8"), root.to_str().expect("utf8"));
+    let (code, out) = range_cli(&["--range-node-checkpoints", d, o, "8"], &governance_hex);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("inside the output directory"), "{out}");
+    assert!(std::fs::read(&db).expect("read db") == original, "the input DB was overwritten");
+
+    // Same for export, through a differently spelled path to the same dir.
+    let db = root.join("block-1.bin");
+    std::fs::write(&db, &original).expect("place db");
+    let dotted = root.join(".").join("sub").join("..");
+    let (d, o) = (db.to_str().expect("utf8"), dotted.to_str().expect("utf8"));
+    let (code, out) = range_cli(&["--range-export", d, o, "4", "8"], &governance_hex);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("inside the output directory"), "{out}");
+    assert!(std::fs::read(&db).expect("read db") == original, "the input DB was overwritten");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&fixture.db_path);
+}
+
+/// Codex round 21 (#273), finding 2: a damaged newest checkpoint must not end
+/// the listing silently. The older readable one is still listed and written,
+/// the damaged height is named, and the exit is non-zero.
+#[tokio::test]
+async fn an_unreadable_checkpoint_is_named_and_fails_the_run() {
+    let fixture = build_fixture("unreadable").await;
+    let governance_hex = {
+        let mut rng = StdRng::seed_from_u64(2_055_215);
+        PublicKey::from_private_key(&PrivateKey::generate(&mut rng)).to_hex()
+    };
+    {
+        // Damage the stored checkpoint at height 8 directly in the table.
+        use redb::ReadableTable;
+        let table: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("checkpoints");
+        let db = redb::Database::open(&fixture.db_path).expect("open fixture db");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let mut t = txn.open_table(table).expect("checkpoints table");
+            assert!(t.get(8u64).expect("get 8").is_some(), "fixture has a checkpoint at 8");
+            t.insert(8u64, b"not a checkpoint".as_slice()).expect("damage 8");
+        }
+        txn.commit().expect("commit");
+    }
+    let out_dir = std::env::temp_dir().join(format!("wrfcoin-r48-unread-{}", fastrand::u64(..)));
+    let (d, o) = (fixture.db_path.to_str().expect("utf8"), out_dir.to_str().expect("utf8"));
+    let (code, out) = range_cli(&["--range-node-checkpoints", d, o, "4"], &governance_hex);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("NODE_CHECKPOINT_UNREADABLE h=8"), "{out}");
+    assert!(out.contains("NODE_CHECKPOINTS held=[4] written=[4] unreadable=[8]"), "{out}");
+    assert!(out_dir.join("cp-4.ckpt").exists(), "the readable checkpoint was not written");
+    assert!(!out_dir.join("cp-8.ckpt").exists(), "the damaged checkpoint was written");
+
+    let _ = std::fs::remove_dir_all(&out_dir);
     let _ = std::fs::remove_file(&fixture.db_path);
 }
