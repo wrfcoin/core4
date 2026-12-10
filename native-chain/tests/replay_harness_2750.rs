@@ -932,6 +932,8 @@ fn range_cli(args: &[&str], governance_hex: &str) -> (i32, String) {
 /// ranges in parallel and require every seam equal. Then tamper one
 /// checkpoint, outside the state root and inside it, and require the seam
 /// check to fail each time — a check never seen failing is not evidence.
+// The writing modes are Unix-only (they fail closed elsewhere).
+#[cfg(unix)]
 #[tokio::test]
 async fn parallel_ranges_join_and_a_tampered_checkpoint_breaks_the_seam() {
     let fixture = build_fixture("range").await;
@@ -1013,5 +1015,289 @@ async fn parallel_ranges_join_and_a_tampered_checkpoint_breaks_the_seam() {
     assert!(out.contains("SEAM_BROKEN"), "{out}");
 
     let _ = std::fs::remove_dir_all(&archive);
+    let _ = std::fs::remove_file(&fixture.db_path);
+}
+
+/// `--range-node-checkpoints` on the producer-built fixture chain (node
+/// checkpoints at 4 and 8): it lists what the DB holds without being told a
+/// tip, writes only the multiples of EVERY, never changes or creates the DB,
+/// and the files it writes are archive checkpoints the range replay accepts.
+// The writing modes are Unix-only (they fail closed elsewhere).
+#[cfg(unix)]
+#[tokio::test]
+async fn node_checkpoints_lists_held_heights_and_writes_usable_archive_checkpoints() {
+    let fixture = build_fixture("nodecp").await;
+    assert_eq!(fixture.blocks, 8, "the fixture is 8 blocks with checkpoints at 4 and 8");
+    let governance_hex = {
+        let mut rng = StdRng::seed_from_u64(2_055_215);
+        PublicKey::from_private_key(&PrivateKey::generate(&mut rng)).to_hex()
+    };
+    let root = std::env::temp_dir().join(format!("wrfcoin-r48-nodecp-{}", fastrand::u64(..)));
+    let archive = root.join("archive");
+    let only8 = root.join("only8");
+    let a = archive.to_str().expect("utf8 path");
+    let db = fixture.db_path.to_str().expect("utf8 path");
+
+    let missing = root.join("missing.redb");
+    let (code, out) = range_cli(
+        &["--range-node-checkpoints", missing.to_str().expect("utf8"), a, "4"],
+        &governance_hex,
+    );
+    assert_ne!(code, 0, "{out}");
+    assert!(!missing.exists(), "the mode created the missing input DB");
+
+    // An archive whose node checkpoints are then removed, so the range
+    // replay below can only pass on the files this mode writes.
+    let (code, out) = range_cli(&["--range-export", db, a, "4", "8"], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    for h in [4, 8] {
+        std::fs::remove_file(archive.join(format!("cp-{h}.ckpt"))).expect("remove exported cp");
+    }
+    let db_before = std::fs::read(&fixture.db_path).expect("read fixture db");
+
+    let (code, out) = range_cli(&["--range-node-checkpoints", db, a, "4"], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("NODE_CHECKPOINTS held=[8, 4] written=[8, 4] unreadable=[] every=4"), "{out}");
+
+    let o8 = only8.to_str().expect("utf8 path");
+    let (code, out) = range_cli(&["--range-node-checkpoints", db, o8, "8"], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("NODE_CHECKPOINTS held=[8, 4] written=[8] unreadable=[] every=8"), "{out}");
+    let mut names: Vec<String> = std::fs::read_dir(&only8)
+        .expect("read only8")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["cp-8.ckpt".to_string()]);
+
+    assert!(
+        std::fs::read(&fixture.db_path).expect("read fixture db") == db_before,
+        "the mode changed the input DB"
+    );
+
+    let (code, out) = range_cli(&["--range-parallel", a, "2"], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("SEAMS_OK: 0..=8 in 2 ranges, 8 blocks"), "{out}");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&fixture.db_path);
+}
+
+/// Codex round 21 (#273), finding 1: an output directory that holds the input
+/// DB under a name the writer produces (`cp-H.ckpt`, `block-1.bin`, ...) must be
+/// refused before anything is written, and the input bytes must survive.
+// The writing modes are Unix-only (they fail closed elsewhere).
+#[cfg(unix)]
+#[tokio::test]
+async fn an_output_directory_holding_the_input_db_is_refused() {
+    let fixture = build_fixture("alias").await;
+    let governance_hex = {
+        let mut rng = StdRng::seed_from_u64(2_055_215);
+        PublicKey::from_private_key(&PrivateKey::generate(&mut rng)).to_hex()
+    };
+    let root = std::env::temp_dir().join(format!("wrfcoin-r48-alias-{}", fastrand::u64(..)));
+    std::fs::create_dir_all(&root).expect("mkdir");
+    let original = std::fs::read(&fixture.db_path).expect("read fixture db");
+
+    // The DB named like the checkpoint the mode would write, in OUT itself.
+    let db = root.join("cp-8.ckpt");
+    std::fs::write(&db, &original).expect("place db");
+    let (d, o) = (db.to_str().expect("utf8"), root.to_str().expect("utf8"));
+    let (code, out) = range_cli(&["--range-node-checkpoints", d, o, "8"], &governance_hex);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("inside the output directory"), "{out}");
+    assert!(std::fs::read(&db).expect("read db") == original, "the input DB was overwritten");
+
+    // Same for export, through a differently spelled path to the same dir.
+    let db = root.join("block-1.bin");
+    std::fs::write(&db, &original).expect("place db");
+    let dotted = root.join(".").join("sub").join("..");
+    let (d, o) = (db.to_str().expect("utf8"), dotted.to_str().expect("utf8"));
+    let (code, out) = range_cli(&["--range-export", d, o, "4", "8"], &governance_hex);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("inside the output directory"), "{out}");
+    assert!(std::fs::read(&db).expect("read db") == original, "the input DB was overwritten");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&fixture.db_path);
+}
+
+/// Codex round 21 (#273), finding 2: a damaged newest checkpoint must not end
+/// the listing silently. The older readable one is still listed and written,
+/// the damaged height is named, and the exit is non-zero.
+// The writing modes are Unix-only (they fail closed elsewhere).
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_checkpoint_is_named_and_fails_the_run() {
+    let fixture = build_fixture("unreadable").await;
+    let governance_hex = {
+        let mut rng = StdRng::seed_from_u64(2_055_215);
+        PublicKey::from_private_key(&PrivateKey::generate(&mut rng)).to_hex()
+    };
+    {
+        // Damage the stored checkpoint at height 8 directly in the table.
+        use redb::ReadableTable;
+        let table: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("checkpoints");
+        let db = redb::Database::open(&fixture.db_path).expect("open fixture db");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let mut t = txn.open_table(table).expect("checkpoints table");
+            assert!(t.get(8u64).expect("get 8").is_some(), "fixture has a checkpoint at 8");
+            t.insert(8u64, b"not a checkpoint".as_slice()).expect("damage 8");
+        }
+        txn.commit().expect("commit");
+    }
+    let out_dir = std::env::temp_dir().join(format!("wrfcoin-r48-unread-{}", fastrand::u64(..)));
+    let (d, o) = (fixture.db_path.to_str().expect("utf8"), out_dir.to_str().expect("utf8"));
+    let (code, out) = range_cli(&["--range-node-checkpoints", d, o, "4"], &governance_hex);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("NODE_CHECKPOINT_UNREADABLE h=8"), "{out}");
+    assert!(out.contains("NODE_CHECKPOINTS held=[4] written=[4] unreadable=[8]"), "{out}");
+    assert!(out_dir.join("cp-4.ckpt").exists(), "the readable checkpoint was not written");
+    assert!(!out_dir.join("cp-8.ckpt").exists(), "the damaged checkpoint was written");
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let _ = std::fs::remove_file(&fixture.db_path);
+}
+
+/// Codex round 22 (#273): the input given as a SYMLINK inside OUT, named like a
+/// file the writer produces, whose target is outside OUT. Resolving the target
+/// alone would let the final rename replace the input's directory entry. It
+/// must be refused, and both the symlink and its target must stay intact.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_input_symlink_inside_the_output_directory_is_refused() {
+    let fixture = build_fixture("symlink").await;
+    let governance_hex = {
+        let mut rng = StdRng::seed_from_u64(2_055_215);
+        PublicKey::from_private_key(&PrivateKey::generate(&mut rng)).to_hex()
+    };
+    let root = std::env::temp_dir().join(format!("wrfcoin-r48-symlink-{}", fastrand::u64(..)));
+    let out_dir = root.join("out");
+    std::fs::create_dir_all(&out_dir).expect("mkdir");
+    let original = std::fs::read(&fixture.db_path).expect("read fixture db");
+
+    for (name, mode) in [
+        ("cp-8.ckpt", "--range-node-checkpoints"),
+        ("block-1.bin", "--range-export"),
+    ] {
+        let link = out_dir.join(name);
+        std::os::unix::fs::symlink(&fixture.db_path, &link).expect("symlink");
+        let (l, o) = (link.to_str().expect("utf8"), out_dir.to_str().expect("utf8"));
+        let args: Vec<&str> = if mode == "--range-export" {
+            vec![mode, l, o, "4", "8"]
+        } else {
+            vec![mode, l, o, "8"]
+        };
+        let (code, out) = range_cli(&args, &governance_hex);
+        assert_ne!(code, 0, "{mode}: {out}");
+        assert!(out.contains("inside the output directory"), "{mode}: {out}");
+        let meta = std::fs::symlink_metadata(&link).expect("link still there");
+        assert!(meta.file_type().is_symlink(), "{mode}: the input symlink was replaced");
+        assert_eq!(std::fs::read_link(&link).expect("read link"), fixture.db_path);
+        assert!(
+            std::fs::read(&fixture.db_path).expect("read db") == original,
+            "{mode}: target changed"
+        );
+        std::fs::remove_file(&link).expect("unlink");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&fixture.db_path);
+}
+
+/// Codex round 23 (#273): every entry the input path RESOLVES THROUGH is
+/// protected, not only the first and last. Two shapes, for both writers:
+/// (a) a symlink chain alias (outside OUT) -> OUT/<generated name> (symlink)
+///     -> the DB outside OUT;
+/// (b) a symlinked parent directory: outside/dirlink -> OUT/<generated name>
+///     (symlink) -> a directory outside OUT holding the DB, input
+///     outside/dirlink/<db>.
+/// Each run is refused, and every link and the DB bytes stay as they were.
+#[cfg(unix)]
+#[tokio::test]
+async fn every_entry_in_the_input_resolution_chain_is_protected() {
+    use std::os::unix::fs::symlink;
+    let fixture = build_fixture("chain").await;
+    let governance_hex = {
+        let mut rng = StdRng::seed_from_u64(2_055_215);
+        PublicKey::from_private_key(&PrivateKey::generate(&mut rng)).to_hex()
+    };
+    let root = std::env::temp_dir().join(format!("wrfcoin-r48-chain-{}", fastrand::u64(..)));
+    let out_dir = root.join("out");
+    let outside = root.join("outside");
+    let real_dir = root.join("real");
+    for d in [&out_dir, &outside, &real_dir] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+    let real_db = real_dir.join("chain.redb");
+    std::fs::copy(&fixture.db_path, &real_db).expect("copy db");
+    let original = std::fs::read(&real_db).expect("read db");
+    let o = out_dir.to_str().expect("utf8").to_string();
+
+    for (name, mode) in [
+        ("cp-8.ckpt", "--range-node-checkpoints"),
+        ("block-1.bin", "--range-export"),
+    ] {
+        let hop = out_dir.join(name);
+        for shape in ["chain", "parent"] {
+            let input = if shape == "chain" {
+                symlink(&real_db, &hop).expect("hop -> db");
+                let alias = outside.join("alias.redb");
+                symlink(&hop, &alias).expect("alias -> hop");
+                alias
+            } else {
+                symlink(&real_dir, &hop).expect("hop -> dir");
+                let dirlink = outside.join("dirlink");
+                symlink(&hop, &dirlink).expect("dirlink -> hop");
+                dirlink.join("chain.redb")
+            };
+            let i = input.to_str().expect("utf8");
+            let args: Vec<&str> = if mode == "--range-export" {
+                vec![mode, i, &o, "4", "8"]
+            } else {
+                vec![mode, i, &o, "8"]
+            };
+            let (code, out) = range_cli(&args, &governance_hex);
+            assert_ne!(code, 0, "{mode} {shape}: {out}");
+            assert!(out.contains("inside the output directory"), "{mode} {shape}: {out}");
+            let meta = std::fs::symlink_metadata(&hop).expect("hop still there");
+            assert!(meta.file_type().is_symlink(), "{mode} {shape}: OUT/{name} was replaced");
+            assert!(
+                std::fs::read(&input).expect("input still opens") == original,
+                "{mode} {shape}: the input path no longer opens the DB"
+            );
+            std::fs::remove_file(&hop).expect("unlink hop");
+            for l in ["alias.redb", "dirlink"] {
+                let _ = std::fs::remove_file(outside.join(l));
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&fixture.db_path);
+}
+
+/// Off Unix both writing modes refuse with the fixed error (review rounds 25
+/// and 27 on #273) and create no output. Runs on non-Unix test hosts only.
+#[cfg(not(unix))]
+#[tokio::test]
+async fn off_unix_the_writing_modes_refuse_and_write_nothing() {
+    let fixture = build_fixture("nonunix").await;
+    let db = fixture.db_path.to_str().expect("utf8 path");
+    for mode in ["--range-export", "--range-node-checkpoints"] {
+        let out_dir =
+            std::env::temp_dir().join(format!("wrfcoin-r48-nonunix-{}", fastrand::u64(..)));
+        let o = out_dir.to_str().expect("utf8 path");
+        let args: Vec<&str> = if mode == "--range-export" {
+            vec![mode, db, o, "4", "8"]
+        } else {
+            vec![mode, db, o, "8"]
+        };
+        let (code, out) = range_cli(&args, "00");
+        assert_ne!(code, 0, "{mode}: {out}");
+        assert!(out.contains("run on Unix only"), "{mode}: {out}");
+        assert!(!out_dir.exists(), "{mode}: created the output directory");
+    }
     let _ = std::fs::remove_file(&fixture.db_path);
 }

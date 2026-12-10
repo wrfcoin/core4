@@ -1793,6 +1793,32 @@ impl Storage {
         }
     }
 
+    /// Every height that has a row in the checkpoint table, ascending, the
+    /// genesis anchor (0) included. Reads keys only: a row that would not
+    /// decode is still listed, unlike [`Self::load_checkpoint_at_or_before`].
+    pub fn checkpoint_heights(&self) -> Result<Vec<u64>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let checkpoints = read_txn.open_table(CHECKPOINTS_TABLE)?;
+        let mut heights = Vec::new();
+        for entry in checkpoints.iter()? {
+            heights.push(entry.map_err(StorageError::RedbStorage)?.0.value());
+        }
+        Ok(heights)
+    }
+
+    /// The checkpoint stored at exactly `height`. `Ok(None)`: no row there.
+    /// A row that does not decrypt or decode is an `Err` naming why, never a
+    /// silent `None` (offline tools must be able to say which one is damaged).
+    pub fn load_checkpoint_at(&self, height: u64) -> Result<Option<State>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let checkpoints = read_txn.open_table(CHECKPOINTS_TABLE)?;
+        let Some(row) = checkpoints.get(height)? else {
+            return Ok(None);
+        };
+        let data = self.decrypt_value(row.value())?;
+        decode_state_checkpoint(&data, height).map(Some)
+    }
+
     /// The base to rebuild the state at reorg fork point `fork_height` from:
     /// the newest checkpoint at or below it, returned only when the
     /// write-ahead log is complete from that checkpoint up, so that

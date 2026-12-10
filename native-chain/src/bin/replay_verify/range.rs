@@ -67,6 +67,8 @@ const WINDOW: u64 = 200;
 pub const USAGE: &str = "usage:
   replay_verify --range-export DB ARCHIVE EVERY TO     write blocks, windows, block 1 and the
                                                        node's own checkpoints at boundaries
+  replay_verify --range-node-checkpoints DB OUT EVERY  list the checkpoints DB holds; write each
+                                                       one at a multiple of EVERY as OUT/cp-H.ckpt
   replay_verify --range-seed ARCHIVE [TO]              one process from genesis: write missing
                                                        checkpoints, check existing ones
   replay_verify --range-worker ARCHIVE A B             replay A+1..=B from cp-A, check against cp-B
@@ -149,10 +151,116 @@ fn sha3_hex(bytes: &[u8]) -> String {
     hex::encode(Sha3_256::digest(bytes))
 }
 
+/// Write `bytes` to `path` through a temporary file that must not exist yet
+/// (`create_new`), so the write can never truncate an existing file, whatever
+/// its name; then rename it into place.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("partial");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    use std::io::Write;
+    let tmp = path.with_extension(format!("partial-{}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    drop(file);
     std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+}
+
+/// Resolve `path` the way the kernel does, one component at a time, following
+/// every symlink hop (at most 40). Returns every directory ENTRY the lookup
+/// passed through (each as its symlink-free parent joined with its name;
+/// intermediate symlinks at any depth included) and the final real path.
+fn resolution_chain(path: &Path) -> Result<(Vec<PathBuf>, PathBuf), String> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+    let mut cur = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::fs::canonicalize(".").map_err(|e| format!("resolve the working directory: {e}"))?
+    };
+    // Each queued item is one component; a symlink's target is spliced in
+    // front of the components still to walk, as the kernel does.
+    let mut queue: VecDeque<PathBuf> = path
+        .components()
+        .map(|c| PathBuf::from(c.as_os_str()))
+        .collect();
+    let (mut entries, mut hops) = (Vec::new(), 0u32);
+    while let Some(part) = queue.pop_front() {
+        match part.components().next() {
+            None | Some(Component::CurDir) => {},
+            Some(Component::RootDir) | Some(Component::Prefix(_)) => cur = PathBuf::from("/"),
+            Some(Component::ParentDir) => {
+                cur.pop();
+            },
+            Some(Component::Normal(name)) => {
+                let entry = cur.join(name);
+                entries.push(entry.clone());
+                let meta = std::fs::symlink_metadata(&entry)
+                    .map_err(|e| format!("open {}: {e}", entry.display()))?;
+                if meta.file_type().is_symlink() {
+                    hops += 1;
+                    if hops > 40 {
+                        return Err(format!("open {}: too many symlink hops", path.display()));
+                    }
+                    let target = std::fs::read_link(&entry)
+                        .map_err(|e| format!("read link {}: {e}", entry.display()))?;
+                    for c in target.components().rev() {
+                        queue.push_front(PathBuf::from(c.as_os_str()));
+                    }
+                } else {
+                    cur = entry;
+                }
+            },
+        }
+    }
+    Ok((entries, cur))
+}
+
+/// Refuse an output directory that overlaps the input DB, so no file this
+/// tool writes or renames can change what the input path opens. Every
+/// directory entry the input path resolves through (its own entry, every
+/// parent, and every symlink hop at any depth, see [`resolution_chain`]) and
+/// its final target must lie outside the resolved output directory, and the
+/// output directory must not lie at or below the target. Creates `out` first
+/// so a path that does not exist yet resolves.
+fn refuse_input_inside_output(db: &Path, out: &Path) -> Result<(), String> {
+    output_guard(cfg!(unix), db, out)
+}
+
+/// Why every writing mode refuses off Unix: the resolver above walks Unix
+/// paths only (a Windows drive or UNC prefix would be lost, and the overlap
+/// check with it), so it fails closed instead of guessing.
+pub const NON_UNIX_OUTPUT_REFUSAL: &str = "refused: --range-export and \
+     --range-node-checkpoints run on Unix only (the input/output overlap guard \
+     does not handle Windows path prefixes)";
+
+/// [`refuse_input_inside_output`] for an explicit platform, so the fail-closed
+/// branch is tested on the Unix hosts that run the tests.
+fn output_guard(unix: bool, db: &Path, out: &Path) -> Result<(), String> {
+    if !unix {
+        return Err(NON_UNIX_OUTPUT_REFUSAL.into());
+    }
+    let (entries, target) = resolution_chain(db)?;
+    std::fs::create_dir_all(out).map_err(|e| format!("mkdir {}: {e}", out.display()))?;
+    let out_real =
+        std::fs::canonicalize(out).map_err(|e| format!("resolve {}: {e}", out.display()))?;
+    let hit = entries
+        .iter()
+        .chain(std::iter::once(&target))
+        .find(|e| e.starts_with(&out_real))
+        .or_else(|| out_real.starts_with(&target).then_some(&target));
+    if let Some(hit) = hit {
+        return Err(format!(
+            "refused: the input DB {} resolves through {}, which is inside the output \
+             directory {} (or contains it); write the output elsewhere",
+            db.display(),
+            hit.display(),
+            out_real.display()
+        ));
+    }
+    Ok(())
 }
 
 fn read_blocks(path: &Path) -> Result<Vec<Block>, String> {
@@ -251,6 +359,72 @@ fn install_protocol_from(block1: &Block) -> Result<(), String> {
     Ok(())
 }
 
+// ----------------------------------------------------------------- node checkpoints
+
+/// List every checkpoint `db` holds (newest first, the genesis anchor left
+/// out) and write each one whose height is a multiple of `every` as
+/// `out/cp-H.ckpt`, in the same archive encoding [`export`] writes. Used to
+/// collect a producer's own checkpoints from an offline DB copy, which holds
+/// only the few checkpoints the node has not yet pruned, at heights the tip
+/// alone decides; no block range or tip has to be known in advance.
+///
+/// `db` is opened read-only ([`Storage::open_read_only`]) and must not lie
+/// inside `out`. Heights are listed from the table's keys, so a checkpoint
+/// that does not decode is named (`NODE_CHECKPOINT_UNREADABLE h=H`), the
+/// readable ones are still written, and the run fails. Prints one
+/// `NODE_CHECKPOINTS held=[..] written=[..] unreadable=[..]` line.
+pub fn node_checkpoints(db: &Path, out: &Path, every: u64) -> Result<(Vec<u64>, Vec<u64>), String> {
+    if every == 0 {
+        return Err("EVERY must be positive".into());
+    }
+    refuse_input_inside_output(db, out)?;
+    let storage = Storage::open_read_only(db).map_err(|e| format!("open {}: {e}", db.display()))?;
+    let block1 = storage
+        .load_blocks_range(1, 1)
+        .map_err(|e| format!("block 1: {e}"))?
+        .into_iter()
+        .next()
+        .ok_or("block 1 missing")?;
+    install_protocol_from(&block1)?;
+
+    let mut heights = storage
+        .checkpoint_heights()
+        .map_err(|e| format!("list checkpoints: {e}"))?;
+    heights.retain(|&h| h > 0);
+    heights.reverse();
+    let (mut held, mut written, mut unreadable) = (Vec::new(), Vec::new(), Vec::new());
+    for h in heights {
+        match storage.load_checkpoint_at(h) {
+            Ok(Some(state)) => {
+                held.push(h);
+                if h % every == 0 {
+                    write_atomic(
+                        &cp_path(out, h),
+                        &encode_checkpoint_archive_bytes(&state, h)
+                            .map_err(|e| format!("encode cp-{h}: {e}"))?,
+                    )?;
+                    written.push(h);
+                }
+            },
+            Ok(None) => return Err(format!("checkpoint {h} vanished while listing")),
+            Err(e) => {
+                println!("NODE_CHECKPOINT_UNREADABLE h={h}: {e}");
+                unreadable.push(h);
+            },
+        }
+    }
+    println!(
+        "NODE_CHECKPOINTS held={held:?} written={written:?} unreadable={unreadable:?} every={every}"
+    );
+    if !unreadable.is_empty() {
+        return Err(format!(
+            "{} checkpoint(s) could not be read: {unreadable:?}",
+            unreadable.len()
+        ));
+    }
+    Ok((held, written))
+}
+
 // ----------------------------------------------------------------- export
 
 /// Write the archive's blocks, windows, block 1, the genesis anchor, and any
@@ -260,7 +434,7 @@ pub fn export(db: &Path, archive: &Path, every: u64, to: u64) -> Result<(), Stri
     if every == 0 || to == 0 {
         return Err("EVERY and TO must be positive".into());
     }
-    std::fs::create_dir_all(archive).map_err(|e| format!("mkdir {}: {e}", archive.display()))?;
+    refuse_input_inside_output(db, archive)?;
     // Read-only by construction: a missing path is refused (never created)
     // and the file is opened read-only by the OS.
     let storage = Storage::open_read_only(db).map_err(|e| format!("open {}: {e}", db.display()))?;
@@ -890,6 +1064,12 @@ pub fn main(args: &[String]) -> i32 {
             },
             _ => Err(USAGE.into()),
         },
+        (Some("--range-node-checkpoints"), Some(db)) => match (arg(2), num(3)) {
+            (Some(o), Some(every)) => {
+                node_checkpoints(Path::new(db), Path::new(o), every).map(|_| 0)
+            },
+            _ => Err(USAGE.into()),
+        },
         (Some("--range-seed"), Some(a)) => {
             let archive = Path::new(a);
             read_boundaries(archive).and_then(|b| {
@@ -944,6 +1124,28 @@ pub fn main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Codex round 25 (#273): off Unix the overlap guard cannot be trusted
+    /// (Windows prefixes), so every writing mode refuses with a fixed error,
+    /// before creating anything. On Unix the same inputs pass.
+    #[test]
+    fn the_output_guard_fails_closed_off_unix() {
+        let root = std::env::temp_dir().join(format!("wrfcoin-r48-guard-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let db = root.join("chain.redb");
+        std::fs::write(&db, b"db").expect("db");
+        let out = root.join("archive");
+        assert_eq!(
+            output_guard(false, &db, &out),
+            Err(NON_UNIX_OUTPUT_REFUSAL.to_string())
+        );
+        assert!(
+            !out.exists(),
+            "the refused guard created the output directory"
+        );
+        assert_eq!(output_guard(true, &db, &out), Ok(()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     const D1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const D2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
