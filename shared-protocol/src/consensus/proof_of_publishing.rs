@@ -2319,6 +2319,8 @@ struct BlockTxValidationAccumulators {
     feeless_tx_count: usize,
     node_bond_lifecycle_count: usize,
     session_key_action_count: usize,
+    /// `NftAction` transactions seen so far (`nft_mutation_v1`).
+    nft_action_count: usize,
     /// Advisory-governance proposals seen so far (`advisory_governance`).
     advisory_proposal_count: usize,
     /// Forecast score transactions seen so far (`forecast_late_score`).
@@ -6684,6 +6686,15 @@ impl ProofOfPublishing {
             // `forecast_late_score_active` and fails closed, so the producer
             // prunes an inapplicable score and a peer rejects a block
             // carrying one.
+            // Weather NFT action. The SAME parse the P2P/WAL extractor uses,
+            // with the block's own height and timestamp, so producer ==
+            // applier == WAL replay. The apply arm is gated on
+            // `nft_mutation_v1` and fails closed.
+            TransactionType::NftAction => {
+                let action = crate::nft::mutation::NftActionPayload::parse(tx)
+                    .ok_or(ConsensusInvariantError::MissingPopPayload { height: block_height, tx_index, tx_type: tx.tx_type })?;
+                Ok(Some(StateTransition::ApplyNftAction { action, block_height, block_timestamp }))
+            },
             TransactionType::ForecastScore => {
                 let payload = crate::consensus::forecast_late_score::ForecastScorePayload::parse(tx)
                     .ok_or(ConsensusInvariantError::MissingPopPayload { height: block_height, tx_index, tx_type: tx.tx_type })?;
@@ -9638,6 +9649,27 @@ impl ProofOfPublishing {
                 .is_some_and(|action| verify_stateless(&action, chain_id).is_ok());
             if !valid {
                 return Some("SP_SESSION_KEYS_AUTHORIZATION".into());
+            }
+        }
+        // Weather NFT action: refused outright below `nft_mutation_v1` (so no
+        // valid pre-activation block can carry one), capped per block, and the
+        // state-free half (shape, bounds, mint/transfer signature) must
+        // verify. The stateful half runs in the apply arm.
+        if tx.tx_type == TransactionType::NftAction {
+            use crate::nft::mutation::{
+                MAX_NFT_ACTIONS_PER_BLOCK, NftActionPayload, nft_mutation_v1_active, verify_stateless,
+            };
+            if !nft_mutation_v1_active(ctx.height) {
+                return Some("SP_NFT_MUTATION_INACTIVE".into());
+            }
+            acc.nft_action_count += 1;
+            if acc.nft_action_count > MAX_NFT_ACTIONS_PER_BLOCK {
+                return Some("SP_NFT_ACTION_BLOCK_CAP".into());
+            }
+            let chain_id = &crate::crypto::chain_binding::ChainIdentity::active().chain_id;
+            let valid = NftActionPayload::parse(tx).is_some_and(|action| verify_stateless(&action, chain_id).is_ok());
+            if !valid {
+                return Some("SP_NFT_ACTION_AUTHORIZATION".into());
             }
         }
         if tx.tx_type == TransactionType::SlashEvidenceReport {

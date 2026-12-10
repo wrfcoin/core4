@@ -50,8 +50,8 @@ fn the_feature_is_registered_at_ordinal_42_schedulable_everywhere_and_unschedule
     // `crypto_agility_v1` (43) and `bft_finality_v1` (44) are appended after
     // `attester_pay_v2` (42).
     // `station_registrar_web_v1` (46) and `passkey_station_owner` (47) follow,
-    // and `weather_contract_v1` (48) is appended last.
-    assert_eq!(ConsensusFeature::ALL.len(), 49);
+    // `weather_contract_v1` (48) follows, and `nft_mutation_v1` (49) is appended last.
+    assert_eq!(ConsensusFeature::ALL.len(), 50);
     // Every earlier ordinal is where it was.
     for (ordinal, earlier) in ConsensusFeature::ALL.iter().enumerate().take(42) {
         assert_eq!(bincode::serialize(earlier).unwrap(), (ordinal as u32).to_le_bytes(), "{earlier}");

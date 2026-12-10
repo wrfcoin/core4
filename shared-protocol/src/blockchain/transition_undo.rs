@@ -10,7 +10,7 @@ use super::{State, StateTransition};
 
 type Undo = Box<dyn FnOnce(&mut State)>;
 pub(super) struct TransitionUndo {
-    records: [Option<Undo>; 82],
+    records: [Option<Undo>; 83],
 }
 
 impl TransitionUndo {
@@ -99,6 +99,7 @@ impl TransitionUndo {
             forecast_late_score: _,
             station_submitters: _,
             attester_payout_bonds: _,
+            weather_nft_ids: _,
         } = state;
         let fields = write_fields(transition);
         macro_rules! capture {
@@ -194,6 +195,7 @@ impl TransitionUndo {
             capture!(forecast_late_score),
             capture!(station_submitters),
             capture!(attester_payout_bonds),
+            capture!(weather_nft_ids),
         ];
         Self { records }
     }
@@ -392,6 +394,7 @@ fn write_fields(transition: &StateTransition) -> &'static [&'static str] {
         RecordGenesisEmissionConfig { .. } => &["genesis_emission_config"],
         ApplyAccountRecovery { .. } => &["account_recovery", "send_allowlists"],
         ApplySessionKeyAction { .. } => &["session_keys"],
+        ApplyNftAction { .. } => &["nfts", "weather_nft_ids"],
         DeclareAuthorization { .. } => &["authorization_declarations"],
         ApplyPaymasterAction { .. } => &["paymasters"],
         ApplyFeatureScheduleExtension { .. } => &["feature_schedule_extensions"],
@@ -500,6 +503,7 @@ fn transition_name(t: &StateTransition) -> &'static str {
         StateTransition::ApplyProducerSettlement { .. } => "ApplyProducerSettlement",
         StateTransition::ApplyAccountRecovery { .. } => "ApplyAccountRecovery",
         StateTransition::ApplySessionKeyAction { .. } => "ApplySessionKeyAction",
+        StateTransition::ApplyNftAction { .. } => "ApplyNftAction",
         StateTransition::DeclareAuthorization { .. } => "DeclareAuthorization",
         StateTransition::ApplyPaymasterAction { .. } => "ApplyPaymasterAction",
         StateTransition::ApplyFeatureScheduleExtension { .. } => "ApplyFeatureScheduleExtension",

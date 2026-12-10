@@ -1142,6 +1142,26 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "nft_mutation_v1_inactive"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "nft_mutation_v1"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "nft_mutation_v1_golden_roots"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "nft_mutation_v1_preimage"
+    },
+    {
+      "package": "wrfcoin-native-chain",
+      "target": "nft_mutation_v1_parity"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "pq_hybrid_sig_v1_stage2b"
     },
     {

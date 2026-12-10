@@ -86,6 +86,15 @@ pub fn extract_transitions(
                     launch_transitions.push(transition.clone()); transitions.push(transition);
                 }
             },
+            // Weather NFT action: the same parse as the PoP producer arm, with
+            // the block's own height and timestamp, so producer == applier ==
+            // WAL replay. The apply arm is gated on `nft_mutation_v1` and fails closed.
+            TransactionType::NftAction => {
+                if let Some(action) = wrfcoin_shared_protocol::nft::mutation::NftActionPayload::parse(tx) {
+                    let transition = StateTransition::ApplyNftAction { action, block_height, block_timestamp };
+                    launch_transitions.push(transition.clone()); transitions.push(transition);
+                }
+            },
             // Forecast late score: the same parse as the PoP producer arm, with
             // the block's own height and timestamp, so producer == applier ==
             // WAL replay. The apply arm is gated and fails closed.

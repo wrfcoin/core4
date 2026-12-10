@@ -1489,6 +1489,14 @@ pub enum ConsensusFeature {
     /// refused and no block, transaction, `State` or `state_root` byte changes.
     /// No transaction type, state field or apply arm reads it yet.
     WeatherContractV1,
+    /// Weather NFTs through blocks (`nft::mutation`): `TransactionType::NftAction`
+    /// mint / transfer / oracle verify, applied by `StateTransition::ApplyNftAction`.
+    /// Appended LAST at wire ordinal 49. Ships UNSCHEDULED and held
+    /// (`schedulable = false`) until the owner flips it. Inactive, every stage
+    /// refuses an `NftAction`, so blocks are exactly what earlier binaries
+    /// produce; an earlier binary does not know the name and stops at the
+    /// activation height.
+    NftMutationV1,
 }
 
 /// The retirement feature for each slot of a `BOND_ADMISSION_KEY_PINS` row,
@@ -1735,6 +1743,7 @@ impl ConsensusFeature {
         Self::StationRegistrarWebV1,
         Self::PasskeyStationOwner,
         Self::WeatherContractV1,
+        Self::NftMutationV1,
     ];
 
     /// The stable name the genesis schedule carries.
@@ -1789,6 +1798,7 @@ impl ConsensusFeature {
             Self::StationRegistrarWebV1 => "station_registrar_web_v1",
             Self::PasskeyStationOwner => "passkey_station_owner",
             Self::WeatherContractV1 => "weather_contract_v1",
+            Self::NftMutationV1 => "nft_mutation_v1",
         }
     }
 
@@ -1892,6 +1902,9 @@ impl ConsensusFeature {
             // transaction type, state field or apply arm. Never schedulable
             // until a reviewed wiring slice and the owner's decision.
             | Self::WeatherContractV1 => false,
+            // Weather NFTs through blocks: wired and gated end to end; held
+            // until the owner flips it (frontend mint/transfer first).
+            | Self::NftMutationV1 => false,
             Self::NodeShareSettlement => node_share_activation_ready(node_genesis_hash),
             Self::DomainSeparatedPreimages
             | Self::AccountAuthorizationDispatch
@@ -2036,6 +2049,8 @@ impl ConsensusFeature {
             // Proof of concept: nothing in admission, classification or apply
             // reads it yet, so a genesis naming it is refused.
             Self::WeatherContractV1 => false,
+            // NFT action admission, block validation and apply read it.
+            Self::NftMutationV1 => true,
             // The contribution reward reads it (late-data reduction).
             Self::LateDataPay => true,
             // The owner-action extractor, admission, apply and the commit check read it.
@@ -2163,11 +2178,13 @@ mod forecast_skill_baseline_tests {
             (47, ConsensusFeature::PasskeyStationOwner),
             // Native parametric weather contracts (PoC), appended at 48.
             (48, ConsensusFeature::WeatherContractV1),
+            // Weather NFTs through blocks, appended at 49.
+            (49, ConsensusFeature::NftMutationV1),
         ] {
             assert_eq!(ConsensusFeature::ALL[ordinal as usize], feature);
             assert_eq!(bincode::serialize(&feature).unwrap(), ordinal.to_le_bytes());
         }
-        assert_eq!(ConsensusFeature::ALL.len(), 49);
+        assert_eq!(ConsensusFeature::ALL.len(), 50);
         assert_eq!(
             ConsensusFeature::ALL[13],
             ConsensusFeature::ScheduleExtension
@@ -3706,6 +3723,7 @@ mod tests {
             ConsensusFeature::TransferFeeBurn,
             ConsensusFeature::ForecastLateScore,
             ConsensusFeature::WeatherContractV1,
+            ConsensusFeature::NftMutationV1,
         ] {
             assert!(!held.schedulable(None), "{held} must not be schedulable yet");
         }

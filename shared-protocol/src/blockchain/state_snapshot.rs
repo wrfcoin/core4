@@ -503,7 +503,9 @@ pub fn export_state_entries(state: &State) -> Result<Vec<(Vec<u8>, Vec<u8>)>, St
             // Station submitter keys: absent while empty (always, until `station_submitter_key`).
             || (name == "station_submitters" && state.station_submitters.is_empty())
             // Attester payout bonds: absent while empty (always, until `attester_pay_v2`).
-            || (name == "attester_payout_bonds" && state.attester_payout_bonds.is_empty()) {
+            || (name == "attester_payout_bonds" && state.attester_payout_bonds.is_empty())
+            // Weather NFT ids: absent while empty (always, until `nft_mutation_v1`).
+            || (name == "weather_nft_ids" && state.weather_nft_ids.is_empty()) {
             continue;
         }
         match value {
@@ -622,6 +624,9 @@ pub fn import_state_entries(
         } else if (name == "send_allowlists" || name == "advisory_proposals" || name == "forecast_late_score" || name == "station_submitters" || name == "attester_payout_bonds") && !carried.contains_key(name) {
             // Omitted by the exporter while empty; any format version.
             Value::Map(Vec::new())
+        } else if name == "weather_nft_ids" && !carried.contains_key(name) {
+            // A set, so an empty array; omitted by the exporter while empty.
+            Value::Array(Vec::new())
         } else if is_node_local(name) {
             (*local_value).clone()
         } else {
@@ -1168,6 +1173,8 @@ mod tests {
         );
         // Attester payout bonds (`attester_pay_v2`): one bound identity.
         s.attester_payout_bonds.insert("cd".repeat(32), [0x5a; 32]);
+        // Weather NFT ids (`nft_mutation_v1`): one minted id.
+        s.weather_nft_ids.insert("wx1-0123456789abcdef0123456789abcdef01234567".into());
         s
     }
 

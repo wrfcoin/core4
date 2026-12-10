@@ -41,3 +41,7 @@ SHA-256: `fc1d257f284cb0b3d12a3380ab5cbc2f1b7b54132074da25712ec835550a30dd`.
 S3 format 13 fixture is the immutable format 12 body plus one absent receipt marker byte 0x00, with header version changed to 13. Old fixture bytes are unchanged.
 
 Format 20 fixture (`checkpoint_state_v20_golden.bin`) is the immutable format 19 body plus the empty attester payout bond map (one u64 zero length, 8 bytes), with header version changed to 20. Old fixture bytes are unchanged.
+
+Format 21 fixture (`checkpoint_state_v21_golden.bin`) is the immutable format 20 body plus the empty weather NFT id set (one u64 zero length, 8 bytes), with header version changed to 21. Old fixture bytes are unchanged.
+
+Legacy-NFT fixture (`checkpoint_state_v20_legacy_nfts_main.bin`) is what the format-20 writer of origin/main a08aa32 writes for a state holding legacy NFTs and attester payout bindings (generated there by the `legacy_nft_checkpoint_written_by_main_reads_as_on_main` test with `WRITE_LEGACY_NFT_FIXTURE=1`). No binary can read it back (NFT properties are a JSON value); the test pins that the reader fails exactly as main does.

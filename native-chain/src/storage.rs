@@ -152,9 +152,11 @@ pub const CHECKPOINT_ENVELOPE_MAGIC: [u8; 8] = *b"WRFCKPT\0";
 /// written only when non-empty; while empty the format-18 or older writer is kept).
 /// Version20 appends the attester payout bond map (`attester_pay_v2`; written
 /// only when non-empty; while empty the format-19 or older writer is kept).
+/// Version21 appends the weather NFT id set (`nft_mutation_v1`; written only
+/// when non-empty; while empty the format-20 or older writer is kept).
 /// Version-3 through version-11 checkpoints
 /// migrate through registered, frozen layouts before decoding.
-pub const CHECKPOINT_FORMAT_VERSION: u32 = 20;
+pub const CHECKPOINT_FORMAT_VERSION: u32 = 21;
 
 /// Maximum number of decoded blocks [`Storage::scan_persisted_blocks`] holds in
 /// memory at once.
@@ -2390,7 +2392,9 @@ fn decode_state_checkpoint_migrating(
                         },
                     }
                 })?;
-            let state = bounded_state_decode(&migrated[header_len..]).map_err(|e| {
+            // Migrated bytes are the older writer's body plus empty appends:
+            // NFT properties are read with that writer's codec.
+            let state = bounded_state_decode(&migrated[header_len..], false).map_err(|e| {
                 StorageError::Serialization(format!(
                     "migrated checkpoint (format {found} -> {CHECKPOINT_FORMAT_VERSION}) at \
                      height {height} does not decode: {e}"
@@ -2409,13 +2413,17 @@ fn decode_state_checkpoint_migrating(
             // appends it empty (five empty maps, 40 zero bytes).
             // Likewise the station submitter state (format 19): two empty maps.
             // Likewise the attester payout bond map (format 20): one empty map.
-            let v19_body = &migrated[header_len..migrated.len() - migrations::EMPTY_ATTESTER_PAYOUT_BONDS_BYTES];
+            // Likewise the weather NFT id set (format 21): one empty set.
+            let v20_body = &migrated[header_len..migrated.len() - migrations::EMPTY_WEATHER_NFT_IDS_BYTES];
+            let v19_body = &v20_body[..v20_body.len() - migrations::EMPTY_ATTESTER_PAYOUT_BONDS_BYTES];
             let v18_body = &v19_body[..v19_body.len() - migrations::EMPTY_STATION_SUBMITTERS_BYTES];
             let v17_body = &v18_body[..v18_body.len() - migrations::EMPTY_FORECAST_LATE_SCORE_BYTES];
             let v16_body = &v17_body[..v17_body.len() - 8];
             let v15_body = &v16_body[..v16_body.len() - 8];
-            let compatible = if !state.attester_payout_bonds.is_empty() {
+            let compatible = if !state.weather_nft_ids.is_empty() {
                 migrated.clone()
+            } else if !state.attester_payout_bonds.is_empty() {
+                migrations::envelope(20, v20_body)
             } else if !state.station_submitters.is_empty() {
                 migrations::envelope(19, v19_body)
             } else if !state.forecast_late_score.is_empty() {
@@ -2443,7 +2451,8 @@ fn decode_state_checkpoint_migrating(
             });
             return Ok((state, pending));
         }
-        return bounded_state_decode(&bytes[header_len..])
+        // Current format: NFT properties are JSON text (format 21).
+        return bounded_state_decode(&bytes[header_len..], true)
             .and_then(|state| { state.validate_node_bond_anchor(height).map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?; Ok((state, None)) })
             .map_err(|e| {
                 StorageCorruptionError::SnapshotUnreadable {
@@ -2471,12 +2480,13 @@ fn decode_state_checkpoint_migrating(
         }
         .into());
     }
-    bounded_state_decode(bytes)
+    // Raw legacy bytes: the pre-envelope writer's codec.
+    bounded_state_decode(bytes, false)
         .or_else(|current_error| {
             // Same deployed format10 without the historical envelope remains
             // readable, using the strict frozen decoder before appending.
             match migrations::migrate_to_current(10, bytes) {
-                Ok(migrated) => bounded_state_decode(&migrated[12..]),
+                Ok(migrated) => bounded_state_decode(&migrated[12..], false),
                 Err(_) => Err(current_error),
             }
         })
@@ -2497,20 +2507,28 @@ fn decode_state_checkpoint_migrating(
 /// error instead of attempting the allocation. Wire-compatible with
 /// `bincode::serialize`'s default config (fixint + trailing bytes allowed);
 /// valid data reads at most its own length, so the limit never binds on it.
-fn bounded_state_decode(bytes: &[u8]) -> Result<State, bincode::Error> {
+///
+/// `nft_properties_as_text` is true only for a body in the current format
+/// (21, written when a weather NFT id exists): `NFTMetadata::properties` is
+/// JSON text there. Every older body is read with the codec its writer used,
+/// the JSON value itself, exactly as before `nft_mutation_v1`.
+fn bounded_state_decode(bytes: &[u8], nft_properties_as_text: bool) -> Result<State, bincode::Error> {
     use bincode::Options;
+    use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::{
+        with_nft_properties_as_value, with_positional_codec,
+    };
     // Positional checkpoint bytes: audit details are JSON text inside them
     // (see `audit_details_codec`).
-    let mut state: State =
-        wrfcoin_shared_protocol::blockchain::state::audit_details_codec::with_positional_codec(
-            || {
-                bincode::DefaultOptions::new()
-                    .with_fixint_encoding()
-                    .allow_trailing_bytes()
-                    .with_limit(bytes.len() as u64)
-                    .deserialize(bytes)
-            },
-        )?;
+    let decode = || {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(bytes.len() as u64)
+            .deserialize(bytes)
+    };
+    let mut state: State = with_positional_codec(|| {
+        if nft_properties_as_text { decode() } else { with_nft_properties_as_value(decode) }
+    })?;
     state.restore_node_emission_runtime()
         .map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?;
     Ok(state)

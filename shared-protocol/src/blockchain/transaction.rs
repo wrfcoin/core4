@@ -192,6 +192,11 @@ pub enum TransactionType {
     /// governance sink (`ProcessGovernanceTransaction`) and refused everywhere
     /// below `crypto_agility_v1 && pq_hybrid_sig_v1 && account_authorization_dispatch`.
     TaggedKeyUpgrade,
+    /// Weather NFT mint / transfer / oracle verify (`nft::mutation::NftActionPayload`
+    /// in `data`), append-only index 46. Refused at admission, producer
+    /// self-screen, block validation and apply unless
+    /// `ConsensusFeature::NftMutationV1` is active.
+    NftAction,
 }
 
 impl fmt::Display for TransactionType {
@@ -241,6 +246,7 @@ impl fmt::Display for TransactionType {
             TransactionType::AdvisoryGovernance => write!(f, "AdvisoryGovernance"),
             TransactionType::ForecastScore => write!(f, "ForecastScore"),
             TransactionType::TaggedKeyUpgrade => write!(f, "TaggedKeyUpgrade"),
+            TransactionType::NftAction => write!(f, "NftAction"),
             TransactionType::SlashEvidenceReport => write!(f, "SlashEvidenceReport"),
             TransactionType::SessionKeyAction => write!(f, "SessionKeyAction"),
         }

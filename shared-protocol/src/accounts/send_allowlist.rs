@@ -629,6 +629,9 @@ pub const fn value_movement(tx_type: TransactionType) -> ValueMovement {
         // moves. The spends they authorize are ordinary `Transfer`s and reach
         // the `BalanceTransfer` guard like any other signer.
         T::SessionKeyAction | T::SecurityKeyAction | T::TaggedKeyUpgrade => V::NotADebit,
+        // Weather NFT mint / transfer / verify (`nft_mutation_v1`): moves an
+        // NFT, never a balance.
+        T::NftAction => V::NotADebit,
         // Credits, protocol records, or types with no state-machine effect on
         // account balances in this binary (the transition extractor and
         // `apply_protocol_transaction` emit nothing that debits for them).
