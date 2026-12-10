@@ -100,6 +100,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "bft_finality_v1",
     "pq_hybrid_sig_v1",
     "station_registrar_web_v1",
+    "passkey_station_owner",
 ];
 
 /// One entry of the known-vulnerable registry: a version that must never be
@@ -376,7 +377,8 @@ mod tests {
                 "crypto_agility_v1",
                 "bft_finality_v1",
                 "pq_hybrid_sig_v1",
-                "station_registrar_web_v1"
+                "station_registrar_web_v1",
+                "passkey_station_owner"
             ]
         );
     }

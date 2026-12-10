@@ -761,6 +761,16 @@ pub struct StationSubmitterKeyPayload {
     /// Present exactly when `submitter_pubkey` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submitter_class: Option<SubmitterClass>,
+    /// `passkey_station_owner`: the owner's passkey approval of this action,
+    /// in place of `owner_pubkey`/`owner_signature` (which are then empty /
+    /// absent). Read leniently and ignored below activation, so a payload a
+    /// binary without the feature parses still parses, with the same result.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::accounts::passkey::deserialize_lenient_passkey"
+    )]
+    pub owner_passkey: Option<crate::accounts::passkey::PasskeyAuthorization>,
 }
 
 /// Does this `station_owner_action_v1` JSON name the `set_submitter_key` action?
@@ -806,7 +816,29 @@ impl StationSubmitterKeyPayload {
             owner_signature: None,
             submitter_pubkey,
             submitter_class,
+            owner_passkey: None,
         }
+    }
+
+    /// `passkey_station_owner`: approve this (well-formed) action with the
+    /// owner's passkey. The caller builds `owner_passkey` from a WebAuthn
+    /// assertion over [`Self::passkey_challenge_with_domain`]; this clears the
+    /// ed25519 owner fields, which a passkey-signed action must not carry.
+    pub fn with_owner_passkey(mut self, approval: crate::accounts::passkey::PasskeyAuthorization) -> Self {
+        self.owner_pubkey = String::new();
+        self.owner_signature = None;
+        self.owner_passkey = Some(approval);
+        self
+    }
+
+    /// The 32-byte WebAuthn challenge a passkey owner signs for this action:
+    /// `sha3(wrfcoin_passkey_station_action_v1 || set_submitter message)`.
+    pub fn passkey_challenge_with_domain(&self, chain_id: &str, network_id: &str) -> Option<[u8; 32]> {
+        let message = self.message_with_domain(chain_id, network_id)?;
+        Some(crate::accounts::passkey_station::passkey_station_challenge(
+            crate::accounts::passkey_station::PASSKEY_STATION_ACTION_DOMAIN,
+            &message,
+        ))
     }
 
     /// The submitter a well-formed `set_submitter_key` names: `Ok(None)` clears,
@@ -857,6 +889,24 @@ impl StationSubmitterKeyPayload {
         let message = self
             .message_with_domain(chain_id, network_id)
             .ok_or(StationOwnerActionRefusal::Malformed)?;
+        // `passkey_station_owner`: a passkey-signed action carries no ed25519
+        // owner key at all. Inactive (or with an ed25519 key present) the
+        // member is ignored and this is the ed25519 check exactly as before.
+        if let Some(passkey) = self.owner_passkey.as_ref().filter(|_| {
+            self.owner_pubkey.is_empty()
+                && self.owner_signature.is_none()
+                && crate::crypto::chain_binding::passkey_station_owner_active(block_height)
+        }) {
+            return verify_passkey_owner_action_fields(
+                &self.tx_kind,
+                &self.station_id,
+                &self.owner_address,
+                passkey,
+                self.expires_at_height,
+                &message,
+                block_height,
+            );
+        }
         verify_owner_action_fields(
             &self.tx_kind,
             &self.station_id,
@@ -867,6 +917,46 @@ impl StationSubmitterKeyPayload {
             &message,
             block_height,
         )
+    }
+}
+
+/// [`verify_owner_action_fields`] for a passkey owner
+/// (`passkey_station_owner`): the same shape and validity-window checks, then
+/// the passkey must derive `owner_address` (pinned rp_id) and approve
+/// `message` under `wrfcoin_passkey_station_action_v1`.
+fn verify_passkey_owner_action_fields(
+    tx_kind: &str,
+    station_id: &str,
+    owner_address: &str,
+    passkey: &crate::accounts::passkey::PasskeyAuthorization,
+    expires_at_height: u64,
+    message: &[u8],
+    block_height: u64,
+) -> Result<(), StationOwnerActionRefusal> {
+    use crate::accounts::passkey_station::{
+        PASSKEY_STATION_ACTION_DOMAIN, PasskeyStationRefusal, verify_station_owner_passkey,
+    };
+    use StationOwnerActionRefusal as R;
+    if tx_kind != StationOwnerActionPayload::TX_KIND
+        || station_id.is_empty()
+        || station_id.chars().any(char::is_whitespace)
+    {
+        return Err(R::Malformed);
+    }
+    if block_height > expires_at_height {
+        return Err(R::Expired);
+    }
+    if expires_at_height > block_height.saturating_add(STATION_OWNER_ACTION_MAX_VALIDITY_BLOCKS) {
+        return Err(R::ValidityTooLong);
+    }
+    match verify_station_owner_passkey(passkey, owner_address, PASSKEY_STATION_ACTION_DOMAIN, message) {
+        Ok(()) => Ok(()),
+        Err(PasskeyStationRefusal::NotOwner | PasskeyStationRefusal::WrongRelyingParty) => {
+            Err(R::OwnerKeyNotBound)
+        },
+        Err(PasskeyStationRefusal::Malformed | PasskeyStationRefusal::BadAssertion) => {
+            Err(R::MissingOrBadOwnerSignature)
+        },
     }
 }
 

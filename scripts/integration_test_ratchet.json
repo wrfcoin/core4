@@ -1114,6 +1114,10 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "passkey_station_owner"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "pinned_key_retirement"
     },
     {
