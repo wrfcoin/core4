@@ -15,6 +15,8 @@ pub mod producer_set;
 pub mod proof_of_publishing;
 pub mod task_orchestrator;
 pub mod validator_set;
+/// Native parametric weather contracts (`weather_contract_v1`), proof of concept.
+pub mod weather_contract;
 pub mod zk_verification;
 /// Verification-work pricing for signature- and proof-heavy transactions (#2143).
 pub mod verify_cost;

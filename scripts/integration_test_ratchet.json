@@ -1153,6 +1153,14 @@
       "target": "pq_hybrid_sig_v1_schedule_crossing"
     },
     {
+      "package": "wrfcoin-shared-protocol",
+      "target": "weather_contract_v1_inactive"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "weather_contract_v1_overlay_inert"
+    },
+    {
       "package": "wrfcoin-privacy",
       "target": "nist_acvp_fips204"
     },

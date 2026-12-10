@@ -153,7 +153,9 @@ fn feature_is_registered_unscheduled_and_not_live_schedulable() {
     assert_eq!(f.name(), "passkey_station_owner");
     assert_eq!(ConsensusFeature::parse("passkey_station_owner"), Some(f));
     assert_eq!(bincode::serialize(&f).unwrap(), 47u32.to_le_bytes(), "appended at ordinal 47");
-    assert_eq!(ConsensusFeature::ALL.last(), Some(&f));
+    assert_eq!(ConsensusFeature::ALL.get(47), Some(&f));
+    // `weather_contract_v1` (48) is appended after it.
+    assert_eq!(ConsensusFeature::ALL.len(), 49);
     assert!(KNOWN_FEATURES.contains(&"passkey_station_owner"));
     assert!(f.has_behaviour());
     assert!(!f.schedulable(None), "not live-schedulable in this slice");

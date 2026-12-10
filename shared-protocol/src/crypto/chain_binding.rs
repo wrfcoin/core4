@@ -1479,6 +1479,16 @@ pub enum ConsensusFeature {
     /// Appended LAST at wire ordinal 47. Unscheduled, and not live-schedulable
     /// until the website/backend side can produce passkey proofs.
     PasskeyStationOwner,
+    /// Native parametric weather contracts (`weather_contract_v1`), proof of
+    /// concept: escrowed policies that pay on an oracle-quorum-signed station
+    /// reading (`consensus::weather_contract`).
+    ///
+    /// Appended LAST at wire ordinal 48 so every earlier enum ordinal (0..=47)
+    /// is unchanged. Registration only: `has_behaviour` and `schedulable` are
+    /// both `false`, so a genesis or a live schedule extension naming it is
+    /// refused and no block, transaction, `State` or `state_root` byte changes.
+    /// No transaction type, state field or apply arm reads it yet.
+    WeatherContractV1,
 }
 
 /// The retirement feature for each slot of a `BOND_ADMISSION_KEY_PINS` row,
@@ -1662,6 +1672,17 @@ pub fn passkey_station_owner_active(height: u64) -> bool {
     feature_active(ConsensusFeature::PasskeyStationOwner, height)
 }
 
+/// Whether `weather_contract_v1` (native parametric weather contracts) is in
+/// force at `height`. **Always `false` in this proof of concept, by
+/// construction:** it does not consult [`feature_active`], so it stays false
+/// whatever schedule data names the feature. The wiring slice replaces this
+/// body with
+/// `feature_active(ConsensusFeature::WeatherContractV1, height)` together with
+/// `has_behaviour` and its crossing test.
+pub const fn weather_contract_v1_active(_height: u64) -> bool {
+    false
+}
+
 impl ConsensusFeature {
     /// Every feature this binary implements, in declaration order.
     pub const ALL: &'static [ConsensusFeature] = &[
@@ -1713,6 +1734,7 @@ impl ConsensusFeature {
         Self::PqHybridSigV1,
         Self::StationRegistrarWebV1,
         Self::PasskeyStationOwner,
+        Self::WeatherContractV1,
     ];
 
     /// The stable name the genesis schedule carries.
@@ -1766,6 +1788,7 @@ impl ConsensusFeature {
             Self::PqHybridSigV1 => "pq_hybrid_sig_v1",
             Self::StationRegistrarWebV1 => "station_registrar_web_v1",
             Self::PasskeyStationOwner => "passkey_station_owner",
+            Self::WeatherContractV1 => "weather_contract_v1",
         }
     }
 
@@ -1864,7 +1887,11 @@ impl ConsensusFeature {
             // Wired and tested; made schedulable in the release that ships it,
             // once the website/backend can produce passkey owner proofs and
             // the determinism differential has passed. The owner signs it.
-            | Self::PasskeyStationOwner => false,
+            | Self::PasskeyStationOwner
+            // Execution-layer proof of concept: pure contract engine only, no
+            // transaction type, state field or apply arm. Never schedulable
+            // until a reviewed wiring slice and the owner's decision.
+            | Self::WeatherContractV1 => false,
             Self::NodeShareSettlement => node_share_activation_ready(node_genesis_hash),
             Self::DomainSeparatedPreimages
             | Self::AccountAuthorizationDispatch
@@ -2006,6 +2033,9 @@ impl ConsensusFeature {
             // The registration step (owner proof + preimage) and the
             // set_submitter_key owner-action check read it.
             Self::PasskeyStationOwner => true,
+            // Proof of concept: nothing in admission, classification or apply
+            // reads it yet, so a genesis naming it is refused.
+            Self::WeatherContractV1 => false,
             // The contribution reward reads it (late-data reduction).
             Self::LateDataPay => true,
             // The owner-action extractor, admission, apply and the commit check read it.
@@ -2131,11 +2161,13 @@ mod forecast_skill_baseline_tests {
             (46, ConsensusFeature::StationRegistrarWebV1),
             // Passkey station owner, appended at 47.
             (47, ConsensusFeature::PasskeyStationOwner),
+            // Native parametric weather contracts (PoC), appended at 48.
+            (48, ConsensusFeature::WeatherContractV1),
         ] {
             assert_eq!(ConsensusFeature::ALL[ordinal as usize], feature);
             assert_eq!(bincode::serialize(&feature).unwrap(), ordinal.to_le_bytes());
         }
-        assert_eq!(ConsensusFeature::ALL.len(), 48);
+        assert_eq!(ConsensusFeature::ALL.len(), 49);
         assert_eq!(
             ConsensusFeature::ALL[13],
             ConsensusFeature::ScheduleExtension
@@ -3603,7 +3635,9 @@ mod tests {
                 feature.has_behaviour(),
                 !matches!(
                     feature,
-                    ConsensusFeature::StakeSubmissionNonce | ConsensusFeature::ForecastLateScore
+                    ConsensusFeature::StakeSubmissionNonce
+                        | ConsensusFeature::ForecastLateScore
+                        | ConsensusFeature::WeatherContractV1
                 ),
                 "{feature}"
             );
@@ -3671,6 +3705,7 @@ mod tests {
             ConsensusFeature::StationCoordinatesFixedPoint,
             ConsensusFeature::TransferFeeBurn,
             ConsensusFeature::ForecastLateScore,
+            ConsensusFeature::WeatherContractV1,
         ] {
             assert!(!held.schedulable(None), "{held} must not be schedulable yet");
         }

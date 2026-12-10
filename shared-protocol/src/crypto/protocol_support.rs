@@ -101,6 +101,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "pq_hybrid_sig_v1",
     "station_registrar_web_v1",
     "passkey_station_owner",
+    "weather_contract_v1",
 ];
 
 /// One entry of the known-vulnerable registry: a version that must never be
@@ -378,7 +379,8 @@ mod tests {
                 "bft_finality_v1",
                 "pq_hybrid_sig_v1",
                 "station_registrar_web_v1",
-                "passkey_station_owner"
+                "passkey_station_owner",
+                "weather_contract_v1"
             ]
         );
     }
