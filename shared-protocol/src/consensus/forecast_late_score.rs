@@ -22,8 +22,8 @@
 //!    [`TrackRecord`] for that station, variable and lead: the signed skills
 //!    of the last [`TRACK_RECORD_LEN`] scored forecasts. A forecaster is paid
 //!    in a bucket only when that record is full and its sum is above
-//!    [`TRACK_RECORD_MIN_SUM`], so payment requires a positive signed average
-//!    skill over the last 20 scored forecasts, not one good bucket. A
+//!    [`TRACK_RECORD_MIN_SUM`], so payment requires a signed average skill
+//!    above 0.40 over the last 20 scored forecasts, not one good bucket. A
 //!    forecast that could have been scored (its commit block has an
 //!    observation in the bucket) but was not enters the record at the
 //!    minimum when its bucket closes.
@@ -113,7 +113,23 @@ pub const MAX_ID_BYTES: usize = 128;
 ///
 /// Every paid lead's reference has a same-hour-yesterday (lag-24) term from a
 /// 48 h window (`late_score::reference_for_lead`).
+///
+/// Pressure is paid at 12 h only ([`is_paid`]).
 pub const LEAD_HOURS: [u32; 2] = [6, 12];
+
+/// Whether forecasts of `variable` at `lead_hours` are recorded, scored and
+/// paid: temperature at 6 h and 12 h, pressure at 12 h.
+///
+/// No 6 h pressure: in a backtest on 30 days of 8 public stations in four
+/// climate bands, a 3 h pressure trend extrapolated 6 h still passed 10 % of
+/// 20-forecast track records at margin 0.50, while a forecaster twice as good
+/// as the reference passed only 86 %. No margin separates them there.
+pub const fn is_paid(variable: LateScoreVariable, lead_hours: u32) -> bool {
+    matches!(
+        (variable, lead_hours),
+        (LateScoreVariable::TemperatureC, 6 | 12) | (LateScoreVariable::PressureHpa, 12)
+    )
+}
 /// A forecast may be scored from its target time plus this many seconds:
 /// 15 minutes of readings plus 20 minutes for them to land and reach quorum.
 pub const SCORE_OPENS_AFTER_SECS: i64 = SCORE_DELAY_SECS;
@@ -130,8 +146,15 @@ pub const PAID_PER_BUCKET: usize = 3;
 /// station, variable and lead.
 pub const TRACK_RECORD_LEN: usize = 20;
 /// A forecaster is paid in a bucket only when its full track record sums to
-/// more than this (signed millionths). Zero: a positive signed average skill.
-pub const TRACK_RECORD_MIN_SUM: i64 = 0;
+/// more than this (signed millionths): margin 0.40, a signed average skill
+/// above 0.40 over [`TRACK_RECORD_LEN`] forecasts (0.40 x 20 x 10^6).
+///
+/// From the same backtest: at 0.40 the best cheap baseline (same hour
+/// yesterday or persistence, nudged past the copy tolerance) passes 5-9 % of
+/// track records at the paid (variable, lead) pairs, and a forecaster twice
+/// as good as the reference passes 99-100 %. At margin 0 the cheap baselines
+/// passed 28-36 %.
+pub const TRACK_RECORD_MIN_SUM: i64 = 8_000_000;
 /// Lowest signed skill a forecast adds to a track record: one forecast can
 /// take away at most as much as a perfect one adds.
 pub const SIGNED_SKILL_FLOOR: i64 = -(SKILL_PRECISION as i64);
@@ -986,6 +1009,10 @@ impl ForecastLateScoreState {
         let Some((variable, value)) = forecast_value(&payload.data) else {
             return false;
         };
+        // An unpaid (variable, lead) is not recorded, like an unpaid lead.
+        if !is_paid(variable, lead_hours) {
+            return false;
+        }
         let Some(target) = target_for(commit_time, lead_hours) else {
             return false;
         };

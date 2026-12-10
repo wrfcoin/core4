@@ -46,7 +46,7 @@ use wrfcoin_shared_protocol::common::types::Address;
 use wrfcoin_shared_protocol::consensus::forecast_late_score::{
     ForecastScorePayload, LateScoreVariable, MAX_FORECASTS_PER_SCORE_TX, MAX_OBSERVATION_SIGNATURES,
     LEAD_HOURS, MAX_WINDOW_READINGS, ObservationAttestation, ObservationSignature, forecast_score_message, score_outpoint,
-    SCORE_OPENS_AFTER_SECS, bucket_closes_at, bucket_hour, target_for,
+    SCORE_OPENS_AFTER_SECS, bucket_closes_at, bucket_hour, is_paid, target_for,
 };
 use wrfcoin_shared_protocol::crypto::signature::{PrivateKey, PublicKey, Signature};
 
@@ -87,6 +87,10 @@ pub fn attest_observation(samples: &[ChainSample], block: &CommitBlock) -> Resul
     let target = target_for(block.commit_time, block.lead_hours)
         .ok_or_else(|| anyhow!("lead must be 6 or 12 hours and commit_time non-negative"))?;
     let variable = block.variable;
+    ensure!(
+        is_paid(variable, block.lead_hours),
+        "pressure is not scored at the 6 h lead (the chain does not record it)"
+    );
 
     let truths = truth_candidates(samples, variable, target);
     let truth = nearest_reading(&truths, target)
