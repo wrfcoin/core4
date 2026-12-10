@@ -5,6 +5,13 @@ const { stationMetadata } = require('./ambient-pipeline.cjs');
 const { normalizeMac, verifyObservationFreshness } = require('./ambient-roster-verifier.cjs');
 
 const REAL_TIME_URL = 'https://api.ecowitt.net/api/v3/device/real_time';
+const WEATHER_FIELDS = [
+    'outdoor.temperature', 'outdoor.humidity', 'outdoor.dew_point', 'pressure.relative', 'pressure.absolute',
+    'wind.wind_speed', 'wind.wind_direction', 'wind.wind_gust', 'rainfall.hourly', 'rainfall_piezo.hourly',
+    'solar_and_uvi.uvi', 'solar_and_uvi.solar',
+].join(',');
+const MAX_RESPONSE_BYTES = 64 * 1024;
+const REQUEST_TIMEOUT_MS = 8000;
 // Ecowitt allows 1 call/sec per API key and 3/sec per application key.
 // Pace the entire reader to cover stations sharing either key.
 const MIN_REQUEST_INTERVAL_MS = 1100;
@@ -73,8 +80,6 @@ function normalizeObservation(data, meta, nowMs, maxAgeMinutes) {
         dew_point_c: value(sample(data.outdoor?.dew_point, TEMPERATURE)),
         uv_index: value(sample(data.solar_and_uvi?.uvi, UVI)),
         solar_radiation_wm2: value(sample(data.solar_and_uvi?.solar, SOLAR)),
-        indoor_temperature_c: value(sample(data.indoor?.temperature, TEMPERATURE)),
-        indoor_humidity_pct: value(sample(data.indoor?.humidity, PERCENT)),
         recorded_at: recordedAt,
     }, pressure, meta, 'ecowitt');
     return { normalized: [reading], stale: false };
@@ -86,6 +91,35 @@ function retryAfterMs(response, nowMs) {
     const seconds = numeric(header);
     if (seconds !== null) return Math.max(0, seconds * 1000);
     return Math.max(0, Date.parse(header) - nowMs) || 0;
+}
+
+async function readResponseJson(response, signal) {
+    if (!response.body) throw new Error('Ecowitt response has no body');
+    if (Number(response.headers.get('content-length')) > MAX_RESPONSE_BYTES) {
+        void response.body.cancel().catch(() => {});
+        throw new Error('Ecowitt response too large');
+    }
+
+    const reader = response.body.getReader();
+    let bytes = 0;
+    const chunks = [];
+    try {
+        while (true) {
+            signal.throwIfAborted();
+            const { done, value } = await reader.read();
+            if (done) break;
+            bytes += value.byteLength;
+            if (bytes > MAX_RESPONSE_BYTES) throw new Error('Ecowitt response too large');
+            chunks.push(value);
+        }
+        signal.throwIfAborted();
+        return JSON.parse(Buffer.concat(chunks, bytes).toString('utf8'));
+    } catch (error) {
+        void reader.cancel().catch(() => {});
+        throw error;
+    } finally {
+        reader.releaseLock();
+    }
 }
 
 function createEcowittReader({
@@ -125,7 +159,7 @@ function createEcowittReader({
             application_key: station.appKey,
             api_key: station.apiKey,
             mac,
-            call_back: 'outdoor,indoor,pressure,wind,rainfall,rainfall_piezo,solar_and_uvi',
+            call_back: WEATHER_FIELDS,
             temp_unitid: '1',
             pressure_unitid: '3',
             wind_speed_unitid: '6',
@@ -135,13 +169,15 @@ function createEcowittReader({
         let payload;
         let retryAfter;
         try {
-            const response = await fetchFn(url, { redirect: 'error', signal: AbortSignal.timeout(8000) });
+            // Real-time is a single snapshot. Never follow redirects or response-provided links.
+            const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+            const response = await fetchFn(url, { redirect: 'error', signal });
             retryAfter = retryAfterMs(response, now());
             if (!response.ok) {
-                await response.body?.cancel().catch(() => {});
+                void response.body?.cancel().catch(() => {});
                 return fail('Ecowitt HTTP request failed', { throttled: response.status === 429, retryAfter });
             }
-            payload = await response.json();
+            payload = await readResponseJson(response, signal);
         } catch (_) {
             // Transport errors and response bodies may contain the credential-bearing URL.
             return fail('Ecowitt request or response failed');

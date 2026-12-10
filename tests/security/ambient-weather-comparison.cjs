@@ -281,8 +281,10 @@ function normalizeMetricReading(reading, pressure, stationMeta, source = 'ambien
         dew_point_c: reading.dew_point_c,
         uv_index: reading.uv_index,
         solar_radiation_wm2: reading.solar_radiation_wm2,
-        indoor_temperature_c: reading.indoor_temperature_c,
-        indoor_humidity_pct: reading.indoor_humidity_pct,
+        ...(source === 'ambient_weather_network' ? {
+            indoor_temperature_c: reading.indoor_temperature_c,
+            indoor_humidity_pct: reading.indoor_humidity_pct,
+        } : {}),
         source,
         source_id: stableSourceId(stationMeta),
         source_device: stationMeta.device_model || 'WS-5000',

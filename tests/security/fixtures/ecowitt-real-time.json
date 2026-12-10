@@ -3,6 +3,10 @@
     "code": 0,
     "time": "1765000999",
     "data": {
+      "indoor": {
+        "temperature": { "time": "1765000100", "unit": "℃", "value": "22.7" },
+        "humidity": { "time": "1765000100", "unit": "%", "value": "47" }
+      },
       "outdoor": {
         "temperature": { "time": "1765000100", "unit": "℃", "value": "3.1" },
         "humidity": { "time": "1765000160", "unit": "%", "value": "80" },
