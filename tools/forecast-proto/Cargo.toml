@@ -1,6 +1,7 @@
 [package]
 name = "wrfcoin-forecast-proto"
 version.workspace = true
+license.workspace = true
 edition = "2021"
 publish = false
 description = "Prototype forecast producer + scorer for the WRFCoin forecast earning loop (2026-09-09)"

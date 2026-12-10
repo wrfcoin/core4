@@ -34,6 +34,9 @@ exclude = [
 
 [workspace.package]
 version = "0.1.0"
+# The repository LICENSE (Apache-2.0). Crates that already declare
+# "MIT OR Apache-2.0" or "MIT" keep their own field.
+license = "Apache-2.0"
 
 # Workspace-wide dependency versions
 [workspace.dependencies]
