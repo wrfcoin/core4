@@ -699,6 +699,95 @@ fn encode_verified_checkpoint(state: &State, height: u64) -> Result<Vec<u8>, Str
     Ok(bytes)
 }
 
+/// redb storage over a file opened READ-ONLY (see [`Storage::open_read_only`]).
+/// Reads come from the file; every write and resize goes to an in-memory
+/// overlay that later reads see, so redb works normally while the file on
+/// disk cannot change.
+#[derive(Debug)]
+struct ReadOnlyOverlayBackend {
+    file: std::sync::Mutex<std::fs::File>,
+    file_len: u64,
+    /// (len, writes in order). Later writes win where they overlap.
+    overlay: std::sync::Mutex<(u64, Vec<(u64, Vec<u8>)>)>,
+}
+
+impl ReadOnlyOverlayBackend {
+    fn new(file: std::fs::File) -> Result<Self, StorageError> {
+        let file_len = file
+            .metadata()
+            .map_err(|e| StorageError::Serialization(format!("stat: {e}")))?
+            .len();
+        Ok(Self {
+            file: std::sync::Mutex::new(file),
+            file_len,
+            overlay: std::sync::Mutex::new((file_len, Vec::new())),
+        })
+    }
+}
+
+fn overlay_lock_error() -> std::io::Error {
+    std::io::Error::other("read-only overlay lock poisoned")
+}
+
+impl redb::StorageBackend for ReadOnlyOverlayBackend {
+    fn len(&self) -> Result<u64, std::io::Error> {
+        Ok(self.overlay.lock().map_err(|_| overlay_lock_error())?.0)
+    }
+
+    fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, std::io::Error> {
+        use std::io::{Read, Seek, SeekFrom};
+        let overlay = self.overlay.lock().map_err(|_| overlay_lock_error())?;
+        let end = offset
+            .checked_add(len as u64)
+            .filter(|&end| end <= overlay.0)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "read past end"))?;
+        let mut buf = vec![0u8; len];
+        // From the file: the part below both its real length and the
+        // overlay length (a shrink hides the tail; a grow reads zeros).
+        let file_end = end.min(self.file_len).min(overlay.0);
+        if offset < file_end {
+            let mut file = self.file.lock().map_err(|_| overlay_lock_error())?;
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut buf[..(file_end - offset) as usize])?;
+        }
+        for (w_off, data) in &overlay.1 {
+            let w_end = w_off + data.len() as u64;
+            let lo = offset.max(*w_off);
+            let hi = end.min(w_end);
+            if lo < hi {
+                buf[(lo - offset) as usize..(hi - offset) as usize]
+                    .copy_from_slice(&data[(lo - w_off) as usize..(hi - w_off) as usize]);
+            }
+        }
+        Ok(buf)
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), std::io::Error> {
+        let mut overlay = self.overlay.lock().map_err(|_| overlay_lock_error())?;
+        if len < overlay.0 {
+            // Bytes past the new end must read as zero if the length grows again.
+            let zeros = vec![0u8; (overlay.0 - len) as usize];
+            overlay.1.push((len, zeros));
+        }
+        overlay.0 = len;
+        Ok(())
+    }
+
+    fn sync_data(&self, _eventual: bool) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
+        let mut overlay = self.overlay.lock().map_err(|_| overlay_lock_error())?;
+        let end = offset + data.len() as u64;
+        if end > overlay.0 {
+            overlay.0 = end;
+        }
+        overlay.1.push((offset, data.to_vec()));
+        Ok(())
+    }
+}
+
 /// Encode `state` as checkpoint bytes for an off-node checkpoint archive
 /// (`replay_verify --range-*`, r4.8 parallel range replay). The bytes are the
 /// same envelope the node writes to its own `checkpoints` table, read back and
@@ -900,6 +989,45 @@ impl Storage {
             encryption,
             wal_sequence,
             checkpoint_interval,
+            pending_migrations: Arc::new(std::sync::Mutex::new(Vec::new())),
+            skipped_checkpoints: Arc::new(std::sync::Mutex::new(Default::default())),
+        })
+    }
+
+    /// Open an EXISTING database for reading only (offline tools such as
+    /// `replay_verify --range-export`). The file is opened read-only by the
+    /// OS, so nothing this handle does can change it: redb's own open-time
+    /// header writes (and any repair of an uncleanly closed file) land in an
+    /// in-memory overlay and are discarded on drop. A missing path is refused,
+    /// never created, and no table is created. Write methods on the returned
+    /// handle change only the overlay; tools must not rely on them.
+    pub fn open_read_only(path: &Path) -> Result<Self, StorageError> {
+        let file = std::fs::File::open(path).map_err(|e| {
+            StorageError::Serialization(format!("open {} read-only: {e}", path.display()))
+        })?;
+        if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            return Err(StorageError::Serialization(format!(
+                "{} is not a database file",
+                path.display()
+            )));
+        }
+        let db = Database::builder().create_with_backend(ReadOnlyOverlayBackend::new(file)?)?;
+        let wal_sequence = {
+            let read_txn = db.begin_read()?;
+            match read_txn.open_table(META_TABLE) {
+                Ok(meta) => match meta.get(META_WAL_SEQ).ok().flatten() {
+                    Some(v) => decode_u64_meta(&decrypt_value(None, v.value())?, META_WAL_SEQ)?,
+                    None => 0,
+                },
+                Err(redb::TableError::TableDoesNotExist(_)) => 0,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        Ok(Self {
+            db: Arc::new(db),
+            encryption: None,
+            wal_sequence,
+            checkpoint_interval: 0,
             pending_migrations: Arc::new(std::sync::Mutex::new(Vec::new())),
             skipped_checkpoints: Arc::new(std::sync::Mutex::new(Default::default())),
         })

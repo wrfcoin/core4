@@ -944,9 +944,24 @@ async fn parallel_ranges_join_and_a_tampered_checkpoint_breaks_the_seam() {
     let a = archive.to_str().expect("utf8 path");
     let db = fixture.db_path.to_str().expect("utf8 path");
 
+    // Export opens the source DB read-only: a missing path is refused and
+    // not created, and an existing DB is byte-for-byte unchanged afterwards.
+    let missing = archive.with_extension("missing.redb");
+    let (code, out) = range_cli(
+        &["--range-export", missing.to_str().expect("utf8"), a, "2", "8"],
+        &governance_hex,
+    );
+    assert_ne!(code, 0, "{out}");
+    assert!(!missing.exists(), "export created the missing input DB");
+    let db_before = std::fs::read(&fixture.db_path).expect("read fixture db");
+
     let (code, out) = range_cli(&["--range-export", db, a, "2", "8"], &governance_hex);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("node_checkpoints=[4, 8]"), "{out}");
+    assert!(
+        std::fs::read(&fixture.db_path).expect("read fixture db") == db_before,
+        "export changed the input DB"
+    );
 
     let (code, out) = range_cli(&["--range-seed", a], &governance_hex);
     assert_eq!(code, 0, "{out}");
@@ -981,6 +996,20 @@ async fn parallel_ranges_join_and_a_tampered_checkpoint_breaks_the_seam() {
     let (code, out) = range_cli(&["--range-parallel", a, "4"], &governance_hex);
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("recomputed root"), "{out}");
+    assert!(out.contains("SEAM_BROKEN"), "{out}");
+
+    // RED 3: the boundary block in a restart window swapped for a different
+    // block at the same height (same hash field). The state checkpoints are
+    // all intact; only the window-vs-archive check can see it.
+    std::fs::rename(archive.join("cp-4.ckpt.orig"), archive.join("cp-4.ckpt")).expect("restore");
+    let (code, out) = range_cli(&["--range-parallel", a, "4"], &governance_hex);
+    assert_eq!(code, 0, "restored archive must pass again: {out}");
+    assert_eq!(out.matches("block=same").count(), 3, "{out}");
+    let (code, out) = range_cli(&["--range-corrupt", a, "4", "window"], &governance_hex);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = range_cli(&["--range-parallel", a, "4"], &governance_hex);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("window-4: block 4 differs from the archived block"), "{out}");
     assert!(out.contains("SEAM_BROKEN"), "{out}");
 
     let _ = std::fs::remove_dir_all(&archive);

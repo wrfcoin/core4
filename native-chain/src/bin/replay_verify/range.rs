@@ -36,9 +36,10 @@
 //!
 //! The ranges must tile 0..=TARGET with no gap or overlap, the first must start
 //! at the genesis anchor, every worker must have replayed exactly B-A blocks
-//! and asserted at least one committed root, and at every seam the bytes,
-//! digest and root that range k ENDED on must be the bytes, digest and root
-//! range k+1 STARTED from. That is what turns N passing ranges into one claim
+//! and changed the state, and at every seam the checkpoint bytes, digest,
+//! root AND boundary block hash that range k ENDED on must be the ones range
+//! k+1 STARTED from. A worker's restart window must equal the archived blocks
+//! it covers, so both sides of a seam stand on one block history. That is what turns N passing ranges into one claim
 //! about 0..=TARGET; a worker that replays nothing, or starts from a file other
 //! than the one its neighbour was compared against, fails the seam.
 
@@ -70,7 +71,8 @@ pub const USAGE: &str = "usage:
                                                        checkpoints, check existing ones
   replay_verify --range-worker ARCHIVE A B             replay A+1..=B from cp-A, check against cp-B
   replay_verify --range-parallel ARCHIVE JOBS [TO]     all ranges in parallel + seam check
-  replay_verify --range-corrupt ARCHIVE H root|nonroot test only: tamper cp-H (keeps cp-H.ckpt.orig)";
+  replay_verify --range-corrupt ARCHIVE H root|nonroot|window
+                                                       test only: tamper cp-H or window-H (keeps a .orig)";
 
 /// One worker's report. Every field is a fact the seam check reads.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -88,6 +90,9 @@ pub struct RangeResult {
     /// axiom), `header` (block A's committed root matched), or `none` (block
     /// A carries no commitment: chain 888 today; only the seam vouches).
     pub start_anchor: String,
+    /// Hash of block A as the worker's restart window holds it (`genesis` for
+    /// A = 0). The window must equal the archived blocks it covers.
+    pub start_tip_hash: String,
     /// SHA3-256 of the checkpoint file bytes the worker compared its end to.
     pub end_file_sha3: String,
     /// Canonical digest of the decoded end checkpoint.
@@ -95,6 +100,8 @@ pub struct RangeResult {
     /// Canonical digest of the state this worker replayed to.
     pub final_digest: String,
     pub final_root: String,
+    /// Hash of block B, the last block this worker replayed.
+    pub end_tip_hash: String,
     pub ok: bool,
     pub error: Option<String>,
     // determinism-ok: offline tool; elapsed wall time is reported only, never part of a verdict
@@ -112,10 +119,12 @@ impl RangeResult {
             start_digest: String::new(),
             start_root: String::new(),
             start_anchor: String::new(),
+            start_tip_hash: String::new(),
             end_file_sha3: String::new(),
             end_checkpoint_digest: String::new(),
             final_digest: String::new(),
             final_root: String::new(),
+            end_tip_hash: String::new(),
             ok: false,
             error: Some(error),
             // determinism-ok: offline tool; elapsed wall time is reported only, never part of a verdict
@@ -149,6 +158,30 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 fn read_blocks(path: &Path) -> Result<Vec<Block>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     bincode::deserialize(&bytes).map_err(|e| format!("decode {}: {e}", path.display()))
+}
+
+/// Blocks `lo..=hi` from the archive's `blocks-A-B.bin` files (the same bytes
+/// the range workers replay).
+fn archived_blocks(
+    archive: &Path,
+    boundaries: &[u64],
+    lo: u64,
+    hi: u64,
+) -> Result<Vec<Block>, String> {
+    let mut out = Vec::new();
+    for pair in boundaries.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if b < lo || a + 1 > hi {
+            continue;
+        }
+        out.extend(
+            read_blocks(&blocks_path(archive, a, b))?
+                .into_iter()
+                .filter(|blk| blk.height >= lo && blk.height <= hi),
+        );
+    }
+    check_contiguous(&out, lo, hi)?;
+    Ok(out)
 }
 
 pub fn read_boundaries(archive: &Path) -> Result<Vec<u64>, String> {
@@ -214,14 +247,16 @@ fn install_protocol_from(block1: &Block) -> Result<(), String> {
 // ----------------------------------------------------------------- export
 
 /// Write the archive's blocks, windows, block 1, the genesis anchor, and any
-/// checkpoint the node itself stored at a boundary. Reads `db` only.
+/// checkpoint the node itself stored at a boundary. `db` is opened read-only
+/// ([`Storage::open_read_only`]): export never creates or changes it.
 pub fn export(db: &Path, archive: &Path, every: u64, to: u64) -> Result<(), String> {
     if every == 0 || to == 0 {
         return Err("EVERY and TO must be positive".into());
     }
     std::fs::create_dir_all(archive).map_err(|e| format!("mkdir {}: {e}", archive.display()))?;
-    // Interval only matters for writing checkpoints; this only reads.
-    let storage = Storage::open(db, 100).map_err(|e| format!("open {}: {e}", db.display()))?;
+    // Read-only by construction: a missing path is refused (never created)
+    // and the file is opened read-only by the OS.
+    let storage = Storage::open_read_only(db).map_err(|e| format!("open {}: {e}", db.display()))?;
     let mut boundaries: Vec<u64> = (0..=to).step_by(every as usize).collect();
     if *boundaries.last().unwrap_or(&0) != to {
         boundaries.push(to);
@@ -326,10 +361,11 @@ enum Mode {
     Seed,
 }
 
-fn start_chain(
-    archive: &Path,
-    from: u64,
-) -> Result<(Blockchain, String, String, String, &'static str), String> {
+/// What a worker starts from: chain, cp file SHA3, digest, root, anchor,
+/// tip block hash.
+type Start = (Blockchain, String, String, String, &'static str, String);
+
+fn start_chain(archive: &Path, boundaries: &[u64], from: u64) -> Result<Start, String> {
     let (_bytes, sha, state) = load_cp(archive, from)?;
     let stored = state.state_root.to_string();
     let recomputed = recomputed_root(&state);
@@ -340,14 +376,28 @@ fn start_chain(
     }
     let digest = canonical_digest(&state)?;
     let mut anchor = "genesis";
+    let mut tip_hash = "genesis".to_string();
     let chain = if from == 0 {
         // The genesis anchor is the axiom, as in the from-genesis replay.
         let mut chain = Blockchain::default();
         chain.state = state;
         chain
     } else {
+        let lo = from.saturating_sub(WINDOW - 1).max(1);
         let window = read_blocks(&window_path(archive, from))?;
-        check_contiguous(&window, from.saturating_sub(WINDOW - 1).max(1), from)?;
+        check_contiguous(&window, lo, from)?;
+        // The restart window is a separate file: it must be exactly the
+        // archived blocks (the ones the left neighbour replayed), or a range
+        // could start on a history its neighbour never applied.
+        let archived = archived_blocks(archive, boundaries, lo, from)?;
+        for (w, a) in window.iter().zip(&archived) {
+            if canonical_digest(w)? != canonical_digest(a)? {
+                return Err(format!(
+                    "window-{from}: block {} differs from the archived block at that height",
+                    w.height
+                ));
+            }
+        }
         let tip_block = window.last().ok_or("empty window")?;
         // A block that commits to a root anchors the checkpoint on chain.
         // One that does not (chain 888 so far: no block carries the
@@ -364,11 +414,12 @@ fn start_chain(
         let tip = tip_block
             .hash
             .ok_or_else(|| format!("block {from} has no hash"))?;
+        tip_hash = tip.to_string();
         let window: BTreeMap<u64, Block> = window.into_iter().map(|b| (b.height, b)).collect();
         Blockchain::from_persisted(from, tip, state, window, from, 0)
     };
     refresh_schedule_from_canonical_state(&chain.state, "replay_verify range anchor");
-    Ok((chain, sha, digest, stored, anchor))
+    Ok((chain, sha, digest, stored, anchor, tip_hash))
 }
 
 fn run_range(archive: &Path, from: u64, to: u64, mode: Mode) -> RangeResult {
@@ -391,13 +442,15 @@ fn run_range_inner(archive: &Path, from: u64, to: u64, mode: Mode) -> Result<Ran
         return Err(format!("{from} and {to} must both be archive boundaries"));
     }
     install_protocol(archive)?;
-    let (mut chain, start_sha, start_digest, start_root, anchor) = start_chain(archive, from)?;
+    let (mut chain, start_sha, start_digest, start_root, anchor, start_tip) =
+        start_chain(archive, &boundaries, from)?;
 
     let mut result = RangeResult::failed(from, to, String::new());
     result.start_file_sha3 = start_sha;
     result.start_digest = start_digest;
     result.start_root = start_root;
     result.start_anchor = anchor.to_string();
+    result.start_tip_hash = start_tip;
     result.error = None;
 
     let inner: Vec<u64> = boundaries
@@ -421,7 +474,11 @@ fn run_range_inner(archive: &Path, from: u64, to: u64, mode: Mode) -> Result<Ran
                     ));
                 },
             }
+            let hash = block
+                .hash
+                .ok_or_else(|| format!("block {height} has no hash"))?;
             commit_replayed_block(&mut chain, block)?;
+            result.end_tip_hash = hash.to_string();
             result.blocks_replayed += 1;
         }
         if mode == Mode::Seed {
@@ -583,6 +640,11 @@ pub fn check_seams(target: u64, results: &[RangeResult]) -> Vec<String> {
         if k.final_root != n.start_root {
             failures.push(format!("{seam}: state root differs across the seam"));
         }
+        if k.end_tip_hash.is_empty() || k.end_tip_hash != n.start_tip_hash {
+            failures.push(format!(
+                "{seam}: the block the range ended on is not the block the next range's window ends on"
+            ));
+        }
     }
     failures
 }
@@ -690,7 +752,7 @@ fn parallel(archive: &Path, jobs: usize, to: Option<u64>) -> Result<bool, String
     for pair in sorted.windows(2) {
         let (k, n) = (&pair[0], &pair[1]);
         println!(
-            "SEAM h={} file={} digest={} root={}",
+            "SEAM h={} file={} digest={} root={} block={}",
             k.to,
             if k.end_file_sha3 == n.start_file_sha3 {
                 "same"
@@ -703,6 +765,11 @@ fn parallel(archive: &Path, jobs: usize, to: Option<u64>) -> Result<bool, String
                 "DIFFERENT"
             },
             if !k.final_root.is_empty() && k.final_root == n.start_root {
+                "same"
+            } else {
+                "DIFFERENT"
+            },
+            if !k.end_tip_hash.is_empty() && k.end_tip_hash == n.start_tip_hash {
                 "same"
             } else {
                 "DIFFERENT"
@@ -721,7 +788,7 @@ fn parallel(archive: &Path, jobs: usize, to: Option<u64>) -> Result<bool, String
         let blocks: u64 = results.iter().map(|r| r.blocks_replayed).sum();
         let roots: u64 = results.iter().map(|r| r.roots_asserted).sum();
         println!(
-            "SEAMS_OK: 0..={target} in {} ranges, {blocks} blocks, {roots} committed roots, {} seams equal (file, full-state digest, root)",
+            "SEAMS_OK: 0..={target} in {} ranges, {blocks} blocks, {roots} committed roots, {} seams equal (file, full-state digest, root, boundary block)",
             results.len(),
             results.len() - 1
         );
@@ -739,6 +806,29 @@ fn parallel(archive: &Path, jobs: usize, to: Option<u64>) -> Result<bool, String
 
 fn corrupt(archive: &Path, h: u64, kind: &str) -> Result<(), String> {
     install_protocol(archive)?;
+    if kind == "window" {
+        // Swap the boundary block in window-H for a different block at the
+        // same height that keeps the original hash field: only a comparison
+        // with the archived blocks can see it.
+        let path = window_path(archive, h);
+        let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let backup = path.with_extension("bin.orig");
+        if !backup.exists() {
+            write_atomic(&backup, &bytes)?;
+        }
+        let mut window = read_blocks(&path)?;
+        let tip = window.last_mut().ok_or("empty window")?;
+        tip.metadata.insert("r48-corrupt".into(), "swapped".into());
+        write_atomic(
+            &path,
+            &bincode::serialize(&window).map_err(|e| e.to_string())?,
+        )?;
+        println!(
+            "CORRUPTED window-{h} kind=window backup={}",
+            backup.display()
+        );
+        return Ok(());
+    }
     let (bytes, _, mut state) = load_cp(archive, h)?;
     let backup = cp_path(archive, h).with_extension("ckpt.orig");
     if !backup.exists() {
@@ -848,10 +938,16 @@ mod tests {
             start_digest: s.into(),
             start_root: format!("root-{s}"),
             start_anchor: if from == 0 { "genesis" } else { "none" }.into(),
+            start_tip_hash: if from == 0 {
+                "genesis".into()
+            } else {
+                format!("blk-{from}")
+            },
             end_file_sha3: e.into(),
             end_checkpoint_digest: e.into(),
             final_digest: e.into(),
             final_root: format!("root-{e}"),
+            end_tip_hash: format!("blk-{to}"),
             ok: true,
             error: None,
             wall_secs: 1.0,
@@ -930,6 +1026,27 @@ mod tests {
             f.iter()
                 .any(|f| f.contains("full-state digest differs across the seam")),
             "{f:?}"
+        );
+    }
+
+    /// Codex #272: equal state on both sides of a seam is not enough; both
+    /// sides must stand on the same block at the boundary height.
+    #[test]
+    fn a_seam_with_a_swapped_boundary_block_fails() {
+        let mut v = good();
+        v[1].start_tip_hash = "blk-other".into();
+        let f = check_seams(20, &v);
+        assert!(
+            f.iter()
+                .any(|f| f.contains("seam at 10: the block the range ended on")),
+            "{f:?}"
+        );
+        let mut v = good();
+        v[0].end_tip_hash = String::new();
+        v[1].start_tip_hash = String::new();
+        assert!(
+            !check_seams(20, &v).is_empty(),
+            "blank hashes are not a match"
         );
     }
 

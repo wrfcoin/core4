@@ -14,15 +14,19 @@
 //! - structs: field names and values in declaration order;
 //! - enums: variant name and payload;
 //! - maps: entries encoded independently, then SORTED by their encoding;
-//! - sequences (including sets, which serde cannot tell apart from vectors):
-//!   elements encoded independently, then SORTED by their encoding;
+//! - sequences: elements in their ORDER, except inside the struct fields named
+//!   in [`UNORDERED_FIELDS`] (hash sets, whose serialized order depends on
+//!   insertion history and capacity), where elements are encoded
+//!   independently and SORTED. Order is content for the rest: `audit_events`,
+//!   `producer_set_history` and other Vecs outside the state root are drained
+//!   or read by position, so a reorder must change the digest;
 //! - every node is length-prefixed and type-tagged, so different shapes
 //!   cannot collide by concatenation.
 //!
-//! Consequence, stated honestly: two values whose only difference is the
-//! ORDER of a sequence get the same digest. Content (which elements, how many,
-//! every byte of each) is exact. Ordered consensus data is covered by the state
-//! root, which the range replay checks as well.
+//! Fail-closed by construction: a hash-set field missing from the list is
+//! digested in iteration order, which can only make two equal states DIFFER
+//! (a spurious seam failure), never make two different states agree. A field
+//! wrongly listed would hide reorders of that field only.
 //!
 //! `#[serde(skip)]` fields are not serialized, so they are not in the digest —
 //! the same fields a node loses when it restarts from a checkpoint.
@@ -38,7 +42,7 @@ pub fn canonical_digest<T: Serialize + ?Sized>(value: &T) -> Result<String, Stri
 
 /// The canonical encoding itself (tests and diagnostics).
 pub fn canonical_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, String> {
-    value.serialize(Canon).map_err(|e| e.0)
+    value.serialize(Canon::ORDERED).map_err(|e| e.0)
 }
 
 #[derive(Debug)]
@@ -97,7 +101,37 @@ const T_STRUCT: u8 = 21;
 const T_STRUCT_VARIANT: u8 = 22;
 const T_MAP_ENTRY: u8 = 23;
 
-struct Canon;
+/// `(struct, field)` pairs whose sequences are unordered sets (`FxHashSet` /
+/// `HashSet`) in the types a checkpointed `State` serializes. Sequences
+/// anywhere under one of these fields (until a nested struct) are sorted.
+pub const UNORDERED_FIELDS: &[(&str, &str)] = &[
+    ("State", "oracle_set"),
+    ("State", "privacy_commitments"),
+    ("State", "privacy_spent_key_images"),
+    ("State", "privacy_spent_nullifiers"),
+    ("State", "privacy_disclosure_ids"),
+    ("State", "spent_oracle_nonces"),
+    ("State", "reward_claim_key_images"),
+    ("State", "slashing_evidence_seen"),
+    ("State", "gamification_claims_seen"),
+    ("GovernanceParameters", "oracle_set"),
+    ("ContributorTierPolicy", "trusted_provider_station_ids"),
+    ("CommitRevealState", "replay_keys"),
+    ("OracleRegistry", "oracle_set"),
+    ("RelayQueue", "pending_ids"),
+    ("RelayQueue", "processed_ids"),
+];
+
+/// The serializer. `sort_seqs` is true only under an [`UNORDERED_FIELDS`]
+/// field; a nested struct decides again for its own fields.
+#[derive(Clone, Copy)]
+struct Canon {
+    sort_seqs: bool,
+}
+
+impl Canon {
+    const ORDERED: Canon = Canon { sort_seqs: false };
+}
 
 /// Collects element encodings of a compound value.
 pub struct Compound {
@@ -108,16 +142,28 @@ pub struct Compound {
     /// Sort the items (maps and sequences) or keep declaration order.
     sort: bool,
     pending_key: Option<Vec<u8>>,
+    /// Serializer for the elements / values (maps and sequences pass their
+    /// own context down; tuples and structs start ordered).
+    child: Canon,
+    /// The struct name, for [`UNORDERED_FIELDS`] lookups of its fields.
+    struct_name: &'static str,
 }
 
 impl Compound {
-    fn new(tag: u8, prefix: Vec<u8>, sort: bool) -> Self {
+    fn new(tag: u8, prefix: Vec<u8>, sort: bool, child: Canon) -> Self {
         Compound {
             tag,
             prefix,
             items: Vec::new(),
             sort,
             pending_key: None,
+            child,
+            struct_name: "",
+        }
+    }
+    fn field_serializer(&self, key: &'static str) -> Canon {
+        Canon {
+            sort_seqs: UNORDERED_FIELDS.contains(&(self.struct_name, key)),
         }
     }
     fn finish(self) -> Result<Vec<u8>, CanonError> {
@@ -206,7 +252,7 @@ impl ser::Serializer for Canon {
         Ok(node(T_NONE, &[]))
     }
     fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Vec<u8>, CanonError> {
-        Ok(node(T_SOME, &value.serialize(Canon)?))
+        Ok(node(T_SOME, &value.serialize(self)?))
     }
     fn serialize_unit(self) -> Result<Vec<u8>, CanonError> {
         Ok(node(T_UNIT, &[]))
@@ -230,7 +276,7 @@ impl ser::Serializer for Canon {
         value: &T,
     ) -> Result<Vec<u8>, CanonError> {
         let mut body = name(n);
-        body.extend_from_slice(&value.serialize(Canon)?);
+        body.extend_from_slice(&value.serialize(self)?);
         Ok(node(T_NEWTYPE_STRUCT, &body))
     }
     fn serialize_newtype_variant<T: Serialize + ?Sized>(
@@ -242,17 +288,22 @@ impl ser::Serializer for Canon {
     ) -> Result<Vec<u8>, CanonError> {
         let mut body = name(n);
         body.extend_from_slice(&name(variant));
-        body.extend_from_slice(&value.serialize(Canon)?);
+        body.extend_from_slice(&value.serialize(Canon::ORDERED)?);
         Ok(node(T_NEWTYPE_VARIANT, &body))
     }
     fn serialize_seq(self, _len: Option<usize>) -> Result<Compound, CanonError> {
-        Ok(Compound::new(T_SEQ, Vec::new(), true))
+        Ok(Compound::new(T_SEQ, Vec::new(), self.sort_seqs, self))
     }
     fn serialize_tuple(self, _len: usize) -> Result<Compound, CanonError> {
-        Ok(Compound::new(T_TUPLE, Vec::new(), false))
+        Ok(Compound::new(T_TUPLE, Vec::new(), false, Canon::ORDERED))
     }
     fn serialize_tuple_struct(self, n: &'static str, _len: usize) -> Result<Compound, CanonError> {
-        Ok(Compound::new(T_TUPLE_STRUCT, name(n), false))
+        Ok(Compound::new(
+            T_TUPLE_STRUCT,
+            name(n),
+            false,
+            Canon::ORDERED,
+        ))
     }
     fn serialize_tuple_variant(
         self,
@@ -263,13 +314,20 @@ impl ser::Serializer for Canon {
     ) -> Result<Compound, CanonError> {
         let mut prefix = name(n);
         prefix.extend_from_slice(&name(variant));
-        Ok(Compound::new(T_TUPLE_VARIANT, prefix, false))
+        Ok(Compound::new(
+            T_TUPLE_VARIANT,
+            prefix,
+            false,
+            Canon::ORDERED,
+        ))
     }
     fn serialize_map(self, _len: Option<usize>) -> Result<Compound, CanonError> {
-        Ok(Compound::new(T_MAP, Vec::new(), true))
+        Ok(Compound::new(T_MAP, Vec::new(), true, self))
     }
     fn serialize_struct(self, n: &'static str, _len: usize) -> Result<Compound, CanonError> {
-        Ok(Compound::new(T_STRUCT, name(n), false))
+        let mut c = Compound::new(T_STRUCT, name(n), false, Canon::ORDERED);
+        c.struct_name = n;
+        Ok(c)
     }
     fn serialize_struct_variant(
         self,
@@ -280,7 +338,12 @@ impl ser::Serializer for Canon {
     ) -> Result<Compound, CanonError> {
         let mut prefix = name(n);
         prefix.extend_from_slice(&name(variant));
-        Ok(Compound::new(T_STRUCT_VARIANT, prefix, false))
+        Ok(Compound::new(
+            T_STRUCT_VARIANT,
+            prefix,
+            false,
+            Canon::ORDERED,
+        ))
     }
 }
 
@@ -288,7 +351,7 @@ impl ser::SerializeSeq for Compound {
     type Ok = Vec<u8>;
     type Error = CanonError;
     fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), CanonError> {
-        self.items.push(value.serialize(Canon)?);
+        self.items.push(value.serialize(self.child)?);
         Ok(())
     }
     fn end(self) -> Result<Vec<u8>, CanonError> {
@@ -299,7 +362,7 @@ impl ser::SerializeTuple for Compound {
     type Ok = Vec<u8>;
     type Error = CanonError;
     fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), CanonError> {
-        self.items.push(value.serialize(Canon)?);
+        self.items.push(value.serialize(self.child)?);
         Ok(())
     }
     fn end(self) -> Result<Vec<u8>, CanonError> {
@@ -310,7 +373,7 @@ impl ser::SerializeTupleStruct for Compound {
     type Ok = Vec<u8>;
     type Error = CanonError;
     fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), CanonError> {
-        self.items.push(value.serialize(Canon)?);
+        self.items.push(value.serialize(self.child)?);
         Ok(())
     }
     fn end(self) -> Result<Vec<u8>, CanonError> {
@@ -321,7 +384,7 @@ impl ser::SerializeTupleVariant for Compound {
     type Ok = Vec<u8>;
     type Error = CanonError;
     fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), CanonError> {
-        self.items.push(value.serialize(Canon)?);
+        self.items.push(value.serialize(self.child)?);
         Ok(())
     }
     fn end(self) -> Result<Vec<u8>, CanonError> {
@@ -335,7 +398,7 @@ impl ser::SerializeMap for Compound {
         if self.pending_key.is_some() {
             return Err(CanonError("two map keys in a row".into()));
         }
-        self.pending_key = Some(key.serialize(Canon)?);
+        self.pending_key = Some(key.serialize(self.child)?);
         Ok(())
     }
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), CanonError> {
@@ -344,7 +407,7 @@ impl ser::SerializeMap for Compound {
             .take()
             .ok_or_else(|| CanonError("map value without a key".into()))?;
         let mut entry = key;
-        entry.extend_from_slice(&value.serialize(Canon)?);
+        entry.extend_from_slice(&value.serialize(self.child)?);
         self.items.push(node(T_MAP_ENTRY, &entry));
         Ok(())
     }
@@ -361,7 +424,7 @@ impl ser::SerializeStruct for Compound {
         value: &T,
     ) -> Result<(), CanonError> {
         let mut field = name(key);
-        field.extend_from_slice(&value.serialize(Canon)?);
+        field.extend_from_slice(&value.serialize(self.field_serializer(key))?);
         self.items.push(field);
         Ok(())
     }
@@ -384,7 +447,7 @@ impl ser::SerializeStructVariant for Compound {
         value: &T,
     ) -> Result<(), CanonError> {
         let mut field = name(key);
-        field.extend_from_slice(&value.serialize(Canon)?);
+        field.extend_from_slice(&value.serialize(Canon::ORDERED)?);
         self.items.push(field);
         Ok(())
     }
@@ -396,12 +459,12 @@ impl ser::SerializeStructVariant for Compound {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
 
     #[derive(serde::Serialize)]
     struct Sample {
         a: HashMap<String, u64>,
-        b: HashSet<[u8; 4]>,
+        b: BTreeSet<[u8; 4]>,
         c: Vec<u32>,
         d: Option<String>,
     }
@@ -459,6 +522,62 @@ mod tests {
         let x: BTreeMap<&str, &str> = [("ab", "c")].into_iter().collect();
         let y: BTreeMap<&str, &str> = [("a", "bc")].into_iter().collect();
         assert_ne!(canonical_digest(&x).unwrap(), canonical_digest(&y).unwrap());
+    }
+
+    #[test]
+    fn a_reordered_vec_changes_the_digest() {
+        let mut s = sample(&[("k1", 1)]);
+        let base = canonical_digest(&s).unwrap();
+        s.c = vec![1, 2, 3];
+        assert_ne!(base, canonical_digest(&s).unwrap());
+    }
+
+    fn audit(event_id: u64) -> wrfcoin_native_chain::blockchain::state::AuditEventRecord {
+        use wrfcoin_native_chain::blockchain::state::{AuditEventKind, AuditEventRecord};
+        AuditEventRecord {
+            event_id,
+            block_height: 7,
+            timestamp: 1_700_000_000 + event_id as i64,
+            kind: AuditEventKind::BridgeSafetyHalt,
+            subject_id: Some(format!("subject-{event_id}")),
+            actor_id: None,
+            details: None,
+        }
+    }
+
+    /// Codex #272: `audit_events` is outside the state root and retention
+    /// drains it from the FRONT, so two states holding the same events in a
+    /// different order are different states. The root cannot see it; the
+    /// digest must.
+    #[test]
+    fn reordered_non_root_audit_events_change_the_digest_but_not_the_root() {
+        use wrfcoin_native_chain::blockchain::state::State;
+        let mut a = State::new();
+        a.audit_events = vec![audit(1), audit(2), audit(3)];
+        a.recalculate_state_root();
+        let mut b = a.clone();
+        b.audit_events.swap(0, 2);
+        b.recalculate_state_root();
+        assert_eq!(
+            a.state_root, b.state_root,
+            "audit events are outside the root"
+        );
+        assert_ne!(canonical_digest(&a).unwrap(), canonical_digest(&b).unwrap());
+    }
+
+    /// The listed hash sets ARE order-free: the same members inserted in a
+    /// different order (and so iterated differently) give one digest.
+    #[test]
+    fn listed_hash_sets_ignore_insertion_order() {
+        use wrfcoin_native_chain::blockchain::state::State;
+        let mut a = State::new();
+        let mut b = State::new();
+        for i in 0..200u32 {
+            a.spent_oracle_nonces.insert(format!("n-{i}"));
+            b.spent_oracle_nonces.insert(format!("n-{}", 199 - i));
+        }
+        b.spent_oracle_nonces.shrink_to_fit();
+        assert_eq!(canonical_digest(&a).unwrap(), canonical_digest(&b).unwrap());
     }
 
     #[test]
