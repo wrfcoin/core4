@@ -60,7 +60,7 @@ use crate::state::{
 use actix_web::http::header::{HeaderValue, RETRY_AFTER};
 use rustc_hash::FxHashMap;
 use wrfcoin_native_chain::crypto::signature::PublicKey;
-use wrfcoin_native_chain::security::api_auth::ApiRole;
+use wrfcoin_native_chain::security::api_auth::{ApiRole, AuthPrincipal};
 use wrfcoin_native_chain::security::key_registry::SigningRole;
 
 /// Allow one full target block interval before surfacing stale/syncing state.
@@ -342,6 +342,68 @@ pub fn bearer_token_from_request(request: &HttpRequest) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
+/// Compare two byte strings in time that depends only on their lengths, never
+/// on where they first differ. A bearer token's length is not secret (every
+/// generated token is 64 hex); its bytes are.
+pub fn token_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// The principal a bearer token maps to, found by a constant-time comparison
+/// against EVERY configured token (no early exit, no hash lookup on the secret).
+/// The store holds at most a handful of tokens, so the full scan costs nothing.
+/// Every bearer lookup in this API goes through here.
+pub fn principal_for_token<'a>(
+    store: &'a FxHashMap<String, AuthPrincipal>,
+    token: &str,
+) -> Option<&'a AuthPrincipal> {
+    let mut found = None;
+    for (configured, principal) in store.iter() {
+        if token_bytes_eq(configured.as_bytes(), token.as_bytes()) {
+            found = Some(principal);
+        }
+    }
+    found
+}
+
+/// The ONLY (method, route pattern) pairs the registrar's scoped token
+/// (`WRFCOIN_REGISTRAR_TOKEN`, [`ApiRole::Registrar`]) is admitted on. They are
+/// the node calls the station registrar service makes (infra
+/// `testnet/services/station-registrar/server.js`), minus `GET /network/info`,
+/// which takes no token at all. Patterns are compared against actix's matched
+/// resource pattern, so a path parameter can never widen the list. Any other
+/// route that checks a role answers the registrar token with 403.
+pub const REGISTRAR_ROUTES: &[(&str, &str)] = &[
+    // Read the station list (Operator-only route; the registrar sees it with
+    // coordinates on the public 0.1 degree grid and no elevation).
+    ("GET", "/transactions/station/registrations"),
+    // Submit the registrar-signed registration (Operator-only route).
+    ("POST", "/transactions/station/registrations"),
+    // Is this station already registered? (Reader route)
+    ("GET", "/transactions/station/registrations/{station_id}"),
+    // Does it have owner history? (Reader route)
+    ("GET", "/transactions/station/registrations/{station_id}/owner-ledger"),
+    // Which features are active at the next block. (Reader route; 0.1 degree view)
+    ("GET", "/transactions/oracle/pending"),
+];
+
+fn registrar_route_allowed(req: &HttpRequest) -> bool {
+    let Some(pattern) = req.match_pattern() else {
+        return false;
+    };
+    let method = req.method().as_str();
+    REGISTRAR_ROUTES
+        .iter()
+        .any(|(allowed_method, allowed_pattern)| *allowed_method == method && *allowed_pattern == pattern)
+}
+
 pub fn require_role(
     req: &HttpRequest,
     state: &AppState,
@@ -364,7 +426,7 @@ pub fn require_role(
         },
     };
 
-    let caller_principal = match state.token_store.get(token) {
+    let caller_principal = match principal_for_token(&state.token_store, token) {
         Some(principal) => principal.clone(),
         None => {
             return Err(envelope_error(
@@ -375,6 +437,22 @@ pub fn require_role(
             ));
         },
     };
+
+    // The registrar's scoped token is a route list, not a rank: admitted on
+    // exactly REGISTRAR_ROUTES whatever role the route asks for, refused on
+    // every other role-checked route.
+    if caller_principal.role == ApiRole::Registrar {
+        return if registrar_route_allowed(req) {
+            Ok(ApiRole::Registrar)
+        } else {
+            Err(envelope_error(
+                req,
+                StatusCode::FORBIDDEN,
+                "FORBIDDEN",
+                "the registrar token is not allowed on this route",
+            ))
+        };
+    }
 
     if caller_principal.satisfies_role(required) {
         Ok(caller_principal.role)
@@ -418,7 +496,7 @@ pub fn require_forecaster_bound_to_bearer(
     forecaster: &str,
 ) -> Result<String, HttpResponse> {
     let principal = bearer_token_from_request(req)
-        .and_then(|token| state.token_store.get(token))
+        .and_then(|token| principal_for_token(&state.token_store, token))
         .ok_or_else(|| envelope_error(req, StatusCode::FORBIDDEN, "FORBIDDEN", "Invalid API token"))?;
     if principal.role == ApiRole::Operator {
         return Ok(forecaster.trim().to_string());
@@ -555,7 +633,7 @@ pub fn is_operator_or_localhost(req: &HttpRequest, state: &AppState) -> bool {
     }
     // Check for valid Operator bearer token.
     if let Some(token) = bearer_token_from_request(req) {
-        if let Some(principal) = state.token_store.get(token) {
+        if let Some(principal) = principal_for_token(&state.token_store, token) {
             return principal.satisfies_role(ApiRole::Operator);
         }
     }

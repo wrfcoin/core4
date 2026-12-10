@@ -348,7 +348,7 @@ where
                     .and_then(|h| h.strip_prefix("Bearer "))
                     .filter(|t| !t.is_empty());
                 match token {
-                    Some(t) => state.token_store.contains_key(t),
+                    Some(t) => crate::helpers::principal_for_token(&state.token_store, t).is_some(),
                     None => false,
                 }
             };

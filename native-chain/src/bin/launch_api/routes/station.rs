@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use wrfcoin_native_chain::blockchain::chain::MAX_REORG_DEPTH;
 use wrfcoin_native_chain::blockchain::transaction::{Transaction, TransactionType};
 use wrfcoin_native_chain::crypto::domain_signing::{signing_chain_id, signing_network_id};
+use wrfcoin_native_chain::weather::public_location::tenth_degree;
 use wrfcoin_shared_protocol::station_registry::validate_station_id;
 
 use crate::helpers::{envelope_error, require_role};
@@ -1156,9 +1157,14 @@ pub async fn list_station_registrations(
     state: web::Data<AppState>,
     query: web::Query<StationListQuery>,
 ) -> impl Responder {
-    if let Err(resp) = require_role(&req, &state, ApiRole::Operator) {
-        return resp;
-    }
+    let caller = match require_role(&req, &state, ApiRole::Operator) {
+        Ok(role) => role,
+        Err(resp) => return resp,
+    };
+    // The registrar's scoped token reads this list only to count active
+    // stations by owner; it gets the public 0.1 degree grid and no elevation,
+    // never the exact locations the operator's own services see.
+    let exact_location = caller != ApiRole::Registrar;
 
     let limit = match query.limit {
         None => STATION_LIST_DEFAULT_LIMIT,
@@ -1211,9 +1217,19 @@ pub async fn list_station_registrations(
             owner_address: station.owner_address.clone(),
             provenance_class: station.provenance_class.as_str().to_string(),
             is_active: station.is_active,
-            latitude: station.location.latitude,
-            longitude: station.location.longitude,
-            elevation_meters: station.location.elevation_meters,
+            latitude: if exact_location {
+                station.location.latitude
+            } else {
+                // determinism-ok: read-only API echo on the public 0.1 degree grid; never consensus arithmetic
+                tenth_degree(station.location.latitude).unwrap_or(f64::NAN)
+            },
+            longitude: if exact_location {
+                station.location.longitude
+            } else {
+                // determinism-ok: read-only API echo on the public 0.1 degree grid; never consensus arithmetic
+                tenth_degree(station.location.longitude).unwrap_or(f64::NAN)
+            },
+            elevation_meters: if exact_location { station.location.elevation_meters } else { None },
         })
         .collect();
     let next_cursor = if has_more {

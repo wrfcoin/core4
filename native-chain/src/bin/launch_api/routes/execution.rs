@@ -28,14 +28,14 @@ fn forecast_node_id_from_token(
     token_store: &FxHashMap<String, AuthPrincipal>,
     token: &str,
 ) -> String {
-    token_store
-        .get(token)
+    let principal = crate::helpers::principal_for_token(token_store, token);
+    principal
         .and_then(|principal| {
             principal.identity.as_ref().and_then(|identity| {
                 identity.oracle_node_id.clone().or(identity.contributor_id.clone())
             })
         })
-        .or_else(|| token_store.get(token).and_then(|principal| principal.identity.as_ref().and_then(|identity| identity.wallet_address.clone())))
+        .or_else(|| principal.and_then(|principal| principal.identity.as_ref().and_then(|identity| identity.wallet_address.clone())))
         .unwrap_or_else(|| anonymous_forecast_node_id(token))
 }
 

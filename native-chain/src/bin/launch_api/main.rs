@@ -497,6 +497,8 @@ fn collect_token_store() -> Result<FxHashMap<String, AuthPrincipal>, ()> {
             }
         }
     }
+    // determinism-ok: API auth config read once at startup; never consensus state
+    insert_registrar_token(&mut store, std::env::var(REGISTRAR_TOKEN_ENV).ok());
     if store.is_empty() {
         // Debug-only escape hatch: WRFCOIN_ALLOW_NO_AUTH=1 bypasses token enforcement.
         // This block is absent in release builds — production binaries always reject
@@ -523,6 +525,38 @@ fn collect_token_store() -> Result<FxHashMap<String, AuthPrincipal>, ()> {
         return Err(());
     }
     Ok(store)
+}
+
+/// The station registrar service's own scoped bearer (`ApiRole::Registrar`).
+/// Unset or empty = no registrar token, exactly as before this variable existed.
+const REGISTRAR_TOKEN_ENV: &str = "WRFCOIN_REGISTRAR_TOKEN";
+/// A registrar token shorter than this is ignored (a generated one is 64 hex).
+const REGISTRAR_TOKEN_MIN_LEN: usize = 32;
+
+/// Add the registrar's scoped token to the store, or refuse it with a warning
+/// that never prints the value. Refused: shorter than
+/// [`REGISTRAR_TOKEN_MIN_LEN`], or equal to a token already configured — an
+/// insert would overwrite that token's role (e.g. demote the operator token to
+/// the registrar's routes), so the existing mapping always wins.
+fn insert_registrar_token(store: &mut FxHashMap<String, AuthPrincipal>, value: Option<String>) {
+    let Some(token) = value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    if token.len() < REGISTRAR_TOKEN_MIN_LEN {
+        eprintln!( // secret-leak-ok: prints the env var NAME and a length constant, never the token value
+            "WARN: {REGISTRAR_TOKEN_ENV} is shorter than {REGISTRAR_TOKEN_MIN_LEN} characters; \
+             ignored (registrar token OFF)."
+        );
+        return;
+    }
+    if crate::helpers::principal_for_token(store, &token).is_some() {
+        eprintln!( // secret-leak-ok: prints the env var NAME and a length constant, never the token value
+            "WARN: {REGISTRAR_TOKEN_ENV} equals another configured API token; ignored \
+             (registrar token OFF, the other token keeps its role)."
+        );
+        return;
+    }
+    store.insert(token, AuthPrincipal::with_role(ApiRole::Registrar));
 }
 
 fn identity_claim_from_env(env_var: &str) -> Option<String> {
@@ -5550,6 +5584,7 @@ mod tests {
     const TEST_CONTRIBUTOR_TOKEN: &str = "test-contributor-token";
     const TEST_ORACLE_TOKEN: &str = "test-oracle-token";
     const TEST_READER_TOKEN: &str = "test-reader-token";
+    const TEST_REGISTRAR_TOKEN: &str = "test-registrar-token";
 
     /// Token-store tests mutate process-global env (`WRFCOIN_OPERATOR_TOKEN`
     /// and friends), so they take THE process-env lock.
@@ -5584,6 +5619,7 @@ mod tests {
             "WRFCOIN_READER_WALLET_ADDRESS",
             "WRFCOIN_READER_CONTRIBUTOR_ID",
             "WRFCOIN_READER_ORACLE_NODE_ID",
+            "WRFCOIN_REGISTRAR_TOKEN",
             "WRFCOIN_ALLOW_NO_AUTH",
         ] {
             std::env::remove_var(env_var);
@@ -5725,6 +5761,10 @@ mod tests {
         store.insert(
             TEST_READER_TOKEN.to_string(),
             AuthPrincipal::with_role(ApiRole::Reader),
+        );
+        store.insert(
+            TEST_REGISTRAR_TOKEN.to_string(),
+            AuthPrincipal::with_role(ApiRole::Registrar),
         );
         Arc::new(store)
     }
@@ -19179,5 +19219,369 @@ mod tests {
         .expect("serve must not wait on a shutdown task that never started");
         assert!(served.is_ok());
         assert_eq!(outcome, None);
+    }
+
+    // -----------------------------------------------------------------------
+    // The registrar's scoped token (WRFCOIN_REGISTRAR_TOKEN, ApiRole::Registrar)
+    // -----------------------------------------------------------------------
+
+    /// Every (method, path) literally registered in `routes/mod.rs`, nested
+    /// scope prefixes applied. Read from the source so a route added later is
+    /// swept too; the caller asserts a floor so a blind parse cannot pass.
+    fn registrar_sweep_routes_from_source() -> Vec<(String, String)> {
+        let raw = include_str!("routes/mod.rs");
+        // Drop `//` comments (outside string literals) so parens in prose do
+        // not skew the depth count.
+        let mut src = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        let mut in_str = false;
+        while let Some(c) = chars.next() {
+            if in_str {
+                src.push(c);
+                if c == '\\' {
+                    if let Some(n) = chars.next() {
+                        src.push(n);
+                    }
+                } else if c == '"' {
+                    in_str = false;
+                }
+            } else if c == '/' && chars.peek() == Some(&'/') {
+                for n in chars.by_ref() {
+                    if n == '\n' {
+                        src.push('\n');
+                        break;
+                    }
+                }
+            } else {
+                if c == '"' {
+                    in_str = true;
+                }
+                src.push(c);
+            }
+        }
+        let b = src.as_bytes();
+        let read_str = |at: usize| -> Option<(String, usize)> {
+            let mut i = at;
+            while i < b.len() && (b[i] as char).is_whitespace() {
+                i += 1;
+            }
+            if b.get(i) != Some(&b'"') {
+                return None;
+            }
+            let end = src[i + 1..].find('"')? + i + 1;
+            Some((src[i + 1..end].to_string(), end + 1))
+        };
+        let read_method = |at: usize| -> Option<String> {
+            let rest = src[at..].trim_start();
+            let rest = rest.strip_prefix("web::")?;
+            let name: String = rest.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+            matches!(name.as_str(), "get" | "post" | "put" | "delete" | "patch")
+                .then(|| name.to_ascii_uppercase())
+        };
+        let mut routes = Vec::new();
+        let mut depth: i64 = 0;
+        let mut scopes: Vec<(String, i64)> = Vec::new();
+        let mut resource: Option<(String, i64)> = None;
+        let mut in_str = false;
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if in_str {
+                if c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            let rest = &src[i..];
+            let prefix = || scopes.iter().map(|(p, _)| p.as_str()).collect::<String>();
+            if rest.starts_with("web::scope(") {
+                if let Some((p, _)) = read_str(i + "web::scope(".len()) {
+                    if !p.is_empty() {
+                        scopes.push((p, depth));
+                    }
+                }
+            } else if rest.starts_with("web::resource(") {
+                if let Some((p, _)) = read_str(i + "web::resource(".len()) {
+                    resource = Some((format!("{}{}", prefix(), p), depth));
+                }
+            } else if rest.starts_with(".route(") {
+                let at = i + ".route(".len();
+                if let Some((p, after)) = read_str(at) {
+                    let after_comma = src[after..].trim_start().strip_prefix(',').map(|r| src.len() - r.len());
+                    if let Some(m) = after_comma.and_then(read_method) {
+                        routes.push((m, format!("{}{}", prefix(), p)));
+                    }
+                } else if let (Some(m), Some((p, d))) = (read_method(at), resource.as_ref()) {
+                    if *d == depth {
+                        routes.push((m, p.clone()));
+                    }
+                }
+            }
+            match c {
+                b'"' => in_str = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    while scopes.last().is_some_and(|(_, d)| depth < *d) {
+                        scopes.pop();
+                    }
+                    if resource.as_ref().is_some_and(|(_, d)| depth < *d) {
+                        resource = None;
+                    }
+                },
+                _ => {},
+            }
+            i += 1;
+        }
+        routes.sort();
+        routes.dedup();
+        routes
+    }
+
+    /// A concrete URI for a route pattern: every `{param}` becomes `PWS-A`.
+    fn registrar_sweep_uri(pattern: &str) -> String {
+        let mut out = String::new();
+        let mut in_param = false;
+        for c in pattern.chars() {
+            match (in_param, c) {
+                (false, '{') => {
+                    in_param = true;
+                    out.push_str("PWS-A");
+                },
+                (true, '}') => in_param = false,
+                (true, _) => {},
+                (false, c) => out.push(c),
+            }
+        }
+        out
+    }
+
+    macro_rules! registrar_sweep_call {
+        ($app:expr, $method:expr, $uri:expr, $token:expr, $body:expr $(,)?) => {{
+            let method: &str = $method;
+            let uri: &str = $uri;
+            let token: Option<&str> = $token;
+            let body: &str = $body;
+            let method = actix_web::http::Method::from_bytes(method.as_bytes()).expect("method");
+            let mut request = test::TestRequest::default().method(method).uri(uri);
+            if let Some(token) = token {
+                request = request.insert_header(("Authorization", format!("Bearer {token}"))); // secret-leak-ok: test-only constant tokens, never a real credential
+            }
+            if !body.is_empty() {
+                request = request
+                    .insert_header(("content-type", "application/json"))
+                    .set_payload(body.to_string());
+            }
+            let call = test::call_service($app, request.to_request());
+            match tokio::time::timeout(std::time::Duration::from_secs(20), call).await {
+                Ok(response) => response.status(),
+                Err(_) => panic!("{uri} did not answer within 20 s"),
+            }
+        }};
+    }
+
+    /// The registrar token is admitted on each of its routes: past auth (never
+    /// 401/403), and on the reads, a real answer.
+    #[actix_web::test]
+    async fn registrar_token_is_admitted_on_exactly_its_routes() {
+        let state = test_state(None);
+        seed_station_list_3342(&state, &["PWS-A"]).await;
+        let app = test::init_service(test_app(state)).await;
+        let reg = Some(TEST_REGISTRAR_TOKEN); // secret-leak-ok: test-only constant token
+
+        let list = registrar_sweep_call!(&app, "GET", "/transactions/station/registrations?limit=1000", reg, "");
+        assert_eq!(list, StatusCode::OK, "station list");
+        let one = registrar_sweep_call!(&app, "GET", "/transactions/station/registrations/PWS-A", reg, "");
+        assert_eq!(one, StatusCode::OK, "one station");
+        let ledger = registrar_sweep_call!(&app, "GET", "/transactions/station/registrations/PWS-NEW/owner-ledger", reg, "");
+        assert!(
+            ledger != StatusCode::UNAUTHORIZED && ledger != StatusCode::FORBIDDEN,
+            "owner ledger must pass auth, got {ledger}"
+        );
+        let pending = registrar_sweep_call!(&app, "GET", "/transactions/oracle/pending?limit=1", reg, "");
+        assert_eq!(pending, StatusCode::OK, "oracle pending");
+        // An empty batch passes auth and is then refused for its content (422),
+        // where a Reader is refused at auth (403).
+        let empty = r#"{"chain_id":"x","network_id":"y","transactions":[]}"#;
+        let submit = registrar_sweep_call!(&app, "POST", "/transactions/station/registrations", reg, empty);
+        assert_eq!(submit, StatusCode::UNPROCESSABLE_ENTITY, "submit passes auth");
+        let reader_submit = registrar_sweep_call!(
+            &app, "POST", "/transactions/station/registrations", Some(TEST_READER_TOKEN), empty, // secret-leak-ok: test-only constant token
+        );
+        assert_eq!(reader_submit, StatusCode::FORBIDDEN, "a Reader still may not submit");
+        // The registrar needs this one too; it takes no token at all.
+        let info = registrar_sweep_call!(&app, "GET", "/network/info", reg, "");
+        assert_eq!(info, StatusCode::OK, "network info");
+    }
+
+    /// Off its routes the registrar token is worth nothing: wherever an
+    /// anonymous caller is refused for lack of a token (401), it is refused
+    /// (403); and it never gets a success an anonymous caller would not.
+    /// Swept over every route registered in routes/mod.rs.
+    #[actix_web::test]
+    async fn registrar_token_is_refused_on_every_other_route() {
+        let state = test_state(None);
+        seed_station_list_3342(&state, &["PWS-A"]).await;
+        let app = test::init_service(test_app(state)).await;
+        let routes = registrar_sweep_routes_from_source();
+        assert!(routes.len() >= 150, "route parse looks blind: {} routes", routes.len());
+        for allowed in crate::helpers::REGISTRAR_ROUTES {
+            assert!(
+                routes.iter().any(|(m, p)| m == allowed.0 && p == allowed.1),
+                "REGISTRAR_ROUTES names {allowed:?}, which routes/mod.rs does not register"
+            );
+        }
+        let mut refused = 0;
+        let mut swept = 0;
+        for (method, pattern) in &routes {
+            if crate::helpers::REGISTRAR_ROUTES
+                .iter()
+                .any(|(m, p)| *m == method.as_str() && *p == pattern.as_str())
+            {
+                continue;
+            }
+            swept += 1;
+            let uri = registrar_sweep_uri(pattern);
+            let body = if method == "GET" { "" } else { "{}" };
+            let anon = registrar_sweep_call!(&app, method, &uri, None, body);
+            let reg = registrar_sweep_call!(&app, method, &uri, Some(TEST_REGISTRAR_TOKEN), body); // secret-leak-ok: test-only constant token
+            if anon == StatusCode::UNAUTHORIZED {
+                assert_eq!(reg, StatusCode::FORBIDDEN, "{method} {pattern}: registrar must be refused");
+                refused += 1;
+            } else {
+                assert!(
+                    !reg.is_success() || anon.is_success(),
+                    "{method} {pattern}: registrar got {reg} where anonymous got {anon}"
+                );
+            }
+        }
+        // The sweep must actually reach the role checks, not just 404s.
+        assert!(refused >= 40, "only {refused} of {swept} routes refused anonymous callers");
+    }
+
+    /// A direct check of the gate on routes the sweep cannot reach with a `{}`
+    /// body (typed JSON extraction runs before the handler): every required
+    /// role is refused off the list.
+    #[actix_web::test]
+    async fn require_role_refuses_registrar_off_list_for_every_required_role() {
+        let state = test_state(None);
+        for required in [ApiRole::Reader, ApiRole::Contributor, ApiRole::Oracle, ApiRole::Operator, ApiRole::Registrar] {
+            let req = test::TestRequest::get()
+                .uri("/node/shutdown")
+                .insert_header(("Authorization", format!("Bearer {TEST_REGISTRAR_TOKEN}"))) // secret-leak-ok: test-only constant token
+                .to_http_request();
+            let refused = crate::helpers::require_role(&req, &state, required)
+                .expect_err("off-list route must refuse the registrar token");
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "required {required}");
+        }
+    }
+
+    /// The registrar reads the station list on the public 0.1 degree grid with
+    /// no elevation; the operator still gets the exact location.
+    #[actix_web::test]
+    async fn registrar_station_list_is_coarse_operator_list_is_exact() {
+        let state = test_state(None);
+        seed_station_list_3342(&state, &["PWS-A"]).await;
+        let app = test::init_service(test_app(state)).await;
+        let (status, body) = get_station_list_3342!(
+            &app,
+            "/transactions/station/registrations",
+            Some(TEST_REGISTRAR_TOKEN), // secret-leak-ok: test-only constant token
+        );
+        assert_eq!(status, StatusCode::OK);
+        let row = &body["stations"][0];
+        assert_eq!(row["latitude"], 10.1);
+        assert_eq!(row["longitude"], 20.7);
+        assert!(row["elevation_meters"].is_null());
+        assert_eq!(row["is_active"], true);
+        assert_eq!(row["owner_address"], "0x465230af3383c16d024c5f4b87ed2d1b595be148");
+        let (status, body) = get_station_list_3342!(
+            &app,
+            "/transactions/station/registrations",
+            Some(TEST_OPERATOR_TOKEN), // secret-leak-ok: test-only constant token
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["stations"][0]["latitude"], 10.123456);
+        assert_eq!(body["stations"][0]["elevation_meters"], 350.0);
+    }
+
+    /// The operator token is unchanged: still admitted on the registrar's
+    /// routes and on operator-only routes off that list.
+    #[actix_web::test]
+    async fn operator_token_unchanged_by_registrar_role() {
+        let state = test_state(None);
+        seed_station_list_3342(&state, &["PWS-A"]).await;
+        let app = test::init_service(test_app(state)).await;
+        let op = Some(TEST_OPERATOR_TOKEN); // secret-leak-ok: test-only constant token
+        let empty = r#"{"chain_id":"x","network_id":"y","transactions":[]}"#;
+        assert_eq!(registrar_sweep_call!(&app, "GET", "/transactions/station/registrations", op, ""), StatusCode::OK);
+        assert_eq!(registrar_sweep_call!(&app, "POST", "/transactions/station/registrations", op, empty), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(registrar_sweep_call!(&app, "GET", "/network/audit-log", op, ""), StatusCode::OK);
+        assert_eq!(
+            registrar_sweep_call!(&app, "GET", "/network/audit-log", Some(TEST_REGISTRAR_TOKEN), ""), // secret-leak-ok: test-only constant token
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// Unset = no registrar token. Set = one Registrar principal. Too short, or
+    /// equal to a configured token = ignored, and the other token keeps its role.
+    #[test]
+    fn registrar_token_env_is_off_when_unset_and_never_overrides_another_token() {
+        let operator = "o".repeat(64);
+        let mut base = FxHashMap::default();
+        base.insert(operator.clone(), AuthPrincipal::with_role(ApiRole::Operator));
+
+        let mut store = base.clone();
+        insert_registrar_token(&mut store, None);
+        assert_eq!(store, base, "unset adds nothing");
+        insert_registrar_token(&mut store, Some("   ".to_string()));
+        assert_eq!(store, base, "blank adds nothing");
+        insert_registrar_token(&mut store, Some("short".to_string()));
+        assert_eq!(store, base, "a short token is ignored"); // secret-leak-ok: test-only constant tokens, never a real credential
+        insert_registrar_token(&mut store, Some(format!(" {operator} ")));
+        assert_eq!(store, base, "a copy of the operator token is ignored"); // secret-leak-ok: test-only constant tokens, never a real credential
+        assert_eq!(store.get(&operator).map(|p| p.role), Some(ApiRole::Operator));
+
+        let registrar = "r".repeat(64);
+        insert_registrar_token(&mut store, Some(registrar.clone()));
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.get(&registrar), Some(&AuthPrincipal::with_role(ApiRole::Registrar)));
+        assert_eq!(store.get(&operator).map(|p| p.role), Some(ApiRole::Operator));
+    }
+
+    #[tokio::test]
+    async fn collect_token_store_reads_the_registrar_env() {
+        let _guard = token_store_env_lock();
+        clear_token_store_env();
+        let operator = format!("op-{:060}", fastrand::u64(..));
+        std::env::set_var("WRFCOIN_OPERATOR_TOKEN", &operator);
+        let unset = collect_token_store().expect("operator set"); // secret-leak-ok: test-only constant tokens, never a real credential
+        let registrar = format!("rg-{:060}", fastrand::u64(..));
+        std::env::set_var("WRFCOIN_REGISTRAR_TOKEN", &registrar);
+        let set = collect_token_store().expect("both set"); // secret-leak-ok: test-only constant tokens, never a real credential
+        clear_token_store_env();
+
+        assert_eq!(unset.len(), 1);
+        assert!(unset.values().all(|p| p.role != ApiRole::Registrar));
+        assert_eq!(set.len(), 2);
+        assert_eq!(set.get(&registrar).map(|p| p.role), Some(ApiRole::Registrar));
+        assert_eq!(set.get(&operator).map(|p| p.role), Some(ApiRole::Operator));
+    }
+
+    #[test]
+    fn principal_lookup_is_exact() {
+        let store = test_token_store();
+        assert_eq!(crate::helpers::principal_for_token(&store, TEST_OPERATOR_TOKEN).map(|p| p.role), Some(ApiRole::Operator)); // secret-leak-ok: test-only constant tokens, never a real credential
+        assert!(crate::helpers::principal_for_token(&store, "test-operator-toke").is_none()); // secret-leak-ok: test-only constant tokens, never a real credential
+        assert!(crate::helpers::principal_for_token(&store, "test-operator-tokeN").is_none()); // secret-leak-ok: test-only constant tokens, never a real credential
+        assert!(crate::helpers::principal_for_token(&store, "").is_none()); // secret-leak-ok: test-only constant tokens, never a real credential
+        assert!(crate::helpers::token_bytes_eq(b"abc", b"abc")); // secret-leak-ok: test-only constant tokens, never a real credential
+        assert!(!crate::helpers::token_bytes_eq(b"abc", b"abd")); // secret-leak-ok: test-only constant tokens, never a real credential
+        assert!(!crate::helpers::token_bytes_eq(b"abc", b"abcd")); // secret-leak-ok: test-only constant tokens, never a real credential
     }
 }
