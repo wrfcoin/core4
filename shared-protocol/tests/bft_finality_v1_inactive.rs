@@ -33,8 +33,9 @@ fn feature_is_registered_at_ordinal_44_unscheduled_and_schedulable_in_slice_3() 
     assert_eq!(bincode::serialize(&feature).unwrap(), 44u32.to_le_bytes());
     assert_eq!(ConsensusFeature::ALL.get(44), Some(&feature));
     // `pq_hybrid_sig_v1` (45) follows `bft_finality_v1` (44).
-    // `station_registrar_web_v1` (46) and `passkey_station_owner` (47) are appended last.
-    assert_eq!(ConsensusFeature::ALL.len(), 48);
+    // `station_registrar_web_v1` (46) and `passkey_station_owner` (47) follow,
+    // and `weather_contract_v1` (48) is appended last.
+    assert_eq!(ConsensusFeature::ALL.len(), 49);
     assert!(feature.has_behaviour(), "Slice 2 wires launch_api runtime behaviour");
     assert_eq!(KNOWN_FEATURES.get(44), Some(&NAME));
     assert_eq!(KNOWN_FEATURES.len(), ConsensusFeature::ALL.len());

@@ -242,6 +242,15 @@ const UNREGISTERED: &[(&str, &str)] = &[
          block_height, block_hash, and voter_key_id; verified via TaggedPublicKey::verify_consensus",
     ),
     (
+        "WeatherContractAction",
+        "weather_contract_v1 proof of concept: its `settle` arm carries oracle signatures over \
+         trigger_attestation_message (TRIGGER_ATTESTATION_DOMAIN_TAG, \
+         wrfcoin.weather_contract.trigger_attestation.v1, chain_id and network_id bound, pinned by \
+         the module's golden vector). Not a transaction type or gossiped object yet and the feature \
+         is unschedulable; the wiring slice must move it to SIGNED_OBJECT_REGISTRY with a golden \
+         fixture and a DOMAIN_TAGS.md row",
+    ),
+    (
         "WebAuthnAssertion",
         "WebAuthn P-256 assertion container (#2169): `signature` is an ECDSA-P256 \
          signature over authenticatorData || SHA256(clientDataJSON), whose \

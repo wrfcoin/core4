@@ -146,8 +146,9 @@ fn feature_is_registered_appended_unscheduled_by_default_and_schedulable() {
     // (37..=40), `forecast_late_score_v2` (41), `attester_pay_v2` (42),
     // `crypto_agility_v1` (43), and `bft_finality_v1` (44) are appended after this feature.
     assert_eq!(ConsensusFeature::ALL.get(29), Some(&f));
-    // `station_registrar_web_v1` (46) and `passkey_station_owner` (47) are appended last.
-    assert_eq!(ConsensusFeature::ALL.len(), 48);
+    // `station_registrar_web_v1` (46) and `passkey_station_owner` (47) follow,
+    // and `weather_contract_v1` (48) is appended last.
+    assert_eq!(ConsensusFeature::ALL.len(), 49);
     assert_eq!(bincode::serialize(&f).unwrap(), 29u32.to_le_bytes());
     assert!(f.schedulable(None));
     assert!(f.has_behaviour());
