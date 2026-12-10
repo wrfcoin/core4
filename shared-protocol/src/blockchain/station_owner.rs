@@ -1063,6 +1063,21 @@ pub enum StationOwnerLedgerRefusal {
     /// A `set_submitter_key` reached the plain owner-action step (it has its
     /// own transition, `ApplyStationSubmitterKey`).
     WrongTransition,
+    /// The owner account has upgraded to a post-quantum tagged key, so a
+    /// classical owner signature (ed25519 or passkey P-256) no longer
+    /// authorizes its station owner steps (from `pq_hybrid_sig_v1`).
+    ClassicalOwnerKeyDisabledByUpgrade,
+}
+
+/// The account an owner address names, decoded exactly as
+/// [`same_station_owner`] compares owners (`0x`, `wrf` or bare hex, 20 bytes).
+fn station_owner_account(owner_address: &str) -> Option<crate::common::types::Address> {
+    let hex_part = owner_address
+        .strip_prefix("0x")
+        .or_else(|| owner_address.strip_prefix("wrf"))
+        .unwrap_or(owner_address);
+    let bytes: [u8; 20] = hex::decode(hex_part).ok()?.try_into().ok()?;
+    Some(crate::common::types::Address(bytes))
 }
 
 impl State {
@@ -1078,6 +1093,37 @@ impl State {
             Ok(())
         } else {
             Err(crate::blockchain::state::StateError::InvalidTransition)
+        }
+    }
+
+    /// Owner-signed station steps (transfer, owner actions, `set_submitter_key`,
+    /// recovery cancel) are signed only with a classical key: ed25519, or a
+    /// passkey P-256 from `passkey_station_owner`. Once the owner account has
+    /// upgraded to a tagged key that disables classical-only signing
+    /// (`crypto_agility_v1` downgrade lock), that signature no longer speaks
+    /// for the account, so the step is refused (an inert no-op).
+    ///
+    /// In force from `pq_hybrid_sig_v1`: no account can hold such a key before
+    /// it, so below it this is `Ok` at every height and nothing changes.
+    pub fn refuse_classical_owner_after_upgrade(
+        &self,
+        owner_address: &str,
+        block_height: u64,
+    ) -> Result<(), StationOwnerLedgerRefusal> {
+        if !feature_active(ConsensusFeature::PqHybridSigV1, block_height) {
+            return Ok(());
+        }
+        let upgraded = station_owner_account(owner_address).is_some_and(|account| {
+            self.authorization_declarations
+                .get(&account)
+                .and_then(|declaration| declaration.current.as_ref())
+                .and_then(|current| current.declared.as_ref())
+                .is_some_and(crate::accounts::authorization::AuthorizationRule::disables_classical_only)
+        });
+        if upgraded {
+            Err(StationOwnerLedgerRefusal::ClassicalOwnerKeyDisabledByUpgrade)
+        } else {
+            Ok(())
         }
     }
 
@@ -1750,6 +1796,7 @@ impl StationOwnerTxRejection {
             Self::Ledger(L::NoticeWindowElapsed) => "OWNER_TX_NOTICE_WINDOW_ELAPSED",
             Self::Ledger(L::NoticeWindowNotElapsed) => "OWNER_TX_NOTICE_WINDOW_NOT_ELAPSED",
             Self::Ledger(L::WrongTransition) => "OWNER_TX_MALFORMED",
+            Self::Ledger(L::ClassicalOwnerKeyDisabledByUpgrade) => "OWNER_TX_TAGGED_KEY_REQUIRED",
         }
     }
 }
@@ -1877,6 +1924,8 @@ impl State {
                     .ok_or(Rej::Malformed)?;
                 p.verify_stateless_with_domain(chain_id, network_id, block_height)
                     .map_err(Rej::Transfer)?;
+                self.refuse_classical_owner_after_upgrade(&p.from_owner_address, block_height)
+                    .map_err(Rej::Ledger)?;
                 let mut scratch = self.owner_scratch(&p.station_id);
                 scratch
                     .apply_station_owner_transfer(
@@ -1926,6 +1975,8 @@ impl State {
                     .ok_or(Rej::Malformed)?;
                 p.verify_stateless_with_domain(chain_id, network_id)
                     .map_err(Rej::Recovery)?;
+                self.refuse_classical_owner_after_upgrade(&p.owner_address, block_height)
+                    .map_err(Rej::Ledger)?;
                 let mut scratch = self.owner_scratch(&p.station_id);
                 scratch
                     .apply_station_owner_recovery_cancel(
@@ -1978,6 +2029,8 @@ impl State {
                         .ok_or(Rej::Malformed)?;
                     p.verify_stateless_with_domain(chain_id, network_id, block_height)
                         .map_err(Rej::Action)?;
+                    self.refuse_classical_owner_after_upgrade(&p.owner_address, block_height)
+                        .map_err(Rej::Ledger)?;
                     let mut scratch = self.owner_scratch(&p.station_id);
                     let submitter = p
                         .submitter()
@@ -2003,6 +2056,8 @@ impl State {
                     .ok_or(Rej::Malformed)?;
                 p.verify_stateless_with_domain(chain_id, network_id, block_height)
                     .map_err(Rej::Action)?;
+                self.refuse_classical_owner_after_upgrade(&p.owner_address, block_height)
+                    .map_err(Rej::Ledger)?;
                 let mut scratch = self.owner_scratch(&p.station_id);
                 scratch
                     .apply_station_owner_action(

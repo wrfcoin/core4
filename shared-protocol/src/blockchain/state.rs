@@ -6497,12 +6497,16 @@ impl State {
                     crate::crypto::chain_binding::ConsensusFeature::StationOwnerConsent,
                     block_height,
                 )?;
-                let result = self.apply_station_owner_transfer(
-                    &station_id,
-                    &from_owner_address,
-                    &to_owner_address,
-                    transfer_nonce,
-                );
+                let result = self
+                    .refuse_classical_owner_after_upgrade(&from_owner_address, block_height)
+                    .and_then(|()| {
+                        self.apply_station_owner_transfer(
+                            &station_id,
+                            &from_owner_address,
+                            &to_owner_address,
+                            transfer_nonce,
+                        )
+                    });
                 Self::log_station_owner_refusal("transfer", &station_id, block_height, result);
             }
             StateTransition::ApplyStationOwnerAction {
@@ -6516,13 +6520,17 @@ impl State {
                     crate::crypto::chain_binding::ConsensusFeature::StationOwnerActions,
                     block_height,
                 )?;
-                let result = self.apply_station_owner_action(
-                    &station_id,
-                    &owner_address,
-                    action,
-                    action_nonce,
-                    block_height,
-                );
+                let result = self
+                    .refuse_classical_owner_after_upgrade(&owner_address, block_height)
+                    .and_then(|()| {
+                        self.apply_station_owner_action(
+                            &station_id,
+                            &owner_address,
+                            action,
+                            action_nonce,
+                            block_height,
+                        )
+                    });
                 Self::log_station_owner_refusal("action", &station_id, block_height, result);
             }
             StateTransition::ApplyStationSubmitterKey {
@@ -6540,13 +6548,17 @@ impl State {
                     crate::crypto::chain_binding::ConsensusFeature::StationSubmitterKey,
                     block_height,
                 )?;
-                let result = self.apply_station_submitter_key(
-                    &station_id,
-                    &owner_address,
-                    action_nonce,
-                    submitter,
-                    block_height,
-                );
+                let result = self
+                    .refuse_classical_owner_after_upgrade(&owner_address, block_height)
+                    .and_then(|()| {
+                        self.apply_station_submitter_key(
+                            &station_id,
+                            &owner_address,
+                            action_nonce,
+                            submitter,
+                            block_height,
+                        )
+                    });
                 Self::log_station_owner_refusal("set submitter key", &station_id, block_height, result);
             }
             StateTransition::ApplyStationOwnerRecoveryFiling {
@@ -6579,12 +6591,16 @@ impl State {
                     crate::crypto::chain_binding::ConsensusFeature::StationOwnerConsent,
                     block_height,
                 )?;
-                let result = self.apply_station_owner_recovery_cancel(
-                    &station_id,
-                    &owner_address,
-                    recovery_nonce,
-                    block_height,
-                );
+                let result = self
+                    .refuse_classical_owner_after_upgrade(&owner_address, block_height)
+                    .and_then(|()| {
+                        self.apply_station_owner_recovery_cancel(
+                            &station_id,
+                            &owner_address,
+                            recovery_nonce,
+                            block_height,
+                        )
+                    });
                 Self::log_station_owner_refusal(
                     "recovery cancel",
                     &station_id,
