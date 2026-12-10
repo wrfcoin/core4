@@ -2529,15 +2529,22 @@ fn decode_format20_lenient(bytes: &[u8]) -> Result<State, bincode::Error> {
     use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::{
         with_nft_properties_as_value, with_positional_codec,
     };
+    let options = || {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(bytes.len() as u64)
+    };
+    // Accept or refuse with the format-20 reader's own slice decoder and
+    // options, so a refusal carries exactly the diagnostic it carried.
+    let _: legacy::state_v20::State = with_positional_codec(|| {
+        with_nft_properties_as_value(|| options().deserialize(bytes))
+    })?;
+    // Accepted: a second, reader-based pass only measures how many bytes the
+    // format-20 layout consumed (anything after it is the ignored suffix).
     let mut cursor = std::io::Cursor::new(bytes);
     let _: legacy::state_v20::State = with_positional_codec(|| {
-        with_nft_properties_as_value(|| {
-            bincode::DefaultOptions::new()
-                .with_fixint_encoding()
-                .allow_trailing_bytes()
-                .with_limit(bytes.len() as u64)
-                .deserialize_from(&mut cursor)
-        })
+        with_nft_properties_as_value(|| options().deserialize_from(&mut cursor))
     })?;
     let consumed = usize::try_from(cursor.position())
         .map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?;

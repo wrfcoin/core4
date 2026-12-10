@@ -1757,4 +1757,57 @@ mod tests {
             ]
         );
     }
+
+    /// Damaged legacy checkpoints: deterministic truncations and byte flips of
+    /// the main-written raw and enveloped format-20 fixtures. The reader must
+    /// accept or refuse each exactly as `origin/main` f6676ab's reader does,
+    /// with the same diagnostic text (node logs and runbooks grep it). The
+    /// pattern is pinned in the clear and the texts by digest; both were
+    /// produced by running this same test on main.
+    #[test]
+    fn damaged_legacy_checkpoints_refuse_with_mains_diagnostics() {
+        use sha3::{Digest, Sha3_256};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let fixtures = [
+            "checkpoint_raw_v20_bindings_main.bin",
+            "checkpoint_raw_v20_legacy_nfts_main.bin",
+            "checkpoint_v20_bindings_suffix_main.bin",
+            "checkpoint_state_v20_legacy_nfts_main.bin",
+        ];
+        let mut pattern = String::new();
+        let mut texts = Sha3_256::new();
+        for name in fixtures {
+            let original = std::fs::read(dir.join(name)).unwrap();
+            let n = original.len();
+            let mut variants: Vec<Vec<u8>> = Vec::new();
+            for cut in [12, 20, 64, n / 3, n / 2, n - 9, n - 1] {
+                variants.push(original[..cut.min(n)].to_vec());
+            }
+            for (at, value) in [(13, 0xff), (24, 0x7f), (n / 4, 0xff), (n / 2, 0x00), (n - 3, 0xff)] {
+                let mut v = original.clone();
+                v[at] = value;
+                variants.push(v);
+            }
+            for bytes in variants {
+                let outcome = match super::super::decode_state_checkpoint(&bytes, 53_000) {
+                    Ok(mut state) => {
+                        state.recalculate_state_root();
+                        format!("ok {:?}", state.state_root)
+                    },
+                    Err(e) => format!("err {e}"),
+                };
+                pattern.push(if outcome.starts_with("ok") { 'A' } else { 'R' });
+                texts.update(outcome.as_bytes());
+                texts.update([0u8]);
+            }
+            pattern.push('|');
+        }
+        let digest = hex::encode(texts.finalize());
+        println!("DAMAGED_PATTERN={pattern} DAMAGED_TEXTS_SHA3={digest}");
+        assert_eq!(pattern, "RRRRRRRRRAAA|RRRRRRRRRRRR|RRRRRAARRAAA|RRRRRRRRRRRR|");
+        assert_eq!(
+            digest,
+            "1890629c9cedb03d127522ce0bf3be3e494b603ea1a96ebc133539452c039098" // pragma: allowlist secret -- digest of error texts, not a secret
+        );
+    }
 }
