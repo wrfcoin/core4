@@ -1534,7 +1534,7 @@ mod tests {
     }
 
     /// With no weather NFT id, the checkpoint writer does exactly what
-    /// `origin/main` a08aa32 (format 20, before `nft_mutation_v1`) does: the
+    /// `origin/main` a08aa32 (format 20, before `nft_mutation_v1`; re-verified on f6676ab) does: the
     /// same bytes for the deployed layout and for a format-20 state with
     /// payout bindings, and the same outcome for states holding legacy NFTs
     /// (one of them shaped like a weather NFT). The pins were computed by

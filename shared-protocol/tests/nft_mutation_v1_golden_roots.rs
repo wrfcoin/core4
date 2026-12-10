@@ -1,6 +1,6 @@
 //! `nft_mutation_v1` pre-activation byte identity: the state-root pre-image of
 //! states that can exist before the activation is pinned to the bytes
-//! `origin/main` a08aa32 (before this feature) produces: root pre-image, snapshot
+//! `origin/main` a08aa32 (before this feature; re-verified on f6676ab) produces: root pre-image, snapshot
 //! export (CBOR) and JSON.
 //!
 //! The digests below were computed by running this exact file against the
