@@ -2489,7 +2489,8 @@ mod tests {
             assert!(play_round(&mut state, round, &[(4, LAST + 10)], LAST + 310).is_empty());
         }
         // Then wins of 800_000. After k wins the sum is
-        // 800_000·k − 1_000_000·(20 − k): positive from k = 12.
+        // 800_000·k − 1_000_000·(20 − k) = 1_800_000·k − 20_000_000: above
+        // TRACK_RECORD_MIN_SUM (8_000_000, margin 0.40) from k = 16.
         let mut first_paid = None;
         for k in 1..=20u64 {
             let paid = play_round(&mut state, 19 + k, &[(4, LAST + 10)], LAST + 30);
@@ -2500,9 +2501,10 @@ mod tests {
                 assert_eq!(paid.len(), 1, "stays eligible after win {k}");
             }
         }
-        assert_eq!(first_paid, Some(12));
+        assert_eq!(first_paid, Some(16));
         // A losing bucket pays nothing (paid skill 0); the record of 19 wins
-        // and that loss is still positive, so the next win is paid.
+        // and that loss sums to 14_200_000, still above the margin, so the
+        // next win is paid.
         assert!(play_round(&mut state, 41, &[(4, LAST + 10)], LAST + 310).is_empty());
         assert_eq!(
             play_round(&mut state, 42, &[(4, LAST + 10)], LAST + 30).len(),
