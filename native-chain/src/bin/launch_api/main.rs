@@ -18177,6 +18177,7 @@ mod tests {
         assert_eq!(row("mob-b")["is_active"], true);
         assert_eq!(row("mob-b")["owner_suspended"], true);
         assert!(row("mob-b")["ceiling_slot"].is_null());
+        assert!(row("mob-b").get("ceiling_slot").is_some(), "always present, null when no slot");
         // Inactive: no slot.
         assert!(row("mob-c")["ceiling_slot"].is_null());
         // A mob- id on another model: no slot.

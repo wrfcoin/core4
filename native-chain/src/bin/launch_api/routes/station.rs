@@ -1134,8 +1134,9 @@ pub struct CanonicalStationListEntry {
     pub owner_suspended: bool,
     /// The registrar ceiling slot this station holds right now, by the chain's
     /// own rule (`holds_ceiling_slot` / `holds_web_slot`): `"phone"`, `"web"`,
-    /// or absent. The station registrar service counts its soft ceilings from it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// or `null`. Always present, so a client can tell this node from an older
+    /// one. The station registrar service counts its soft ceilings from it.
+    #[serde(default)]
     pub ceiling_slot: Option<String>,
 }
 
