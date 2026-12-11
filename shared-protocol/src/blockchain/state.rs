@@ -9179,6 +9179,14 @@ impl State {
         Ok(())
     }
 
+    /// Whether `account` owns a node bond (or a frozen node epoch) the bond
+    /// registry still tracks. See `NodeBondRegistry::has_owner`.
+    pub fn owns_node_bond(&self, account: &Address) -> bool {
+        self.node_bond_registry
+            .as_ref()
+            .is_some_and(|registry| registry.has_owner(account))
+    }
+
     /// Whether `account` has upgraded to a tagged key that disables
     /// classical-only signing (`crypto_agility_v1` downgrade lock), so an
     /// ed25519 or passkey P-256 signature alone no longer speaks for it.
@@ -9319,6 +9327,24 @@ impl State {
                             .to_string(),
                     )
                 })?;
+                // A node bond owner signs bond, exit, withdrawal and receipt
+                // steps with the account's classical key only, which the
+                // upgrade would retire: the bond and node pay would be stuck.
+                // Refuse the upgrade while the account owns a live bond. Only
+                // reachable from `tagged_key_upgrade_active` (above), so no
+                // earlier block is affected.
+                if payload
+                    .account
+                    .trim()
+                    .parse::<Address>()
+                    .is_ok_and(|account| self.owns_node_bond(&account))
+                {
+                    return Err(StateError::Governance(
+                        "SP_TAGGED_KEY_UPGRADE_REJECTED: the account owns a node bond; \
+                         withdraw it before upgrading the account key"
+                            .to_string(),
+                    ));
+                }
                 let identity = crate::crypto::chain_binding::ChainIdentity::active();
                 let (account, _suite) = crate::accounts::tagged_key::apply_upgrade(
                     &mut self.authorization_declarations,
