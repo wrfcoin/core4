@@ -19618,6 +19618,12 @@ mod tests {
                 "REGISTRAR_ROUTES names {allowed:?}, which routes/mod.rs does not register"
             );
         }
+        for budget_only in crate::helpers::REGISTRAR_BUDGET_ONLY_ROUTES {
+            assert!(
+                routes.iter().any(|(m, p)| m == budget_only.0 && p == budget_only.1),
+                "REGISTRAR_BUDGET_ONLY_ROUTES names {budget_only:?}, which routes/mod.rs does not register"
+            );
+        }
         let mut refused = 0;
         let mut swept = 0;
         for (method, pattern) in &routes {
