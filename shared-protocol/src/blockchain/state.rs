@@ -8879,6 +8879,13 @@ impl State {
         let identity = crate::crypto::chain_binding::ChainIdentity::active();
         signed.verify(&identity.chain_id, &identity.network_id).map_err(refuse)?;
         let signer = signed.account;
+        // Advisory actions are signed only with a classical key (ed25519 or
+        // passkey P-256), which stops speaking for an upgraded account.
+        if self.classical_signing_disabled(&signer, current_block) {
+            return Err(refuse(
+                "the account has upgraded to a tagged key; a classical signature no longer authorizes it",
+            ));
+        }
 
         // Strict nonce: the account must exist and the signed nonce (equal to
         // `tx.nonce` by `parse`) must be its current nonce. Not the
@@ -9172,6 +9179,27 @@ impl State {
         Ok(())
     }
 
+    /// Whether `account` has upgraded to a tagged key that disables
+    /// classical-only signing (`crypto_agility_v1` downgrade lock), so an
+    /// ed25519 or passkey P-256 signature alone no longer speaks for it.
+    ///
+    /// In force from `pq_hybrid_sig_v1`. No account can hold such a key
+    /// before it: `TaggedKeyUpgrade` (the only writer of a `TaggedKey` rule;
+    /// `DeclareAuthorization` refuses one) is refused below
+    /// `tagged_key_upgrade_active`, which requires `pq_hybrid_sig_v1`. So below
+    /// it this is `false` at every height and nothing changes.
+    pub fn classical_signing_disabled(&self, account: &Address, height: u64) -> bool {
+        crate::crypto::chain_binding::feature_active(
+            crate::crypto::chain_binding::ConsensusFeature::PqHybridSigV1,
+            height,
+        ) && self
+            .authorization_declarations
+            .get(account)
+            .and_then(|declaration| declaration.current.as_ref())
+            .and_then(|current| current.declared.as_ref())
+            .is_some_and(crate::accounts::authorization::AuthorizationRule::disables_classical_only)
+    }
+
     fn apply_protocol_transaction(
         &mut self,
         tx: &Transaction,
@@ -9205,6 +9233,16 @@ impl State {
                     .ok_or_else(|| StateError::Governance(
                         "SP_SEND_ALLOWLIST_PAYLOAD_INVALID: invalid send allowlist payload".to_string(),
                     ))?;
+                // An allowlist action is signed only with the account's
+                // classical (ed25519) key, which stops speaking for an
+                // account that has upgraded to a tagged key.
+                if self.classical_signing_disabled(&signed.account, current_block) {
+                    return Err(StateError::Governance(
+                        "SP_SEND_ALLOWLIST_ACTION_REFUSED: the account has upgraded to a tagged key; \
+                         a classical signature no longer authorizes its allowlist"
+                            .to_string(),
+                    ));
+                }
                 crate::accounts::send_allowlist::apply(
                     &mut self.send_allowlists,
                     &signed,
