@@ -18598,8 +18598,9 @@ mod tests {
         );
         assert_eq!(body["provenance_class"], "real");
         assert_eq!(body["is_active"], true);
-        // #3285: the registered elevation, for the collectors' sea-level key.
-        assert_eq!(body["elevation_meters"], 350.0);
+        // #3285: the registered elevation is the operator's only (see
+        // canonical_station_reader_gives_exact_elevation_to_the_operator_only).
+        assert!(body["elevation_meters"].is_null(), "{body}");
         assert_eq!(body["observed_at_height"], 150);
         assert_eq!(body["settled_height"], 120);
         assert_eq!(body["state_root_hex"], expected_root);
@@ -18811,6 +18812,53 @@ mod tests {
         assert_eq!(body["error"]["code"], "OWNER_TX_FEATURE_NOT_ACTIVE");
     }
 
+    /// Exact elevation plus the public 0.1 degree cell narrows a station to
+    /// one contour line, so the per-station read gives it to the node
+    /// operator's token only; Reader and the registrar's scoped token get
+    /// `null`, as on the station list.
+    #[actix_web::test]
+    async fn canonical_station_reader_gives_exact_elevation_to_the_operator_only() {
+        use wrfcoin_shared_protocol::station_registry::ContributionProvenanceClass;
+
+        let state = test_state(None);
+        {
+            let mut blockchain = state.blockchain.write().await;
+            blockchain
+                .apply_state_transition(StateTransition::ApplyStationRegistration {
+                    station: canonical_station_2780(
+                        "0x465230af3383c16d024c5f4b87ed2d1b595be148",
+                        ContributionProvenanceClass::Real,
+                        true,
+                    ),
+                })
+                .expect("canonical station transition should apply");
+        }
+        let app = test::init_service(test_app(state)).await;
+        for (token, expect_exact) in [
+            (TEST_OPERATOR_TOKEN, true),
+            (TEST_READER_TOKEN, false),
+            (TEST_REGISTRAR_TOKEN, false),
+            (TEST_ORACLE_TOKEN, false),
+        ] {
+            let response = test::call_service(
+                &app,
+                test::TestRequest::get()
+                    .uri("/transactions/station/registrations/PWS-EXAMPLE-AMBIENT-01")
+                    .insert_header(("Authorization", format!("Bearer {token}"))) // secret-leak-ok: a test-only constant token, never a real credential
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{token}");
+            let body: serde_json::Value = test::read_body_json(response).await;
+            assert_eq!(body["station_id"], "PWS-EXAMPLE-AMBIENT-01", "{token}");
+            if expect_exact {
+                assert_eq!(body["elevation_meters"], 350.0, "{token}: {body}");
+            } else {
+                assert!(body["elevation_meters"].is_null(), "{token}: {body}");
+            }
+        }
+    }
+
     /// #3285: a station registered without an elevation reports `null`, so
     /// a collector submits no sea-level pressure key rather than guessing.
     #[actix_web::test]
@@ -18835,7 +18883,7 @@ mod tests {
             &app,
             test::TestRequest::get()
                 .uri("/transactions/station/registrations/PWS-EXAMPLE-AMBIENT-01")
-                .insert_header(("Authorization", format!("Bearer {TEST_READER_TOKEN}"))) // secret-leak-ok: a test-only constant token, never a real credential
+                .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}"))) // secret-leak-ok: a test-only constant token, never a real credential
                 .to_request(),
         )
         .await;
