@@ -1,5 +1,6 @@
 pub mod node_admission;
 pub mod pool;
+pub mod tagged_spend_admission;
 
 /// Local admission/relay policy only. Historical block verification and state
 /// application deliberately do not consult this predicate (Refs #3407, #3408).

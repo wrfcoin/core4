@@ -323,6 +323,46 @@ impl Mempool {
     /// free and admission checks no balance or registration, so a per-identity
     /// cap bounds one key, not one person. Only registry- or authority-backed
     /// identities (see [`Self::is_registered_signer`]) cost anything.
+    /// The bucket of a transfer / stake / unstake debiting `account`.
+    ///
+    /// A `tagged_key_auth` proof is checked here statelessly: admission
+    /// proves its key signed the debit, not that the key speaks for `account`
+    /// (that is account state; see
+    /// [`super::tagged_spend_admission::tagged_spend_admissible`]). So such a
+    /// transaction counts against its proof's key, `tagged-key:<key id>`,
+    /// unless the key IS the account (a native `addr_v2` address). Anyone can
+    /// make a key, but no one can fill the account's own bucket with
+    /// transactions signed by a key the account never authorized. Without a
+    /// parseable proof the classical check decides and binds to `account`.
+    fn account_or_tagged_key_bucket(tx: &Transaction, account: &str) -> AdmissionBucket {
+        if let Some((pk, _)) = tx.tagged_key_spend_proof().and_then(|wire| wire.parse().ok()) {
+            let bound = account
+                .trim()
+                .parse::<crate::common::types::Address>()
+                .is_ok_and(|account| pk.derive_address_v2() == account);
+            if !bound {
+                return AdmissionBucket::Signed(format!("tagged-key:{}", pk.key_id().to_hex()));
+            }
+        }
+        AdmissionBucket::Signed(format!("account:{account}"))
+    }
+
+    /// The pool's dedup key for a transparent transfer from `from`:
+    /// `transfer:{from}:{nonce}`, so copies of one signed debit are admitted
+    /// once (#2023). A debit authorized only by a tagged proof whose key is
+    /// not bound to `from` statelessly (see [`Self::account_or_tagged_key_bucket`])
+    /// is keyed under that key as well, so such a debit cannot take the
+    /// account's own next-nonce key from the account. Admission and every
+    /// removal path call this one function, so they stay symmetric.
+    fn transfer_replay_key(tx: &Transaction, from: &str) -> String {
+        match Self::account_or_tagged_key_bucket(tx, from) {
+            AdmissionBucket::Signed(key) if key.starts_with("tagged-key:") => {
+                format!("transfer:{key}:{from}:{}", tx.nonce)
+            },
+            _ => format!("transfer:{from}:{}", tx.nonce),
+        }
+    }
+
     fn admission_bucket(tx: &Transaction) -> AdmissionBucket {
         use AdmissionBucket::{Reveal, Signed, Unauthenticated};
         match tx.tx_type {
@@ -349,7 +389,7 @@ impl Mempool {
             // signed by its `public_key`.
             TransactionType::Transfer if !tx.is_coinbase() => {
                 if let Some(p) = tx.parse_transparent_transfer_payload() {
-                    Signed(format!("account:{}", p.from))
+                    Self::account_or_tagged_key_bucket(tx, &p.from)
                 } else {
                     tx.inputs
                         .first()
@@ -360,7 +400,7 @@ impl Mempool {
             // `verify_stake_authorization`: bound to `account`.
             TransactionType::Stake | TransactionType::Unstake => tx
                 .parse_stake_auth_payload()
-                .map_or(Unauthenticated, |p| Signed(format!("account:{}", p.account))),
+                .map_or(Unauthenticated, |p| Self::account_or_tagged_key_bucket(tx, &p.account)),
             // `owner_signature_valid`: the owner key's address is `account`.
             TransactionType::SecurityKeyAction => tx
                 .parse_security_key_action_payload()
@@ -2048,7 +2088,7 @@ impl Mempool {
             // transparent payload gets no key (unchanged behavior).
             TransactionType::Transfer => Ok(tx
                 .parse_transparent_transfer_payload()
-                .map(|payload| format!("transfer:{}:{}", payload.from, tx.nonce))),
+                .map(|payload| Self::transfer_replay_key(tx, &payload.from))),
             _ => Ok(None),
         }
     }
@@ -2088,7 +2128,7 @@ impl Mempool {
             // same key that admission inserted.
             TransactionType::Transfer => Ok(tx
                 .parse_transparent_transfer_payload()
-                .map(|payload| format!("transfer:{}:{}", payload.from, tx.nonce))),
+                .map(|payload| Self::transfer_replay_key(tx, &payload.from))),
             _ => Ok(None),
         }
     }
