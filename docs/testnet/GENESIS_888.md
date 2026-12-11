@@ -29,11 +29,17 @@ The governance key is
 Additional genesis keys must be canonical, sorted, unique public keys. Changing
 this input after block 1 does not rotate authority.
 
-Set `WRFCOIN_GENESIS_ACTIVATION_SCHEDULE` to:
+Chain 888 block 1 records this `WRFCOIN_GENESIS_ACTIVATION_SCHEDULE` (all eight
+features at height 2):
 
 ```text
-0:v1,2:schedule_extension,3:reward_gross_outlier_guard,4:weather_skew_block_time_allowance,5:station_active_reward_gate,6:station_owner_actions,7:station_owner_consent,8:station_registration_nonce,9:node_share_settlement
+0:v1,2:schedule_extension,2:reward_gross_outlier_guard,2:weather_skew_block_time_allowance,2:station_active_reward_gate,2:station_owner_actions,2:station_owner_consent,2:station_registration_nonce,2:node_share_settlement
 ```
+
+It is the `protocol_activation_schedule` key in block 1's metadata, and
+`GET /network/upgrade` lists each of these with `"source": "genesis"` and
+`"activation_height": 2`. Some tests and `scripts/genesis_888_scratch.py` use a
+staggered 2–9 schedule; that is synthetic test input, not the 888 cut.
 
 This enables the eight named features and the ninth function through the recorded
 faucet address. The legacy `faucet_sink_binding` row belongs to a particular 777
