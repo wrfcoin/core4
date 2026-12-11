@@ -2774,32 +2774,73 @@ impl State {
             .collect()
     }
 
+    /// The transaction types the block's governance batch applies
+    /// ([`Self::governance_transitions_for_block`]), each as a
+    /// `ProcessGovernanceTransaction` that carries a copy of the transaction
+    /// (and so is written again into the block's `governance_transitions`
+    /// metadata). The sink matches on this, so the two cannot drift.
+    pub const fn is_governance_routed(kind: TransactionType) -> bool {
+        matches!(
+            kind,
+            TransactionType::Transfer
+            | TransactionType::GovernanceProposal
+            | TransactionType::GovernanceVote
+            | TransactionType::ConfidentialTransfer
+            | TransactionType::ShieldedDeposit
+            | TransactionType::ShieldedWithdrawal
+            | TransactionType::RewardClaim
+            | TransactionType::SecurityKeyAction
+            // Stage 2B account PQ upgrades apply through the same shared sink.
+            | TransactionType::TaggedKeyUpgrade
+            // Applied through the same shared sink as Transfer, so producer
+            // == applier == WAL replay. Its arm refuses it pre-activation.
+            | TransactionType::SendAllowlist
+            // Advisory governance: same shared sink; refused pre-activation.
+            | TransactionType::AdvisoryGovernance
+        )
+    }
+
     pub fn governance_transitions_for_block(
         &self,
         transactions: &[Transaction],
         current_block: u64,
         current_timestamp: i64,
     ) -> Vec<StateTransition> {
+        self.governance_transitions_and_drops_for_block(transactions, current_block, current_timestamp)
+            .0
+    }
+
+    /// Producer selection only: the indices (into `transactions`, ascending)
+    /// of the governance-routed transactions that
+    /// [`Self::governance_transitions_for_block`] drops because they fail to
+    /// apply. Such a transaction stays in a block body but applies nothing,
+    /// so the producer leaves it out. Never used by validation or apply.
+    pub fn governance_dropped_indices_for_block(
+        &self,
+        transactions: &[Transaction],
+        current_block: u64,
+        current_timestamp: i64,
+    ) -> Vec<usize> {
+        self.governance_transitions_and_drops_for_block(transactions, current_block, current_timestamp)
+            .1
+    }
+
+    /// The one loop behind [`Self::governance_transitions_for_block`] and
+    /// [`Self::governance_dropped_indices_for_block`], so the two cannot
+    /// disagree about which transaction applies.
+    fn governance_transitions_and_drops_for_block(
+        &self,
+        transactions: &[Transaction],
+        current_block: u64,
+        current_timestamp: i64,
+    ) -> (Vec<StateTransition>, Vec<usize>) {
         let mut transitions = Vec::new();
+        let mut dropped = Vec::new();
         let mut simulated = self.clone();
 
-        for tx in transactions {
+        for (index, tx) in transactions.iter().enumerate() {
             match tx.tx_type {
-                TransactionType::Transfer
-                | TransactionType::GovernanceProposal
-                | TransactionType::GovernanceVote
-                | TransactionType::ConfidentialTransfer
-                | TransactionType::ShieldedDeposit
-                | TransactionType::ShieldedWithdrawal
-                | TransactionType::RewardClaim
-                | TransactionType::SecurityKeyAction
-                // Stage 2B account PQ upgrades apply through the same shared sink.
-                | TransactionType::TaggedKeyUpgrade
-                // Applied through the same shared sink as Transfer, so producer
-                // == applier == WAL replay. Its arm refuses it pre-activation.
-                | TransactionType::SendAllowlist
-                // Advisory governance: same shared sink; refused pre-activation.
-                | TransactionType::AdvisoryGovernance => {
+                kind if Self::is_governance_routed(kind) => {
                     let transition = StateTransition::ProcessGovernanceTransaction {
                         tx: tx.clone(),
                         current_block,
@@ -2827,6 +2868,7 @@ impl State {
                                 tx_id, tx.tx_type, reason, err, current_block
                             );
                             CORE_METRICS.inc_tx_dropped(reason);
+                            dropped.push(index);
                         },
                     }
                 },
@@ -2851,7 +2893,7 @@ impl State {
             transitions.push(StateTransition::FinalizeAdvisoryProposal { proposal_id, current_block });
         }
 
-        transitions
+        (transitions, dropped)
     }
 
     fn governance_electorate_snapshot(&self) -> Result<(u64, FxHashMap<String, u64>), StateError> {

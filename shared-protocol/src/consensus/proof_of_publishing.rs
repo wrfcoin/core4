@@ -182,6 +182,19 @@ enum ConsensusInvariantError {
 }
 
 const MULTIDOMAIN_DOMAIN_KEY: &str = "domain";
+
+/// Producer selection only (no block-validity change): the most transaction
+/// bytes (`Transaction::size`, JSON) this node packs into one block.
+///
+/// A block reaches the other producers through block sync, whose frames are
+/// capped at 16 MiB (bincode, `p2p::sync::MAX_SYNC_MESSAGE_BYTES`). A
+/// governance-routed transaction is carried twice, once in the body and once
+/// inside the `governance_transitions` metadata, so the pack loop counts its
+/// bytes twice; 14 MiB of counted bytes leaves 2 MiB of the frame for the
+/// header and the other metadata. `MAX_BLOCK_SIZE` (32 MiB) stays the declared
+/// ceiling; blocks from peers are not checked against this.
+pub const PRODUCER_MAX_PACK_BYTES: usize = 14 * 1024 * 1024;
+const _: () = assert!(PRODUCER_MAX_PACK_BYTES <= MAX_BLOCK_SIZE);
 const MULTIDOMAIN_SCHEMA_VERSION_KEY: &str = "schema_version";
 const MULTIDOMAIN_BACKEND_READY_KEY: &str = "pipeline.backend39_ready";
 const MULTIDOMAIN_STORAGE_READY_KEY: &str = "pipeline.storage_providers6_ready";
@@ -4236,6 +4249,21 @@ impl ProofOfPublishing {
             debug!("node-service/reveal separation guard at height {next_height}: {guard:?}");
         }
 
+        // Producer selection (no block-validity change): leave out every
+        // governance-routed transaction (transfer, stake, allowlist, ...) the
+        // block's own governance batch would drop, and evict it. Block apply
+        // keeps such a transaction in the body but applies nothing for it and
+        // charges no fee, so packing it only spends block space for free.
+        // Peers' blocks that still carry one stay valid. Removing one changes
+        // the candidate, so the re-prune below then runs.
+        skipped_mempool_tx_ids.extend(Self::drop_unapplied_governance_transactions(
+            &chain.state,
+            next_height,
+            block_creation_time.timestamp(),
+            *chain.tip.as_bytes(),
+            &mut transactions,
+        ));
+
         // General guard: anything a selection removal since the first prune
         // stranded (self-screen, the #2777 fence, #3565 deferral, registrar
         // selection, the node-service/reveal separation guard: a reveal whose
@@ -4674,7 +4702,8 @@ impl ProofOfPublishing {
         verify_pricing: Option<&VerifyPricing>,
         block_height: u64,
     ) -> Vec<Transaction> {
-        // #2700: bound what this node PACKS by `MAX_BLOCK_SIZE`.
+        // #2700: bound what this node PACKS by `MAX_BLOCK_SIZE`, and since
+        // now by the tighter `PRODUCER_MAX_PACK_BYTES` (see there).
         //
         // Until now assembly concatenated every category with no byte limit, so
         // producer-side block size was bounded by nothing at all — the declared
@@ -4706,8 +4735,14 @@ impl ProofOfPublishing {
             .chain(oracle_attestations)
             .chain(regular_transactions)
         {
-            let tx_bytes = tx.size();
-            if packed_bytes.saturating_add(tx_bytes) > MAX_BLOCK_SIZE {
+            // A governance-routed transaction is carried twice: in the body
+            // and inside the `governance_transitions` metadata.
+            let tx_bytes = if State::is_governance_routed(tx.tx_type) {
+                tx.size().saturating_mul(2)
+            } else {
+                tx.size()
+            };
+            if packed_bytes.saturating_add(tx_bytes) > PRODUCER_MAX_PACK_BYTES {
                 // Stop at the first transaction that would cross the ceiling
                 // rather than skipping it and continuing: continuing would make
                 // inclusion depend on size in a way a submitter could game.
@@ -8408,6 +8443,58 @@ impl ProofOfPublishing {
 
         *transactions = retained;
         skipped
+    }
+
+    /// Producer selection only: remove from the candidate every
+    /// governance-routed transaction that the block's governance batch
+    /// (`stage_block_on` step 3: the pre-block state after
+    /// `begin_node_service_block`, then
+    /// `State::governance_transitions_for_block`) would drop, and return their
+    /// ids for eviction. Removing a dropped transaction can in principle change
+    /// how a later one fares (a failed apply is not always fully rolled back
+    /// on the scratch copy), so the screen repeats on the reduced candidate,
+    /// at most `MAX_PASSES` times. Anything left after that is still a valid
+    /// block, only a less tidy one. Deterministic: index order only.
+    fn drop_unapplied_governance_transactions(
+        state: &State,
+        block_height: u64,
+        block_timestamp: i64,
+        parent_hash: [u8; 32],
+        transactions: &mut Vec<Transaction>,
+    ) -> Vec<Hash> {
+        const MAX_PASSES: usize = 4;
+        let mut evicted = Vec::new();
+        let mut base = state.clone();
+        if base.begin_node_service_block(block_height, parent_hash).is_err() {
+            // The block itself will fail on this; not this screen's call.
+            return evicted;
+        }
+        for _ in 0..MAX_PASSES {
+            let dropped =
+                base.governance_dropped_indices_for_block(transactions, block_height, block_timestamp);
+            if dropped.is_empty() {
+                break;
+            }
+            let mut index = 0usize;
+            transactions.retain(|tx| {
+                // `dropped` is ascending, so a binary search is exact.
+                let drop = dropped.binary_search(&index).is_ok();
+                index += 1;
+                if drop {
+                    if let Some(id) = tx.id {
+                        evicted.push(id);
+                    }
+                }
+                !drop
+            });
+        }
+        if !evicted.is_empty() {
+            info!(
+                "producer selection: left out {} governance-routed transaction(s) that would apply nothing at height {block_height}",
+                evicted.len()
+            );
+        }
+        evicted
     }
 
     /// Defer reward-eligible real contribution reveals until their effective
@@ -13585,6 +13672,36 @@ mod tests {
         assert!(
             packed <= MAX_BLOCK_SIZE,
             "assembled block must fit the ceiling, got {packed} > {MAX_BLOCK_SIZE}"
+        );
+        // The producer packs to its own, tighter limit, so a block always
+        // fits one block-sync frame.
+        assert!(
+            packed <= PRODUCER_MAX_PACK_BYTES,
+            "assembled block must fit the producer pack limit, got {packed} > {PRODUCER_MAX_PACK_BYTES}"
+        );
+        // A governance-routed transaction is carried again in the block's
+        // `governance_transitions` metadata, so it counts twice.
+        let transfers: Vec<Transaction> = (0..20)
+            .map(|i| build_tx(TransactionType::Transfer, Some(&payload), &format!("gov-{i}")))
+            .collect();
+        let assembled_transfers = pop.assemble_block_transactions(
+            Transaction::new_coinbase("miner1", 50, 1),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            transfers,
+            None,
+            0,
+        );
+        let carried: usize = assembled_transfers
+            .iter()
+            .map(|t| if t.tx_type == TransactionType::Transfer { 2 * t.size() } else { t.size() })
+            .sum();
+        assert!(
+            carried <= PRODUCER_MAX_PACK_BYTES,
+            "governance-routed bytes must count twice, carried {carried} > {PRODUCER_MAX_PACK_BYTES}"
         );
         assert!(
             assembled.len() < oversized.len() + 1,
