@@ -56,8 +56,9 @@ The preview runs the attester's own evaluation offline. For each station it prin
 3. **3285+3299 bounded**: sea-level ON, with the elevation bounded by the DEM table.
 
 ```bash
-# Readings: save snapshots of the pending surface (Reader role; coarse locations only) over a period, then merge:
-#   curl -s -H "Authorization: Bearer $READER_TOKEN" http://127.0.0.1:8556/transactions/oracle/pending > pending-$(date +%s).json
+# Readings: save snapshots of the pending surface (Oracle role: coarse locations, registered elevation; a Reader token
+# gets elevation_meters null, which modes 2 and 3 need) over a period, then merge:
+#   curl -s -H "Authorization: Bearer $ORACLE_TOKEN" http://127.0.0.1:8556/transactions/oracle/pending > pending-$(date +%s).json
 jq -s '[.[] | (.data // .) | .observations[]]' pending-*.json > readings.json   # repeated commits are counted once
 # References: the same NWS station the attester uses (api.weather.gov keeps about 7 days):
 curl -s -H 'User-Agent: wrfcoin-preview' \

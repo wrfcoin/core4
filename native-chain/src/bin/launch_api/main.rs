@@ -18409,6 +18409,66 @@ mod tests {
         }
     }
 
+    /// Exact registered elevation (#3285) plus the public 0.1 degree cell
+    /// narrows a station to one contour line, so the pending surface gives it
+    /// only to the node operator and the attester (Oracle role), which
+    /// recomputes sea-level pressure against it. Reader, Contributor and the
+    /// registrar's scoped token get `null`, as on the per-station read.
+    #[actix_web::test]
+    async fn pending_attestations_give_exact_elevation_only_to_the_operator_and_oracle() {
+        let state = test_state(None);
+        // PWS-A is seeded from canonical_station_2780: elevation 350 m.
+        seed_station_list_3342(&state, &["PWS-A"]).await;
+        let station_id = "PWS-A";
+        let nonce = "elevation-roles-nonce";
+        let timestamp = 1_700_000_000_i64;
+        let data = json!({ "pressure_hpa": 1001.5 });
+        let commit_id =
+            Transaction::compute_commit_id(&data, nonce, station_id, timestamp, "weather_observation");
+        let mut reveal = age_test_entry("elevation-roles-reveal");
+        reveal.tx_type = TransactionType::ContributionReveal;
+        reveal.sender_address = Address::new([0x5c; 20]);
+        reveal.data = Some(
+            json!({
+                "commit_id": commit_id,
+                "station_id": station_id,
+                "timestamp": timestamp,
+                "contribution_type": "weather_observation",
+                "data": data,
+                "nonce": nonce,
+            })
+            .to_string(),
+        );
+        reveal.set_id();
+        state.mempool.write().await.add_transaction(reveal).expect("reveal admitted");
+        let app = test::init_service(test_app(state)).await;
+
+        let cases: [(&str, &str, bool); 5] = [
+            ("reader", TEST_READER_TOKEN, false), // secret-leak-ok: test-only constant token
+            ("contributor", TEST_CONTRIBUTOR_TOKEN, false), // secret-leak-ok: test-only constant token
+            ("registrar", TEST_REGISTRAR_TOKEN, false), // secret-leak-ok: test-only constant token
+            ("oracle", TEST_ORACLE_TOKEN, true), // secret-leak-ok: test-only constant token
+            ("operator", TEST_OPERATOR_TOKEN, true), // secret-leak-ok: test-only constant token
+        ];
+        for (role, token, exact) in cases {
+            let (status, body) =
+                get_station_list_3342!(&app, "/transactions/oracle/pending", Some(token));
+            assert_eq!(status, StatusCode::OK, "{role}");
+            let entry = body["observations"]
+                .as_array()
+                .expect("observations array")
+                .iter()
+                .find(|o| o["station_id"] == station_id)
+                .cloned()
+                .unwrap_or_else(|| panic!("{role}: the reveal must be listed"));
+            if exact {
+                assert_eq!(entry["elevation_meters"], 350.0, "{role}: {entry}");
+            } else {
+                assert!(entry["elevation_meters"].is_null(), "{role}: {entry}");
+            }
+        }
+    }
+
     /// #3343 review: a tiny page must not collect or sort the registry. With
     /// limit = 1 over 20,000 stations the selection heap never holds more than
     /// 2 entries and uses O(n) comparisons, far below a full sort (~n log2 n).
