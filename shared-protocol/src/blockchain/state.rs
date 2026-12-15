@@ -7756,7 +7756,14 @@ impl State {
         }
         self.apply_block_finalization(block.height);
         self.validate_node_finalized(block.height)?;
-        if version < SigningProtocolVersion::V2 {
+        // `state_root_check_v1`: from its activation the commitment is
+        // required and compared at V1 too. Below it, V1 reads nothing.
+        if version < SigningProtocolVersion::V2
+            && !crate::crypto::chain_binding::feature_active(
+                crate::crypto::chain_binding::ConsensusFeature::StateRootCheckV1,
+                block.height,
+            )
+        {
             return Ok(());
         }
         let committed = block.metadata.get(STATE_ROOT_METADATA_KEY).ok_or(
