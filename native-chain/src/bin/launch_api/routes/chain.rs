@@ -622,6 +622,12 @@ fn chain_block_producer(block: &Block) -> serde_json::Value {
 
 /// GET /chain/producers?limit=N — who produced each of the newest N blocks, as hash-bound fixed-size entries
 /// (same blocks and limits as `/chain/blocks`). For producers that must not extend a run of their own blocks.
+///
+/// What is bounded is the RESPONSE (at most `MAX_BLOCK_LIST_LIMIT` fixed-size entries), not the node's work: the
+/// persisted part of the range is still loaded as full blocks from the archive. The chain height, the persisted
+/// range and the in-memory tail are separate reads, so across a reorg the entries need not be one chain. A caller
+/// must follow `prev_block_hash` links from a hash it trusts and treat a break as unknown (the block-heartbeat's
+/// self-streak walk withholds the mine).
 pub async fn get_chain_producers(
     req: HttpRequest,
     state: web::Data<AppState>,
