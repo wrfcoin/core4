@@ -134,8 +134,11 @@ this choice does not activate it on any network.
 Let C, P and A be the apportioned contribution, producer and attester
 ceilings in base units. S counts actual station credits applied at this
 height after eligibility, rounding and supply limits. A deferred station
-credit counts only when paid. Forecast credits, fees, node payments and
-nominal awards do not enter S.
+credit counts only when paid. Fees, node payments and nominal awards do
+not enter S.
+
+Forecast rewards are excluded from producer and attester scaling. They
+use the same contribution pool as station rewards but do not increase S.
 
 If C or S is zero, both roles earn zero. Otherwise the producer receives
 floor(P × S / C) and the attester pool is floor(A × S / C). The product
