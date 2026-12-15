@@ -1,6 +1,6 @@
 use wrfcoin_shared_protocol::{
     blockchain::{block::Block, state::{State, StateTransition}},
-    crypto::{chain_binding::*, hash::Hash, signature::{PrivateKey, PublicKey}},
+    crypto::{chain_binding::*, signature::{PrivateKey, PublicKey}},
     governance::schedule_extension::*,
 };
 
@@ -129,9 +129,9 @@ async fn producer_share_empty_block_and_full_partial_accounting() {
     assert!(GenesisEmissionConfig::from_block(&produced).unwrap().uses_headroom());
     assert_eq!(produced.transactions[0].outputs[0].amount, 0);
     let state = blockchain.read().await.state.clone();
-    assert_eq!(state.get_account(&sponsor).unwrap().balance.0, 8_000_000_000);
+    assert_eq!(state.mainnet_supply().unwrap().minted, 0);
     assert_eq!(state.emission_ledger.partition().emission(), 80_000_000_000);
-    assert_eq!(state.emission_ledger.spent(EmissionRole::Producer), 8_000_000_000);
+    assert_eq!(state.emission_ledger.spent(EmissionRole::Producer), 0);
     assert_eq!(state.emission_ledger.remaining(EmissionRole::Contribution), 56_000_000_000);
     prove_sponsored_send(state.clone(), &produced, sponsor);
     bootstrap::run(state.clone(), *produced.calculate_hash().as_bytes());
@@ -140,7 +140,7 @@ async fn producer_share_empty_block_and_full_partial_accounting() {
     assert_eq!(second.height, 2);
     assert_eq!(second.transactions[0].outputs[0].amount, 0);
     let live = &blockchain.read().await.state;
-    assert!(live.get_account(&sponsor).unwrap().balance.0 > 8_000_000_000);
+    assert_eq!(live.mainnet_supply().unwrap().minted, 0);
     assert!(live.outstanding_node_reserves() > 0);
     assert_eq!(live.mainnet_supply().unwrap().in_existence, live.supply_ledger().unwrap().held().unwrap());
     // Replay synthetic quorum-approved decisions against the exact opened
@@ -163,7 +163,7 @@ async fn producer_share_empty_block_and_full_partial_accounting() {
             }).unwrap();
         }
         let issued = scenario.issuance_committed_supply();
-        assert_eq!(issued, 8_000_000_000 + paid);
+        assert_eq!(issued, paid);
         let unused: u128 = [EmissionRole::Contribution, EmissionRole::Producer, EmissionRole::Attester,
             EmissionRole::Node, EmissionRole::Faucet].into_iter().map(|r| scenario.emission_ledger.remaining(r)).sum();
         assert_eq!(issued + unused, 80_000_000_000);
@@ -338,6 +338,15 @@ fn prove_sponsored_send(mut state: State, block: &Block, sponsor: wrfcoin_shared
     for voter in ["a", "b"] {
         votes.add(AttestationRecord { oracle_id: voter.into(), approved: true, confidence: 1.0, timestamp: 7 });
     }
+    assert_eq!(balance(&state, sponsor), 0);
+    state.attestations.insert("other".into(), votes.clone());
+    state.apply_transition(StateTransition::ApplyContributionRewardDecision {
+        current_block: 2, record: ContributionRewardRecord {
+            address: Address([19; 20]), amount: Balance::new(69_000),
+            reason: "contribution:other".into(), station_id: "second-station".into(),
+            provenance_class: ContributionProvenanceClass::Real,
+        },
+    }).unwrap();
     state.attestations.insert("first".into(), votes);
     state.apply_transition(StateTransition::ApplyContributionRewardDecision {
         current_block: 2, record: ContributionRewardRecord {
@@ -346,6 +355,12 @@ fn prove_sponsored_send(mut state: State, block: &Block, sponsor: wrfcoin_shared
         },
     }).unwrap();
     assert_eq!(balance(&state, user), 1_000);
+    // 70,000 station units authorize 10,000 producer units. Only now
+    // can this fixture producer sponsor the first fee.
+    let producer_pubkey = hex::decode(test_public(5)).unwrap().try_into().unwrap();
+    let record = state.derive_producer_settlement(2, &producer_pubkey).unwrap();
+    state.apply_transition(StateTransition::ApplyProducerSettlement { producer_pubkey, record }).unwrap();
+    assert_eq!(balance(&state, sponsor), 10_000);
     let mut auth = SponsorAuthorization {
         sponsor: sponsor.to_hex(), fee: 5_000, expires_at_height: 12, balance_floor: 0,
         first_send_only: true, sponsor_public_key: String::new(), signature: String::new(),
@@ -362,7 +377,7 @@ fn prove_sponsored_send(mut state: State, block: &Block, sponsor: wrfcoin_shared
     state.apply_transition(transfer(Some(auth))).unwrap();
     assert_eq!(balance(&state, user), 0);
     assert_eq!(balance(&state, to), 1_000);
-    assert_eq!(balance(&state, sponsor), 8_000_000_000 - 5_000);
+    assert_eq!(balance(&state, sponsor), 10_000 - 5_000);
     let after = state.mainnet_supply().unwrap();
     assert_eq!(after.in_existence, before.in_existence - 5_000);
     assert_eq!((after.burned, after.reissuable), (5_000, 5_000));

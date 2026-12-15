@@ -113,8 +113,20 @@ fn mainnet_journal_tracks_held_value_through_deposit_burn_and_return() {
     s.seed_genesis_producer_set(vec![ProducerMember {
         producer_id: "fixture".into(), public_key: producer_pubkey, payout_address: paymaster.to_string(),
     }]).unwrap();
+    assert!(s.derive_producer_settlement(1, &producer_pubkey).is_none());
+    // Shared contribution capacity is not itself evidence of station pay.
+    let mut forecast = s.clone();
+    work_credit(&mut forecast, "forecast", "model", paymaster, 700_000);
+    assert_eq!(forecast.emission_ledger.spent(EmissionRole::Contribution), 700_000);
+    assert!(forecast.derive_producer_settlement(1, &producer_pubkey).is_none());
+    work_credit(&mut s, "contribution", "funding", paymaster, 700_000);
+    work_credit(&mut s, "contribution", "funding", paymaster, 700_000);
     let record = s.derive_producer_settlement(1, &producer_pubkey).unwrap();
-    let minted = record.amount;
+    assert_eq!(record.amount, 100_000);
+    let mut excess = record.clone();
+    excess.amount += 1;
+    assert!(s.apply_transition(StateTransition::ApplyProducerSettlement { producer_pubkey, record: excess }).is_err());
+    let minted = 700_000 + record.amount;
     s.apply_transition(StateTransition::ApplyProducerSettlement { producer_pubkey, record }).unwrap();
     for (height, action, deposit, burned) in [
         (2, Stake { paymaster, amount: 100_000, unstake_delay_blocks: 2 }, 100_000, 0),
@@ -220,4 +232,26 @@ fn leading_zero_literal_is_confined_to_opaque_id_controls() {
         }
     }
     assert!(seen.into_iter().all(|v| v), "preserve all three leading-zero controls");
+}
+
+fn work_credit(state: &mut State, kind: &str, id: &str, address: Address, amount: u128) {
+    use wrfcoin_shared_protocol::{
+        blockchain::state::ContributionRewardRecord,
+        oracle::attestation::{AttestationRecord, AttestationSet},
+        station_registry::ContributionProvenanceClass,
+    };
+    let mut votes = AttestationSet::default();
+    for i in 1..=3 {
+        votes.add(AttestationRecord {
+            oracle_id: Address([i; 20]).to_hex(), approved: true, confidence: 1., timestamp: 7,
+        });
+    }
+    state.attestations.insert(id.into(), votes);
+    state.apply_transition(StateTransition::ApplyContributionRewardDecision {
+        current_block: state.emission_ledger.height(),
+        record: ContributionRewardRecord {
+            address, amount: Balance::new(amount), reason: format!("{kind}:{id}"),
+            station_id: id.into(), provenance_class: ContributionProvenanceClass::Real,
+        },
+    }).unwrap();
 }

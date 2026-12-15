@@ -7,8 +7,9 @@ No extension is signed or activated by this change. Older historical
 extension validation is retained. Admission requires both together.
 
 Use a disclosed, separately controlled project payout account funded from
-the producer settlement. No starting balance, treasury grant or faucet is
-needed. Protect the sponsor signing key separately from the block signer.
+a producer settlement after station rewards begin. An empty genesis
+provides no sponsor funds. Wait for sufficient earned balance before
+offering a sponsored send. Protect the sponsor signing key separately from the block signer.
 The fixture uses deterministic keys and directs a producer settlement to
 the sponsor. In production the two keys should be distinct.
 
@@ -24,7 +25,7 @@ the fee. A fee collected in this block cannot enlarge this block's budget.
 
 The synthetic test produces block one, installs its service keys, then
 exercises the signed phone registration and transfer state transitions.
-A synthetic quorum decision supplies the station reward. This does not
+Synthetic station awards of 70,000 units in total fund a 10,000-unit producer settlement. This does not
 prove collection, deployed APIs, wallet builds or public reporting.
 Check each wallet's actual fee and sponsorship encoding, plus accounting
 at the public supply endpoints, before enabling the pair.

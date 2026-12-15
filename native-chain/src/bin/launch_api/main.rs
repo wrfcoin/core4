@@ -4579,6 +4579,9 @@ mod tests {
     #[path = "nft_action_route.rs"]
     mod nft_action_route;
 
+    #[path = "mainnet_station_settlement.rs"]
+    mod mainnet_station_settlement;
+
     #[cfg(unix)]
     #[path = "payout_signer_3499.rs"]
     mod payout_signer_3499;

@@ -231,3 +231,49 @@ fn envelope_888_matches_pre_recycling_checkpoint() {
     let decoded: (GenesisEmissionConfig, u64) = bincode::deserialize(&old).unwrap();
     assert_eq!(decoded, (current, marker));
 }
+
+#[test]
+fn legacy_settlement_replay_bytes_888() {
+    use wrfcoin_shared_protocol::{
+        consensus::producer_set::ProducerMember,
+        oracle::attestation::{AttestationRecord, AttestationSet, AttesterSettlementDebt},
+    };
+    let mut s = State::new();
+    let config = GenesisEmissionConfig::from_block(&genesis()).unwrap();
+    s.apply_transitions_batch_at_height(1, vec![StateTransition::RecordGenesisEmissionConfig { config }]).unwrap();
+    use wrfcoin_shared_protocol::crypto::signature::{PrivateKey, PublicKey};
+    let key = PublicKey::from_private_key(&PrivateKey::from_bytes(&[5; 32]).unwrap()).as_bytes().try_into().unwrap();
+    s.seed_genesis_producer_set(vec![ProducerMember {
+        producer_id: "fixture".into(), public_key: key, payout_address: Address([5; 20]).to_hex(),
+    }]).unwrap();
+    let mut bytes = Vec::new();
+    for h in 2..=4 {
+        s.open_emission_block(h);
+        let record = s.derive_producer_settlement(h, &key).unwrap();
+        let mut steps = vec![StateTransition::ApplyProducerSettlement { producer_pubkey: key, record }];
+        if h == 3 {
+            for n in 0..129 {
+                let id = format!("legacy-{n:03}");
+                let mut votes = AttestationSet::default();
+                let mut eligible = Vec::new();
+                for i in 1..=3 {
+                    let oracle_id = Address([i; 20]).to_hex();
+                    eligible.push(oracle_id.clone());
+                    votes.add(AttestationRecord { oracle_id, approved: true, confidence: 1., timestamp: 7 });
+                }
+                s.attestations.insert(id.clone(), votes);
+                s.attester_settlement_due.insert(id, AttesterSettlementDebt { crossing_height: h, eligible });
+            }
+            let ids = s.attester_settlement_due.keys().cloned().collect::<Vec<_>>();
+            let records = s.derive_attester_settlements(&ids, h, s.emission_ledger.remaining(EmissionRole::Attester)).unwrap();
+            assert_eq!(records.len(), 129);
+            steps.push(StateTransition::ApplyAttesterSettlements { records });
+        }
+        bytes.extend(bincode::serialize(&steps).unwrap());
+        s.apply_transitions_batch_at_height(h, steps).unwrap();
+        bytes.extend(s.state_root_material());
+        bytes.extend(bincode::serialize(&s.emission_ledger).unwrap());
+    }
+    // Captured on 620ab347 before changing settlement logic.
+    assert_eq!(Hash::hash_bytes(&bytes).to_hex(), "a0ed8479b1f070e643560b2fc9d68b0378c1b3506b19f3320dcb02851584d736");
+}

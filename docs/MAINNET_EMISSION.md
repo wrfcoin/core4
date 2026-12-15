@@ -74,8 +74,8 @@ charges each payment against its own slice and supply headroom.
 | Role | Basis points | Authorization and divisor |
 |---|---:|---|
 | Contribution | 7,000 | Station and forecast work can use the full slice. The authenticated coinbase output carries zero. |
-| Attester | 1,500 | Divide across eligible commits settling in the block. Assign residual units in decision and attester ID order. |
-| Producer | 1,000 | One settlement to the height-effective producer payout address, including empty blocks. |
+| Attester | 1,500 | Scale by paid station work and divide across eligible votes on decisions crossing in this block. Assign residual units in decision and attester ID order. |
+| Producer | 1,000 | Scale by paid station work and pay the height-effective producer payout address. |
 | Node | 500 | Reserve within headroom, then divide epoch reserves by eligible node count with rotating remainder order. Redeeming a reserve converts it to balance without counting it twice. Unawarded reserves are released. |
 | Faucet | 0 | No genesis allocation or periodic faucet payment. |
 
@@ -131,21 +131,33 @@ this choice does not activate it on any network.
 
 ## Producer and contributor accounting
 
-An empty block still earns the producer settlement to keep ordering available
-during weather outages. No nonce search or additional reward for empty blocks
-is introduced. The old 25% coinbase deduction from contribution capacity is
-retained only for other chains. The emission formula stays the same. Lower
-realized issuance means more free headroom in the following block.
+Let C, P and A be the apportioned contribution, producer and attester
+ceilings in base units. S counts actual station credits applied at this
+height after eligibility, rounding and supply limits. A deferred station
+credit counts only when paid. Forecast credits, fees, node payments and
+nominal awards do not enter S.
 
-At the 800 WRF opening budget, reserve 560 for contributions, 120 for
-attesters, 80 for the producer and 40 for node service. The following isolates
-contribution utilization with no payable attestation or node-service claim.
+If C or S is zero, both roles earn zero. Otherwise the producer receives
+floor(P × S / C) and the attester pool is floor(A × S / C). The product
+uses checked u128 arithmetic. Full station utilization preserves the
+apportioned ceilings exactly. The authenticated coinbase stays zero.
+An empty block can advance the chain without any payment or nonce search.
 
-| Work paid (WRF) | Producer | Issued | Unused |
-|---:|---:|---:|---:|
-| 0 | 80 | 80 | 720 |
-| 140 | 80 | 220 | 580 |
-| 560 | 80 | 640 | 160 |
+Only decisions crossing their approval or rejection threshold in this
+block participate. An empty eligible set pays nothing. Any unpaid crossing
+closes at finalization with an empty allocation record so a repeated vote
+cannot claim it later. There is no debt, catch-up or carry of unused funds.
+Legacy chains retain their original order and settlement rules.
 
-If all four slices are fully used the committed increase is 800 WRF.
-An unpaid node reserve counts toward committed supply until paid or released.
+For an 800 WRF budget with eligible votes and an authorized producer,
+assuming the 40 WRF node hold is active and no previous holds mature:
+
+| Station credits | Producer | Attesters | Minted | Node hold | Unused |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 0 | 0 | 0 | 40 | 760 |
+| 140 | 20 | 30 | 190 | 40 | 570 |
+| 560 | 80 | 120 | 760 | 40 | 0 |
+
+Block one has no node hold. With no station credits it issues nothing.
+From height two node holds and redemptions follow the independent service
+rules. Unused capacity stays in headroom for the next budget calculation.

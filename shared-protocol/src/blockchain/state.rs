@@ -1513,7 +1513,8 @@ pub struct State {
     /// VALUE freezes the eligible attester set at the end of the crossing
     /// block (ADR-003 rule 3), so a later block discharging the debt pays
     /// exactly the voters who were eligible and never a straggler — see
-    /// [`AttesterSettlementDebt`].
+    /// [`AttesterSettlementDebt`]. For station-scaled mainnet this is
+    /// transient within a block. Every crossing is closed at finalization.
     #[serde(default)]
     pub attester_settlement_due: BTreeMap<String, AttesterSettlementDebt>,
     /// Settled attester decisions, keyed by decision (commit) id (#2846).
@@ -4814,6 +4815,10 @@ impl State {
                     // The durable record is stored at the PAID amount, so
                     // `contribution_reward_aggregate().real_paid` and the
                     // account's `earned_balance_total` cannot disagree.
+                    if self.station_scaled_settlement() && record.reason.starts_with("contribution:") {
+                        self.emission_ledger.station_minted = self.emission_ledger.station_minted
+                            .checked_add(paid).ok_or(StateError::ArithmeticOverflow)?;
+                    }
                     let paid = Balance::new(paid);
                     let mut paid_record = record.clone();
                     paid_record.amount = paid;
@@ -5002,27 +5007,9 @@ impl State {
                     )));
                 }
 
-                // WHICH decisions settle is no longer the producer's to choose
-                // either (#2846 review 2). It is the whole outstanding debt:
-                // every decision whose quorum threshold has been crossed and
-                // which carries no terminal marker, in decision-id order.
-                //
-                // That closes the strand. A producer can still decline to settle
-                // — it simply emits no transition — but it can no longer settle a
-                // SUBSET, so it cannot pick which attesters get paid, and
-                // anything it declines stays owed for the next block.
-                let decision_ids: Vec<String> =
-                    self.attester_settlement_due.keys().cloned().collect();
-
-                // The whole block's settlement is derived in one call because
-                // rule 5 divides the slice ACROSS decisions — a per-record
-                // derivation could not know `total_eligible_commits` and so
-                // could not check the division at all.
-                let derived = self.derive_attester_settlements(
-                    &decision_ids,
-                    height,
-                    self.emission_ledger.remaining(EmissionRole::Attester),
-                )?;
+                // Rebuild the mandatory batch, using actual station credits
+                // on mainnet. A producer cannot choose the voters to pay.
+                let derived = self.derive_due_attester_settlements(height)?;
 
                 // Byte-for-byte: decision ids, heights, payees and every exact
                 // allocation. A mismatch is a producer asserting a payment the
@@ -6978,6 +6965,42 @@ impl State {
         self.genesis_emission_config.as_ref().map(|config| config.chain_id.as_str())
     }
 
+    pub fn station_scaled_settlement(&self) -> bool {
+        self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom())
+    }
+
+    /// Scale the already apportioned slice. At full utilization this retains
+    /// every largest-remainder unit. Unused authorization never rolls over.
+    fn settlement_budget(&self, role: EmissionRole) -> u128 {
+        let ledger = &self.emission_ledger;
+        if !self.station_scaled_settlement() {
+            return ledger.remaining(role);
+        }
+        if ledger.spent(role) != 0 {
+            return 0;
+        }
+        let partition = ledger.partition();
+        partition.slice(role).checked_mul(ledger.station_minted)
+            .and_then(|v| v.checked_div(partition.slice(EmissionRole::Contribution)))
+            .unwrap_or(0).min(ledger.remaining(role))
+    }
+
+    /// Mainnet eligibility expires in the crossing block. Legacy chains
+    /// continue settling every outstanding decision in canonical order.
+    pub fn derive_due_attester_settlements(&self, height: u64)
+        -> Result<Vec<AttesterSettlementRecord>, StateError>
+    {
+        let budget = self.settlement_budget(EmissionRole::Attester);
+        let current_only = self.station_scaled_settlement();
+        if current_only && budget == 0 {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<_> = self.attester_settlement_due.iter()
+            .filter(|(_, vote)| !current_only || vote.crossing_height == height)
+            .map(|(id, _)| id.clone()).collect();
+        self.derive_attester_settlements(&ids, height, budget)
+    }
+
     /// Resolve the block's key against the authoritative height-effective roster.
     /// The bounded receipt and ledger both prevent repeat issuance.
     pub fn derive_producer_settlement(&self, height: u64, key: &[u8; 32])
@@ -6994,7 +7017,7 @@ impl State {
         Address::from_hex(&member.payout_address).ok()?;
         // Credit the available remainder, as for contribution and faucet mints.
         // The receipt and ledger record actual issuance, never the unpaid gap.
-        let amount = self.emission_ledger.remaining(EmissionRole::Producer)
+        let amount = self.settlement_budget(EmissionRole::Producer)
             .min(crate::consensus::proof_of_publishing::MAX_SUPPLY
                 .saturating_sub(self.issuance_committed_supply()));
         if amount == 0 {
@@ -7103,14 +7126,8 @@ impl State {
     ///   (from `attester_pay_v2`: a debt entry, written at the crossing block,
     ///   and no terminal marker; the live quorum is not re-checked).
     ///
-    /// The producer still chooses WHICH decisions settle, because that is the
-    /// one part which genuinely is not recoverable from post-state: it needs the
-    /// pre-transition quorum snapshot, and `AttestationSet::add` REPLACES an
-    /// oracle's record so a re-attestation is indistinguishable from a first
-    /// vote afterwards. That residual is what ADR-003 rule 6's "replayed, never
-    /// recomputed from local timing" protects — and it is bounded, because a
-    /// named decision must have live quorum (from `attester_pay_v2`: a debt
-    /// entry), must carry no marker, and can be named at most once.
+    /// The producer and applier both call `derive_due_attester_settlements`,
+    /// which fixes the decision set before applying this division.
     ///
     /// # Division (ADR-003 rule 5)
     ///
@@ -7121,7 +7138,8 @@ impl State {
     /// being where the competition is thin rather than for being live.
     ///
     /// Returns an empty vector when the slice is zero: nothing is emitted and no
-    /// marker is written, so the decisions stay payable in a later block.
+    /// marker is written here. Mainnet finalization closes unpaid decisions,
+    /// while legacy chains keep them payable in a later block.
     pub fn derive_attester_settlements(
         &self,
         decision_ids: &[String],
@@ -7634,6 +7652,20 @@ impl State {
     }
 
     pub fn apply_block_finalization(&mut self, block_height: u64) {
+        // Mainnet has no carry. Close every unpaid crossing (including
+        // zero-budget and rounding-to-zero blocks) before committing the
+        // root. A terminal record with no allocations prevents re-attestation
+        // from reopening the decision. No accounts or coins are created.
+        if self.station_scaled_settlement() {
+            self.emission_ledger.station_minted = 0;
+            for (id, vote) in std::mem::take(&mut self.attester_settlement_due) {
+                self.attester_settlements.entry(id.clone()).or_insert(AttesterSettlementRecord {
+                    decision_id: id,
+                    finalization_height: vote.crossing_height,
+                    allocations: Vec::new(),
+                });
+            }
+        }
         // Flush deferred slashing in deterministic oracle_id order (#873).
         self.flush_deferred_slashing();
         // Decay oracle reputation once per block through the same producer/applier sink (#1883).
