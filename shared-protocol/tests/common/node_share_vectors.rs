@@ -151,6 +151,7 @@ fn check<T: DomainSeparated + DeserializeOwned>(case: &Value) {
     let golden: T = serde_json::from_value(case["input"].clone()).unwrap();
     let tampered: T = serde_json::from_value(case["tampered_input"].clone()).unwrap();
     let kind = case["kind"].as_str().unwrap();
+    crate::common::assert_native_domains(&golden, kind);
     let body = reference::body(kind, &case["input"]);
     let message = reference::preimage(kind, &body, &identity().chain_id, &identity().network_id);
     assert_eq!(golden.canonical_body(), body);

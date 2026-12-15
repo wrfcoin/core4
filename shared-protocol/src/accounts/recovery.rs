@@ -269,6 +269,19 @@ pub enum RecoveryError {
     FeatureNotActive,
 }
 
+/// Keep historical recovery vectors byte-identical. The 111 genesis
+/// requires V2. Reuse its existing length-prefixed signing frame without
+/// enabling the recovery feature or changing the inner fields.
+fn scoped_recovery(tag: &[u8], legacy: Vec<u8>) -> Vec<u8> {
+    use crate::crypto::chain_binding::{ChainIdentity, SigningProtocolVersion, domain_preimage_bound};
+    let id = ChainIdentity::active();
+    if crate::crypto::mainnet::matches(&id.chain_id, &id.network_id) {
+        domain_preimage_bound(tag, id, SigningProtocolVersion::V2, &legacy[tag.len()..])
+    } else {
+        legacy
+    }
+}
+
 /// The exact bytes a guardian signs to approve `new_owner` taking over
 /// `account`, for the request that began at `initiated_at_height`. Binding
 /// all three is what makes an approval non-replayable across accounts,
@@ -286,7 +299,7 @@ pub fn guardian_approval_message(
     message.extend_from_slice(new_owner.as_bytes());
     message.push(0);
     message.extend_from_slice(&initiated_at_height.to_le_bytes());
-    message
+    scoped_recovery(RECOVERY_APPROVAL_DOMAIN_TAG, message)
 }
 
 /// The exact bytes the owner signs to cancel `account`'s active request,
@@ -300,7 +313,7 @@ pub fn owner_cancel_message(account: &Address, initiated_at_height: u64) -> Vec<
     message.extend_from_slice(&account.0);
     message.push(0);
     message.extend_from_slice(&initiated_at_height.to_le_bytes());
-    message
+    scoped_recovery(RECOVERY_CANCEL_DOMAIN_TAG, message)
 }
 
 /// The exact bytes the owner signs to install or queue a recovery policy.
@@ -317,7 +330,7 @@ pub fn owner_set_policy_message(account: &Address, policy: &RecoveryPolicy, poli
     message.extend_from_slice(&policy.threshold.to_le_bytes());
     message.extend_from_slice(&policy.time_lock_blocks.to_le_bytes());
     message.extend_from_slice(&policy.cooldown_blocks.to_le_bytes());
-    message
+    scoped_recovery(RECOVERY_SET_POLICY_DOMAIN_TAG, message)
 }
 
 pub fn owner_cancel_policy_change_message(account: &Address, initiated_at_height: u64) -> Vec<u8> {
@@ -327,7 +340,7 @@ pub fn owner_cancel_policy_change_message(account: &Address, initiated_at_height
     message.extend_from_slice(&account.0);
     message.push(0);
     message.extend_from_slice(&initiated_at_height.to_le_bytes());
-    message
+    scoped_recovery(RECOVERY_CANCEL_POLICY_CHANGE_DOMAIN_TAG, message)
 }
 
 fn parse_hex_public_key(hex: &str, malformed: &'static str) -> Result<PublicKey, RecoveryError> {
