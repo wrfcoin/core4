@@ -297,9 +297,7 @@ fn shared_context(module_path: &str) -> Result<Arc<Pkcs11>> {
         return Ok(Arc::clone(existing));
     }
 
-    require_pkcs11_entry_point(Path::new(module_path))?;
-    let ctx = Pkcs11::new(module_path)
-        .with_context(|| format!("failed to load PKCS#11 module at {module_path}"))?;
+    let ctx = load_pkcs11(Path::new(module_path))?;
     ctx.initialize(CInitializeArgs::OsThreads)
         .context("PKCS#11 C_Initialize failed")?;
 
@@ -308,23 +306,24 @@ fn shared_context(module_path: &str) -> Result<Arc<Pkcs11>> {
     Ok(ctx)
 }
 
-/// Refuse a library that is not a PKCS#11 module before `cryptoki` sees it.
+/// Load a PKCS#11 module exactly once and build the `cryptoki` context from
+/// that one load.
 ///
-/// `cryptoki` 0.7 calls `C_GetFunctionList` through an `expect`, so a library
-/// without that export (a mistyped path that names some other `.so` or `.dll`)
-/// panics the node or CLI at startup instead of returning an error. This opens
-/// the library the same way `cryptoki` does and checks the export first. A
-/// library that does not load at all is left to `cryptoki`, so that error and
-/// every valid module behave exactly as before.
-fn require_pkcs11_entry_point(module_path: &Path) -> Result<()> {
-    // SAFETY: loading a library runs its initialisers; this is the same load of the same
-    // SAFETY: path that `Pkcs11::new` performs right after, so it adds no code that would not
-    // SAFETY: run anyway. No symbol is called here, only looked up; the handle is dropped.
-    let probe = match unsafe { cryptoki_sys::Pkcs11::new(module_path) } {
-        Ok(probe) => probe,
-        Err(_) => return Ok(()),
-    };
-    if let Err(e) = &probe.C_GetFunctionList {
+/// `cryptoki` 0.7's own `Pkcs11::new` calls `C_GetFunctionList` through an
+/// `expect`, so a library without that export (a mistyped path naming some
+/// other `.so` or `.dll`) panicked the node or CLI at startup; the release
+/// profile aborts on panic, so nothing could catch it. Here the library is
+/// opened once, the export is checked on that same loaded object, and the
+/// context is built from it (`Pkcs11::new_from_loaded`, the one addition in
+/// vendor/cryptoki). A library that does not load keeps the loader's error.
+fn load_pkcs11(module_path: &Path) -> Result<Pkcs11> {
+    // SAFETY: loading a library runs its initialisers, exactly as `Pkcs11::new` did; this is
+    // SAFETY: the only load of the module on this path, and no symbol is called until the
+    // SAFETY: context below is built from this same object.
+    let lib = unsafe { cryptoki_sys::Pkcs11::new(module_path) }.with_context(|| {
+        format!("failed to load PKCS#11 module at {}", module_path.display())
+    })?;
+    if let Err(e) = &lib.C_GetFunctionList {
         bail!(
             "{} is not a PKCS#11 module: it does not export C_GetFunctionList ({e}). Check {} \
              (for a YubiKey it is Yubico's libykcs11).",
@@ -332,7 +331,12 @@ fn require_pkcs11_entry_point(module_path: &Path) -> Result<()> {
             env_vars::HSM_MODULE_PATH
         );
     }
-    Ok(())
+    Pkcs11::new_from_loaded(lib).with_context(|| {
+        format!(
+            "{}: C_GetFunctionList failed; this is not a usable PKCS#11 module",
+            module_path.display()
+        )
+    })
 }
 
 /// PKCS#11-backed signer. The `Session` is kept alive inside a `Mutex` so
@@ -1676,9 +1680,7 @@ pub struct TokenPublicKey {
 /// a read-only session is an error so a wedged device is loud rather than
 /// silently absent.
 pub fn enumerate_public_keys(module_path: &Path) -> Result<Vec<TokenPublicKey>> {
-    require_pkcs11_entry_point(module_path)?;
-    let ctx = Pkcs11::new(module_path)
-        .with_context(|| format!("failed to load PKCS#11 module {}", module_path.display()))?;
+    let ctx = load_pkcs11(module_path)?;
     ctx.initialize(CInitializeArgs::OsThreads)
         .context("C_Initialize failed")?;
     let slots = ctx

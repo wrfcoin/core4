@@ -14,6 +14,7 @@ on:
       - 'shared-protocol/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'vendor/**'
       - '.github/workflows/hsm-signer-ci.yml'
       - 'scripts/cargo_test_nonvacuous.py'
   push:
@@ -23,6 +24,7 @@ on:
       - 'shared-protocol/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'vendor/**'
       - '.github/workflows/hsm-signer-ci.yml'
       - 'scripts/cargo_test_nonvacuous.py'
 
