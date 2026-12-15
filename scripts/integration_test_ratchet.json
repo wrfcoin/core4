@@ -1007,6 +1007,10 @@
     },
     {
       "package": "wrfcoin_cli",
+      "target": "mainnet_hsm_signer_roundtrip"
+    },
+    {
+      "package": "wrfcoin_cli",
       "target": "service_target_integration"
     },
     {

@@ -907,6 +907,26 @@ impl StationRegistrationPayload {
         self.auth_pubkey = Some(PublicKey::from_private_key(governance_key).to_hex());
     }
 
+    /// Sign the station registration authorization with any [`BlockSigner`]
+    /// (e.g. a PKCS#11 HSM signer) over the exact same domain-separated V2
+    /// preimage that [`Self::sign_with_domain`] signs.
+    pub fn sign_with_signer(
+        &mut self,
+        chain_id: &str,
+        network_id: &str,
+        signer: &dyn crate::crypto::signer::BlockSigner,
+    ) -> anyhow::Result<()> {
+        // Clear any prior signature so it is never folded into its own preimage.
+        self.auth_pubkey = None;
+        self.auth_signature = None;
+        let message =
+            station_registration_authorization_message_with_domain(chain_id, network_id, self);
+        let signature = signer.sign(&message)?;
+        self.auth_signature = Some(signature.to_hex());
+        self.auth_pubkey = Some(signer.public_key().to_hex());
+        Ok(())
+    }
+
     /// #3336: sign the governance authorisation over the FIXED-POINT preimage
     /// (the form required from `StationCoordinatesFixedPoint`'s activation).
     /// Returns `false`, leaving the payload unsigned, unless it carries a
@@ -4179,13 +4199,7 @@ impl Transaction {
     /// ([`StationRegistrationPayload::sign_ownership_with_domain`]); the owner
     /// key is folded into the governance preimage, so signing order matters and
     /// governance must sign last. This function performs the governance signing.
-    pub fn new_station_registration_with_domain(
-        chain_id: &str,
-        network_id: &str,
-        mut payload: StationRegistrationPayload,
-        governance_key: &PrivateKey,
-    ) -> Self {
-        payload.sign_with_domain(chain_id, network_id, governance_key);
+    fn build_signed_station_registration(payload: StationRegistrationPayload) -> Self {
         let fingerprint = hash_bytes(&payload.authorization_message());
         let input = TransactionInput {
             txid: hash_bytes(format!("station_registration:{}", fingerprint.to_hex()).as_bytes()),
@@ -4213,6 +4227,29 @@ impl Transaction {
         tx.data = serde_json::to_string(&payload).ok();
         tx.set_id();
         tx
+    }
+
+    pub fn new_station_registration_with_domain(
+        chain_id: &str,
+        network_id: &str,
+        mut payload: StationRegistrationPayload,
+        governance_key: &PrivateKey,
+    ) -> Self {
+        payload.sign_with_domain(chain_id, network_id, governance_key);
+        Self::build_signed_station_registration(payload)
+    }
+
+    /// Build a `StationRegistration` transaction signed by any [`BlockSigner`]
+    /// (for example a PKCS#11 HSM token) over the exact same domain-separated
+    /// preimage as [`Self::new_station_registration_with_domain`].
+    pub fn new_station_registration_with_signer(
+        chain_id: &str,
+        network_id: &str,
+        mut payload: StationRegistrationPayload,
+        signer: &dyn crate::crypto::signer::BlockSigner,
+    ) -> anyhow::Result<Self> {
+        payload.sign_with_signer(chain_id, network_id, signer)?;
+        Ok(Self::build_signed_station_registration(payload))
     }
 
     /// Build a `FeatureScheduleExtension` transaction carrying `signed`
@@ -4517,6 +4554,24 @@ impl Transaction {
     ) -> bool {
         let registrar_keys =
             crate::governance::schedule_extension::station_registrar_keys(genesis_hash);
+        self.verify_station_registrar_authorization_with_keys(
+            chain_id,
+            network_id,
+            &registrar_keys,
+            web,
+        )
+    }
+
+    /// Offline (CLI) verifier against an explicit caller-verified registrar key
+    /// list (for example `station_registrar_keys` read from a verified mainnet
+    /// block-one file, never consulting compiled-in testnet pins).
+    pub fn verify_station_registrar_authorization_with_keys(
+        &self,
+        chain_id: &str,
+        network_id: &str,
+        registrar_keys: &[String],
+        web: bool,
+    ) -> bool {
         if registrar_keys.is_empty() {
             return false;
         }

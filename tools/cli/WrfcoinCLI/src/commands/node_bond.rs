@@ -258,6 +258,20 @@ pub(crate) fn sign_packet(
     identity: &ChainIdentity,
     signer: &dyn BlockSigner,
 ) -> Result<()> {
+    sign_packet_with_admission_keys(tx, role, identity, signer, None)
+}
+
+/// Like [`sign_packet`], with an optional caller-verified `admission_keys`
+/// list (used when a subcommand verified `--mainnet-block-one` directly).
+/// On `mainnet`, chain id must be `111` and compiled-in testnet pins are never
+/// consulted.
+pub(crate) fn sign_packet_with_admission_keys(
+    tx: &mut Transaction,
+    role: BondSignerRole,
+    identity: &ChainIdentity,
+    signer: &dyn BlockSigner,
+    admission_keys: Option<&[String]>,
+) -> Result<()> {
     let mut p = NodeBondLifecycle::parse(tx)
         .ok_or_else(|| anyhow::anyhow!("invalid Node lifecycle transaction"))?;
     let a = &p.signed.authorization;
@@ -297,13 +311,31 @@ pub(crate) fn sign_packet(
             a.signing_preimage_for(identity, SigningProtocolVersion::V2)
         },
         BondSignerRole::Admission => {
-            // Deposit and Update only, and only a key this binary pins for
-            // the packet's chain: never the role a governance key signs under.
+            // Deposit and Update only, and only an authorized admission key
+            // for the packet's chain: never the role a governance key signs under.
+            let genesis_hex = hex::encode(a.genesis_hash);
+            let signer_hex = hex::encode(key);
+            let allowed = if let Some(explicit) = admission_keys {
+                explicit.to_vec()
+            } else if identity.network_id == "mainnet" {
+                ensure!(
+                    identity.chain_id == wrfcoin_shared_protocol::crypto::mainnet::CHAIN_ID,
+                    "mainnet bond admission requires --chain-id {}, not {}",
+                    wrfcoin_shared_protocol::crypto::mainnet::CHAIN_ID,
+                    identity.chain_id
+                );
+                // Mainnet NEVER consults compiled-in testnet pins.
+                super::mainnet_keys::admission(&genesis_hex).unwrap_or_default()
+            } else {
+                ensure!(
+                    identity.chain_id != wrfcoin_shared_protocol::crypto::mainnet::CHAIN_ID,
+                    "chain id {} is reserved for --network-id mainnet",
+                    wrfcoin_shared_protocol::crypto::mainnet::CHAIN_ID
+                );
+                bond_admission_keys(&genesis_hex)
+            };
             ensure!(
-                online
-                    && p.governance_key == Some(key)
-                    && bond_admission_keys(&hex::encode(a.genesis_hash))
-                        .contains(&hex::encode(key)),
+                online && p.governance_key == Some(key) && allowed.contains(&signer_hex),
                 "admission signer mismatch"
             );
             a.signing_preimage_for(identity, SigningProtocolVersion::V2)
