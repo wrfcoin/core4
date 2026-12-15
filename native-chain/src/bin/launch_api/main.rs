@@ -18908,13 +18908,13 @@ mod tests {
                     .to_request(),
             )
             .await;
-            assert_eq!(response.status(), StatusCode::OK, "{token}");
+            assert_eq!(response.status(), StatusCode::OK, "{token}"); // secret-leak-ok: the role name of a test-only constant token
             let body: serde_json::Value = test::read_body_json(response).await;
-            assert_eq!(body["station_id"], "PWS-EXAMPLE-AMBIENT-01", "{token}");
+            assert_eq!(body["station_id"], "PWS-EXAMPLE-AMBIENT-01", "{token}"); // secret-leak-ok: the role name of a test-only constant token
             if expect_exact {
-                assert_eq!(body["elevation_meters"], 350.0, "{token}: {body}");
+                assert_eq!(body["elevation_meters"], 350.0, "{token}: {body}"); // secret-leak-ok: the role name of a test-only constant token
             } else {
-                assert!(body["elevation_meters"].is_null(), "{token}: {body}");
+                assert!(body["elevation_meters"].is_null(), "{token}: {body}"); // secret-leak-ok: the role name of a test-only constant token
             }
         }
     }
