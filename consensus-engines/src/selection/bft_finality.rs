@@ -1048,6 +1048,21 @@ mod tests {
             validator_id: "validator-1".to_string(),
             signature: vec![1, 2, 3],
         };
+        use wrfcoin_shared_protocol::crypto::{
+            chain_binding::{ChainIdentity, SigningProtocolVersion::V2},
+            domain_signing::{sign_domain_for, verify_domain_for},
+            signature::{PrivateKey, PublicKey},
+        };
+        let key = PrivateKey::from_bytes(&[8; 32]).unwrap();
+        let pk = PublicKey::from_private_key(&key);
+        let native = ChainIdentity::new("111", "mainnet");
+        for other in [ChainIdentity::new("888", "testnet"), ChainIdentity::new("wrfcoin-main", "mainnet")] {
+            for (src, dst) in [(&native, &other), (&other, &native)] {
+                let signature = sign_domain_for(&key, &vote, src, V2);
+                assert!(verify_domain_for(&pk, &vote, &signature, src, V2));
+                assert!(!verify_domain_for(&pk, &vote, &signature, dst, V2));
+            }
+        }
         let preimage = vote.signing_preimage();
         let tag = FinalityVote::DOMAIN_TAG;
         assert_eq!(&preimage[0..8], &(tag.len() as u64).to_le_bytes());
