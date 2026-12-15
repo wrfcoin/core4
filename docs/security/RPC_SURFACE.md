@@ -45,6 +45,7 @@ that exploitation is currently demonstrated.
 | `GET /node/bonds` | `http` | `native-chain/src/bin/launch_api/routes/node_bonds.rs:node_bonds::list` | `authenticated` | no | no | global-read (keyset page capped at 200 rows; 404 while the Node feature is unscheduled) |
 | `GET /blockchain` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_blockchain_compat` | `public` | no | no | global-read |
 | `GET /chain/blocks` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_chain_blocks` | `public` | no | no | global-read |
+| `GET /chain/producers` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_chain_producers` | `public` | no | no | global-read |
 | `GET /chain/block/{height}` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_chain_block_by_height` | `public` | no | no | global-read |
 | `GET /addresses/{address}/transactions` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_address_transactions` | `authenticated` | no | no | global-read |
 | `GET /addresses/{address}/credits` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_address_credits` | `authenticated` | no | no | global-read (page above 100 rows refused; at most 1000 index keys checked per read; `order=newest` reads the same index newest first) |
