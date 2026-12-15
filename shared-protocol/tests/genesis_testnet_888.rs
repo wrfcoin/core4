@@ -212,3 +212,19 @@ async fn missing_explicit_rate_is_rejected_at_every_policy_boundary() {
         assert_eq!(GenesisEmissionConfig::from_block(&b).unwrap().emission_partition(1).emission(), amount.parse::<u128>().unwrap());
     }
 }
+
+#[test]
+fn envelope_888_matches_pre_recycling_checkpoint() {
+    // Freeze the old JSON field order, envelope tag and positional neighbour
+    // independently of the current policy type and its custom serializer.
+    let old_chain = concat!(
+        "\0wrfcoin-genesis-policy-v1:",
+        r#"["888",{"network_id":"testnet","flat_reward_seconds":600,"flat_reward_base_units":2222222222,"faucet_allocation":1000000}]"#,
+    );
+    let marker = 0x1234_5678u64;
+    let old = bincode::serialize(&((old_chain, Some(Address([0x23; 20]))), marker)).unwrap();
+    let current = GenesisEmissionConfig::from_block(&genesis()).unwrap();
+    assert_eq!(bincode::serialize(&(&current, marker)).unwrap(), old);
+    let decoded: (GenesisEmissionConfig, u64) = bincode::deserialize(&old).unwrap();
+    assert_eq!(decoded, (current, marker));
+}

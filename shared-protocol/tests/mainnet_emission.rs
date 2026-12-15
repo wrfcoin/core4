@@ -67,3 +67,48 @@ fn burn_journal_changes_the_mainnet_commitment() {
     state.supply_authorized_burning += 5_000;
     assert_ne!(state.state_root_material(), before);
 }
+
+#[test]
+fn mainnet_journal_tracks_held_value_through_deposit_burn_and_return() {
+    use wrfcoin_shared_protocol::{
+        accounts::paymaster::PaymasterAction::*,
+        consensus::producer_set::ProducerMember,
+        crypto::{chain_binding::*, signature::{PrivateKey, PublicKey}},
+    };
+    let raw = "0:v2,2:paymaster,2:transfer_fee_burn";
+    let fields = [(GENESIS_ACTIVATION_SCHEDULE_KEY, raw)];
+    let table = resolve_activation_schedule(fields, SigningProtocolVersion::V2).unwrap();
+    install_feature_schedule(resolve_feature_schedule(fields, &table).unwrap());
+    let mut s = ledger(0, 1);
+    let paymaster = Address([6; 20]);
+    let key = PublicKey::from_private_key(&PrivateKey::from_bytes(&[6; 32]).unwrap());
+    let producer_pubkey = key.as_bytes().try_into().unwrap();
+    s.seed_genesis_producer_set(vec![ProducerMember {
+        producer_id: "fixture".into(), public_key: producer_pubkey, payout_address: paymaster.to_string(),
+    }]).unwrap();
+    let record = s.derive_producer_settlement(1, &producer_pubkey).unwrap();
+    let minted = record.amount;
+    s.apply_transition(StateTransition::ApplyProducerSettlement { producer_pubkey, record }).unwrap();
+    for (height, action, deposit, burned) in [
+        (2, Stake { paymaster, amount: 100_000, unstake_delay_blocks: 2 }, 100_000, 0),
+        (3, SponsorOperation { paymaster, sender: Address([8; 20]), actual_cost: 5_000, succeeded: true }, 95_000, 5_000),
+        (4, RequestUnstake { paymaster }, 95_000, 5_000),
+        (6, WithdrawStake { paymaster }, 0, 5_000),
+    ] {
+        s.apply_transitions_batch_at_height(height, vec![StateTransition::ApplyPaymasterAction {
+            action, block_height: height,
+        }]).unwrap();
+        s.apply_block_finalization(height);
+        let supply = s.mainnet_supply().unwrap();
+        assert_eq!((supply.minted, supply.burned, supply.reissuable), (minted, burned, burned));
+        assert_eq!(s.supply_ledger().unwrap().held().unwrap(), minted - burned);
+        assert_eq!(s.get_account(&paymaster).unwrap().balance.0, minted - burned - deposit);
+        assert_eq!(s.issuance_committed_supply(), minted - burned);
+        assert!(s.check_supply_conservation().is_ok());
+        let mut restored: State = bincode::deserialize(&bincode::serialize(&s).unwrap()).unwrap();
+        restored.restore_node_emission_runtime().unwrap();
+        assert_eq!(restored.mainnet_supply(), Some(supply));
+        restored.supply_authorized_minting += 1;
+        assert!(restored.restore_node_emission_runtime().is_err());
+    }
+}

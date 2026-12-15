@@ -1385,12 +1385,9 @@ pub struct State {
     /// balances tells you what exists, not what was ever legitimately issued,
     /// so nothing can distinguish a reward from a mint out of nowhere.
     ///
-    /// **Not in the state-root preimage.** Adding fields to
-    /// `state_root_material` changes every root and forks the live testnet, so
-    /// committing the journal to consensus is a separate, deliberate hard-fork
-    /// decision. The counters are still deterministic — they are driven only by
-    /// applied transitions — so honest nodes agree on them; what they lack is
-    /// cryptographic commitment.
+    /// Mainnet commits the journal, its initialization flag and recycling
+    /// balances in the state root from block one. Historical chains retain
+    /// the uncommitted supervisor journal and their original root bytes.
     #[serde(default)]
     pub supply_genesis: u128,
     /// Cumulative value minted under an authorized rule since the baseline.
@@ -1554,7 +1551,7 @@ pub struct State {
     /// snapshots deserialize; the next `open_emission_block` replaces it.
     #[serde(default)]
     pub emission_ledger: EmissionPartitionLedger,
-    /// Immutable emission inputs copied from block 1, retained across pruning
+    /// Immutable block-one inputs and mainnet recycling counters, retained across pruning
     /// and checkpoint/WAL recovery. Never populated from follower environment.
     #[serde(default)]
     pub genesis_emission_config: Option<crate::crypto::chain_binding::GenesisEmissionConfig>,
@@ -2083,6 +2080,12 @@ impl State {
     /// With Node settlement ON, Node spending is exclusively unminted reserve;
     /// redemption uses prior authorization and never charges this slice.
     pub fn restore_node_emission_runtime(&mut self) -> Result<(), StateError> {
+        if self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+            let held = self.supply_ledger()?.held().map_err(|e| StateError::SupplyConservation(e.to_string()))?;
+            if self.mainnet_supply().is_none_or(|s| s.in_existence != held) {
+                return Err(StateError::SupplyConservation("mainnet checkpoint journal mismatch".into()));
+            }
+        }
         if self.node_settlement.is_some() {
             let supply = self.checked_total_minted_supply()?;
             self.emission_ledger.set_cached_supply(supply);

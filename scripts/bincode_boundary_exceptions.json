@@ -1,3 +1,9 @@
 {
-  "exceptions": []
+  "exceptions": [
+    {
+      "type": "GenesisTestnetPolicy",
+      "field": "recycling",
+      "reason": "GenesisEmissionConfig encodes this policy only as JSON inside the GENESIS_POLICY_ENVELOPE chain-id string. Its custom bincode frame has just the string and faucet address. Omitting absent recycling keeps the 888 checkpoint bytes identical, as pinned by envelope_888_matches_pre_recycling_checkpoint."
+    }
+  ]
 }

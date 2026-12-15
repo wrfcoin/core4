@@ -3453,8 +3453,7 @@ impl ProofOfPublishing {
 
     pub fn set_verification_parent(&mut self, state: &State) {
         self.verification_genesis = state.genesis_emission_config.clone();
-        self.verification_headroom = self.verification_genesis.as_ref()
-            .filter(|c| c.uses_headroom()).map(|_| state.funding());
+        self.verification_headroom = state.mainnet_supply().map(|s| (s.never_issued, s.reissuable));
     }
 
     pub fn set_genesis_faucet_address(&mut self, address: Address) {
@@ -8703,6 +8702,7 @@ impl ProofOfPublishing {
         recent_timestamps: &[i64],
     ) -> Result<bool> {
         if block.prev_block_hash != *expected_prev_hash {
+            self.verification_headroom.take();
             warn!(
                 "verify_block_chained: block at height {} rejected — \
                  prev_block_hash {} does not match expected chain tip {}",
@@ -8728,6 +8728,14 @@ impl ProofOfPublishing {
         oracle_quorum: usize,
         recent_timestamps: &[i64],
     ) -> Result<bool> {
+        // Every attempt, including an early rejection, consumes the parent's
+        // single-use snapshot. Retain identity so a missing budget fails closed.
+        let funding = self.verification_headroom.take();
+        if block.height > 1 && self.verification_genesis.as_ref().is_some_and(|c| c.uses_headroom())
+            && funding.is_none()
+        {
+            return Ok(false);
+        }
         if let Err(reason) = crate::crypto::chain_binding::validate_testnet_genesis(block) {
             warn!("Block rejected: {}", reason);
             return Ok(false);
@@ -8738,7 +8746,7 @@ impl ProofOfPublishing {
         } else { self.verification_genesis.clone() };
         // Genesis starts with zero balances. Later heights require the parent snapshot.
         let recorded_reward = partition_for_parent(block.height, verification_config.as_ref(), || {
-            if block.height == 1 { (MAX_SUPPLY, 0) } else { self.verification_headroom.unwrap_or_default() }
+            if block.height == 1 { (MAX_SUPPLY, 0) } else { funding.unwrap_or_default() }
         }).emission() as u64;
 
         // Block version validation (#1029): reject blocks with a version higher than
@@ -10324,6 +10332,23 @@ mod tests {
         ContributionProvenanceClass, DataQualityTier, StationLocation, WeatherStation,
     };
     use rand::{SeedableRng, rngs::StdRng};
+
+    #[tokio::test]
+    async fn mainnet_verification_budget_is_single_use_even_after_rejection() {
+        let mut pop = ProofOfPublishing::new(1, 60, 0, 10);
+        let mut genesis = Block::new(3, Hash::default(), vec![], 1, 1);
+        genesis.metadata.insert("chain_id".into(), "001".into());
+        genesis.metadata.insert("network_id".into(), "mainnet".into());
+        let mut state = State::new();
+        state.genesis_emission_config = crate::crypto::chain_binding::GenesisEmissionConfig::from_block(&genesis);
+        state.supply_baseline_initialized = true;
+        pop.set_verification_parent(&state);
+        assert!(pop.verification_headroom.is_some());
+        let bad = Block::new(u32::MAX, Hash::default(), vec![], 1, 2);
+        let _ = pop.verify_block(&bad, &Default::default(), 0, &[]).await;
+        assert!(pop.verification_headroom.is_none());
+        assert!(!pop.verify_block(&bad, &Default::default(), 0, &[]).await.unwrap());
+    }
 
     async fn assert_create_next_block_refusal(
         mut pop: ProofOfPublishing,
