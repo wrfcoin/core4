@@ -665,10 +665,10 @@ fn softhsm2_mainnet_111_registrar_and_bond_admission_round_trip() {
     assert!(!res.status.success(), "--key-file on mainnet must be refused");
     assert!(!bad_out.exists());
 
-    // Mainnet with non-111 chain id ("001", "1", "0111") -> refused.
-    for bad_chain in ["001", "1", "0111"] {
+    // Mainnet with any non-111 chain id (including leading-zero and padded forms) -> refused.
+    for (i, bad_chain) in ["1", "0111", "112", "007", "111 "].into_iter().enumerate() {
         let (bad_row, _, _) =
-            write_phone_row(&dir.0, &format!("row-{bad_chain}.json"), &owner, bad_chain);
+            write_phone_row(&dir.0, &format!("row-{i}.json"), &owner, bad_chain);
         let res = run_cli(
             &[
                 "station",

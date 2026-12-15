@@ -858,11 +858,11 @@ mod tests {
         let (block1, genesis_bytes, genesis_hex, _) = write_mainnet_block_one(&d);
         let signer = TestAdmissionHsm::from_seed(3);
 
-        for bad_chain in ["001", "1", "0111"] {
+        for (i, bad_chain) in ["1", "0111", "112", "007", "111 "].into_iter().enumerate() {
             let id = ChainIdentity::new(bad_chain, "mainnet");
             let p = mainnet_request(&id, genesis_bytes, 3);
-            let input = write_packet(&d, &format!("p-{bad_chain}.json"), &p);
-            let out = d.join(format!("out-{bad_chain}.json"));
+            let input = write_packet(&d, &format!("p-{i}.json"), &p);
+            let out = d.join(format!("out-{i}.json"));
             let err = handle_admit_inner(
                 &AdmitArgs {
                     transaction_file: input,

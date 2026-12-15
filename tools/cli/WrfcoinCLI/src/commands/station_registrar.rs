@@ -919,9 +919,9 @@ mod tests {
         .to_string();
         assert!(err.contains("mutually exclusive"), "{err}");
 
-        // Mainnet with chain id other than "111" ("001", "1", "0111") -> refused.
+        // Mainnet with any chain id other than "111" (including leading-zero and padded forms) -> refused.
         let signer = TestBlockSigner::from_seed(2);
-        for bad_chain in ["001", "1", "0111"] {
+        for bad_chain in ["1", "0111", "112", "007", "111 "] {
             let bad_row = write_row(&d, &mainnet_row(&owner, bad_chain));
             let err = registrar_sign_inner(
                 RegistrarSignArgs {
