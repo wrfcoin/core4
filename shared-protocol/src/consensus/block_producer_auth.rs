@@ -340,8 +340,14 @@ pub fn check_signing_watermark(last: Option<(u64, [u8; 32])>, height: u64, diges
 }
 
 /// An in-memory [`ProducerSigningGuard`] (tests and tools; not durable).
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MemoryProducerSigningGuard(std::sync::Mutex<Option<(u64, [u8; 32])>>);
+
+impl std::fmt::Debug for MemoryProducerSigningGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MemoryProducerSigningGuard")
+    }
+}
 
 impl ProducerSigningGuard for MemoryProducerSigningGuard {
     fn reserve(&self, height: u64, digest: [u8; 32]) -> anyhow::Result<()> {
