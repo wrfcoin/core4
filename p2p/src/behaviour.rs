@@ -311,10 +311,13 @@ pub fn build_behaviour(
     Ok(WrfcoinBehaviour {
         connection_quota,
         connection_limits,
+        // Keep NAT mappings active independently of chain traffic. Leave
+        // room for normal inline replay stalls on the current-thread runtime.
+        // A rare deep reorg can still outlast this timeout and cause redial.
         ping: ping::Behaviour::new(
             ping::Config::new()
-                .with_interval(std::time::Duration::from_secs(15))
-                .with_timeout(std::time::Duration::from_secs(10)),
+                .with_interval(std::time::Duration::from_secs(30))
+                .with_timeout(std::time::Duration::from_secs(60)),
         ),
         gossipsub: gossipsub_behaviour,
         kademlia,

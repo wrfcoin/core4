@@ -38,8 +38,15 @@ async fn connect(h: &mut BehaviourHarness, supports_ping: bool) -> Swarm<Toggle<
 
 #[tokio::test]
 async fn idle_pings_repeat_and_a_silent_connection_is_closed() {
-    tokio::time::timeout(Duration::from_secs(85), async {
+    tokio::time::timeout(Duration::from_secs(40), async {
         let (mut h, _rx) = BehaviourHarness::new();
+        // Accelerate only the permanent outage test. The stall test below
+        // exercises the production timings without overriding the behaviour.
+        h.swarm.behaviour_mut().ping = ping::Behaviour::new(
+            ping::Config::new()
+                .with_interval(Duration::from_secs(1))
+                .with_timeout(Duration::from_secs(2)),
+        );
         let mut peer = connect(&mut h, true).await;
         let mut first = None;
         let mut stalled = false;
@@ -53,7 +60,7 @@ async fn idle_pings_repeat_and_a_silent_connection_is_closed() {
                         if pong.result.is_ok() {
                             let now = Instant::now();
                             if let Some(start) = first {
-                                assert!(now.duration_since(start) >= Duration::from_secs(14));
+                                assert!(now.duration_since(start) >= Duration::from_millis(900));
                                 stalled = true;
                             } else {
                                 first = Some(now);
@@ -107,4 +114,41 @@ async fn older_peer_without_ping_stays_connected() {
     })
     .await
     .expect("legacy protocol negotiation");
+}
+
+/// Stop the remote runtime immediately after a successful exchange. Poll
+/// the local swarm throughout, including while its next ping is outstanding.
+#[tokio::test]
+async fn runtime_stall_below_ping_timeout_recovers_on_the_same_link() {
+    tokio::time::timeout(Duration::from_secs(80), async {
+        let (mut h, _rx) = BehaviourHarness::new();
+        let mut peer = connect(&mut h, true).await;
+        let mut first = None;
+        let mut paused = false;
+        let resume = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(resume);
+        loop {
+            tokio::select! {
+                _ = peer.select_next_some(), if !paused => {},
+                _ = &mut resume, if paused => paused = false,
+                event = h.swarm.select_next_some() => match event {
+                    SwarmEvent::Behaviour(WrfcoinBehaviourEvent::Ping(pong)) => {
+                        assert!(pong.result.is_ok(), "ping failed during stall: {:?}", pong.result);
+                        if let Some((id, start)) = first {
+                            assert_eq!(pong.connection, id);
+                            assert!(Instant::now().duration_since(start) >= Duration::from_secs(55));
+                            assert!(h.swarm.is_connected(peer.local_peer_id()));
+                            return;
+                        }
+                        first = Some((pong.connection, Instant::now()));
+                        h.dispatch(WrfcoinBehaviourEvent::Ping(pong)).await;
+                        paused = true;
+                        resume.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(55));
+                    }
+                    SwarmEvent::ConnectionClosed { .. } => panic!("closed during runtime stall"),
+                    _ => {}
+                }
+            }
+        }
+    }).await.expect("peer must resume on the original connection");
 }
