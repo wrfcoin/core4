@@ -378,6 +378,19 @@ impl ConsensusEngine for PopConsensusAdapter {
             warn!("producer-auth rejected block at height {} (pre-scoring): {}", block.height, reason);
             return Ok(false);
         }
+        // `producer_turn_order_v1`: the authenticated producer's turn must
+        // have come, judged from the block's and its parent's header
+        // timestamps (the parent is the tip: `prev_block_hash == chain.tip`
+        // was checked above). A no-op while the feature is inactive.
+        let parent_timestamp = chain.blocks().get(&chain.height).map(|parent| parent.timestamp.timestamp());
+        if let Err(reason) = wrfcoin_shared_protocol::consensus::producer_turns::check_producer_turn(
+            block,
+            &chain.state.producer_set_history,
+            parent_timestamp,
+        ) {
+            warn!("producer turn order rejected block at height {}: {}", block.height, reason);
+            return Ok(false);
+        }
 
         let mut pop = self.pop.write().await;
         // Check the block under the governance policies of the state it builds

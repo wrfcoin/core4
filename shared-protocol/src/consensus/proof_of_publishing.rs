@@ -4649,6 +4649,22 @@ impl ProofOfPublishing {
             )));
         }
 
+        // `producer_turn_order_v1`: the SAME turn rule the acceptance boundary
+        // applies, against the same pre-block history and the tip's header
+        // timestamp. Refusing here costs nothing (nothing is committed); the
+        // caller retries once its turn has come.
+        let parent_timestamp = chain.blocks().get(&chain.height).map(|parent| parent.timestamp.timestamp());
+        if let Err(reason) = crate::consensus::producer_turns::check_producer_turn(
+            &block,
+            &chain.state.producer_set_history,
+            parent_timestamp,
+        ) {
+            return Err(Self::refuse("SP_CONS_NOT_YOUR_TURN", block.height, anyhow!(
+                "SP_CONS_NOT_YOUR_TURN: refusing to append a locally produced block out of turn: \
+                 {reason}. Nothing was committed; retry when this producer's turn has come."
+            )));
+        }
+
         // ---------------------------------------------------------------
         // COMMIT. `add_block` validates height/prev-hash continuity BEFORE it
         // mutates anything, so ordering it first keeps the commit atomic in
