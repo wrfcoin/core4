@@ -7,7 +7,6 @@ use wrfcoin_cli::{
     ApiClient, ApiConfig,
     node_operator::{OperatorKey, OperatorRole},
 };
-use super::mainnet_keys::bond_admission_keys;
 use wrfcoin_shared_protocol::{
     blockchain::transaction::{Transaction, TransactionInput, TransactionOutput, TransactionType},
     common::types::Address,
@@ -21,6 +20,14 @@ use wrfcoin_shared_protocol::{
         signature::PublicKey,
     },
 };
+
+/// Only bond commands read historical admission pins. Prefer the verified
+/// mainnet block-one input when the operator supplied one.
+pub(super) fn bond_admission_keys(hash: &str) -> Vec<String> {
+    super::mainnet_keys::admission(hash).unwrap_or_else(|| {
+        wrfcoin_shared_protocol::governance::schedule_extension::bond_admission_keys(hash)
+    })
+}
 
 /// The bond admission keys a co-sign may come from at the node's next height:
 /// this binary's pins for `genesis_hex`, in slot order, minus every slot whose

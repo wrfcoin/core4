@@ -4,7 +4,6 @@ use anyhow::{Result, ensure};
 use wrfcoin_shared_protocol::{
     blockchain::block::Block,
     crypto::{chain_binding::{ChainIdentity, SigningProtocolVersion}, mainnet},
-    governance::schedule_extension,
 };
 
 struct Pins {
@@ -35,11 +34,12 @@ pub fn load(path: &Path, expected: &str) -> Result<()> {
     PINS.set(verify(&block, expected)?).map_err(|_| anyhow::anyhow!("mainnet keys already loaded"))
 }
 
-pub(super) fn bond_admission_keys(hash: &str) -> Vec<String> {
-    if let Some(pins) = PINS.get() {
-        return if pins.hash == hash { vec![pins.admission.clone()] } else { Vec::new() };
-    }
-    schedule_extension::bond_admission_keys(hash)
+/// None means no file was loaded. A mismatched hash yields an empty
+/// set so a command cannot fall back to historical pins for another chain.
+pub(super) fn admission(hash: &str) -> Option<Vec<String>> {
+    PINS.get().map(|pins| {
+        if pins.hash == hash { vec![pins.admission.clone()] } else { Vec::new() }
+    })
 }
 
 pub(super) fn registrar(hash: &str) -> Option<&'static str> {

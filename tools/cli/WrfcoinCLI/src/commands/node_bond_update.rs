@@ -20,7 +20,7 @@ use clap::Args;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use wrfcoin_cli::node_operator::{OperatorKey, OperatorRole};
-use super::mainnet_keys::bond_admission_keys;
+use super::node_deposit::bond_admission_keys;
 use wrfcoin_shared_protocol::{
     blockchain::transaction::{Transaction, TransactionInput, TransactionOutput, TransactionType},
     common::types::Address,
