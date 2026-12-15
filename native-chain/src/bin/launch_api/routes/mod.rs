@@ -292,6 +292,14 @@ pub fn configure_launch_routes(cfg: &mut web::ServiceConfig) {
             "/transactions/governance/schedule-extensions",
             web::post().to(schedule_extension::submit_schedule_extension),
         )
+        // Internal cursor read for the backend daily-release materializer only
+        // (gated by ApiRole::Reader; never public or admitted on the edge because
+        // it pairs station ids, owner addresses and 0.1-degree cells). Keep this
+        // literal path registered BEFORE `/transactions/contributions/{station_id}/observations`.
+        .route(
+            "/transactions/contributions/observations",
+            web::get().to(transactions::get_all_contribution_observations),
+        )
         .route(
             "/transactions/contributions/{station_id}/observations",
             web::get().to(transactions::get_station_observations),
