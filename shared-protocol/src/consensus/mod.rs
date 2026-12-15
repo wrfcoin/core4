@@ -12,6 +12,8 @@ pub mod node_bond_registry;
 pub mod node_receipt_registry;
 pub mod producer_authority;
 pub mod producer_set;
+/// On-chain producer-set changes (`producer_set_change_v1`).
+pub mod producer_set_tx;
 pub mod proof_of_publishing;
 pub mod task_orchestrator;
 pub mod validator_set;

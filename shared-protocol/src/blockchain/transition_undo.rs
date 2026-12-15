@@ -373,7 +373,7 @@ fn write_fields(transition: &StateTransition) -> &'static [&'static str] {
         SetOracleConfig { .. }
         | ApplyOracleRegistration { .. }
         | ApplyOracleRegistrationWithPayoutBond { .. } => ORACLE_CONFIG,
-        ApplyProducerSetChange { .. } => &["producer_set_history"],
+        ApplyProducerSetChange { .. } | ApplyProducerSetChangeTx { .. } => &["producer_set_history"],
         RegisterSigningKeyEpoch { .. } | RevokeSigningKeyEpoch { .. } => &["signing_keys"],
         CreateGovernanceProposal { .. }
         | VoteGovernanceProposal { .. }
@@ -478,6 +478,7 @@ fn transition_name(t: &StateTransition) -> &'static str {
         StateTransition::RecordOracleAttestation { .. } => "RecordOracleAttestation",
         StateTransition::SetOracleConfig { .. } => "SetOracleConfig",
         StateTransition::ApplyProducerSetChange { .. } => "ApplyProducerSetChange",
+        StateTransition::ApplyProducerSetChangeTx { .. } => "ApplyProducerSetChangeTx",
         StateTransition::ApplyOracleRegistration { .. } => "ApplyOracleRegistration",
         StateTransition::ApplyStationRegistration { .. } => "ApplyStationRegistration",
         StateTransition::RegisterSigningKeyEpoch { .. } => "RegisterSigningKeyEpoch",

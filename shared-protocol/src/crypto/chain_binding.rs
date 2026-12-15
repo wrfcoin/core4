@@ -2183,9 +2183,10 @@ impl ConsensusFeature {
             // The producer's commitment write, verify_block's presence check and
             // the checked finalization comparison read it.
             Self::StateRootCheckV1 => true,
+            // Admission, the block classifier and the apply arm read it.
+            Self::ProducerSetChangeV1 => true,
             // Registered ahead of their wiring slices (same release).
-            Self::ProducerSetChangeV1
-            | Self::ProducerTurnOrderV1
+            Self::ProducerTurnOrderV1
             | Self::ProducerEquivocationV1
             | Self::AttesterEquivocationV1 => false,
             // The contribution reward reads it (late-data reduction).
@@ -3805,7 +3806,6 @@ mod tests {
                     ConsensusFeature::StakeSubmissionNonce
                         | ConsensusFeature::ForecastLateScore
                         | ConsensusFeature::WeatherContractV1
-                        | ConsensusFeature::ProducerSetChangeV1
                         | ConsensusFeature::ProducerTurnOrderV1
                         | ConsensusFeature::ProducerEquivocationV1
                         | ConsensusFeature::AttesterEquivocationV1

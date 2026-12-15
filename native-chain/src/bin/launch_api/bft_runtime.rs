@@ -102,7 +102,12 @@ pub struct BftFinalityRuntime {
     network_id: String,
     genesis_hash_bytes: Option<[u8; 32]>,
     gadget: Option<TaggedBftFinalityGadget>,
-    active_epoch: Option<u64>,
+    /// `producer_set_hash` of the producer-set change the gadget was built
+    /// from. Keyed by the whole canonical set (epoch, effective height and
+    /// members), not the epoch alone: two canonical histories (e.g. across a
+    /// reorg, or a pending change replaced before it took effect) can carry
+    /// the same epoch with different members.
+    active_set_hash: Option<[u8; 32]>,
     last_voted: Option<(u64, [u8; 32])>,
     last_signed_vote: Option<(TaggedFinalityVote, std::time::Instant)>,
     signer: Option<Arc<dyn BlockSigner>>,
@@ -126,7 +131,7 @@ impl BftFinalityRuntime {
             network_id: network_id.into(),
             genesis_hash_bytes: initial_genesis_hex.and_then(parse_hash_hex),
             gadget: None,
-            active_epoch: None,
+            active_set_hash: None,
             last_voted,
             last_signed_vote: None,
             signer,
@@ -186,6 +191,20 @@ impl BftFinalityRuntime {
         None
     }
 
+    /// The producer-set change in force at `height` in `chain`'s canonical
+    /// history (the greatest `effective_height <= height`).
+    fn set_in_force_at(
+        chain: &Blockchain,
+        height: u64,
+    ) -> Option<&wrfcoin_shared_protocol::consensus::producer_set::ProducerSetChange> {
+        chain
+            .state
+            .producer_set_history
+            .iter()
+            .rev()
+            .find(|entry| entry.effective_height <= height)
+    }
+
     /// Ensure `self.gadget` tracks the active on-chain `ProducerSetChange` at
     /// `chain.height` and advance its future-vote window reference height.
     ///
@@ -203,17 +222,12 @@ impl BftFinalityRuntime {
         let Some(genesis_bytes) = self.resolve_genesis_bytes(chain, genesis_hex) else {
             return false;
         };
-        let Some(producer_set) = chain
-            .state
-            .producer_set_history
-            .iter()
-            .rev()
-            .find(|entry| entry.effective_height <= chain.height)
-        else {
+        let Some(producer_set) = Self::set_in_force_at(chain, chain.height) else {
             return false;
         };
+        let set_hash: [u8; 32] = producer_set.producer_set_hash().into();
 
-        let needs_rebuild = self.gadget.is_none() || self.active_epoch != Some(producer_set.epoch);
+        let needs_rebuild = self.gadget.is_none() || self.active_set_hash != Some(set_hash);
         if needs_rebuild {
             let scope = TaggedFinalityScope::new(
                 self.chain_id.clone(),
@@ -234,7 +248,7 @@ impl BftFinalityRuntime {
                         gadget.required_weight(),
                         gadget.total_weight()
                     );
-                    self.active_epoch = Some(producer_set.epoch);
+                    self.active_set_hash = Some(set_hash);
                     self.gadget = Some(gadget);
                 },
                 Err(err) => {
@@ -512,6 +526,23 @@ impl BftFinalityRuntime {
             },
         };
 
+        // The vote must be for a height whose committee is the one the gadget
+        // holds. A vote for a height under another producer set (delayed
+        // across a set change, or from a peer on another history) is not
+        // counted against this committee.
+        {
+            let chain = blockchain.read().await;
+            let vote_set_hash: Option<[u8; 32]> =
+                Self::set_in_force_at(&chain, vote.block_height).map(|set| set.producer_set_hash().into());
+            if vote_set_hash.is_none() || vote_set_hash != self.active_set_hash {
+                log::debug!(
+                    "v2 FinalityVote from {peer_label} at height {} is for another committee; not counted",
+                    vote.block_height
+                );
+                return InboundVoteOutcome::Rejected { equivocations: Vec::new() };
+            }
+        }
+
         let Some(gadget) = self.gadget.as_mut() else {
             return InboundVoteOutcome::Inactive;
         };
@@ -559,7 +590,7 @@ impl BftFinalityRuntime {
         genesis_hex: Option<&str>,
         finality_signal_tx: Option<&FinalitySignalSender>,
     ) -> InboundCertOutcome {
-        let cert = {
+        let (cert, cert_committee) = {
             let chain = blockchain.read().await;
             if !self.sync_committee(&chain, genesis_hex, finality_signal_tx) {
                 return InboundCertOutcome::Inactive;
@@ -594,12 +625,39 @@ impl BftFinalityRuntime {
                 );
                 return InboundCertOutcome::Rejected;
             }
-            cert
+            // Validate against the committee in force at the certificate's
+            // own height. When that is not the tip's committee (a delayed
+            // certificate across a producer-set change), build it from the
+            // canonical history for this check only.
+            let Some(set) = Self::set_in_force_at(&chain, cert.block_height) else {
+                return InboundCertOutcome::Rejected;
+            };
+            let set_hash: [u8; 32] = set.producer_set_hash().into();
+            let committee = if Some(set_hash) == self.active_set_hash {
+                None
+            } else {
+                let Some(genesis_bytes) = self.genesis_hash_bytes else {
+                    return InboundCertOutcome::Rejected;
+                };
+                let scope = TaggedFinalityScope::new(self.chain_id.clone(), self.network_id.clone(), genesis_bytes);
+                match TaggedBftFinalityGadget::from_producer_set(scope, set, None) {
+                    Ok(gadget) => Some(gadget),
+                    Err(err) => {
+                        log::warn!(
+                            "v2 FinalityCertificate from {peer_label} rejected: no committee for height {}: {err}",
+                            cert.block_height
+                        );
+                        return InboundCertOutcome::Rejected;
+                    },
+                }
+            };
+            (cert, committee)
         };
 
-        let Some(gadget) = self.gadget.as_ref() else {
+        let Some(active) = self.gadget.as_ref() else {
             return InboundCertOutcome::Inactive;
         };
+        let gadget = cert_committee.as_ref().unwrap_or(active);
         if let Err(err) = gadget.validate_certificate(&cert) {
             log::warn!("v2 FinalityCertificate from {peer_label} failed BFT validation: {err}");
             return InboundCertOutcome::Rejected;
@@ -789,6 +847,124 @@ mod tests {
         ));
         let storage = Storage::open(&path, 100).expect("open temp storage");
         (Arc::new(RwLock::new(storage)), path)
+    }
+
+    fn producer_set_of(signers: &[&Arc<dyn BlockSigner>], epoch: u64, effective: u64) -> ProducerSetChange {
+        let members = signers
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ProducerMember {
+                producer_id: format!("producer-{}", i + 1),
+                public_key: s.public_key().as_bytes().try_into().expect("ed25519 pubkey is 32 bytes"),
+                payout_address: String::new(),
+            })
+            .collect();
+        ProducerSetChange::new(epoch, effective, members)
+    }
+
+    /// A classical vote at (`height`, `hash`) by `signer` for `committee`.
+    fn vote_for(
+        committee: &TaggedBftFinalityGadget,
+        signer: &Arc<dyn BlockSigner>,
+        height: u64,
+        hash: [u8; 32],
+    ) -> TaggedFinalityVote {
+        let voter_key_id = TaggedPublicKey::from_ed25519(&signer.public_key()).key_id();
+        let digest = committee.signing_digest_for(CryptoSuiteId::Ed25519, hash, height, voter_key_id);
+        TaggedFinalityVote {
+            version: BFT_WIRE_VERSION_V2,
+            block_hash: hash,
+            block_height: height,
+            epoch: committee.epoch(),
+            validator_set_hash: committee.validator_set_hash(),
+            voter_key_id,
+            signature: TaggedSignature::from_ed25519(&signer.sign(&digest).unwrap()),
+        }
+    }
+
+    /// A replaced pending change can keep the epoch number with other
+    /// members (or a reorg can move to such a history): the committee must
+    /// follow the in-force SET, not the epoch number.
+    #[tokio::test]
+    async fn committee_follows_the_in_force_set_not_the_epoch_number() {
+        let a = [test_signer(61), test_signer(62), test_signer(63)];
+        let b4 = test_signer(64);
+        let mut chain = make_chain_with_blocks(5);
+        chain.state.producer_set_history.push(producer_set_of(&[&a[0], &a[1], &a[2]], 1, 1));
+        let mut rt = BftFinalityRuntime::new("888", "testnet", None, None, None, Arc::new(AtomicU64::new(0)))
+            .with_feature_active_override(true);
+        assert!(rt.sync_committee(&chain, None, None));
+        let first = rt.gadget.as_ref().unwrap().validator_set_hash();
+
+        // Same epoch (1) and effective height, different members.
+        chain.state.producer_set_history = vec![producer_set_of(&[&a[0], &a[1], &b4], 1, 1)];
+        assert!(rt.sync_committee(&chain, None, None));
+        let second = rt.gadget.as_ref().unwrap().validator_set_hash();
+        assert_ne!(first, second, "the committee was rebuilt for the new members");
+        let expected = TaggedBftFinalityGadget::from_producer_set(
+            TaggedFinalityScope::new("888".to_string(), "testnet".to_string(), rt.genesis_hash_bytes.unwrap()),
+            &chain.state.producer_set_history[0],
+            None,
+        )
+        .unwrap()
+        .validator_set_hash();
+        assert_eq!(second, expected);
+    }
+
+    /// Across the first block of a new producer set: a delayed vote for a
+    /// height under the old set is not counted against the new committee, and
+    /// a certificate for such a height is validated against the committee that
+    /// was in force at that height.
+    #[tokio::test]
+    async fn delayed_votes_and_certificates_across_a_set_change_use_their_own_height_committee() {
+        let a = [test_signer(71), test_signer(72), test_signer(73)];
+        let b3 = test_signer(74);
+        // Set A from height 1, set B (a0, a1, b3) from height 6; tip 7 is under B.
+        let mut base = make_chain_with_blocks(7);
+        base.state.producer_set_history.push(producer_set_of(&[&a[0], &a[1], &a[2]], 1, 1));
+        base.state.producer_set_history.push(producer_set_of(&[&a[0], &a[1], &b3], 2, 6));
+        let hash5: [u8; 32] = base.block_at_height(5).unwrap().hash.unwrap().into();
+        let genesis: [u8; 32] = base.block_at_height(1).unwrap().hash.unwrap().into();
+        let scope = TaggedFinalityScope::new("888".to_string(), "testnet".to_string(), genesis);
+        let set_a = base.state.producer_set_history[0].clone();
+        let chain = Arc::new(RwLock::new(base));
+
+        // Committee A finalizes height 5 (built directly from set A).
+        let mut committee_a = TaggedBftFinalityGadget::from_producer_set(scope.clone(), &set_a, None).unwrap();
+        committee_a.set_reference_height(5);
+        let old_votes: Vec<_> = a.iter().map(|s| vote_for(&committee_a, s, 5, hash5)).collect();
+        for v in &old_votes {
+            let _ = committee_a.submit_vote_verified(v.clone()).unwrap();
+        }
+        let cert5 = committee_a.last_certificate().cloned().expect("3/3 of set A finalize height 5");
+
+        let (tx, mut rx) = wrfcoin_shared_protocol::consensus::finality::finality_signal_channel();
+        let mut rt = BftFinalityRuntime::new("888", "testnet", None, None, None, Arc::new(AtomicU64::new(0)))
+            .with_feature_active_override(true);
+
+        // A delayed set-A vote for height 5 is not counted against set B.
+        let out = rt.handle_inbound_vote("peer-a", &old_votes[2].to_wire().unwrap(), &chain, None, Some(&tx)).await;
+        assert_eq!(out, InboundVoteOutcome::Rejected { equivocations: Vec::new() });
+
+        // A vote for height 5 bound to the current committee (set B) by a
+        // member of both sets is not counted either: height 5's committee is
+        // set A, whatever committee the vote names.
+        let committee_b = rt.gadget.as_ref().expect("committee B synced");
+        let rebound = vote_for(committee_b, &a[0], 5, hash5);
+        let out = rt.handle_inbound_vote("peer-a", &rebound.to_wire().unwrap(), &chain, None, Some(&tx)).await;
+        assert_eq!(out, InboundVoteOutcome::Rejected { equivocations: Vec::new() });
+
+        // The set-A certificate for height 5 is accepted: it is checked against set A.
+        let out = rt.handle_inbound_cert("peer-a", &cert5.to_wire().unwrap(), &chain, None, Some(&tx)).await;
+        assert_eq!(out, InboundCertOutcome::Accepted { block_height: 5, participation_bps: 10_000 });
+        assert_eq!(rx.try_recv().expect("finality signal for height 5").height, 5);
+
+        // A set-B vote for the tip is counted.
+        let hash7: [u8; 32] = chain.read().await.tip.into();
+        let committee_b = rt.gadget.as_ref().unwrap();
+        let v = vote_for(committee_b, &b3, 7, hash7);
+        let out = rt.handle_inbound_vote("peer-b", &v.to_wire().unwrap(), &chain, None, Some(&tx)).await;
+        assert_eq!(out, InboundVoteOutcome::Accepted { certificate: None });
     }
 
     #[tokio::test]
@@ -1177,6 +1353,13 @@ mod tests {
             let b1 = base_chain.block_at_height(1).unwrap();
             b1.hash.unwrap_or_else(|| b1.calculate_hash()).into()
         };
+        // The gadgets below are built by hand with hybrid keys; mark them as
+        // built for the chain's in-force producer set so they are not rebuilt.
+        let hybrid_set_hash: Option<[u8; 32]> = base_chain
+            .state
+            .producer_set_history
+            .last()
+            .map(|set| set.producer_set_hash().into());
         let chain = Arc::new(RwLock::new(base_chain));
 
         // 1. Pre-staging check: during a classical epoch, a node configured with
@@ -1241,7 +1424,7 @@ mod tests {
                 g = g.with_finality_sink(sink);
             }
             g.set_reference_height(5);
-            rt.active_epoch = Some(1);
+            rt.active_set_hash = hybrid_set_hash;
             rt.gadget = Some(g);
             rt
         };
@@ -1265,7 +1448,7 @@ mod tests {
             .unwrap()
             .with_finality_sink(tx4.clone());
         g4.set_reference_height(5);
-        rt4.active_epoch = Some(1);
+        rt4.active_set_hash = hybrid_set_hash;
         rt4.gadget = Some(g4);
 
         let VoteCastOutcome::Voted { vote: v1, .. } =

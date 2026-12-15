@@ -2362,6 +2362,8 @@ struct BlockTxValidationAccumulators {
     feeless_tx_count: usize,
     node_bond_lifecycle_count: usize,
     session_key_action_count: usize,
+    /// `ProducerSetChange` transactions seen so far (`producer_set_change_v1`).
+    producer_set_change_count: usize,
     /// `NftAction` transactions seen so far (`nft_mutation_v1`).
     nft_action_count: usize,
     /// Advisory-governance proposals seen so far (`advisory_governance`).
@@ -6834,6 +6836,15 @@ impl ProofOfPublishing {
                     .ok_or(ConsensusInvariantError::MissingPopPayload { height: block_height, tx_index, tx_type: tx.tx_type })?;
                 Ok(Some(StateTransition::ApplyNftAction { action, block_height, block_timestamp }))
             },
+            // Producer-set change: the SAME parse the P2P/WAL extractor uses.
+            // The apply arm re-checks every rule against the parent state and
+            // fails closed, so the producer prunes an inapplicable change and
+            // a peer rejects a block carrying one.
+            TransactionType::ProducerSetChange => {
+                let payload = crate::consensus::producer_set_tx::ProducerSetChangePayload::parse(tx)
+                    .ok_or(ConsensusInvariantError::MissingPopPayload { height: block_height, tx_index, tx_type: tx.tx_type })?;
+                Ok(Some(StateTransition::ApplyProducerSetChangeTx { payload, block_height, block_timestamp }))
+            },
             TransactionType::ForecastScore => {
                 let payload = crate::consensus::forecast_late_score::ForecastScorePayload::parse(tx)
                     .ok_or(ConsensusInvariantError::MissingPopPayload { height: block_height, tx_index, tx_type: tx.tx_type })?;
@@ -9943,6 +9954,31 @@ impl ProofOfPublishing {
             let valid = NftActionPayload::parse(tx).is_some_and(|action| verify_stateless(&action, chain_id).is_ok());
             if !valid {
                 return Some("SP_NFT_ACTION_AUTHORIZATION".into());
+            }
+        }
+        // Producer-set change: refused outright below `producer_set_change_v1`,
+        // one per block, and the state-free half (governance signature, run-up)
+        // must verify. The stateful half runs in the apply arm.
+        if tx.tx_type == TransactionType::ProducerSetChange {
+            use crate::consensus::producer_set_tx::{
+                MAX_PRODUCER_SET_CHANGES_PER_BLOCK, ProducerSetChangePayload, governance_context,
+                producer_set_change_v1_active, verify_stateless,
+            };
+            if !producer_set_change_v1_active(ctx.height) {
+                return Some("SP_PRODUCER_SET_CHANGE_INACTIVE".into());
+            }
+            acc.producer_set_change_count += 1;
+            if acc.producer_set_change_count > MAX_PRODUCER_SET_CHANGES_PER_BLOCK {
+                return Some("SP_PRODUCER_SET_CHANGE_BLOCK_CAP".into());
+            }
+            let verified = match (ProducerSetChangePayload::parse(tx), governance_context()) {
+                (Some(payload), Some((identity, keys))) => verify_stateless(&payload, ctx.height, &identity, &keys)
+                    .map_err(|e| e.code().to_string()),
+                (None, _) => Err("SP_PRODUCER_SET_PAYLOAD".to_string()),
+                (_, None) => Err("SP_PRODUCER_SET_NO_AUTHORITY".to_string()),
+            };
+            if let Err(code) = verified {
+                return Some(code);
             }
         }
         if tx.tx_type == TransactionType::SlashEvidenceReport {
