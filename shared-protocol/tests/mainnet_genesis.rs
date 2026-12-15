@@ -146,17 +146,20 @@ async fn producer_share_empty_block_and_full_partial_accounting() {
             "{}", String::from_utf8_lossy(&result.stderr));
         return;
     }
-    let b = genesis();
+    let mut b = genesis();
+    b.metadata.get_mut(GENESIS_ACTIVATION_SCHEDULE_KEY).unwrap().push_str(",2:paymaster,2:transfer_fee_burn");
     install_uncut_chain_protocol(resolve_uncut_chain_protocol_with_schedule(
         Some(SigningProtocolVersion::V2), &ChainIdentity::new("111", "mainnet"),
         Some(&b.metadata[GENESIS_ACTIVATION_SCHEDULE_KEY]),
     ).unwrap());
     let mut chain = Blockchain::default();
-    let roster: Vec<_> = ["mango-mini", "n5-node-a", "producer-standby"].into_iter()
+    let mut roster: Vec<_> = ["mango-mini", "n5-node-a", "producer-standby"].into_iter()
         .enumerate().map(|(i, id)| ProducerMember {
             producer_id: id.into(), payout_address: Address([i as u8 + 4; 20]).to_string(),
             public_key: hex::decode(test_public(i as u8 + 4)).unwrap().try_into().unwrap(),
         }).collect();
+    let sponsor = Address::from_public_key(&PublicKey::from_hex(&test_public(7)).unwrap());
+    roster[1].payout_address = sponsor.to_hex();
     let miner = roster[1].payout_address.clone();
     chain.state.seed_genesis_producer_set(roster).unwrap();
     chain.state.recalculate_state_root();
@@ -180,10 +183,11 @@ async fn producer_share_empty_block_and_full_partial_accounting() {
     assert!(GenesisEmissionConfig::from_block(&produced).unwrap().uses_headroom());
     assert_eq!(produced.transactions[0].outputs[0].amount, 0);
     let state = &blockchain.read().await.state;
-    assert_eq!(state.get_account(&Address([5; 20])).unwrap().balance.0, 8_000_000_000);
+    assert_eq!(state.get_account(&sponsor).unwrap().balance.0, 8_000_000_000);
     assert_eq!(state.emission_ledger.partition().emission(), 80_000_000_000);
     assert_eq!(state.emission_ledger.spent(EmissionRole::Producer), 8_000_000_000);
     assert_eq!(state.emission_ledger.remaining(EmissionRole::Contribution), 56_000_000_000);
+    prove_sponsored_send(state.clone(), &produced, sponsor);
     // Replay synthetic quorum-approved decisions against the exact opened
     // partition, without conflating payment accounting with oracle admission.
     for paid in [0, 14_000_000_000, 56_000_000_000] {
@@ -285,4 +289,127 @@ fn mainnet_genesis_has_no_gamification_operator_even_if_configured() {
     assert!(gamification_operator_pubkeys().is_empty());
     b.metadata.insert("gamification_operator_pubkeys".into(), test_public(8));
     assert!(validate_testnet_genesis(&b).is_err());
+}
+
+#[test]
+fn fee_pair_requires_one_height_for_admission_and_consensus() {
+    for (chain, network) in [("111", "mainnet"), ("888", "testnet")] {
+        let mut ext = FeatureScheduleExtension {
+            chain_id: chain.into(), network_id: network.into(), genesis_hash: "ab".repeat(32),
+            sequence: 0, entries: vec![], version_steps: vec![], min_protocol_version: 3,
+            release_commit: "ab".repeat(20),
+        };
+        let sponsor = ScheduleEntry::new("paymaster", 50_000);
+        let fee = ScheduleEntry::new("transfer_fee_burn", 50_000);
+        for entries in [vec![sponsor.clone()], vec![fee.clone()],
+            vec![sponsor.clone(), ScheduleEntry::new("transfer_fee_burn", 50_001)]] {
+            ext.entries = entries;
+            assert!(check_admission_policy(&ext, Some(&ext.genesis_hash)).is_err());
+            assert!(ext.check_well_formed().is_err());
+        }
+        ext.entries = vec![sponsor, fee];
+        ext.check_well_formed().unwrap();
+        check_admission_policy(&ext, Some(&ext.genesis_hash)).unwrap();
+    }
+}
+
+fn prove_sponsored_send(mut state: State, block: &Block, sponsor: wrfcoin_shared_protocol::common::types::Address) {
+    use wrfcoin_shared_protocol::{
+        accounts::paymaster::{SponsorAuthorization, sponsored_send_authorization_message_with_domain},
+        blockchain::{state::ContributionRewardRecord, transaction::{
+            StationRegistrationPayload, Transaction, TransactionOutput, TransactionType, TransparentTransferPayload,
+        }},
+        common::types::{Address, Balance},
+        consensus::{station_registrar::{mobile_station_id, PHONE_HARDWARE_MODEL}, transfer_fee::transfer_fee_at},
+        oracle::attestation::{AttestationRecord, AttestationSet},
+        station_registry::{ContributionProvenanceClass, DataQualityTier},
+    };
+    let hash = block.calculate_hash();
+    install_schedule_extension_authority_from_block1(&hash.to_hex(), Some(block)).unwrap();
+    assert_eq!(transfer_fee_at(1), None);
+    assert_eq!(transfer_fee_at(2), Some(5_000));
+    let ext = FeatureScheduleExtension {
+        chain_id: "111".into(), network_id: "mainnet".into(), genesis_hash: hash.to_hex(),
+        sequence: 0, entries: vec![ScheduleEntry::new("paymaster", 50_000), ScheduleEntry::new("transfer_fee_burn", 50_000)],
+        version_steps: vec![], min_protocol_version: 3, release_commit: String::new(),
+    };
+    check_admission_policy(&ext, Some(&ext.genesis_hash)).unwrap();
+    state.begin_node_service_block(2, *hash.as_bytes()).unwrap();
+    let owner = PrivateKey::from_bytes(&[12; 32]).unwrap();
+    let pk = PublicKey::from_private_key(&owner);
+    let user = Address::from_public_key(&pk);
+    let to = Address([13; 20]);
+    let balance = |s: &State, a: Address| s.get_account(&a).map_or(0, |a| a.balance.0);
+    let output = || TransactionOutput {
+        amount: 0, address: user.to_hex(), script: "OP_TRUE".into(), nft_data: None,
+    };
+    let transfer = |sponsorship| {
+        let mut payload = TransparentTransferPayload {
+            from: user.to_hex(), to: to.to_hex(), amount: 1_000, transparent_opt_out: true,
+            opt_out_audit_tag: None, auth_pubkey: None, auth_signature: None,
+            authority: None, authority_signature: None, passkey_auth: None, session_key_auth: None, sponsorship,
+        };
+        payload.sign_authorization(&owner, 0);
+        let mut tx = Transaction::new(vec![], vec![output()]);
+        tx.tx_type = TransactionType::Transfer;
+        tx.sender_address = user;
+        tx.fee = 5_000;
+        tx.data = Some(serde_json::to_string(&payload).unwrap());
+        tx.set_id();
+        StateTransition::ProcessGovernanceTransaction { tx, current_block: 2 }
+    };
+    assert_eq!(balance(&state, user), 0);
+    let err = state.apply_transition(transfer(None)).unwrap_err();
+    assert!(matches!(err, wrfcoin_shared_protocol::blockchain::state::StateError::AccountNotFound
+        | wrfcoin_shared_protocol::blockchain::state::StateError::InsufficientSpendableBalance
+        | wrfcoin_shared_protocol::blockchain::state::StateError::InsufficientBalance), "{err:?}");
+    let id = mobile_station_id(&pk.to_address(), 0).unwrap();
+    let mut registration = StationRegistrationPayload::new(
+        id.clone(), pk.to_address(), 0.0, 0.0, PHONE_HARDWARE_MODEL,
+        DataQualityTier::Unverified, ContributionProvenanceClass::Real,
+    ).with_expected_nonce(0);
+    registration.sign_ownership(&owner);
+    registration.sign(&PrivateKey::from_bytes(&[2; 32]).unwrap());
+    let mut tx = Transaction::new(vec![], vec![output()]);
+    tx.tx_type = TransactionType::StationRegistration;
+    tx.data = Some(serde_json::to_string(&registration).unwrap());
+    tx.set_id();
+    state.apply_transition(tx.station_registration_step(2).unwrap()).unwrap();
+    assert_eq!(state.station_registry.get(&id).unwrap().owner_address, pk.to_address());
+    assert_eq!(balance(&state, user), 0);
+
+    // Synthetic oracle decision isolates payout and sponsorship from collection.
+    let mut votes = AttestationSet::default();
+    for voter in ["a", "b"] {
+        votes.add(AttestationRecord { oracle_id: voter.into(), approved: true, confidence: 1.0, timestamp: 7 });
+    }
+    state.attestations.insert("first".into(), votes);
+    state.apply_transition(StateTransition::ApplyContributionRewardDecision {
+        current_block: 2, record: ContributionRewardRecord {
+            address: user, amount: Balance::new(1_000), reason: "contribution:first".into(),
+            station_id: id, provenance_class: ContributionProvenanceClass::Real,
+        },
+    }).unwrap();
+    assert_eq!(balance(&state, user), 1_000);
+    let mut auth = SponsorAuthorization {
+        sponsor: sponsor.to_hex(), fee: 5_000, expires_at_height: 12, balance_floor: 0,
+        first_send_only: true, sponsor_public_key: String::new(), signature: String::new(),
+    };
+    let payer = PrivateKey::from_bytes(&[7; 32]).unwrap();
+    auth.sign(&payer, &user.to_hex(), &to.to_hex(), 1_000, 0);
+    let foreign = sponsored_send_authorization_message_with_domain(
+        "888", "testnet", &sponsor.to_hex(), &user.to_hex(), &to.to_hex(), 1_000, 0, 5_000, 12, 0, true,
+    );
+    let mut wrong = auth.clone();
+    wrong.signature = payer.sign(&foreign).to_hex();
+    assert!(wrong.verify_signature(&user.to_hex(), &to.to_hex(), 1_000, 0).is_err());
+    let before = state.mainnet_supply().unwrap();
+    state.apply_transition(transfer(Some(auth))).unwrap();
+    assert_eq!(balance(&state, user), 0);
+    assert_eq!(balance(&state, to), 1_000);
+    assert_eq!(balance(&state, sponsor), 8_000_000_000 - 5_000);
+    let after = state.mainnet_supply().unwrap();
+    assert_eq!(after.in_existence, before.in_existence - 5_000);
+    assert_eq!((after.burned, after.reissuable), (5_000, 5_000));
+    state.check_supply_conservation().unwrap();
 }
