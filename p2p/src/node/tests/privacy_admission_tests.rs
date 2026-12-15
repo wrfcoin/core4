@@ -303,12 +303,12 @@ async fn privacy_admission_feature_off_consensus_golden_bytes() {
         (
             include_str!("fixtures/b3-ConfidentialTransfer.json"),
             false,
-            "666978ba7df7612f5fdf796e6868b9fbc78a53466942760919af0c13bfe611f1",
+            "666978ba7df7612f5fdf796e6868b9fbc78a53466942760919af0c13bfe611f1", // pragma: allowlist secret -- state root, not a key
         ),
         (
             include_str!("fixtures/b3-RewardClaim.json"),
             false,
-            "666978ba7df7612f5fdf796e6868b9fbc78a53466942760919af0c13bfe611f1",
+            "666978ba7df7612f5fdf796e6868b9fbc78a53466942760919af0c13bfe611f1", // pragma: allowlist secret -- state root, not a key
         ),
     ] {
         let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
