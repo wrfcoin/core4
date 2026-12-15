@@ -193,4 +193,107 @@ mod tests {
         )
         .is_ok());
     }
+
+    // ---- Route level: real JSON through the app's JSON config, and /chain/producers ----
+
+    macro_rules! post_json {
+        ($app:expr, $body:expr) => {{
+            let req = test::TestRequest::post()
+                .uri("/blocks/mine")
+                .insert_header(("Authorization", ["Bearer ", TEST_OPERATOR_TOKEN].concat()))
+                .insert_header(("Content-Type", "application/json"))
+                .set_payload(String::from($body))
+                .to_request();
+            let resp = test::call_service($app, req).await;
+            let status = resp.status();
+            let bytes = test::read_body(resp).await;
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, json)
+        }};
+    }
+
+    #[actix_web::test]
+    #[serial_test::serial(upgrade_deadline)]
+    async fn route_json_bad_heights_are_400_and_the_legacy_body_keeps_its_response_shape() {
+        if isolated(
+            "tests::mine_expected_parent::tests::route_json_bad_heights_are_400_and_the_legacy_body_keeps_its_response_shape",
+        ) {
+            return;
+        }
+        let (state, _dir, _commands) = fixture().await;
+        let app = test::init_service(test_app(state.clone())).await;
+        let (h0, t0) = tip(&state).await;
+        for bad in ["-1", "\"7\"", "1.5", "18446744073709551616", "true"] {
+            let body = format!(
+                r#"{{"miner_address":"{MINER}","expected_parent":"{t0}","expected_parent_height":{bad}}}"#
+            );
+            let (status, _) = post_json!(&app, &body);
+            assert_eq!(status, StatusCode::BAD_REQUEST, "expected_parent_height {bad}");
+        }
+        for bad in ["7", "null, \"expected_parent_height\": 3", "[1]"] {
+            let body = format!(r#"{{"miner_address":"{MINER}","expected_parent":{bad}}}"#);
+            let (status, _) = post_json!(&app, &body);
+            assert_eq!(status, StatusCode::BAD_REQUEST, "expected_parent {bad}");
+        }
+        assert_eq!(tip(&state).await, (h0, t0.clone()), "no bad body built a block");
+        // Explicit nulls are absent fields: today's behaviour.
+        let (status, _) = post_json!(&app, &format!(r#"{{"miner_address":"{MINER}","expected_parent":null,"expected_parent_height":null}}"#));
+        assert_eq!(status, StatusCode::CREATED);
+        // The legacy body, exactly as callers send it today: 201 and the same three response keys.
+        let (status, body) = post_json!(&app, &format!(r#"{{"miner_address":"{MINER}"}}"#));
+        assert_eq!(status, StatusCode::CREATED);
+        let mut keys: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["hash", "height", "transaction_count"]);
+        assert_eq!(body["height"], h0 + 2);
+        // The new fields through the route: right parent mines, stale parent is the stale-tip 409.
+        let (h, t) = tip(&state).await;
+        let (status, _) = post_json!(&app, &format!(r#"{{"miner_address":"{MINER}","expected_parent":"{t}","expected_parent_height":{h}}}"#));
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, body) = post_json!(&app, &format!(r#"{{"miner_address":"{MINER}","expected_parent":"{t}"}}"#));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "CONFLICT");
+    }
+
+    #[actix_web::test]
+    #[serial_test::serial(upgrade_deadline)]
+    async fn chain_producers_are_hash_bound_fixed_size_entries_of_the_same_blocks() {
+        if isolated(
+            "tests::mine_expected_parent::tests::chain_producers_are_hash_bound_fixed_size_entries_of_the_same_blocks",
+        ) {
+            return;
+        }
+        let (state, _dir, _commands) = fixture().await;
+        for _ in 0..3 {
+            assert_eq!(mine(&state, None, None).await.0, StatusCode::CREATED);
+        }
+        let app = test::init_service(test_app(state.clone())).await;
+        let get = |uri: &'static str| test::TestRequest::get().uri(uri).to_request();
+        let producers: serde_json::Value =
+            test::call_and_read_body_json(&app, get("/chain/producers?limit=2")).await;
+        let blocks: serde_json::Value =
+            test::call_and_read_body_json(&app, get("/chain/blocks?limit=2")).await;
+        let p = producers["data"]["blocks"].as_array().unwrap();
+        let b = blocks["data"]["blocks"].as_array().unwrap();
+        assert_eq!(producers["data"]["chain_height"], blocks["data"]["chain_height"]);
+        assert_eq!(p.len(), 2);
+        let chain = state.blockchain.read().await;
+        for (entry, summary) in p.iter().zip(b) {
+            let mut keys: Vec<_> = entry.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            assert_eq!(keys, ["hash", "height", "prev_block_hash", "producer_pubkey"], "fixed-size entry");
+            assert_eq!(entry["height"], summary["height"]);
+            assert_eq!(entry["hash"], summary["hash"], "same block as /chain/blocks");
+            assert_eq!(entry["prev_block_hash"], summary["prev_block_hash"]);
+            let block = chain.blocks().get(&entry["height"].as_u64().unwrap()).unwrap();
+            assert_eq!(entry["producer_pubkey"], hex::encode(block.producer_pubkey));
+        }
+        assert_eq!(p[1]["prev_block_hash"], p[0]["hash"], "oldest first, linked");
+        assert_eq!(p[1]["hash"], chain.tip.to_hex());
+        drop(chain);
+        let one: serde_json::Value = test::call_and_read_body_json(&app, get("/chain/producers?limit=0")).await;
+        assert_eq!(one["data"]["blocks"].as_array().unwrap().len(), 1, "limit clamps to at least 1");
+        let all: serde_json::Value = test::call_and_read_body_json(&app, get("/chain/producers?limit=9999")).await;
+        assert_eq!(all["data"]["blocks"].as_array().unwrap().len(), 3, "limit clamps; only 3 blocks exist");
+    }
 }

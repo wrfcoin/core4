@@ -82,6 +82,7 @@ pub fn configure_launch_routes(cfg: &mut web::ServiceConfig) {
         // Legacy API compatibility routes retained for smoke-envelope validation.
         .route("/blockchain", web::get().to(chain::get_blockchain_compat))
         .route("/chain/blocks", web::get().to(chain::get_chain_blocks))
+        .route("/chain/producers", web::get().to(chain::get_chain_producers))
         .route("/chain/block/{height}", web::get().to(chain::get_chain_block_by_height))
         // #2188 light-node serving: header projection + DA chunk proofs.
         .route("/chain/header/{height}", web::get().to(light::get_chain_header))
