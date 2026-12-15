@@ -73,14 +73,14 @@ charges each payment against its own slice and supply headroom.
 
 | Role | Basis points | Authorization and divisor |
 |---|---:|---|
-| Contribution | 7,000 | Coinbase to the authorized producer takes floor(slice × 2,500 / 10,000), divided again by 10 for empty liveness. Station and forecast decisions share the residual. |
+| Contribution | 7,000 | Station and forecast work can use the full slice. The authenticated coinbase output carries zero. |
 | Attester | 1,500 | Divide across eligible commits settling in the block. Assign residual units in decision and attester ID order. |
-| Producer | 1,000 | One settlement to the height-effective producer payout address, in addition to coinbase. |
+| Producer | 1,000 | One settlement to the height-effective producer payout address, including empty blocks. |
 | Node | 500 | Reserve within headroom, then divide epoch reserves by eligible node count with rotating remainder order. Redeeming a reserve converts it to balance without counting it twice. Unawarded reserves are released. |
 | Faucet | 0 | No genesis allocation or periodic faucet payment. |
 
 For station and forecast work, the decision base is the contribution slice
-net of normal coinbase multiplied by 10,000 and divided by the maximum
+multiplied by 10,000 and divided by the maximum
 combined multiplier of 20,000. The per-user window limits this to two
 decision bases. If nominal awards exceed the remaining budget, allocation
 uses the remaining nominal sum at each step as the pro rata denominator. There is no fixed split between
@@ -90,7 +90,7 @@ basis points respectively, with denominator 10,000 (see
 `consensus/forecast_late_score.rs` for the respective bases).
 
 Mainnet rejects standalone reward transactions and achievement credits.
-Only the producer coinbase uses the generic reward transition. Historical
+The zero-valued coinbase transition leaves state unchanged. Historical
 testnet achievement credits retain their original contribution debit. Transfers,
 bond movements and fee burns do not create rewards. The 21M cap and the
 per-height ceiling are separate checks. This specification does not
@@ -128,3 +128,24 @@ key field is accepted. The fee decision is optional and atomic. Either omit
 both features or include both `2:paymaster` and `2:transfer_fee_burn`.
 Neither feature can start alone, at a different height, or twice. Supporting
 this choice does not activate it on any network.
+
+## Producer and contributor accounting
+
+An empty block still earns the producer settlement to keep ordering available
+during weather outages. No nonce search or additional reward for empty blocks
+is introduced. The old 25% coinbase deduction from contribution capacity is
+retained only for other chains. The emission formula stays the same. Lower
+realized issuance means more free headroom in the following block.
+
+At the 800 WRF opening budget, reserve 560 for contributions, 120 for
+attesters, 80 for the producer and 40 for node service. The following isolates
+contribution utilization with no payable attestation or node-service claim.
+
+| Work paid (WRF) | Producer | Issued | Unused |
+|---:|---:|---:|---:|
+| 0 | 80 | 80 | 720 |
+| 140 | 80 | 220 | 580 |
+| 560 | 80 | 640 | 160 |
+
+If all four slices are fully used the committed increase is 800 WRF.
+An unpaid node reserve counts toward committed supply until paid or released.

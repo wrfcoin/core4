@@ -996,20 +996,23 @@ pub fn partition_for_parent(
 }
 
 pub fn genesis_coinbase_allowance(height: u64, config: Option<&crate::crypto::chain_binding::GenesisEmissionConfig>) -> u128 {
-    partition_coinbase(genesis_emission_partition(height, config))
+    partition_coinbase(genesis_emission_partition(height, config), config)
 }
 
-fn partition_coinbase(partition: EmissionPartition) -> u128 {
+fn partition_coinbase(partition: EmissionPartition, config: Option<&crate::crypto::chain_binding::GenesisEmissionConfig>) -> u128 {
+    // Keep the authenticated output for producer identity. Settlement is
+    // the sole producer credit, including on empty-liveness blocks.
+    if config.is_some_and(|c| c.uses_headroom()) { return 0; }
     partition.emission().min(partition.slice(EmissionRole::Contribution)
         * COINBASE_CONTRIBUTION_SHARE_BPS / EMISSION_SHARE_BPS_DENOMINATOR)
 }
 
 pub fn genesis_contribution_decision_base(height: u64, config: Option<&crate::crypto::chain_binding::GenesisEmissionConfig>) -> u128 {
-    partition_decision_base(genesis_emission_partition(height, config))
+    partition_decision_base(genesis_emission_partition(height, config), config)
 }
 
-pub(crate) fn partition_decision_base(partition: EmissionPartition) -> u128 {
-    partition.slice(EmissionRole::Contribution).saturating_sub(partition_coinbase(partition))
+pub(crate) fn partition_decision_base(partition: EmissionPartition, config: Option<&crate::crypto::chain_binding::GenesisEmissionConfig>) -> u128 {
+    partition.slice(EmissionRole::Contribution).saturating_sub(partition_coinbase(partition, config))
         * EMISSION_SHARE_BPS_DENOMINATOR / MAX_COMBINED_MULTIPLIER_BPS
 }
 
@@ -1391,16 +1394,16 @@ pub struct EmissionForTests<'a>(&'a crate::blockchain::state::State);
 #[cfg(any(test, feature = "test-support"))]
 impl EmissionForTests<'_> {
     pub fn per_user_emission_cap(&self, height: u64) -> u128 {
-        partition_decision_base(self.0.partition_at(height)) * PER_USER_WINDOW_MAX_DECISIONS
+        partition_decision_base(self.0.partition_at(height), self.0.genesis_emission_config.as_ref()) * PER_USER_WINDOW_MAX_DECISIONS
     }
     pub fn coinbase_allowance(&self, height: u64) -> u128 {
-        partition_coinbase(self.0.partition_at(height))
+        partition_coinbase(self.0.partition_at(height), self.0.genesis_emission_config.as_ref())
     }
     pub fn contribution_reward_allowance(&self, height: u64) -> u128 {
-        self.0.partition_at(height).slice(EmissionRole::Contribution) - partition_coinbase(self.0.partition_at(height))
+        self.0.partition_at(height).slice(EmissionRole::Contribution) - partition_coinbase(self.0.partition_at(height), self.0.genesis_emission_config.as_ref())
     }
     pub fn contribution_decision_base(&self, height: u64) -> u128 {
-        partition_decision_base(self.0.partition_at(height))
+        partition_decision_base(self.0.partition_at(height), self.0.genesis_emission_config.as_ref())
     }
 }
 
@@ -3823,7 +3826,12 @@ impl ProofOfPublishing {
         //
         // Verification uses the same recorded genesis budget as an upper bound;
         // the ledger enforces the tighter role slice.
-        let block_reward = partition_coinbase(partition_for_parent(next_height, genesis_emission_config.as_ref(), || if next_height == 1 { (MAX_SUPPLY, 0) } else { chain.state.funding() })).min(remaining_supply) as u64;
+        let block_reward = partition_coinbase(
+            partition_for_parent(next_height, genesis_emission_config.as_ref(), || {
+                if next_height == 1 { (MAX_SUPPLY, 0) } else { chain.state.funding() }
+            }),
+            genesis_emission_config.as_ref(),
+        ).min(remaining_supply) as u64;
         let coinbase = Transaction::new_coinbase(miner_address, block_reward, next_height);
 
         // Get transactions from mempool with preference for commit/reveal protocol flow.
@@ -5520,7 +5528,7 @@ impl ProofOfPublishing {
         // max-quality decision budget-limited by construction. The base is a
         // strict fraction of `E(t)`, so it fits the `u64` the emission manager
         // takes.
-        let contribution_budget = partition_decision_base(reward_state.partition_at(block.height)) as u64;
+        let contribution_budget = partition_decision_base(reward_state.partition_at(block.height), reward_state.genesis_emission_config.as_ref()) as u64;
         let mut emission = TokenEmissionManager::default();
         emission.reward_config = (*self.reward_config).clone();
         emission.set_max_emission_per_block(contribution_budget);
@@ -8765,7 +8773,8 @@ impl ProofOfPublishing {
             crate::crypto::chain_binding::GenesisEmissionConfig::from_block(block)
         } else { self.verification_genesis.clone() };
         if verification_config.as_ref().is_some_and(|c| c.uses_headroom())
-            && block.transactions.iter().any(|tx| tx.tx_type == TransactionType::Reward)
+            && block.transactions.iter().any(|tx| tx.tx_type == TransactionType::Reward
+                || (tx.is_coinbase() && (tx.amount != 0 || tx.outputs.len() != 1 || tx.outputs[0].amount != 0)))
         {
             return Ok(false);
         }

@@ -121,6 +121,96 @@ fn mainnet_genesis_requires_explicit_v2_and_full_schedule_before_cut() {
     assert!(resolve_uncut_chain_protocol_with_schedule(Some(SigningProtocolVersion::V2), &id, Some("0:v2")).is_err());
 }
 
+#[tokio::test]
+async fn producer_share_empty_block_and_full_partial_accounting() {
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+    use wrfcoin_shared_protocol::{
+        blockchain::{chain::Blockchain, state::ContributionRewardRecord},
+        common::types::{Address, Balance},
+        config::settings::Config,
+        consensus::{producer_set::ProducerMember, proof_of_publishing::{ProofOfPublishing, EmissionRole}},
+        crypto::{signature::Signature, signer::{BlockSigner, SignerProvenance}},
+        mempool::pool::Mempool,
+        oracle::attestation::{AttestationRecord, AttestationSet},
+        station_registry::ContributionProvenanceClass,
+    };
+    const NAME: &str = "producer_share_empty_block_and_full_partial_accounting";
+    if std::env::var_os("WRFCOIN_SHARE_TEST_CHILD").is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env("WRFCOIN_SHARE_TEST_CHILD", "1")
+            .env("WRFCOIN_CHAIN_ID", "111").env("WRFCOIN_NETWORK_ID", "mainnet")
+            .output().unwrap();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{}", String::from_utf8_lossy(&result.stderr));
+        return;
+    }
+    let b = genesis();
+    install_uncut_chain_protocol(resolve_uncut_chain_protocol_with_schedule(
+        Some(SigningProtocolVersion::V2), &ChainIdentity::new("111", "mainnet"),
+        Some(&b.metadata[GENESIS_ACTIVATION_SCHEDULE_KEY]),
+    ).unwrap());
+    let mut chain = Blockchain::default();
+    let roster: Vec<_> = ["mango-mini", "n5-node-a", "producer-standby"].into_iter()
+        .enumerate().map(|(i, id)| ProducerMember {
+            producer_id: id.into(), payout_address: Address([i as u8 + 4; 20]).to_string(),
+            public_key: hex::decode(test_public(i as u8 + 4)).unwrap().try_into().unwrap(),
+        }).collect();
+    let miner = roster[1].payout_address.clone();
+    chain.state.seed_genesis_producer_set(roster).unwrap();
+    chain.state.recalculate_state_root();
+    let blockchain = Arc::new(RwLock::new(chain));
+    let pool = Arc::new(RwLock::new(Mempool::new(&Config::default())));
+    let mut pop = ProofOfPublishing::new(1, 60, u64::MAX, 10);
+    pop.declare_no_genesis_oracles();
+    pop.set_genesis_policy_metadata(b.metadata.into_iter().collect());
+    #[derive(Debug)]
+    struct TestSigner(SignerProvenance);
+    impl BlockSigner for TestSigner {
+        fn sign(&self, bytes: &[u8]) -> anyhow::Result<Signature> {
+            Ok(PrivateKey::from_bytes(&[5; 32])?.sign(bytes))
+        }
+        fn public_key(&self) -> PublicKey { PublicKey::from_hex(&test_public(5)).unwrap() }
+        fn provenance(&self) -> &SignerProvenance { &self.0 }
+    }
+    pop.set_producer_signer(Arc::new(TestSigner(SignerProvenance::EnvKey { var_name: "fixture".into() })));
+    let produced = pop.create_next_block(blockchain.clone(), pool, &miner).await.unwrap();
+    assert_eq!(produced.metadata[GENESIS_CHAIN_ID_KEY], "111");
+    assert!(GenesisEmissionConfig::from_block(&produced).unwrap().uses_headroom());
+    assert_eq!(produced.transactions[0].outputs[0].amount, 0);
+    let state = &blockchain.read().await.state;
+    assert_eq!(state.get_account(&Address([5; 20])).unwrap().balance.0, 8_000_000_000);
+    assert_eq!(state.emission_ledger.partition().emission(), 80_000_000_000);
+    assert_eq!(state.emission_ledger.spent(EmissionRole::Producer), 8_000_000_000);
+    assert_eq!(state.emission_ledger.remaining(EmissionRole::Contribution), 56_000_000_000);
+    // Replay synthetic quorum-approved decisions against the exact opened
+    // partition, without conflating payment accounting with oracle admission.
+    for paid in [0, 14_000_000_000, 56_000_000_000] {
+        let mut scenario = state.clone();
+        let mut quorum = AttestationSet::default();
+        for id in ["a", "b"] {
+            quorum.add(AttestationRecord { oracle_id: id.into(), approved: true, confidence: 1.0, timestamp: 7 });
+        }
+        scenario.attestations.insert("sample".into(), quorum);
+        if paid > 0 {
+            scenario.apply_transition(StateTransition::ApplyContributionRewardDecision {
+                current_block: 1,
+                record: ContributionRewardRecord {
+                    address: Address([9; 20]), amount: Balance::new(paid),
+                    reason: "contribution:sample".into(), station_id: "synthetic".into(),
+                    provenance_class: ContributionProvenanceClass::Real,
+                },
+            }).unwrap();
+        }
+        let issued = scenario.issuance_committed_supply();
+        assert_eq!(issued, 8_000_000_000 + paid);
+        let unused: u128 = [EmissionRole::Contribution, EmissionRole::Producer, EmissionRole::Attester,
+            EmissionRole::Node, EmissionRole::Faucet].into_iter().map(|r| scenario.emission_ledger.remaining(r)).sum();
+        assert_eq!(issued + unused, 80_000_000_000);
+    }
+}
+
 #[test]
 fn mainnet_genesis_rejects_service_keys_reused_by_any_producer() {
     let b = genesis();
