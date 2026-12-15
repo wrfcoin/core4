@@ -1011,6 +1011,10 @@
     },
     {
       "package": "wrfcoin_cli",
+      "target": "service_cli_clap_contract"
+    },
+    {
+      "package": "wrfcoin_cli",
       "target": "service_target_integration"
     },
     {
