@@ -143,6 +143,13 @@ enum CompletionCommands {
     long_version = wrfcoin_build_provenance::version_detail_body_static(env!("CARGO_PKG_VERSION"))
 )]
 struct Cli {
+    /// Public full block-one JSON for offline 111 service-key checks.
+    #[clap(long, requires = "mainnet_block_hash")]
+    mainnet_block_one: Option<PathBuf>,
+    /// Independently obtained canonical block-one hash (64 lowercase hex).
+    #[clap(long, requires = "mainnet_block_one")]
+    mainnet_block_hash: Option<String>,
+
     /// Optional config file path
     #[clap(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
@@ -415,6 +422,9 @@ async fn run() -> Result<()> {
 
     // Parse command-line arguments
     let cli = Cli::parse();
+    if let (Some(path), Some(hash)) = (&cli.mainnet_block_one, &cli.mainnet_block_hash) {
+        commands::mainnet_keys::load(path, hash)?;
+    }
     if cli.global.why {
         std::env::set_var("WRFCOIN_CLI_WHY", "1");
     }
@@ -1095,4 +1105,11 @@ fn handle_profile_command(action: &ProfileCommands, config_path: Option<&PathBuf
     }
 
     Ok(())
+}
+
+#[test]
+fn mainnet_public_inputs_must_name_both_a_file_and_an_independent_hash() {
+    let args = ["wrfcoin", "--mainnet-block-one", "fixture.json"];
+    assert!(Cli::try_parse_from(args.into_iter().chain(["start"])).is_err());
+    assert!(Cli::try_parse_from(args.into_iter().chain(["--mainnet-block-hash", &"ab".repeat(32), "start"])).is_ok());
 }
