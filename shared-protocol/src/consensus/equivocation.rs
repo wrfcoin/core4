@@ -23,11 +23,16 @@
 //!   re-signs any change still wanted. A queued change taking effect at
 //!   `height + 1` is the roster the removal starts from.
 //!
-//! **Replay.** Evidence is valid only within [`EVIDENCE_WINDOW_BLOCKS`] of the
-//! offence height. Any re-seating goes through a producer-set change with a
-//! run-up of at least `PRODUCER_SET_CHANGE_MIN_LEAD_BLOCKS`, which is longer
-//! than the window, so expired evidence can never reach a re-seated producer,
-//! and evidence inside the window finds nothing left to remove and is refused.
+//! **An offence acts once.** Evidence is valid only within
+//! [`EVIDENCE_WINDOW_BLOCKS`] of the offence height `o`, and it acts only on
+//! the roster due at the next block or on a queued change taking effect at or
+//! before `o + PRODUCER_SET_CHANGE_MIN_LEAD_BLOCKS`. Every owner change needs
+//! that run-up, so a change that early was authorized before the offence; a
+//! change authorized after the offence takes effect later and is never touched
+//! by it. The first removal cancels every queued change, so the same offence
+//! (in either header order, or carried again in the same block) finds nothing
+//! left to act on and is refused, whatever the owner authorizes afterwards.
+//! This is derived from the history; no separate record is kept.
 //!
 //! **Bond.** No producer bond exists in this release (`producer_set_tx`
 //! refuses every outsider seat until it does), so evidence removes the seat
@@ -206,19 +211,27 @@ pub fn roster_after_removal(
     out
 }
 
-/// The producer-set history after removing `offender` at a block at `height`
-/// (policy in the module docs). `None` when nothing would change: the offender
-/// is not in the roster due at `height + 1` and no queued change seats it.
+/// The producer-set history after removing `offender` for an offence at
+/// `offence_height`, carried in a block at `height` (policy in the module
+/// docs). `None` when the offence has nothing to act on: the offender is not
+/// in the roster due at `height + 1`, and no queued change authorized before
+/// the offence (effective at or before `offence_height + PRODUCER_SET_CHANGE_MIN_LEAD_BLOCKS`)
+/// seats it.
 pub fn history_after_removal(
     history: &[ProducerSetChange],
     offender: &str,
+    offence_height: u64,
     height: u64,
     house: &BTreeSet<String>,
 ) -> Option<Vec<ProducerSetChange>> {
     let next = history.iter().rev().find(|c| c.effective_height <= height.saturating_add(1))?;
-    let queued_seat = history
-        .iter()
-        .any(|c| c.effective_height > height && c.members.iter().any(|m| m.producer_id == offender));
+    let authorized_before_offence = offence_height
+        .saturating_add(crate::consensus::producer_set_tx::PRODUCER_SET_CHANGE_MIN_LEAD_BLOCKS);
+    let queued_seat = history.iter().any(|c| {
+        c.effective_height > height
+            && c.effective_height <= authorized_before_offence
+            && c.members.iter().any(|m| m.producer_id == offender)
+    });
     let members = roster_after_removal(&next.members, offender, house);
     if members == next.members && !queued_seat {
         return None;
@@ -243,7 +256,7 @@ pub fn apply(state: &mut State, evidence: &EquivocationEvidence, height: u64) ->
         .producer_id;
     let house = crate::consensus::producer_set_tx::house_producer_ids(&state.producer_set_history)
         .ok_or_else(|| refused("SP_EQUIVOCATION_NOT_A_PRODUCER"))?;
-    let history = history_after_removal(&state.producer_set_history, &offender, height, &house)
+    let history = history_after_removal(&state.producer_set_history, &offender, a.header.height, height, &house)
         .ok_or_else(|| refused("SP_EQUIVOCATION_NOTHING_TO_DO"))?;
     crate::consensus::producer_set::validate_producer_set_history(&history)
         .map_err(|e| StateError::Governance(format!("SP_EQUIVOCATION_REMOVAL: {e:?}")))?;

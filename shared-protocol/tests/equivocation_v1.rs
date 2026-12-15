@@ -283,7 +283,7 @@ fn the_final_producer_is_never_removed() {
     let pair = vec![member(1, "house-a"), member(7, "outsider")];
     assert_eq!(roster_after_removal(&pair, "house-a", &house), pair);
     let history = vec![GovernanceProducers::genesis_change(solo.clone())];
-    assert_eq!(history_after_removal(&history, "house-a", H, &house), None);
+    assert_eq!(history_after_removal(&history, "house-a", H, H, &house), None);
     let mut s = State::new();
     s.producer_set_history = history;
     assert!(apply(&mut s, evidence(1, H), H).unwrap_err().contains("SP_EQUIVOCATION_NOTHING_TO_DO"));
@@ -373,4 +373,51 @@ fn the_producer_never_signs_two_blocks_at_one_height_and_needs_a_watermark_when_
     let mut sibling = unsigned(H, "two");
     assert!(pop.attach_producer_signature(&mut sibling).is_err());
     assert!(sibling.producer_sig.is_empty(), "no evidence can be made from this node");
+}
+
+/// An offence acts once: after the removal, the owner re-seats the offender
+/// with an ordinary change (512-block run-up); the same evidence, inside its
+/// window and in either header order, cannot cancel that change.
+#[test]
+fn a_consumed_offence_cannot_cancel_a_later_authorized_roster() {
+    let _g = install();
+    let mut s = state_with_outsider();
+    apply(&mut s, evidence(1, H), H).expect("first removal");
+    assert_eq!(ids(s.producer_set_history.last().unwrap()), vec!["house-b", "house-c"]);
+    // At H + 1 the owner authorizes house-a's return (minimum run-up).
+    let reseat = ProducerSetChange::new(3, H + 1 + 512, house3());
+    s.producer_set_history.push(reseat.clone());
+    let before = s.producer_set_history.clone();
+    let EquivocationEvidence::Producer { a, b } = evidence(1, H) else { unreachable!() };
+    for (e, what) in [
+        (EquivocationEvidence::Producer { a: a.clone(), b: b.clone() }, "same order"),
+        (EquivocationEvidence::Producer { a: b, b: a }, "reverse order"),
+    ] {
+        let err = apply(&mut s, e, H + 2).unwrap_err();
+        assert!(err.contains("SP_EQUIVOCATION_NOTHING_TO_DO"), "{what}: {err}");
+        assert_eq!(s.producer_set_history, before, "{what}: history untouched");
+    }
+    assert_eq!(s.producer_set_history.last(), Some(&reseat));
+}
+
+/// A queued change authorized before the offence that seats the offender is
+/// still cancelled, even when the offender is out of the next roster (the
+/// owner had already scheduled it out and back in).
+#[test]
+fn a_pre_offence_queued_reseat_is_cancelled_once() {
+    let _g = install();
+    let mut s = State::new();
+    s.producer_set_history.push(GovernanceProducers::genesis_change(house3()));
+    let two = vec![member(2, "house-b"), member(3, "house-c")];
+    s.producer_set_history.push(ProducerSetChange::new(1, H + 2, two.clone()));
+    s.producer_set_history.push(ProducerSetChange::new(2, H + 100, house3()));
+    // Offence at H (house-a seated); evidence carried at H + 5, when house-a
+    // is out of the next roster but queued to return at H + 100.
+    apply(&mut s, evidence(1, H), H + 5).expect("pre-offence re-seat is cancelled");
+    let last = s.producer_set_history.last().unwrap();
+    assert_eq!((last.epoch, last.effective_height), (3, H + 6));
+    assert_eq!(ids(last), vec!["house-b", "house-c"]);
+    assert!(s.producer_set_history.iter().all(|c| c.effective_height <= H + 6));
+    // Consumed: carried again, it is refused.
+    assert!(apply(&mut s, evidence(1, H), H + 7).unwrap_err().contains("SP_EQUIVOCATION_NOTHING_TO_DO"));
 }
