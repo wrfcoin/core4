@@ -154,6 +154,7 @@ jobs:
           test "$ok_count" -ge 31
           test "$summary_count" -eq 1
           test "$summary_passed" -eq "$ok_count"
+          node tests/security/check-collector-health.test.cjs
 
       - uses: dtolnay/rust-toolchain@stable
         with:
