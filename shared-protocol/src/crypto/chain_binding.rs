@@ -143,11 +143,10 @@ impl GenesisEmissionConfig {
             return None;
         }
         let chain_id = block.metadata.get(GENESIS_CHAIN_ID_KEY)?.clone();
+        let network = block.metadata.get(GENESIS_NETWORK_ID_KEY).map_or("", String::as_str);
+        super::mainnet::validate_identity(&chain_id, network).ok()?;
         // Preserve the historical 777 config and root encoding exactly.
-        let policy = if super::mainnet::matches(
-            &chain_id, block.metadata.get(GENESIS_NETWORK_ID_KEY).map_or("", String::as_str),
-        )
-        {
+        let policy = if super::mainnet::matches(&chain_id, network) {
             Some(GenesisTestnetPolicy {
                 network_id: "mainnet".into(),
                 recycling: Some(Default::default()),

@@ -74,6 +74,9 @@ fn allocation_is_once_and_flat_reward_uses_recorded_network() {
     let mut other = b; other.metadata.insert(GENESIS_CHAIN_ID_KEY.into(), "889".into());
     assert_eq!(GenesisEmissionConfig::from_block(&other).unwrap().emission_partition(1), config.emission_partition(1));
     other.metadata.insert(GENESIS_NETWORK_ID_KEY.into(), "mainnet".into());
+    assert!(validate_testnet_genesis(&other).is_err());
+    assert!(GenesisEmissionConfig::from_block(&other).is_none());
+    other.metadata.insert(GENESIS_NETWORK_ID_KEY.into(), "dev".into());
     assert_eq!(GenesisEmissionConfig::from_block(&other).unwrap().emission_partition(1).slice(EmissionRole::Faucet), 0);
 }
 

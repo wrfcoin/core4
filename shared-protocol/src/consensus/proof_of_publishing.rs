@@ -9457,6 +9457,13 @@ impl ProofOfPublishing {
             .metadata
             .entry(GENESIS_CHAIN_ID_KEY.to_string())
             .or_insert_with(crate::crypto::domain_signing::signing_chain_id);
+        // Synthetic producers without a declared network use a dev chain.
+        // Never label these legacy test cuts as mainnet. Explicit declarations
+        // and the block-one validator are identical to production.
+        #[cfg(any(test, feature = "consensus-test-hooks"))]
+        if crate::crypto::domain_signing::configured_network_id().is_none() {
+            block.metadata.entry(GENESIS_NETWORK_ID_KEY.to_string()).or_insert_with(|| "dev".into());
+        }
         block
             .metadata
             .entry(GENESIS_NETWORK_ID_KEY.to_string())

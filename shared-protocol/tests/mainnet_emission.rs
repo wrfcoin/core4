@@ -119,9 +119,17 @@ fn mainnet_policy_uses_the_exact_opaque_chain_id() {
         let mut block = Block::new(3, Hash::default(), vec![], 1, 1);
         block.metadata.insert("chain_id".into(), id.into());
         block.metadata.insert("network_id".into(), "mainnet".into());
-        let config = GenesisEmissionConfig::from_block(&block).unwrap();
-        assert_eq!(config.chain_id, id);
-        assert_eq!(config.uses_headroom(), expected, "{id:?}");
+        let config = GenesisEmissionConfig::from_block(&block);
+        assert_eq!(config.is_some(), expected, "{id:?}");
+        if let Some(config) = config {
+            assert_eq!(config.chain_id, id);
+            assert!(config.uses_headroom());
+        } else {
+            block.metadata.insert("network_id".into(), "dev".into());
+            let opaque = GenesisEmissionConfig::from_block(&block).unwrap();
+            assert_eq!(opaque.chain_id, id);
+            assert!(!opaque.uses_headroom());
+        }
     }
 }
 

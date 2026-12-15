@@ -898,7 +898,7 @@ mod tests {
         if crate::helpers::test_env::isolated_chain_domain(
             "transition_extractor::tests::faucet_block_one_producer_vector_3039",
             child_chain.as_deref().unwrap_or("wrfcoin-main"),
-            "mainnet",
+            "dev",
             "0x2727272727272727272727272727272727272727",
             "none",
         ) {
@@ -910,7 +910,7 @@ mod tests {
                 let status = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "transition_extractor::tests::faucet_block_one_producer_vector_3039", "--nocapture"])
                     .env(CHILD, chain_id).env("WRFCOIN_CHAIN_ID", chain_id)
-                    .env("WRFCOIN_NETWORK_ID", "mainnet")
+                    .env("WRFCOIN_NETWORK_ID", "dev")
                     .env("WRFCOIN_GENESIS_FAUCET_ADDRESS", "0x2727272727272727272727272727272727272727")
                     .env("WRFCOIN_GENESIS_ORACLE_SET", "none")
                     .status().unwrap();
@@ -966,7 +966,7 @@ mod tests {
         if crate::helpers::test_env::isolated_chain_domain(
             "transition_extractor::tests::producer_settlement_real_producer_extractor_and_durable_wal_phase_b",
             "wrfcoin-main",
-            "mainnet",
+            "dev",
             "0x2727272727272727272727272727272727272727",
             "none",
         ) {
@@ -2869,7 +2869,7 @@ mod tests {
         if crate::helpers::test_env::isolated_chain_domain(
             "transition_extractor::tests::real_create_next_block_settlement_flows_through_extractor_and_wal_2897",
             "wrfcoin-main",
-            "mainnet",
+            "dev",
             "0x2727272727272727272727272727272727272727",
             "none",
         ) {

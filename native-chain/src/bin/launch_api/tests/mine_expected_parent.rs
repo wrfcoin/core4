@@ -13,7 +13,7 @@ mod tests {
         crate::helpers::test_env::isolated_chain_domain(
             name,
             "wrfcoin-main",
-            "mainnet",
+            "dev",
             "0x2727272727272727272727272727272727272727",
             "none",
         )
