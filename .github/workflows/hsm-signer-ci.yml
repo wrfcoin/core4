@@ -137,6 +137,15 @@ jobs:
       # failure here, never as a green step, because a silently-green job in
       # a workflow whose purpose is to prove signing works would be #2748 one
       # layer up.
+      # The PKCS#11 signer's own unit tests (`crypto::signer::pkcs11`, compiled only
+      # with `hsm`) ran in no Linux job: the shared-protocol suites build without
+      # `hsm`. They need no token; among them, a non-PKCS#11 library path must be
+      # an error, not a cryptoki panic. The floor fails a filter that matches nothing.
+      - name: cargo test -p wrfcoin-shared-protocol --features hsm --lib crypto::signer::pkcs11 (unit, no token)
+        run: |
+          python3 scripts/cargo_test_nonvacuous.py --min-executed 19 -- \
+            test --locked -p wrfcoin-shared-protocol --features hsm --lib -- crypto::signer::pkcs11::tests
+
       - name: cargo test -p wrfcoin-native-chain --features hsm --test hsm_signer (ONCE policy)
         env:
           WRFCOIN_HSM_MODULE_PATH: /usr/lib/softhsm/libsofthsm2.so
