@@ -4508,7 +4508,8 @@ impl State {
                 amount,
                 reason,
             } => {
-                if reason != "coinbase" && self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+                if self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+                    if reason == "coinbase" && amount.0 == 0 { return Ok(()); }
                     return Err(StateError::InvalidTransition);
                 }
                 // ADR-003 partition ledger (#2846). The coinbase reaches this
@@ -7385,7 +7386,7 @@ impl State {
     /// only [`Self::charge_emission_allowance`] does, so the window anchor is
     /// set by the first successful charge, never by a peek.
     fn remaining_emission_allowance(&self, address: Address, height: u64) -> u128 {
-        let cap = crate::consensus::proof_of_publishing::partition_decision_base(self.partition_at(height))
+        let cap = crate::consensus::proof_of_publishing::partition_decision_base(self.partition_at(height), self.genesis_emission_config.as_ref())
             .saturating_mul(crate::consensus::proof_of_publishing::PER_USER_WINDOW_MAX_DECISIONS);
         if self.emission_window_rolls_at(height) {
             return cap;
