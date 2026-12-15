@@ -12,6 +12,20 @@ use libp2p::{
 };
 use std::time::{Duration, Instant};
 
+fn ping_closes() -> u64 {
+    wrfcoin_shared_protocol::monitoring::CORE_METRICS
+        .registry
+        .gather()
+        .into_iter()
+        .find(|metric| metric.name() == "wrfcoin_p2p_ping_closes_total")
+        .expect("ping close counter must be registered")
+        .get_metric()
+        .first()
+        .expect("unlabelled counter")
+        .get_counter()
+        .value() as u64
+}
+
 async fn connect(h: &mut BehaviourHarness, supports_ping: bool) -> Swarm<Toggle<ping::Behaviour>> {
     let key = Keypair::generate_ed25519();
     let transport = MemoryTransport::default()
@@ -69,13 +83,21 @@ async fn idle_pings_repeat_and_a_silent_connection_is_closed() {
                             assert!(stalled, "failed while responder was live: {:?}", pong.result);
                             failed = Some(pong.connection);
                         }
+                        let before = ping_closes();
                         h.dispatch(WrfcoinBehaviourEvent::Ping(pong)).await;
+                        assert_eq!(ping_closes(), before + u64::from(failed.is_some()));
                     }
                     SwarmEvent::ConnectionClosed { connection_id, peer_id, cause, .. } => {
                         assert!(cause.is_none(), "expected a local close, got {cause:?}");
                         assert_eq!(failed, Some(connection_id));
                         assert_eq!(&peer_id, peer.local_peer_id());
                         assert!(!h.swarm.is_connected(&peer_id));
+                        // A late failure for a vanished connection starts no close.
+                        let before = ping_closes();
+                        h.dispatch(WrfcoinBehaviourEvent::Ping(ping::Event {
+                            peer: peer_id, connection: connection_id, result: Err(ping::Failure::Timeout),
+                        })).await;
+                        assert_eq!(ping_closes(), before);
                         return;
                     }
                     _ => {}
@@ -103,7 +125,9 @@ async fn older_peer_without_ping_stays_connected() {
                 event = h.swarm.select_next_some() => match event {
                     SwarmEvent::Behaviour(WrfcoinBehaviourEvent::Ping(pong)) => {
                         assert!(matches!(pong.result, Err(ping::Failure::Unsupported)));
+                        let before = ping_closes();
                         h.dispatch(WrfcoinBehaviourEvent::Ping(pong)).await;
+                        assert_eq!(ping_closes(), before);
                         unsupported = true;
                     }
                     SwarmEvent::ConnectionClosed { .. } => panic!("legacy peer disconnected"),
