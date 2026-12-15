@@ -1218,6 +1218,7 @@ pub const STATE_ROOT_MATERIAL_FIELD_NAMES: &[&str] = &[
     "station_submitters",
     "attester_payout_bonds",
     "weather_nft_ids",
+    "producer_discipline",
 ];
 
 /// Global state of the blockchain.
@@ -1699,6 +1700,10 @@ pub struct State {
     /// `#[serde(default)]` so older JSON snapshots deserialize.
     #[serde(default)]
     pub weather_nft_ids: BTreeSet<String>,
+    /// Format 22 only while an owner authorization is pending or an
+    /// equivocation remains inside its evidence window.
+    #[serde(default)]
+    pub producer_discipline: crate::consensus::equivocation::ProducerDiscipline,
 }
 
 /// The debit seam's consensus view. A missing wrapper is deliberately
@@ -1829,6 +1834,7 @@ impl State {
             station_submitters: Default::default(),
             attester_payout_bonds: BTreeMap::new(),
             weather_nft_ids: BTreeSet::new(),
+            producer_discipline: Default::default(),
         }
     }
 
@@ -4224,6 +4230,19 @@ impl State {
         if let Some(section) = crate::nft::mutation::state_root_section(self) {
             material.extend_from_slice(&section);
         }
+        if !self.producer_discipline.is_empty() {
+            material.extend_from_slice(b"wrfcoin_producer_discipline_v1");
+            push_u64(&mut material, self.producer_discipline.authorized_at.len() as u64);
+            for (epoch, at) in &self.producer_discipline.authorized_at {
+                push_u64(&mut material, *epoch);
+                push_u64(&mut material, *at);
+            }
+            push_u64(&mut material, self.producer_discipline.consumed.len() as u64);
+            for (height, key) in &self.producer_discipline.consumed {
+                push_u64(&mut material, *height);
+                push_bytes(&mut material, key);
+            }
+        }
         material
     }
 
@@ -5672,6 +5691,7 @@ impl State {
                 .map_err(|e| {
                     StateError::Governance(format!("producer set change rejected (#2290): {e:?}"))
                 })?;
+                self.producer_discipline.track(change.epoch, block_height);
                 self.producer_set_history.push(change);
             },
             StateTransition::ApplyProducerSetChangeTx { payload, block_height, block_timestamp } => {
@@ -5681,6 +5701,7 @@ impl State {
                 })?;
                 let change = validate_against_state(self, &payload, block_height, block_timestamp, &identity, &keys)
                     .map_err(|e| StateError::Governance(e.to_string()))?;
+                self.producer_discipline.track(change.epoch, block_height);
                 self.producer_set_history.push(change);
             },
             StateTransition::ApplyOracleRegistration {
@@ -7664,6 +7685,7 @@ impl State {
     }
 
     pub fn apply_block_finalization(&mut self, block_height: u64) {
+        self.producer_discipline.prune(&self.producer_set_history, block_height);
         // Mainnet has no carry. Close every unpaid crossing (including
         // zero-budget and rounding-to-zero blocks) before committing the
         // root. A terminal record with no allocations prevents re-attestation
@@ -23155,6 +23177,7 @@ mod tests {
     "station_submitters",
     "attester_payout_bonds",
     "weather_nft_ids",
+    "producer_discipline",
         ];
 
         let actual = State::state_root_material_field_names();

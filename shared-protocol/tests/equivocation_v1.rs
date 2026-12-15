@@ -37,7 +37,10 @@ fn install() -> MutexGuard<'static, ()> {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
         install_feature_schedule(
-            FeatureSchedule::from_entries(vec![("producer_equivocation_v1".into(), H)]).unwrap(),
+            FeatureSchedule::from_entries(vec![("producer_equivocation_v1".into(), H), ("producer_set_change_v1".into(), H)]).unwrap(),
+        );
+        wrfcoin_shared_protocol::governance::schedule_extension::install_schedule_extension_authority_for_tests(
+            "777", "testnet", &"ab".repeat(32), vec![hex::encode(pk(96))],
         );
     });
     LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
@@ -283,7 +286,7 @@ fn the_final_producer_is_never_removed() {
     let pair = vec![member(1, "house-a"), member(7, "outsider")];
     assert_eq!(roster_after_removal(&pair, "house-a", &house), pair);
     let history = vec![GovernanceProducers::genesis_change(solo.clone())];
-    assert_eq!(history_after_removal(&history, "house-a", H, H, &house), None);
+    assert_eq!(history_after_removal(&history, "house-a", H, H, &house, &Default::default()), None);
     let mut s = State::new();
     s.producer_set_history = history;
     assert!(apply(&mut s, evidence(1, H), H).unwrap_err().contains("SP_EQUIVOCATION_NOTHING_TO_DO"));
@@ -420,4 +423,182 @@ fn a_pre_offence_queued_reseat_is_cancelled_once() {
     assert!(s.producer_set_history.iter().all(|c| c.effective_height <= H + 6));
     // Consumed: carried again, it is refused.
     assert!(apply(&mut s, evidence(1, H), H + 7).unwrap_err().contains("SP_EQUIVOCATION_NOTHING_TO_DO"));
+}
+
+fn seated() -> State {
+    let mut state = State::new();
+    state.seed_genesis_producer_set(house3()).unwrap();
+    state.recalculate_state_root();
+    state
+}
+
+fn authorize(state: &mut State, at: u64, epoch: u64, effective: u64, members: Vec<ProducerMember>) -> ProducerSetChange {
+    use wrfcoin_shared_protocol::consensus::{
+        producer_set::ProducerSetChangeEnvelope,
+        producer_set_tx::{ProducerSetChangePayload, PRODUCER_SET_SIGNING_VERSION},
+    };
+    let change = ProducerSetChange::new(epoch, effective, members);
+    let envelope = ProducerSetChangeEnvelope::sign(
+        change.clone(), &key(96), &ChainIdentity::new("777", "testnet"), PRODUCER_SET_SIGNING_VERSION,
+    );
+    state.apply_transition(StateTransition::ApplyProducerSetChangeTx {
+        payload: ProducerSetChangePayload { envelope }, block_height: at, block_timestamp: 1_800_000_000,
+    }).unwrap();
+    change
+}
+
+fn assert_spent(s: &mut State, at: u64) {
+    let before = s.state_root_material();
+    let EquivocationEvidence::Producer { a, b } = evidence(1, 1000) else { unreachable!() };
+    let third = SignedBlockHeader::from_block(&signed_block(1, 1000, "third"));
+    for proof in [
+        EquivocationEvidence::Producer { a: b.clone(), b: a.clone() },
+        EquivocationEvidence::Producer { a: a.clone(), b },
+        EquivocationEvidence::Producer { a, b: third },
+    ] {
+        assert!(apply(s, proof, at).unwrap_err().contains("SP_EQUIVOCATION_NOTHING_TO_DO"));
+        assert_eq!(s.state_root_material(), before);
+    }
+}
+
+fn queued_return(out_at: u64, back_at: u64, effective: u64) {
+    let mut s = seated();
+    authorize(&mut s, out_at, 1, 1002, house3()[1..].to_vec());
+    authorize(&mut s, back_at, 2, effective, house3());
+    let mut s: State = bincode::deserialize(&bincode::serialize(&s).unwrap()).unwrap();
+    apply(&mut s, evidence(1, 1000), 1005).unwrap();
+    let last = s.producer_set_history.last().unwrap();
+    assert_eq!((last.epoch, last.effective_height), (3, 1006));
+    assert_eq!(ids(last), vec!["house-b", "house-c"]);
+    assert!(s.producer_discipline.consumed.contains(&(1000, pk(1))));
+    assert!(s.producer_discipline.authorized_at.is_empty());
+    // The same visible history without the spent offence must commit differently.
+    let mut unspent = seated();
+    unspent.producer_set_history = s.producer_set_history.clone();
+    unspent.recalculate_state_root();
+    assert_ne!(s.state_root, unspent.state_root);
+    assert_spent(&mut s, 1006);
+}
+
+#[test]
+fn long_lead_return_authorized_before_offence_is_cancelled() {
+    let _guard = install();
+    queued_return(400, 401, 1600);
+}
+
+#[test]
+fn minimum_lead_return_authorized_before_offence_is_cancelled() {
+    let _guard = install();
+    queued_return(490, 495, 1007);
+}
+
+#[test]
+fn consumed_offence_survives_restart_and_later_signed_return() {
+    let _guard = install();
+    let mut s = seated();
+    apply(&mut s, evidence(1, 1000), 1000).unwrap();
+    let mut unspent = seated();
+    unspent.producer_set_history = s.producer_set_history.clone();
+    unspent.recalculate_state_root();
+    assert_ne!(s.state_root, unspent.state_root);
+    let back = authorize(&mut s, 1001, 2, 1513, house3());
+    let mut s: State = bincode::deserialize(&bincode::serialize(&s).unwrap()).unwrap();
+    assert_spent(&mut s, 1002);
+    let entries = wrfcoin_shared_protocol::blockchain::state_snapshot::export_state_entries(&s).unwrap();
+    use wrfcoin_shared_protocol::blockchain::state_snapshot::import_state_entries_at_height;
+    assert!(import_state_entries_at_height(&State::new(), &entries, H - 1).is_err());
+    let mut s = import_state_entries_at_height(&State::new(), &entries, 1002).unwrap();
+    assert_spent(&mut s, 1000 + EVIDENCE_WINDOW_BLOCKS);
+    s.apply_block_finalization(1000 + EVIDENCE_WINDOW_BLOCKS);
+    assert_eq!(s.producer_discipline.consumed.len(), 1);
+    s.apply_block_finalization(1001 + EVIDENCE_WINDOW_BLOCKS);
+    assert!(s.producer_discipline.consumed.is_empty());
+    assert_eq!(s.producer_discipline.authorized_at.get(&2), Some(&1001));
+    s.apply_block_finalization(1513);
+    assert!(s.producer_discipline.is_empty());
+    assert_eq!(s.producer_set_history.last(), Some(&back));
+    apply(&mut s, evidence(1, 1514), 1514).expect("new offence after return");
+}
+
+#[test]
+fn same_block_signed_return_after_removal_survives_reversed_evidence() {
+    let _guard = install();
+    let mut s = seated();
+    apply(&mut s, evidence(1, 1000), 1000).unwrap();
+    let back = authorize(&mut s, 1000, 2, 1512, house3());
+    assert_spent(&mut s, 1000);
+    assert_spent(&mut s, 1001);
+    assert_eq!(s.producer_set_history.last(), Some(&back));
+}
+
+#[test]
+fn first_late_proof_keeps_later_authorization_and_removes_now_when_epoch_free() {
+    let _guard = install();
+    let mut s = seated();
+    let protected = authorize(&mut s, 1001, 4, 1600, house3());
+    apply(&mut s, evidence(1, 1000), 1005).unwrap();
+    assert_eq!(s.producer_set_history.last(), Some(&protected));
+    assert_eq!(s.producer_set_history[1].effective_height, 1006);
+    assert_eq!(ids(&s.producer_set_history[1]), vec!["house-b", "house-c"]);
+    assert_spent(&mut s, 1006);
+}
+
+#[test]
+fn protected_next_epoch_defers_removal_until_after_all_signed_changes() {
+    let _guard = install();
+    let mut s = seated();
+    let first = authorize(&mut s, 1001, 1, 1513, house3());
+    let second = authorize(&mut s, 1002, 2, 1700, house3()[..2].to_vec());
+    apply(&mut s, evidence(1, 1000), 1005).unwrap();
+    assert_eq!(s.producer_set_history.len(), 4);
+    assert_eq!(&s.producer_set_history[1..3], &[first, second]);
+    let removal = s.producer_set_history.last().unwrap();
+    assert_eq!((removal.epoch, removal.effective_height), (3, 1701));
+    assert_eq!(ids(removal), vec!["house-b"]);
+    assert_spent(&mut s, 1006);
+}
+
+#[test]
+fn identical_signed_rows_on_opposite_sides_of_offence_have_distinct_roots() {
+    let _guard = install();
+    let mut early = seated();
+    let mut late = seated();
+    for s in [&mut early, &mut late] {
+        authorize(s, 400, 1, 1002, house3()[1..].to_vec());
+    }
+    authorize(&mut early, 401, 2, 1600, house3());
+    authorize(&mut late, 1001, 2, 1600, house3());
+    assert_eq!(early.producer_set_history, late.producer_set_history);
+    assert_ne!(early.state_root, late.state_root);
+    apply(&mut early, evidence(1, 1000), 1005).unwrap();
+    let before = late.state_root;
+    assert!(apply(&mut late, evidence(1, 1000), 1005).unwrap_err()
+        .contains("SP_EQUIVOCATION_NOTHING_TO_DO"));
+    assert_eq!(late.state_root, before);
+    assert_eq!(late.producer_set_history.last().unwrap().effective_height, 1600);
+}
+
+#[test]
+fn pre_authorized_next_epoch_is_cancelled_without_renumbering_owner_rows() {
+    let _guard = install();
+    let mut s = seated();
+    authorize(&mut s, 401, 1, 1600, house3());
+    let later = authorize(&mut s, 1001, 2, 1700, house3());
+    apply(&mut s, evidence(1, 1000), 1005).unwrap();
+    assert_eq!(s.producer_set_history.len(), 3);
+    assert_eq!(s.producer_set_history[1].effective_height, 1006);
+    assert_eq!(s.producer_set_history[2], later);
+    assert_eq!(s.producer_discipline.authorized_at.len(), 1);
+    assert_eq!(s.producer_discipline.authorized_at.get(&2), Some(&1001));
+}
+
+#[test]
+fn deferred_removals_compose_without_reinstating_the_first_offender() {
+    let _guard = install();
+    let mut s = seated();
+    let signed = authorize(&mut s, 1001, 1, 1513, house3());
+    apply(&mut s, evidence(1, 1000), 1005).unwrap();
+    apply(&mut s, evidence(2, 1000), 1005).unwrap();
+    assert_eq!(s.producer_set_history[1], signed);
+    assert_eq!(ids(s.producer_set_history.last().unwrap()), vec!["house-c"]);
 }

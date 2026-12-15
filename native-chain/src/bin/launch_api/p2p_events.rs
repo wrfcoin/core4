@@ -8342,6 +8342,7 @@ mod tests {
             field!("attester_payout_bonds", |s| field_json(&s.attester_payout_bonds)),
             // A BTreeSet: compared as one ordered value.
             field!("weather_nft_ids", |s| field_json(&s.weather_nft_ids)),
+            field!("producer_discipline", |s| field_json(&s.producer_discipline)),
         ]
     }
 
@@ -12290,6 +12291,7 @@ mod tests {
             // transferred and verified weather NFTs:
             // native-chain/tests/nft_mutation_v1_parity.rs.
             "weather_nft_ids",
+            "producer_discipline",
         ]
         .into_iter()
         .collect();

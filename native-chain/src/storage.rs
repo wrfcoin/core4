@@ -158,9 +158,11 @@ pub const CHECKPOINT_ENVELOPE_MAGIC: [u8; 8] = *b"WRFCKPT\0";
 /// only when non-empty; while empty the format-19 or older writer is kept).
 /// Version21 appends the weather NFT id set (`nft_mutation_v1`; written only
 /// when non-empty; while empty the format-20 or older writer is kept).
+/// Version 22 appends queued producer authorization heights and consumed
+/// offences. Empty metadata retains the previous writer and envelope.
 /// Version-3 through version-11 checkpoints
 /// migrate through registered, frozen layouts before decoding.
-pub const CHECKPOINT_FORMAT_VERSION: u32 = 21;
+pub const CHECKPOINT_FORMAT_VERSION: u32 = 22;
 
 /// Maximum number of decoded blocks [`Storage::scan_persisted_blocks`] holds in
 /// memory at once.
@@ -2619,6 +2621,19 @@ fn decode_state_checkpoint_migrating(
                     .into()
                 });
         }
+        // Read an existing format 21 row without rewriting it. Do not
+        // interpret bytes beyond its frozen layout as producer metadata.
+        if found == 21 {
+            return decode_format21_lenient(&bytes[header_len..])
+                .and_then(|state| {
+                    state.validate_node_bond_anchor(height)
+                        .map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?;
+                    Ok((state, None))
+                })
+                .map_err(|e| StorageCorruptionError::SnapshotUnreadable {
+                    height, error: e.to_string(),
+                }.into());
+        }
         if found < CHECKPOINT_FORMAT_VERSION {
             // #3091: an OLDER supported format migrates in place — or refuses
             // by name when no path is registered. A body that does not decode
@@ -2709,7 +2724,7 @@ fn decode_state_checkpoint_migrating(
             });
             return Ok((state, pending));
         }
-        // Current format: NFT properties are JSON text (format 21).
+        // Current format retains the format-21 NFT property codec.
         return bounded_state_decode(&bytes[header_len..], true)
             .and_then(|state| { state.validate_node_bond_anchor(height).map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?; Ok((state, None)) })
             .map_err(|e| {
@@ -2772,7 +2787,21 @@ fn decode_format20_lenient(bytes: &[u8]) -> Result<State, bincode::Error> {
     let consumed = migrations::format20_layout_len(bytes)?;
     let mut body = bytes[..consumed].to_vec();
     body.extend_from_slice(&[0u8; migrations::EMPTY_WEATHER_NFT_IDS_BYTES]);
+    body.extend_from_slice(&[0; migrations::EMPTY_PRODUCER_DISCIPLINE_BYTES]);
     bounded_state_decode(&body, false)
+}
+
+fn decode_format21_lenient(bytes: &[u8]) -> Result<State, bincode::Error> {
+    use bincode::Options;
+    use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::with_positional_codec;
+    let mut cursor = std::io::Cursor::new(bytes);
+    let _: legacy::state_v21::State = with_positional_codec(|| {
+        bincode::DefaultOptions::new().with_fixint_encoding().allow_trailing_bytes()
+            .with_limit(bytes.len() as u64).deserialize_from(&mut cursor)
+    })?;
+    let mut body = bytes[..cursor.position() as usize].to_vec();
+    body.extend_from_slice(&[0; migrations::EMPTY_PRODUCER_DISCIPLINE_BYTES]);
+    bounded_state_decode(&body, true)
 }
 
 /// Decode a `State` with bincode's size limit set to the input length (#2881
@@ -2783,8 +2812,7 @@ fn decode_format20_lenient(bytes: &[u8]) -> Result<State, bincode::Error> {
 /// `bincode::serialize`'s default config (fixint + trailing bytes allowed);
 /// valid data reads at most its own length, so the limit never binds on it.
 ///
-/// `nft_properties_as_text` is true only for a body in the current format
-/// (21, written when a weather NFT id exists): `NFTMetadata::properties` is
+/// `nft_properties_as_text` is true for formats 21 and later: `NFTMetadata::properties` is
 /// JSON text there. Every older body is read with the codec its writer used,
 /// the JSON value itself, exactly as before `nft_mutation_v1`.
 fn bounded_state_decode(bytes: &[u8], nft_properties_as_text: bool) -> Result<State, bincode::Error> {
@@ -4575,7 +4603,7 @@ mod tests {
                 },
                 // Format 20 was the current format before `nft_mutation_v1`:
                 // it is read exactly as that reader read it, never rewritten.
-                Ok((state, None)) if version == 20 => {
+                Ok((state, None)) if version == 20 || version == 21 => {
                     assert_eq!(state.oracle_quorum, 1);
                     assert_eq!(state.pending_commits.len(), 1);
                     assert!(state.weather_nft_ids.is_empty());

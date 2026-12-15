@@ -19,20 +19,16 @@
 //! - outsiders must stay strictly under one third; if removing the offender
 //!   breaks that, every outsider is removed too (the owner re-seats);
 //! - the final producer is never removed (the chain must keep a producer);
-//! - every queued change (effective after `height`) is cancelled; the owner
-//!   re-signs any change still wanted. A queued change taking effect at
-//!   `height + 1` is the roster the removal starts from.
+//! - pending owner changes authorized before the offence are cancelled.
+//!   The owner can re-sign them. Later authorizations retain their signed
+//!   members, effective heights and epochs. If no epoch fits before them,
+//!   remove the seat immediately after the last protected change instead.
 //!
-//! **An offence acts once.** Evidence is valid only within
-//! [`EVIDENCE_WINDOW_BLOCKS`] of the offence height `o`, and it acts only on
-//! the roster due at the next block or on a queued change taking effect at or
-//! before `o + PRODUCER_SET_CHANGE_MIN_LEAD_BLOCKS`. Every owner change needs
-//! that run-up, so a change that early was authorized before the offence; a
-//! change authorized after the offence takes effect later and is never touched
-//! by it. The first removal cancels every queued change, so the same offence
-//! (in either header order, or carried again in the same block) finds nothing
-//! left to act on and is refused, whatever the owner authorizes afterwards.
-//! This is derived from the history; no separate record is kept.
+//! **An offence acts once.** The producer key and offence height identify
+//! the act, irrespective of which pair of headers supplies the proof. The
+//! record survives through the inclusive evidence window. An authorization
+//! earlier in the same ordered batch is visible to the first proof. One
+//! made after that proof is protected by the consumption record.
 //!
 //! **Bond.** No producer bond exists in this release (`producer_set_tx`
 //! refuses every outsider seat until it does), so evidence removes the seat
@@ -40,7 +36,7 @@
 //! until bonds can be bound to an offence's height (`attester_equivocation_v1`
 //! has no behaviour yet).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::blockchain::state::{State, StateError};
 use crate::blockchain::transaction::{OracleAttestationPayload, Transaction, TransactionType};
@@ -211,34 +207,90 @@ pub fn roster_after_removal(
     out
 }
 
-/// The producer-set history after removing `offender` for an offence at
-/// `offence_height`, carried in a block at `height` (policy in the module
-/// docs). `None` when the offence has nothing to act on: the offender is not
-/// in the roster due at `height + 1`, and no queued change authorized before
-/// the offence (effective at or before `offence_height + PRODUCER_SET_CHANGE_MIN_LEAD_BLOCKS`)
-/// seats it.
+/// Conditional checkpoint tail. Authorization means the height the owner
+/// transaction was included, independent of how far ahead it was scheduled.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProducerDiscipline {
+    pub authorized_at: BTreeMap<u64, u64>, // queued epoch -> inclusion height
+    pub consumed: BTreeSet<(u64, [u8; 32])>, // offence height and signing key
+}
+
+impl ProducerDiscipline {
+    pub fn is_empty(&self) -> bool {
+        self.authorized_at.is_empty() && self.consumed.is_empty()
+    }
+
+    pub(crate) fn track(&mut self, epoch: u64, height: u64) {
+        if crate::consensus::producer_set_tx::producer_set_change_v1_active(height)
+            || producer_equivocation_v1_active(height)
+        {
+            self.authorized_at.insert(epoch, height);
+        }
+    }
+
+    pub(crate) fn prune(&mut self, history: &[ProducerSetChange], height: u64) {
+        self.consumed.retain(|(at, _)| height.saturating_sub(*at) <= EVIDENCE_WINDOW_BLOCKS);
+        self.authorized_at.retain(|epoch, _| {
+            history.binary_search_by_key(epoch, |row| row.epoch).ok()
+                .and_then(|i| history.get(i)).is_some_and(|row| row.effective_height > height)
+        });
+    }
+}
+
+/// Determine the replacement without modifying a signed roster. A queued
+/// row without an authorization predates tracking or is a derived removal.
+/// The window is shorter than the minimum lead, so a protected owner row
+/// cannot already be the roster due at the next height.
 pub fn history_after_removal(
     history: &[ProducerSetChange],
     offender: &str,
     offence_height: u64,
     height: u64,
     house: &BTreeSet<String>,
+    discipline: &ProducerDiscipline,
 ) -> Option<Vec<ProducerSetChange>> {
-    let next = history.iter().rev().find(|c| c.effective_height <= height.saturating_add(1))?;
-    let authorized_before_offence = offence_height
-        .saturating_add(crate::consensus::producer_set_tx::PRODUCER_SET_CHANGE_MIN_LEAD_BLOCKS);
+    let due = height.checked_add(1)?;
+    let next = history.iter().rev().find(|c| c.effective_height <= due)?;
+    // Signed authorizations are appended in block order. Preserve the
+    // entire suffix starting with the first later authorization, including
+    // any removals already deferred behind it for a different offender.
+    let protected_from = history.iter().find(|row| {
+        row.effective_height > height
+            && discipline.authorized_at.get(&row.epoch).is_some_and(|at| *at > offence_height)
+    }).map(|row| row.epoch);
+    let protected = |c: &ProducerSetChange| protected_from.is_some_and(|epoch| c.epoch >= epoch);
     let queued_seat = history.iter().any(|c| {
-        c.effective_height > height
-            && c.effective_height <= authorized_before_offence
+        c.effective_height > height && !protected(c)
             && c.members.iter().any(|m| m.producer_id == offender)
     });
     let members = roster_after_removal(&next.members, offender, house);
     if members == next.members && !queued_seat {
         return None;
     }
-    let epoch = history.iter().map(|c| c.epoch).max().unwrap_or(0).saturating_add(1);
-    let mut out: Vec<ProducerSetChange> = history.iter().filter(|c| c.effective_height <= height).cloned().collect();
-    out.push(ProducerSetChange::new(epoch, height.saturating_add(1), members));
+    let mut out: Vec<_> = history.iter().filter(|c| c.effective_height <= height).cloned().collect();
+    let mut keep = history.iter().filter(|c| c.effective_height > height && protected(c)).peekable();
+    let Some(first) = keep.peek() else {
+        let epoch = history.last()?.epoch.checked_add(1)?;
+        out.push(ProducerSetChange::new(epoch, due, members));
+        return Some(out);
+    };
+    let epoch = out.last()?.epoch.checked_add(1)?;
+    if epoch < first.epoch {
+        out.push(ProducerSetChange::new(epoch, due, members));
+        out.extend(keep.cloned());
+    } else {
+        // No epoch between the active set and the protected queue. Never
+        // renumber or edit signed rows. Seat removal is the only penalty:
+        // there is no producer bond to forfeit in this release.
+        out.extend(keep.cloned());
+        let last = out.last()?;
+        let after = roster_after_removal(&last.members, offender, house);
+        if after != last.members {
+            out.push(ProducerSetChange::new(
+                last.epoch.checked_add(1)?, last.effective_height.checked_add(1)?, after,
+            ));
+        }
+    }
     Some(out)
 }
 
@@ -248,6 +300,10 @@ pub fn apply(state: &mut State, evidence: &EquivocationEvidence, height: u64) ->
     let EquivocationEvidence::Producer { a, .. } = evidence else {
         return Err(refused("SP_EQUIVOCATION_ATTESTER_PENDING"));
     };
+    let offence = (a.header.height, a.header.producer_pubkey);
+    if state.producer_discipline.consumed.contains(&offence) {
+        return Err(refused("SP_EQUIVOCATION_NOTHING_TO_DO"));
+    }
     let offender = resolve_authorized_producers_at(&state.producer_set_history, a.header.height)
         .map_err(StateError::Governance)?
         .into_iter()
@@ -256,10 +312,14 @@ pub fn apply(state: &mut State, evidence: &EquivocationEvidence, height: u64) ->
         .producer_id;
     let house = crate::consensus::producer_set_tx::house_producer_ids(&state.producer_set_history)
         .ok_or_else(|| refused("SP_EQUIVOCATION_NOT_A_PRODUCER"))?;
-    let history = history_after_removal(&state.producer_set_history, &offender, a.header.height, height, &house)
+    let history = history_after_removal(&state.producer_set_history, &offender, a.header.height, height, &house, &state.producer_discipline)
         .ok_or_else(|| refused("SP_EQUIVOCATION_NOTHING_TO_DO"))?;
     crate::consensus::producer_set::validate_producer_set_history(&history)
         .map_err(|e| StateError::Governance(format!("SP_EQUIVOCATION_REMOVAL: {e:?}")))?;
+    // Cancelled owner epochs must not transfer their authorization time
+    // to a derived removal that occupies a gap before a protected epoch.
+    state.producer_discipline.authorized_at.retain(|_, at| *at > a.header.height);
+    state.producer_discipline.consumed.insert(offence);
     state.producer_set_history = history;
     Ok(())
 }
