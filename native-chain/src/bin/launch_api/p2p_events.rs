@@ -16568,6 +16568,15 @@ mod tests {
         use wrfcoin_native_chain::crypto::hash::hash_string;
         use wrfcoin_native_chain::crypto::signature::{PrivateKey, PublicKey};
 
+        // A and B must both sign and validate with the same explicit dev
+        // identity. A child process also isolates the installed base schedule.
+        fn dev_pair(name: &str) -> bool {
+            crate::helpers::test_env::isolated_chain_domain(
+                &format!("p2p_events::tests::snapshot_tip_carry_3288::{name}"),
+                "wrfcoin-main", "dev", "", "none",
+            )
+        }
+
         const SNAPSHOT_HEIGHT: u64 = 70;
         const RESTART_HEIGHT: u64 = 80;
         const FINAL_HEIGHT: u64 = 90;
@@ -16809,6 +16818,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_snapshot_synced_node_follows_the_chain_across_restarts_3288() {
+            if dev_pair("a_snapshot_synced_node_follows_the_chain_across_restarts_3288") { return; }
             let a = mine_source_chain().await;
             // B's operator pins A's genesis, as WRFCOIN_GENESIS_HASH would.
             let _pin = TestGenesisPin::set(a.blocks[0].hash.expect("hashed").to_hex());
@@ -16863,6 +16873,7 @@ mod tests {
         /// fork point (#3330 review R5a).
         #[tokio::test]
         async fn a_restarted_snapshot_node_refuses_a_fork_below_the_snapshot_3288() {
+            if dev_pair("a_restarted_snapshot_node_refuses_a_fork_below_the_snapshot_3288") { return; }
             let a = mine_source_chain().await;
             // B's operator pins A's genesis, as WRFCOIN_GENESIS_HASH would.
             let _pin = TestGenesisPin::set(a.blocks[0].hash.expect("hashed").to_hex());
@@ -16908,20 +16919,7 @@ mod tests {
         /// Own process (re-exec child): the provisional base is process-wide.
         #[tokio::test]
         async fn a_snapshot_joined_fresh_node_resolves_block1_inputs_3277() {
-            const CHILD: &str = "WRFCOIN_SNAPSHOT_JOIN_BLOCK1_3277_CHILD";
-            if std::env::var_os(CHILD).is_none() {
-                let status = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "p2p_events::tests::snapshot_tip_carry_3288::a_snapshot_joined_fresh_node_resolves_block1_inputs_3277",
-                        "--nocapture",
-                    ])
-                    .env(CHILD, "1")
-                    .status()
-                    .expect("re-exec child");
-                assert!(status.success(), "isolated snapshot-join child failed");
-                return;
-            }
+            if dev_pair("a_snapshot_joined_fresh_node_resolves_block1_inputs_3277") { return; }
             use wrfcoin_shared_protocol::crypto::chain_binding::{
                 base_feature_schedule_is_provisional, install_uncut_chain_protocol,
                 resolve_uncut_chain_protocol_with_schedule, try_feature_schedule, ChainIdentity,
@@ -16971,6 +16969,7 @@ mod tests {
         /// `snapshot_import_replaces_feature_schedule_extensions_3277`.
         #[tokio::test]
         async fn a_tip_carry_install_makes_the_imported_extensions_the_overlay_3288() {
+            if dev_pair("a_tip_carry_install_makes_the_imported_extensions_the_overlay_3288") { return; }
             use wrfcoin_shared_protocol::crypto::chain_binding::{
                 feature_schedule_extension_entries, refresh_feature_schedule_extensions,
             };
@@ -17029,6 +17028,7 @@ mod tests {
         /// prev_block_hash is not the local tip.
         #[tokio::test]
         async fn control_a_state_and_height_only_install_cannot_take_the_next_block_3288() {
+            if dev_pair("control_a_state_and_height_only_install_cannot_take_the_next_block_3288") { return; }
             let a = mine_source_chain().await;
             // B's operator pins A's genesis, as WRFCOIN_GENESIS_HASH would.
             let _pin = TestGenesisPin::set(a.blocks[0].hash.expect("hashed").to_hex());
@@ -17051,6 +17051,7 @@ mod tests {
         /// refused with the fresh-node message, and nothing changes.
         #[tokio::test]
         async fn a_node_with_history_refuses_the_install_3288() {
+            if dev_pair("a_node_with_history_refuses_the_install_3288") { return; }
             let a = mine_source_chain().await;
             // B's operator pins A's genesis, as WRFCOIN_GENESIS_HASH would.
             let _pin = TestGenesisPin::set(a.blocks[0].hash.expect("hashed").to_hex());
