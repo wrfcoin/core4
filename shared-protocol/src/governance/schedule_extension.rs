@@ -246,6 +246,26 @@ impl FeatureScheduleExtension {
                 feature: pair[0].to_string(),
             });
         }
+        // Preserve historical 777 artifacts. Both current native networks
+        // require the pair even when admission is bypassed during replay.
+        if matches!((self.chain_id.as_str(), self.network_id.as_str()),
+            (crate::crypto::mainnet::CHAIN_ID, "mainnet") | ("888", "testnet"))
+        {
+            self.check_fee_pair()?;
+        }
+        Ok(())
+    }
+
+    fn check_fee_pair(&self) -> Result<(), ScheduleExtensionError> {
+        let height = |name: &str| self.entries.iter()
+            .find(|entry| entry.feature == name).map(|entry| entry.activation_height);
+        let sponsor = height("paymaster");
+        let burn = height("transfer_fee_burn");
+        if sponsor != burn {
+            return Err(ScheduleExtensionError::FeatureNotSchedulable {
+                feature: if sponsor.is_some() { "paymaster" } else { "transfer_fee_burn" }.into(),
+            });
+        }
         Ok(())
     }
 
@@ -1090,6 +1110,7 @@ pub fn check_admission_policy(
     extension: &FeatureScheduleExtension,
     node_genesis_hash: Option<&str>,
 ) -> Result<(), ScheduleExtensionError> {
+    extension.check_fee_pair()?;
     // The faucet-binding family first: known to the binary or not, a name
     // with the prefix is admitted only under a row for THIS chain instance.
     for entry in &extension.entries {

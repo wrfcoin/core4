@@ -1854,7 +1854,7 @@ impl ConsensusFeature {
     /// `false` today:
     /// - `signing_v2`: a signing version is scheduled as a version step,
     ///   never as a feature name (V5 refuses the name outright).
-    /// - `paymaster`: waits on #3169/#3170 plus its wiring (design §3, D4).
+    /// - Paymaster and fee burn require a joint schedule entry at one height.
     /// - `social_recovery`: nothing emits its transitions and its known
     ///   blockers are open (design §3A items 8–9); flipped by the release
     ///   that wires it.
@@ -1907,7 +1907,6 @@ impl ConsensusFeature {
                 faucet_binding_row_for(self.name(), node_genesis_hash).is_ok()
             },
             Self::SigningV2
-            | Self::Paymaster
             | Self::SocialRecovery
             // Wired (register/revoke tx type + session-key transfers) and
             // tested; making it schedulable is a separate owner-approved
@@ -1927,9 +1926,6 @@ impl ConsensusFeature {
             | Self::StreakReplayNodeService
             // #3336: wired and tested; scheduling is a separate owner step.
             | Self::StationCoordinatesFixedPoint
-            // Transfer fee burn: wired and tested; scheduled together with
-            // `paymaster` in one owner-signed release, never alone.
-            | Self::TransferFeeBurn
             // Retired: superseded by `forecast_late_score_v2`, which every
             // earlier binary halts on; never scheduled under this name.
             | Self::ForecastLateScore
@@ -1944,6 +1940,8 @@ impl ConsensusFeature {
             // Weather NFTs through blocks: wired and gated end to end; held
             // until the owner flips it (frontend mint/transfer first).
             | Self::NftMutationV1 => false,
+            // Joint admission and activation enforced in schedule_extension.
+            Self::Paymaster | Self::TransferFeeBurn => true,
             Self::NodeShareSettlement => node_share_activation_ready(node_genesis_hash),
             Self::DomainSeparatedPreimages
             | Self::AccountAuthorizationDispatch
@@ -3718,6 +3716,7 @@ mod tests {
         expected.push("forecaster_key_binding");
         // #3565: follows it in `ALL`; schedulable under its submitter-key lead rule.
         expected.push("device_submission_limit");
+        expected.push("transfer_fee_burn");
         // Security-key wallets: the binary accepts a schedule; the owner signs it.
         expected.push("security_key_spend");
         // Appended after it in `ALL`: the binary accepts scheduling it.
@@ -3758,7 +3757,6 @@ mod tests {
         }
         for held in [
             ConsensusFeature::SigningV2,
-            ConsensusFeature::Paymaster,
             ConsensusFeature::SocialRecovery,
             ConsensusFeature::SessionKeys,
             ConsensusFeature::FaucetSinkBinding,
@@ -3766,7 +3764,6 @@ mod tests {
             ConsensusFeature::StakeSubmissionNonce,
             ConsensusFeature::StreakReplayNodeService,
             ConsensusFeature::StationCoordinatesFixedPoint,
-            ConsensusFeature::TransferFeeBurn,
             ConsensusFeature::ForecastLateScore,
             ConsensusFeature::WeatherContractV1,
             ConsensusFeature::NftMutationV1,
@@ -3783,10 +3780,11 @@ mod tests {
             .collect();
         let mut expected = S4_SCHEDULABLE.to_vec();
         // In `ALL` order: the faucet binding precedes #3270's feature.
-        expected.insert(7, "faucet_sink_binding");
+        expected.insert(8, "faucet_sink_binding");
         expected.push("node_share_settlement");
         expected.push("forecaster_key_binding");
         expected.push("device_submission_limit");
+        expected.push("transfer_fee_burn");
         expected.push("security_key_spend");
         // Appended after it in `ALL`: the binary accepts scheduling it.
         expected.push("send_allowlist");
@@ -3819,11 +3817,12 @@ mod tests {
         assert_eq!(schedulable, expected);
     }
 
-    const S4_SCHEDULABLE: [&str; 12] = [
+    const S4_SCHEDULABLE: [&str; 13] = [
         "domain_separated_preimages",
         "account_authorization_dispatch",
         "verify_unit_pricing",
         "passkey_p256_auth",
+        "paymaster",
         "reward_gross_outlier_guard",
         "reference_sea_level_pressure",
         "station_owner_slash_identity",
