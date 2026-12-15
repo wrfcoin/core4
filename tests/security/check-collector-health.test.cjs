@@ -143,6 +143,16 @@ async function main() {
             const stale = checkLastCommitAge({ healthFilePath, watermarkDirs: [dir], nowMs: nowMs + 700_000, maxCommitAgeSecs: 600 });
             assert.strictEqual(stale.ok, false);
             assert.strictEqual(stale.reason, 'last_commit_stale');
+
+            // Default window is 1800 s (30 min) so a quiet station (e.g. 15 min between new readings) does not flap.
+            const quietDefault = checkLastCommitAge({ healthFilePath, watermarkDirs: [dir], nowMs: nowMs + 900_000 });
+            assert.strictEqual(quietDefault.ok, true);
+            assert.strictEqual(quietDefault.max_age_secs, 1800);
+
+            const staleDefault = checkLastCommitAge({ healthFilePath, watermarkDirs: [dir], nowMs: nowMs + 1_900_000 });
+            assert.strictEqual(staleDefault.ok, false);
+            assert.strictEqual(staleDefault.reason, 'last_commit_stale');
+            assert.strictEqual(staleDefault.max_age_secs, 1800);
         } finally {
             fs.rmSync(dir, { recursive: true, force: true });
         }

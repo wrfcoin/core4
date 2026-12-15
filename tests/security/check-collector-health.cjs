@@ -10,8 +10,14 @@
  *   1. External DNS resolution (default: rt.ambientweather.net)
  *   2. External HTTPS reachability (TLS + HTTP status < 500, no API keys sent)
  *   3. Local WRFCoin node /health (HTTP 200)
- *   4. Age of the last successful on-chain commit (collector-health.json, with
- *      fallback to last-submitted-ts*.txt mtime for older collector pins)
+ *   4. Age of the last successful commit accepted by the node mempool
+ *      (collector-health.json, with fallback to last-submitted-ts*.txt mtime
+ *      for older collector pins). Note: this measures node mempool acceptance
+ *      (`POST /transactions/commit`), NOT on-chain block inclusion; independent
+ *      block-inclusion staleness is monitored by chain-ops-exporter
+ *      (`StationOnChainReadingStale`). The default window is 1800 s (30 min,
+ *      tunable via COLLECTOR_HEALTH_MAX_COMMIT_AGE_SECS) so stations that
+ *      legitimately have no new reading for 10–25 min do not flap unhealthy.
  *
  * Exits 0 only when all checks pass; exits 1 otherwise. Prints one compact JSON
  * line with no secrets or env values.
@@ -31,7 +37,7 @@ const {
 
 const DEFAULT_DNS_HOST = 'rt.ambientweather.net';
 const DEFAULT_FETCH_URL = 'https://rt.ambientweather.net/';
-const DEFAULT_MAX_COMMIT_AGE_SECS = 600; // 10 min (+ 5x60s failing streak = 15 min page SLA)
+const DEFAULT_MAX_COMMIT_AGE_SECS = 1800; // 30 min: avoids noise when a station has no new reading for 10-25 min; on-chain inclusion is checked separately at 1h by chain-ops-exporter
 const DEFAULT_DNS_TIMEOUT_MS = 4000;
 const DEFAULT_FETCH_TIMEOUT_MS = 5000;
 const DEFAULT_NODE_TIMEOUT_MS = 3000;
