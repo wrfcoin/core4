@@ -169,6 +169,14 @@ pub const GAMIFICATION_OPERATOR_PUBKEYS_ENV: &str = "WRFCOIN_GAMIFICATION_OPERAT
 /// fails authorization (fail-closed): a node that has not been told who may
 /// authorize payouts must not accept any.
 pub fn gamification_operator_pubkeys() -> Vec<String> {
+    // The mainnet genesis policy has an empty operator set. No local key
+    // can enable a mint that the mainnet transition rules reject.
+    if crate::governance::schedule_extension::schedule_extension_authority()
+        .is_some_and(|a| super::mainnet::matches(a.chain_id(), a.network_id()))
+        || super::mainnet::matches(&signing_chain_id(), &signing_network_id())
+    {
+        return Vec::new();
+    }
     std::env::var(GAMIFICATION_OPERATOR_PUBKEYS_ENV)
         .ok()
         .map(|raw| {
@@ -218,6 +226,14 @@ pub const ORACLE_GOVERNANCE_PUBKEYS_ENV: &str = "WRFCOIN_ORACLE_GOVERNANCE_PUBKE
 /// registration then fails authorization (fail-closed): a node not told who may
 /// authorize registrations must accept none.
 pub fn oracle_governance_pubkeys() -> Vec<String> {
+    if let Some(authority) = crate::governance::schedule_extension::schedule_extension_authority() {
+        if super::mainnet::matches(authority.chain_id(), authority.network_id()) {
+            return authority.allowlist().to_vec();
+        }
+    }
+    if super::mainnet::matches(&signing_chain_id(), &signing_network_id()) {
+        return super::mainnet::cut_governance().cloned().into_iter().collect();
+    }
     std::env::var(ORACLE_GOVERNANCE_PUBKEYS_ENV)
         .ok()
         .map(|raw| {
@@ -327,6 +343,9 @@ pub const ORACLE_GOVERNANCE_PUBKEY_COUNT_ENV: &str = "WRFCOIN_ORACLE_GOVERNANCE_
 /// the same question to boot, where it is asked every time and by nobody.
 pub fn check_oracle_governance_allowlist_declaration() -> Result<usize, String> {
     let entries = oracle_governance_pubkeys();
+    if super::mainnet::matches(&signing_chain_id(), &signing_network_id()) {
+        return Ok(entries.len());
+    }
 
     // Duplicates first: they make any count assertion below ambiguous, and a list
     // holding the same key twice is unambiguously a list that was edited blind.

@@ -95,3 +95,36 @@ testnet achievement credits retain their original contribution debit. Transfers,
 bond movements and fee burns do not create rewards. The 21M cap and the
 per-height ceiling are separate checks. This specification does not
 activate a network or change the producer roster.
+
+## Block-one inputs
+
+Use the exact string pair `111`, `mainnet` and explicit signing V2. Supply
+three distinct producer credentials and payouts for `mango-mini`,
+`n5-node-a` and `producer-standby`. The schedule begins with `0:v2`.
+Give every name in `shared-protocol/src/crypto/mainnet.rs` a height-2
+entry. Node service requires the block-one hash, so both the epoch length
+and challenge period are recorded as 512 blocks and service starts at 2.
+Do not declare a flat tier, faucet or funded account.
+
+Provide one distinct canonical lowercase Ed25519 public key per role through
+`WRFCOIN_GENESIS_SCHEDULE_GOVERNANCE_KEYS`,
+`WRFCOIN_GENESIS_STATION_REGISTRAR_KEYS` and
+`WRFCOIN_GENESIS_BOND_ADMISSION_KEYS`. Block one commits the three values.
+The governance key authorizes schedule extensions. The other two keys
+are looked up by exact genesis hash after installing the block-one authority.
+Offline tools must load and verify that same genesis before resolving keys.
+Never deploy fixture credentials.
+
+Block one records the three producer public keys in sorted lowercase hex,
+bound to the parent roster. All three must differ from one another and
+from all three service and governance keys. The governance key also
+authorizes oracle registrations. An uncut writer pins its proposed
+governance key before accepting block-one registrations. A restart uses
+the archived block-one metadata. The legacy oracle-governance environment
+allowlist has no authority on this network.
+
+The mainnet achievement operator set is empty by genesis rule. No operator
+key field is accepted. The fee decision is optional and atomic. Either omit
+both features or include both `2:paymaster` and `2:transfer_fee_burn`.
+Neither feature can start alone, at a different height, or twice. Supporting
+this choice does not activate it on any network.

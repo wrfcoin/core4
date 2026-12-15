@@ -2914,6 +2914,7 @@ pub struct ProofOfPublishing {
     /// Cut input written into block 1 only. Replay reads the recorded value.
     genesis_faucet_address: Option<Address>,
     genesis_policy_metadata: std::collections::BTreeMap<String, String>,
+    verification_producer_keys: Option<String>,
     verification_headroom: Option<(u128, u128)>,
     verification_genesis: Option<crate::crypto::chain_binding::GenesisEmissionConfig>,
 
@@ -3237,6 +3238,7 @@ impl ProofOfPublishing {
             producer_payout_address: None,
             genesis_faucet_address: None,
             genesis_policy_metadata: Default::default(),
+            verification_producer_keys: None,
             verification_headroom: None,
             verification_genesis: None,
             forecast_verifier: Arc::new(
@@ -3452,6 +3454,9 @@ impl ProofOfPublishing {
     }
 
     pub fn set_verification_parent(&mut self, state: &State) {
+        self.verification_producer_keys = if state.genesis_emission_config.is_none() {
+            crate::crypto::mainnet::producer_keys(state)
+        } else { None };
         self.verification_genesis = state.genesis_emission_config.clone();
         self.verification_headroom = state.mainnet_supply().map(|s| (s.never_issued, s.reissuable));
     }
@@ -3767,6 +3772,11 @@ impl ProofOfPublishing {
         // blocks), never the producer's ambient identity.
         let mut genesis_header = Block::new(3, chain.tip, Vec::new(), self.difficulty, next_height);
         self.stamp_genesis_chain_metadata(&mut genesis_header);
+        if next_height == 1 && genesis_header.metadata.get("chain_id").is_some_and(|id| id == crate::crypto::mainnet::CHAIN_ID) {
+            let keys = crate::crypto::mainnet::producer_keys(&chain.state)
+                .ok_or_else(|| anyhow!("mainnet requires all three producer seats"))?;
+            genesis_header.metadata.insert(crate::crypto::mainnet::PRODUCER_KEYS.into(), keys);
+        }
         if let Err(reason) = crate::crypto::chain_binding::validate_testnet_genesis(&genesis_header) {
             return Err(Self::refuse("SP_CONS_BLOCK_ONE_POLICY", next_height,
                 anyhow!("SP_CONS_BLOCK_ONE_POLICY: {reason}")));
@@ -8743,6 +8753,11 @@ impl ProofOfPublishing {
         }
         if let Err(reason) = crate::crypto::chain_binding::validate_testnet_genesis(block) {
             warn!("Block rejected: {}", reason);
+            return Ok(false);
+        }
+        if block.height == 1 && block.metadata.get("chain_id").is_some_and(|id| id == crate::crypto::mainnet::CHAIN_ID)
+            && block.metadata.get(crate::crypto::mainnet::PRODUCER_KEYS) != self.verification_producer_keys.as_ref()
+        {
             return Ok(false);
         }
         self.set_authorized_oracles(oracle_set.clone());

@@ -1934,7 +1934,10 @@ impl State {
         };
         let authority = crate::governance::schedule_extension::schedule_extension_authority().ok_or(StateError::InvalidTransition)?;
         let context = authority.context();
-        if context.network_id != "testnet" || (context.chain_id != "777" && self.genesis_emission_chain_id() != Some(context.chain_id)) {
+        let main = crate::crypto::mainnet::matches(context.chain_id, context.network_id)
+            && self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom());
+        if !main && (context.network_id != "testnet"
+            || (context.chain_id != "777" && self.genesis_emission_chain_id() != Some(context.chain_id))) {
             return Err(StateError::InvalidTransition);
         }
         let genesis: [u8; 32] = hex::decode(context.genesis_hash).map_err(|_| StateError::InvalidTransition)?

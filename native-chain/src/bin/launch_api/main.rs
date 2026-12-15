@@ -2552,6 +2552,18 @@ async fn main() -> std::io::Result<()> {
             .collect();
 
         let identity = ChainIdentity::from_config();
+        if wrfcoin_shared_protocol::crypto::mainnet::matches(&identity.chain_id, &identity.network_id) {
+            let key = if chain_is_uncut {
+                // determinism-ok: writer input pinned before block 1 and checked against the committed metadata
+                std::env::var("WRFCOIN_GENESIS_SCHEDULE_GOVERNANCE_KEYS").ok()
+            } else {
+                genesis_metadata.iter().find(|(name, _)| name == "schedule_governance_keys")
+                    .map(|(_, key)| key.clone())
+            };
+            wrfcoin_shared_protocol::crypto::mainnet::pin_cut_governance(
+                key.ok_or_else(|| std::io::Error::other("missing mainnet genesis governance key"))?,
+            ).map_err(std::io::Error::other)?;
+        }
         // determinism-ok: startup checks this local request against durable genesis metadata, then installs the resolved process-wide version before replay or validation
         let configured = std::env::var(SIGNING_PROTOCOL_VERSION_ENV)
             .ok()
@@ -2678,6 +2690,13 @@ async fn main() -> std::io::Result<()> {
             let genesis_producers = genesis_producer_members().map_err(|e| {
                 std::io::Error::other(format!("genesis producer set config invalid (#2290): {e}"))
             })?;
+            if wrfcoin_shared_protocol::crypto::mainnet::matches(&declared_identity.chain_id, &declared_identity.network_id) {
+                let mut ids: Vec<_> = genesis_producers.iter().map(|p| p.producer_id.as_str()).collect();
+                ids.sort_unstable();
+                if ids != wrfcoin_shared_protocol::crypto::mainnet::PRODUCER_IDS {
+                    return Err(std::io::Error::other("mainnet requires the three genesis producer seats"));
+                }
+            }
             if !genesis_producers.is_empty() {
                 let n = genesis_producers.len();
                 chain.state.seed_genesis_producer_set(genesis_producers).map_err(|e| {
@@ -3332,6 +3351,8 @@ async fn main() -> std::io::Result<()> {
     // Cut inputs only: persisted block 1 is the verification reference.
     let mut cut_policy = std::collections::BTreeMap::new();
     for (env, key) in [
+        ("WRFCOIN_GENESIS_STATION_REGISTRAR_KEYS", wrfcoin_shared_protocol::crypto::mainnet::REGISTRAR_KEYS),
+        ("WRFCOIN_GENESIS_BOND_ADMISSION_KEYS", wrfcoin_shared_protocol::crypto::mainnet::ADMISSION_KEYS),
         ("WRFCOIN_GENESIS_NODE_SHARE_EPOCH_BLOCKS", wrfcoin_shared_protocol::crypto::chain_binding::GENESIS_NODE_EPOCH_KEY),
         ("WRFCOIN_GENESIS_NODE_SHARE_CHALLENGE_BLOCKS", wrfcoin_shared_protocol::crypto::chain_binding::GENESIS_NODE_CHALLENGE_KEY),
         ("WRFCOIN_GENESIS_FLAT_REWARD_BASE_UNITS", wrfcoin_shared_protocol::crypto::chain_binding::GENESIS_FLAT_REWARD_UNITS_KEY),
