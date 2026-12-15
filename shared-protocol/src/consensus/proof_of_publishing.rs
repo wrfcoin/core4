@@ -4590,6 +4590,23 @@ impl ProofOfPublishing {
         // Idempotent: the early stamp is required before Phase B reward staging.
         self.stamp_producer_pubkey(&mut block);
 
+        // `producer_turn_order_v1`: the SAME turn rule the acceptance boundary
+        // applies, against the same pre-block history and the tip's header
+        // timestamp, checked BEFORE signing so this node never signs a block
+        // out of turn. Refusing here costs nothing (nothing is committed); the
+        // caller retries once its turn has come.
+        let parent_timestamp = chain.blocks().get(&chain.height).map(|parent| parent.timestamp.timestamp_millis());
+        if let Err(reason) = crate::consensus::producer_turns::check_producer_turn(
+            &block,
+            &chain.state.producer_set_history,
+            parent_timestamp,
+        ) {
+            return Err(Self::refuse("SP_CONS_NOT_YOUR_TURN", block.height, anyhow!(
+                "SP_CONS_NOT_YOUR_TURN: refusing to sign a block out of turn: {reason}. \
+                 Nothing was signed or committed; retry when this producer's turn has come."
+            )));
+        }
+
         // Hash after all block metadata mutations so the advertised/stored hash
         // stays consistent across block gossip, sync replay, and persistence.
         let hash = block.calculate_hash();
@@ -4646,22 +4663,6 @@ impl ProofOfPublishing {
                  tip, state, mempool and storage are left unchanged — appending here \
                  would advance only this node's chain while every peer rejects the \
                  block (#2290)."
-            )));
-        }
-
-        // `producer_turn_order_v1`: the SAME turn rule the acceptance boundary
-        // applies, against the same pre-block history and the tip's header
-        // timestamp. Refusing here costs nothing (nothing is committed); the
-        // caller retries once its turn has come.
-        let parent_timestamp = chain.blocks().get(&chain.height).map(|parent| parent.timestamp.timestamp());
-        if let Err(reason) = crate::consensus::producer_turns::check_producer_turn(
-            &block,
-            &chain.state.producer_set_history,
-            parent_timestamp,
-        ) {
-            return Err(Self::refuse("SP_CONS_NOT_YOUR_TURN", block.height, anyhow!(
-                "SP_CONS_NOT_YOUR_TURN: refusing to append a locally produced block out of turn: \
-                 {reason}. Nothing was committed; retry when this producer's turn has come."
             )));
         }
 

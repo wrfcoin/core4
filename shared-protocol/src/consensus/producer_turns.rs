@@ -21,7 +21,8 @@
 //!   in roster order has rank 1, and so on around the roster.
 //! - **Spacing and fallback.** A block by the rank-`r` member must carry a
 //!   timestamp at least [`TURN_MIN_SPACING_SECS`] + `r` ×
-//!   [`TURN_FALLBACK_STEP_SECS`] after its parent's. The primary produces on
+//!   [`TURN_FALLBACK_STEP_SECS`] after its parent's, compared at the signed
+//!   header's millisecond precision (never seconds floored separately). The primary produces on
 //!   cadence; when it is offline the next member may step in one step later,
 //!   and so on, so one absent producer costs one fallback step per turn and
 //!   never halts the chain.
@@ -75,12 +76,13 @@ pub fn turn_rank(members: &[ProducerMember], height: u64, key: &[u8; 32]) -> Opt
     Some((index + n - primary) % n)
 }
 
-/// The earliest header timestamp (seconds) a rank-`rank` block may carry.
-pub fn earliest_turn_timestamp(parent_timestamp: i64, rank: u64) -> i64 {
+/// The earliest header timestamp, in milliseconds, a rank-`rank` block may
+/// carry after a parent stamped at `parent_timestamp_millis`.
+pub fn earliest_turn_timestamp_millis(parent_timestamp_millis: i64, rank: u64) -> i64 {
     let rank = i64::try_from(rank).unwrap_or(i64::MAX);
-    parent_timestamp
-        .saturating_add(TURN_MIN_SPACING_SECS)
-        .saturating_add(rank.saturating_mul(TURN_FALLBACK_STEP_SECS))
+    parent_timestamp_millis
+        .saturating_add(TURN_MIN_SPACING_SECS.saturating_mul(1_000))
+        .saturating_add(rank.saturating_mul(TURN_FALLBACK_STEP_SECS).saturating_mul(1_000))
 }
 
 /// Why a block is out of turn.
@@ -92,8 +94,8 @@ pub enum TurnError {
     ParentUnknown,
     /// The block's producer key holds no seat at this height.
     NotAMember,
-    /// The block is earlier than its producer's turn allows.
-    TooEarly { rank: u64, earliest: i64, timestamp: i64 },
+    /// The block is earlier than its producer's turn allows (milliseconds).
+    TooEarly { rank: u64, earliest_millis: i64, timestamp_millis: i64 },
 }
 
 impl std::fmt::Display for TurnError {
@@ -102,16 +104,17 @@ impl std::fmt::Display for TurnError {
             Self::History(e) => write!(f, "SP_CONS_TURN_HISTORY: {e}"),
             Self::ParentUnknown => write!(f, "SP_CONS_TURN_PARENT_UNKNOWN"),
             Self::NotAMember => write!(f, "SP_CONS_TURN_NOT_A_MEMBER"),
-            Self::TooEarly { rank, earliest, timestamp } => write!(
+            Self::TooEarly { rank, earliest_millis, timestamp_millis } => write!(
                 f,
-                "SP_CONS_NOT_YOUR_TURN: rank {rank} may produce from timestamp {earliest}, block has {timestamp}"
+                "SP_CONS_NOT_YOUR_TURN: rank {rank} may produce from timestamp {earliest_millis} ms, block has {timestamp_millis} ms"
             ),
         }
     }
 }
 
 /// The turn rule for `block`, given the producer-set history the authority
-/// gate uses (the PRE-block state's) and the parent's header timestamp.
+/// gate uses (the PRE-block state's) and the parent's header timestamp in
+/// milliseconds (`timestamp_millis()`, the precision the header is signed at).
 ///
 /// `Ok` when the feature is not in force at the block's height, or on a chain
 /// that never seeded a producer set (the authority gate's own exemption).
@@ -119,18 +122,18 @@ impl std::fmt::Display for TurnError {
 pub fn check_producer_turn(
     block: &Block,
     history: &[ProducerSetChange],
-    parent_timestamp: Option<i64>,
+    parent_timestamp_millis: Option<i64>,
 ) -> Result<(), TurnError> {
     if !producer_turn_order_v1_active(block.height) || history.is_empty() {
         return Ok(());
     }
     let members = resolve_authorized_producers_at(history, block.height).map_err(TurnError::History)?;
     let rank = turn_rank(&members, block.height, &block.producer_pubkey).ok_or(TurnError::NotAMember)?;
-    let parent = parent_timestamp.ok_or(TurnError::ParentUnknown)?;
-    let earliest = earliest_turn_timestamp(parent, rank);
-    let timestamp = block.timestamp.timestamp();
-    if timestamp < earliest {
-        return Err(TurnError::TooEarly { rank, earliest, timestamp });
+    let parent = parent_timestamp_millis.ok_or(TurnError::ParentUnknown)?;
+    let earliest_millis = earliest_turn_timestamp_millis(parent, rank);
+    let timestamp_millis = block.timestamp.timestamp_millis();
+    if timestamp_millis < earliest_millis {
+        return Err(TurnError::TooEarly { rank, earliest_millis, timestamp_millis });
     }
     Ok(())
 }
@@ -169,10 +172,13 @@ mod tests {
     }
 
     #[test]
-    fn earliest_timestamp_is_spacing_plus_rank_steps_and_saturates() {
-        assert_eq!(earliest_turn_timestamp(1_000, 0), 1_000 + TURN_MIN_SPACING_SECS);
-        assert_eq!(earliest_turn_timestamp(1_000, 2), 1_000 + TURN_MIN_SPACING_SECS + 2 * TURN_FALLBACK_STEP_SECS);
-        assert_eq!(earliest_turn_timestamp(i64::MAX - 1, 5), i64::MAX);
-        assert_eq!(earliest_turn_timestamp(0, u64::MAX), i64::MAX);
+    fn earliest_timestamp_is_spacing_plus_rank_steps_in_millis_and_saturates() {
+        assert_eq!(earliest_turn_timestamp_millis(1_000, 0), 1_000 + TURN_MIN_SPACING_SECS * 1_000);
+        assert_eq!(
+            earliest_turn_timestamp_millis(1_000, 2),
+            1_000 + (TURN_MIN_SPACING_SECS + 2 * TURN_FALLBACK_STEP_SECS) * 1_000
+        );
+        assert_eq!(earliest_turn_timestamp_millis(i64::MAX - 1, 5), i64::MAX);
+        assert_eq!(earliest_turn_timestamp_millis(0, u64::MAX), i64::MAX);
     }
 }

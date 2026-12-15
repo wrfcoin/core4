@@ -382,7 +382,7 @@ impl ConsensusEngine for PopConsensusAdapter {
         // have come, judged from the block's and its parent's header
         // timestamps (the parent is the tip: `prev_block_hash == chain.tip`
         // was checked above). A no-op while the feature is inactive.
-        let parent_timestamp = chain.blocks().get(&chain.height).map(|parent| parent.timestamp.timestamp());
+        let parent_timestamp = chain.blocks().get(&chain.height).map(|parent| parent.timestamp.timestamp_millis());
         if let Err(reason) = wrfcoin_shared_protocol::consensus::producer_turns::check_producer_turn(
             block,
             &chain.state.producer_set_history,
@@ -591,6 +591,17 @@ impl ConsensusEngine for PopConsensusAdapter {
         // so this path and `create_next_block` sign identically. No-op when no
         // producer signer is configured (block stays unsigned).
         pop.stamp_producer_pubkey(&mut block);
+
+        // `producer_turn_order_v1`: refuse BEFORE signing, so this builder
+        // never signs a block out of turn (the acceptance boundary would
+        // reject it, and a signature at a height is a commitment).
+        let parent_timestamp = chain.blocks().get(&chain.height).map(|parent| parent.timestamp.timestamp_millis());
+        wrfcoin_shared_protocol::consensus::producer_turns::check_producer_turn(
+            &block,
+            &chain.state.producer_set_history,
+            parent_timestamp,
+        )
+        .map_err(|reason| ConsensusError::CreationFailed(format!("{reason}")))?;
 
         // Compute and set the block hash.
         let hash = block.calculate_hash();
