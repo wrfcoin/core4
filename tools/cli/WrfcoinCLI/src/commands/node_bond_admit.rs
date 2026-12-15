@@ -18,6 +18,7 @@ use anyhow::{Result, ensure};
 use clap::Args;
 use serde_json::{Value, json};
 use std::{io::Write, path::PathBuf};
+use super::mainnet_keys::bond_admission_keys;
 use wrfcoin_shared_protocol::{
     blockchain::transaction::Transaction,
     common::types::Address,
@@ -28,7 +29,6 @@ use wrfcoin_shared_protocol::{
         signature::{PublicKey, Signature},
         signer::BlockSigner,
     },
-    governance::schedule_extension::bond_admission_keys,
 };
 
 use super::node_bond::{BondSignerRole, read_transaction, sign_packet};

@@ -4,63 +4,9 @@ use wrfcoin_shared_protocol::{
     governance::schedule_extension::*,
 };
 
-const REGISTRAR: &str = "station_registrar_keys";
-const ADMISSION: &str = "bond_admission_keys";
-
-fn test_public(i: u8) -> String {
-    PublicKey::from_private_key(&PrivateKey::from_bytes(&[i; 32]).unwrap()).to_hex()
-}
-
-fn genesis() -> Block {
-    let mut block = Block::new(3, Hash::default(), vec![], 1, 1);
-    for (key, value) in [
-        (GENESIS_CHAIN_ID_KEY, "111"), (GENESIS_NETWORK_ID_KEY, "mainnet"),
-        (GENESIS_PROTOCOL_VERSION_KEY, "v2"), (GENESIS_NODE_EPOCH_KEY, "512"),
-        (GENESIS_NODE_CHALLENGE_KEY, "512"),
-        (GENESIS_ACTIVATION_SCHEDULE_KEY, concat!("0:v2",
-            ",2:node_share_settlement",
-            ",2:reward_gross_outlier_guard",
-            ",2:schedule_extension",
-            ",2:station_active_reward_gate",
-            ",2:station_owner_actions",
-            ",2:station_owner_consent",
-            ",2:station_registration_nonce",
-            ",2:weather_skew_block_time_allowance",
-            ",2:account_authorization_dispatch",
-            ",2:passkey_p256_auth",
-            ",2:station_owner_slash_identity",
-            ",2:verify_unit_pricing",
-            ",2:passkey_bond_payout",
-            ",2:security_key_spend",
-            ",2:send_allowlist",
-            ",2:advisory_governance",
-            ",2:forecaster_key_binding",
-            ",2:bond_admission_key",
-            ",2:streak_replay_recipient_parity",
-            ",2:attester_pay_v2",
-            ",2:station_submitter_key",
-            ",2:device_submission_limit",
-            ",2:station_registrar_key",
-            ",2:late_data_pay",
-            ",2:crypto_agility_v1",
-            ",2:pq_hybrid_sig_v1",
-            ",2:bft_finality_v1",
-        )),
-    ] {
-        block.metadata.insert(key.into(), value.into());
-    }
-    for (i, name) in [GENESIS_GOVERNANCE_KEYS_KEY, REGISTRAR, ADMISSION].iter().enumerate() {
-        block.metadata.insert((*name).into(), test_public(i as u8 + 1));
-    }
-    block.metadata.insert("genesis_producer_keys".into(), producer_keys());
-    block
-}
-
-fn producer_keys() -> String {
-    let mut keys = [test_public(4), test_public(5), test_public(6)];
-    keys.sort();
-    keys.join(",")
-}
+#[path = "common/mainnet_fixture.rs"]
+mod fixture;
+use fixture::{genesis, test_public, REGISTRAR, ADMISSION};
 
 #[test]
 fn mainnet_genesis_binds_each_service_to_its_own_key() {
@@ -178,16 +124,25 @@ async fn producer_share_empty_block_and_full_partial_accounting() {
         fn provenance(&self) -> &SignerProvenance { &self.0 }
     }
     pop.set_producer_signer(Arc::new(TestSigner(SignerProvenance::EnvKey { var_name: "fixture".into() })));
-    let produced = pop.create_next_block(blockchain.clone(), pool, &miner).await.unwrap();
+    let produced = pop.create_next_block(blockchain.clone(), pool.clone(), &miner).await.unwrap();
     assert_eq!(produced.metadata[GENESIS_CHAIN_ID_KEY], "111");
     assert!(GenesisEmissionConfig::from_block(&produced).unwrap().uses_headroom());
     assert_eq!(produced.transactions[0].outputs[0].amount, 0);
-    let state = &blockchain.read().await.state;
+    let state = blockchain.read().await.state.clone();
     assert_eq!(state.get_account(&sponsor).unwrap().balance.0, 8_000_000_000);
     assert_eq!(state.emission_ledger.partition().emission(), 80_000_000_000);
     assert_eq!(state.emission_ledger.spent(EmissionRole::Producer), 8_000_000_000);
     assert_eq!(state.emission_ledger.remaining(EmissionRole::Contribution), 56_000_000_000);
     prove_sponsored_send(state.clone(), &produced, sponsor);
+    bootstrap::run(state.clone(), *produced.calculate_hash().as_bytes());
+    // The actual producer must also cross height two with no observations.
+    let second = pop.create_next_block(blockchain.clone(), pool, &miner).await.unwrap();
+    assert_eq!(second.height, 2);
+    assert_eq!(second.transactions[0].outputs[0].amount, 0);
+    let live = &blockchain.read().await.state;
+    assert!(live.get_account(&sponsor).unwrap().balance.0 > 8_000_000_000);
+    assert!(live.outstanding_node_reserves() > 0);
+    assert_eq!(live.mainnet_supply().unwrap().in_existence, live.supply_ledger().unwrap().held().unwrap());
     // Replay synthetic quorum-approved decisions against the exact opened
     // partition, without conflating payment accounting with oracle admission.
     for paid in [0, 14_000_000_000, 56_000_000_000] {
@@ -413,3 +368,6 @@ fn prove_sponsored_send(mut state: State, block: &Block, sponsor: wrfcoin_shared
     assert_eq!((after.burned, after.reissuable), (5_000, 5_000));
     state.check_supply_conservation().unwrap();
 }
+
+#[path = "common/mainnet_bootstrap.rs"]
+mod bootstrap;

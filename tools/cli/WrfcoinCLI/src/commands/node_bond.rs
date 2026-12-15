@@ -10,6 +10,7 @@ use wrfcoin_cli::{
     ApiClient, ApiConfig,
     node_operator::{OperatorKey, OperatorRole},
 };
+use super::mainnet_keys::bond_admission_keys;
 use wrfcoin_shared_protocol::{
     blockchain::transaction::Transaction,
     common::types::Address,
@@ -23,7 +24,6 @@ use wrfcoin_shared_protocol::{
         domain_signing::DomainSeparated,
         signer::{BlockSigner, SharedKeyFallback, SignerEnv, load_block_signer_for},
     },
-    governance::schedule_extension::bond_admission_keys,
 };
 
 #[derive(Clone, Copy, ValueEnum)]

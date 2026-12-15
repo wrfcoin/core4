@@ -76,7 +76,9 @@ pub(crate) struct RegistrarSignArgs<'a> {
 }
 
 pub(crate) fn registrar_sign(args: RegistrarSignArgs<'_>) -> Result<Value> {
-    if args.network_id != REGISTRAR_NETWORK {
+    let mainnet_check = args.check && wrfcoin_shared_protocol::crypto::mainnet::matches(args.chain_id, args.network_id)
+        && !args.web && super::mainnet_keys::registrar(args.genesis_hash).is_some();
+    if !mainnet_check && args.network_id != REGISTRAR_NETWORK {
         return Err(anyhow!(
             "station registrar-sign signs for network {REGISTRAR_NETWORK} only, not {}",
             args.network_id
@@ -95,7 +97,7 @@ pub(crate) fn registrar_sign(args: RegistrarSignArgs<'_>) -> Result<Value> {
         ));
     }
     // A chain instance with no pinned registrar key can never apply one.
-    if !ConsensusFeature::StationRegistrarKey.schedulable(Some(genesis)) {
+    if !mainnet_check && !ConsensusFeature::StationRegistrarKey.schedulable(Some(genesis)) {
         return Err(anyhow!(
             "this build pins no station registrar key for chain instance {genesis}; \
              nothing it signs could apply there"

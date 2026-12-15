@@ -7,6 +7,7 @@ use wrfcoin_cli::{
     ApiClient, ApiConfig,
     node_operator::{OperatorKey, OperatorRole},
 };
+use super::mainnet_keys::bond_admission_keys;
 use wrfcoin_shared_protocol::{
     blockchain::transaction::{Transaction, TransactionInput, TransactionOutput, TransactionType},
     common::types::Address,
@@ -19,7 +20,6 @@ use wrfcoin_shared_protocol::{
         hash::hash_bytes,
         signature::PublicKey,
     },
-    governance::schedule_extension::bond_admission_keys,
 };
 
 /// The bond admission keys a co-sign may come from at the node's next height:
