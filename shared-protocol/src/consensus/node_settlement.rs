@@ -345,12 +345,18 @@ pub fn finalize(state: &mut State, height: u64) -> Result<(), StateError> {
         .supply_authorized_minting
         .checked_add(redeemed)
         .ok_or_else(invalid)?;
+    let mut recycling = state.recycling_mut().map(|book| *book);
+    if let Some(book) = &mut recycling {
+        book.settle(reserve, redeemed, next.outstanding).ok_or_else(invalid)?;
+        book.supply(minted, state.supply_authorized_burning, next.outstanding).ok_or_else(invalid)?;
+    }
     if !state.emission_ledger.reserve_node(reserve) {
         return Err(invalid());
     }
     for (address, account) in accounts {
         state.accounts.insert(address, account);
     }
+    if let (Some(dst), Some(book)) = (state.recycling_mut(), recycling) { *dst = book; }
     state.supply_authorized_minting = minted;
     state.emission_ledger.set_cached_supply(after_redemption);
     state.node_settlement = Some(next);

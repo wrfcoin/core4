@@ -980,15 +980,36 @@ pub fn genesis_emission_partition(height: u64, config: Option<&crate::crypto::ch
     config.map_or_else(|| EmissionPartition::at_height(height, None), |c| c.emission_partition(height))
 }
 
+/// Mainnet uses the parent state, never producer timestamps. 365.25 days
+/// gives exactly 800 WRF at full headroom and the initial 14,400 s target.
+/// Bounded product <= 2.1e15 * 1,753,200 * 14,400 < 2^86.
+pub fn partition_for_parent(
+    height: u64, config: Option<&crate::crypto::chain_binding::GenesisEmissionConfig>,
+    headroom: impl FnOnce() -> (u128, u128),
+) -> EmissionPartition {
+    if !config.is_some_and(|c| c.uses_headroom()) {
+        return genesis_emission_partition(height, config);
+    }
+    let (first, reserve) = headroom();
+    let (base, tail) = super::mainnet_supply::budgets(height, first, reserve);
+    EmissionPartition::from_emission(base + tail, None)
+}
+
 pub fn genesis_coinbase_allowance(height: u64, config: Option<&crate::crypto::chain_binding::GenesisEmissionConfig>) -> u128 {
-    let partition = genesis_emission_partition(height, config);
+    partition_coinbase(genesis_emission_partition(height, config))
+}
+
+fn partition_coinbase(partition: EmissionPartition) -> u128 {
     partition.emission().min(partition.slice(EmissionRole::Contribution)
         * COINBASE_CONTRIBUTION_SHARE_BPS / EMISSION_SHARE_BPS_DENOMINATOR)
 }
 
 pub fn genesis_contribution_decision_base(height: u64, config: Option<&crate::crypto::chain_binding::GenesisEmissionConfig>) -> u128 {
-    let partition = genesis_emission_partition(height, config);
-    partition.slice(EmissionRole::Contribution).saturating_sub(genesis_coinbase_allowance(height, config))
+    partition_decision_base(genesis_emission_partition(height, config))
+}
+
+pub(crate) fn partition_decision_base(partition: EmissionPartition) -> u128 {
+    partition.slice(EmissionRole::Contribution).saturating_sub(partition_coinbase(partition))
         * EMISSION_SHARE_BPS_DENOMINATOR / MAX_COMBINED_MULTIPLIER_BPS
 }
 
@@ -1370,16 +1391,16 @@ pub struct EmissionForTests<'a>(&'a crate::blockchain::state::State);
 #[cfg(any(test, feature = "test-support"))]
 impl EmissionForTests<'_> {
     pub fn per_user_emission_cap(&self, height: u64) -> u128 {
-        genesis_contribution_decision_base(height, self.0.genesis_emission_config.as_ref()) * PER_USER_WINDOW_MAX_DECISIONS
+        partition_decision_base(self.0.partition_at(height)) * PER_USER_WINDOW_MAX_DECISIONS
     }
     pub fn coinbase_allowance(&self, height: u64) -> u128 {
-        genesis_coinbase_allowance(height, self.0.genesis_emission_config.as_ref())
+        partition_coinbase(self.0.partition_at(height))
     }
     pub fn contribution_reward_allowance(&self, height: u64) -> u128 {
-        genesis_emission_partition(height, self.0.genesis_emission_config.as_ref()).slice(EmissionRole::Contribution) - genesis_coinbase_allowance(height, self.0.genesis_emission_config.as_ref())
+        self.0.partition_at(height).slice(EmissionRole::Contribution) - partition_coinbase(self.0.partition_at(height))
     }
     pub fn contribution_decision_base(&self, height: u64) -> u128 {
-        genesis_contribution_decision_base(height, self.0.genesis_emission_config.as_ref())
+        partition_decision_base(self.0.partition_at(height))
     }
 }
 
@@ -2893,6 +2914,7 @@ pub struct ProofOfPublishing {
     /// Cut input written into block 1 only. Replay reads the recorded value.
     genesis_faucet_address: Option<Address>,
     genesis_policy_metadata: std::collections::BTreeMap<String, String>,
+    verification_headroom: Option<(u128, u128)>,
     verification_genesis: Option<crate::crypto::chain_binding::GenesisEmissionConfig>,
 
     /// Forecast manifest verifier (trait object to keep execution-engine deps out of shared-protocol).
@@ -3215,6 +3237,7 @@ impl ProofOfPublishing {
             producer_payout_address: None,
             genesis_faucet_address: None,
             genesis_policy_metadata: Default::default(),
+            verification_headroom: None,
             verification_genesis: None,
             forecast_verifier: Arc::new(
                 crate::consensus::forecast_verification::BaselineForecastVerifier,
@@ -3428,8 +3451,9 @@ impl ProofOfPublishing {
         self.genesis_policy_metadata = metadata;
     }
 
-    pub fn set_verification_genesis(&mut self, config: Option<crate::crypto::chain_binding::GenesisEmissionConfig>) {
-        self.verification_genesis = config;
+    pub fn set_verification_parent(&mut self, state: &State) {
+        self.verification_genesis = state.genesis_emission_config.clone();
+        self.verification_headroom = state.mainnet_supply().map(|s| (s.never_issued, s.reissuable));
     }
 
     pub fn set_genesis_faucet_address(&mut self, address: Address) {
@@ -3789,7 +3813,7 @@ impl ProofOfPublishing {
         //
         // Verification uses the same recorded genesis budget as an upper bound;
         // the ledger enforces the tighter role slice.
-        let block_reward = genesis_coinbase_allowance(next_height, genesis_emission_config.as_ref()).min(remaining_supply) as u64;
+        let block_reward = partition_coinbase(partition_for_parent(next_height, genesis_emission_config.as_ref(), || if next_height == 1 { (MAX_SUPPLY, 0) } else { chain.state.funding() })).min(remaining_supply) as u64;
         let coinbase = Transaction::new_coinbase(miner_address, block_reward, next_height);
 
         // Get transactions from mempool with preference for commit/reveal protocol flow.
@@ -5481,7 +5505,7 @@ impl ProofOfPublishing {
         // max-quality decision budget-limited by construction. The base is a
         // strict fraction of `E(t)`, so it fits the `u64` the emission manager
         // takes.
-        let contribution_budget = genesis_contribution_decision_base(block.height, reward_state.genesis_emission_config.as_ref()) as u64;
+        let contribution_budget = partition_decision_base(reward_state.partition_at(block.height)) as u64;
         let mut emission = TokenEmissionManager::default();
         emission.reward_config = (*self.reward_config).clone();
         emission.set_max_emission_per_block(contribution_budget);
@@ -8678,6 +8702,7 @@ impl ProofOfPublishing {
         recent_timestamps: &[i64],
     ) -> Result<bool> {
         if block.prev_block_hash != *expected_prev_hash {
+            self.verification_headroom.take();
             warn!(
                 "verify_block_chained: block at height {} rejected — \
                  prev_block_hash {} does not match expected chain tip {}",
@@ -8703,6 +8728,14 @@ impl ProofOfPublishing {
         oracle_quorum: usize,
         recent_timestamps: &[i64],
     ) -> Result<bool> {
+        // Every attempt, including an early rejection, consumes the parent's
+        // single-use snapshot. Retain identity so a missing budget fails closed.
+        let funding = self.verification_headroom.take();
+        if block.height > 1 && self.verification_genesis.as_ref().is_some_and(|c| c.uses_headroom())
+            && funding.is_none()
+        {
+            return Ok(false);
+        }
         if let Err(reason) = crate::crypto::chain_binding::validate_testnet_genesis(block) {
             warn!("Block rejected: {}", reason);
             return Ok(false);
@@ -8711,7 +8744,10 @@ impl ProofOfPublishing {
         let verification_config = if block.height == 1 {
             crate::crypto::chain_binding::GenesisEmissionConfig::from_block(block)
         } else { self.verification_genesis.clone() };
-        let recorded_reward = genesis_emission_partition(block.height, verification_config.as_ref()).emission() as u64;
+        // Genesis starts with zero balances. Later heights require the parent snapshot.
+        let recorded_reward = partition_for_parent(block.height, verification_config.as_ref(), || {
+            if block.height == 1 { (MAX_SUPPLY, 0) } else { funding.unwrap_or_default() }
+        }).emission() as u64;
 
         // Block version validation (#1029): reject blocks with a version higher than
         // the current node understands.  This prevents silent acceptance of future-
@@ -9421,6 +9457,13 @@ impl ProofOfPublishing {
             .metadata
             .entry(GENESIS_CHAIN_ID_KEY.to_string())
             .or_insert_with(crate::crypto::domain_signing::signing_chain_id);
+        // Synthetic producers without a declared network use a dev chain.
+        // Never label these legacy test cuts as mainnet. Explicit declarations
+        // and the block-one validator are identical to production.
+        #[cfg(any(test, feature = "consensus-test-hooks"))]
+        if crate::crypto::domain_signing::configured_network_id().is_none() {
+            block.metadata.entry(GENESIS_NETWORK_ID_KEY.to_string()).or_insert_with(|| "dev".into());
+        }
         block
             .metadata
             .entry(GENESIS_NETWORK_ID_KEY.to_string())
@@ -10296,6 +10339,23 @@ mod tests {
         ContributionProvenanceClass, DataQualityTier, StationLocation, WeatherStation,
     };
     use rand::{SeedableRng, rngs::StdRng};
+
+    #[tokio::test]
+    async fn mainnet_verification_budget_is_single_use_even_after_rejection() {
+        let mut pop = ProofOfPublishing::new(1, 60, 0, 10);
+        let mut genesis = Block::new(3, Hash::default(), vec![], 1, 1);
+        genesis.metadata.insert("chain_id".into(), "111".into());
+        genesis.metadata.insert("network_id".into(), "mainnet".into());
+        let mut state = State::new();
+        state.genesis_emission_config = crate::crypto::chain_binding::GenesisEmissionConfig::from_block(&genesis);
+        state.supply_baseline_initialized = true;
+        pop.set_verification_parent(&state);
+        assert!(pop.verification_headroom.is_some());
+        let bad = Block::new(u32::MAX, Hash::default(), vec![], 1, 2);
+        let _ = pop.verify_block(&bad, &Default::default(), 0, &[]).await;
+        assert!(pop.verification_headroom.is_none());
+        assert!(!pop.verify_block(&bad, &Default::default(), 0, &[]).await.unwrap());
+    }
 
     async fn assert_create_next_block_refusal(
         mut pop: ProofOfPublishing,

@@ -1385,12 +1385,9 @@ pub struct State {
     /// balances tells you what exists, not what was ever legitimately issued,
     /// so nothing can distinguish a reward from a mint out of nowhere.
     ///
-    /// **Not in the state-root preimage.** Adding fields to
-    /// `state_root_material` changes every root and forks the live testnet, so
-    /// committing the journal to consensus is a separate, deliberate hard-fork
-    /// decision. The counters are still deterministic — they are driven only by
-    /// applied transitions — so honest nodes agree on them; what they lack is
-    /// cryptographic commitment.
+    /// Mainnet commits the journal, its initialization flag and recycling
+    /// balances in the state root from block one. Historical chains retain
+    /// the uncommitted supervisor journal and their original root bytes.
     #[serde(default)]
     pub supply_genesis: u128,
     /// Cumulative value minted under an authorized rule since the baseline.
@@ -1554,7 +1551,7 @@ pub struct State {
     /// snapshots deserialize; the next `open_emission_block` replaces it.
     #[serde(default)]
     pub emission_ledger: EmissionPartitionLedger,
-    /// Immutable emission inputs copied from block 1, retained across pruning
+    /// Immutable block-one inputs and mainnet recycling counters, retained across pruning
     /// and checkpoint/WAL recovery. Never populated from follower environment.
     #[serde(default)]
     pub genesis_emission_config: Option<crate::crypto::chain_binding::GenesisEmissionConfig>,
@@ -2083,6 +2080,12 @@ impl State {
     /// With Node settlement ON, Node spending is exclusively unminted reserve;
     /// redemption uses prior authorization and never charges this slice.
     pub fn restore_node_emission_runtime(&mut self) -> Result<(), StateError> {
+        if self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+            let held = self.supply_ledger()?.held().map_err(|e| StateError::SupplyConservation(e.to_string()))?;
+            if self.mainnet_supply().is_none_or(|s| s.in_existence != held) {
+                return Err(StateError::SupplyConservation("mainnet checkpoint journal mismatch".into()));
+            }
+        }
         if self.node_settlement.is_some() {
             let supply = self.checked_total_minted_supply()?;
             self.emission_ledger.set_cached_supply(supply);
@@ -2095,6 +2098,9 @@ impl State {
         self.node_settlement.as_ref().map_or(0, |s| s.outstanding)
     }
     pub fn issuance_committed_supply(&self) -> u128 {
+        if self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+            return self.mainnet_supply().map_or(u128::MAX, |s| s.in_existence.saturating_add(self.outstanding_node_reserves()));
+        }
         self.emission_ledger.cached_supply().unwrap_or_else(|| self.checked_total_minted_supply().unwrap_or(u128::MAX))
             .saturating_add(self.outstanding_node_reserves())
     }
@@ -3732,7 +3738,16 @@ impl State {
                 None => material.push(0),
             }
             if let Some(policy) = &config.policy {
-                material.extend_from_slice(b"wrfcoin_testnet_genesis_policy_v1");
+                if let Some(book) = policy.recycling {
+                    material.extend_from_slice(b"wrfcoin_mainnet_supply_v1");
+                    for n in [self.supply_genesis, self.supply_authorized_minting, self.supply_authorized_burning,
+                        book.reissued, book.held_tail, book.tail_left] {
+                        material.extend_from_slice(&n.to_le_bytes());
+                    }
+                    material.push(u8::from(self.supply_baseline_initialized));
+                } else {
+                    material.extend_from_slice(b"wrfcoin_testnet_genesis_policy_v1");
+                }
                 push_str(&mut material, &policy.network_id);
                 push_u64(&mut material, policy.flat_reward_seconds.unwrap_or(0));
                 material.extend_from_slice(&policy.faucet_allocation.to_le_bytes());
@@ -4431,7 +4446,8 @@ impl State {
                 }
                 let allocation = config.policy.as_ref().map_or(0, |p| p.faucet_allocation);
                 if let Some(policy) = &config.policy {
-                    if config.chain_id == "777" || policy.network_id != "testnet"
+                    if config.chain_id == "777" || (policy.network_id != "testnet"
+                        && !(policy.is_mainnet_tail(&config.chain_id) && config.faucet_address.is_none()))
                         || policy.flat_reward_seconds.is_some_and(|s| s != 600)
                         || policy.flat_reward_seconds.is_some() != policy.flat_reward_base_units.is_some()
                         || policy.flat_reward_base_units.is_some_and(|v| v == 0 || v > 3_333_333_333 || policy.flat_reward_seconds != Some(600))
@@ -4448,9 +4464,17 @@ impl State {
                     account.spendable_balance = account.spendable_balance.checked_add(amount).ok_or(StateError::ArithmeticOverflow)?;
                     self.supply_authorized_minting = self.supply_authorized_minting.checked_add(allocation).ok_or(StateError::ArithmeticOverflow)?;
                 }
+                if let Some(recycling) = config.policy.as_ref().and_then(|p| p.recycling) {
+                    if !config.uses_headroom() || recycling != Default::default()
+                        || self.supply_authorized_minting != 0 || self.supply_authorized_burning != 0
+                        || self.supply_genesis != 0 || self.issuance_committed_supply() != 0 {
+                        return Err(StateError::InvalidTransition);
+                    }
+                    self.supply_baseline_initialized = true;
+                }
                 self.genesis_emission_config = Some(config);
                 self.emission_ledger = EmissionPartitionLedger::open_with_partition(1,
-                    crate::consensus::proof_of_publishing::genesis_emission_partition(1, self.genesis_emission_config.as_ref()));
+                    self.parent_partition(1));
             },
             StateTransition::ApplyFaucetReward => {
                 let Some(address) = self.effective_faucet_address() else {
@@ -6825,6 +6849,21 @@ impl State {
         self.apply_transitions_batch(transitions)
     }
 
+    fn parent_partition(&self, height: u64) -> crate::consensus::proof_of_publishing::EmissionPartition {
+        crate::consensus::proof_of_publishing::partition_for_parent(
+            height, self.genesis_emission_config.as_ref(), || self.funding(),
+        )
+    }
+
+    /// Intra-block credits and burns only change the next block's budget.
+    pub(crate) fn partition_at(&self, height: u64) -> crate::consensus::proof_of_publishing::EmissionPartition {
+        if self.emission_ledger.height() == height && self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+            *self.emission_ledger.partition()
+        } else {
+            self.parent_partition(height)
+        }
+    }
+
     /// Open the ADR-003 emission partition ledger for `height` (#2846).
     ///
     /// MUST run once, before any transition, at the top of every block on every
@@ -6841,8 +6880,12 @@ impl State {
         if self.emission_ledger.height() == height {
             return;
         }
+        if let Some(supply) = self.mainnet_supply() {
+            let (_, tail) = crate::consensus::mainnet_supply::budgets(height, supply.never_issued, supply.reissuable);
+            if let Some(book) = self.recycling_mut() { book.tail_left = tail; }
+        }
         self.emission_ledger = EmissionPartitionLedger::open_with_partition(height,
-            crate::consensus::proof_of_publishing::genesis_emission_partition(height, self.genesis_emission_config.as_ref()));
+            self.parent_partition(height));
     }
 
     /// The faucet sink `ApplyFaucetReward` pays in the block being applied
@@ -6903,6 +6946,13 @@ impl State {
     /// identical on producer, applier and replay and never aborts a block.
     fn charge_emission_slice(&mut self, role: EmissionRole, amount: u128) -> bool {
         if self.node_settlement.is_some() && amount > self.mint_headroom() { return false; }
+        if let Some(mut book) = self.genesis_emission_config.as_ref().and_then(|c| c.policy.as_ref()).and_then(|p| p.recycling) {
+            if amount > self.mint_headroom() || book.pay(amount).is_none() || !self.emission_ledger.charge(role, amount) {
+                return false;
+            }
+            if let Some(dst) = self.recycling_mut() { *dst = book; }
+            return true;
+        }
         self.emission_ledger.charge(role, amount)
     }
 
@@ -7326,7 +7376,7 @@ impl State {
     /// only [`Self::charge_emission_allowance`] does, so the window anchor is
     /// set by the first successful charge, never by a peek.
     fn remaining_emission_allowance(&self, address: Address, height: u64) -> u128 {
-        let cap = crate::consensus::proof_of_publishing::genesis_contribution_decision_base(height, self.genesis_emission_config.as_ref())
+        let cap = crate::consensus::proof_of_publishing::partition_decision_base(self.partition_at(height))
             .saturating_mul(crate::consensus::proof_of_publishing::PER_USER_WINDOW_MAX_DECISIONS);
         if self.emission_window_rolls_at(height) {
             return cap;

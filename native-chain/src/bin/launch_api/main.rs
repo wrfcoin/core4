@@ -10715,7 +10715,7 @@ mod tests {
         if crate::helpers::test_env::isolated_chain_domain(
             "tests::transactions_submit_rate_limit_returns_429_with_retry_after",
             "wrfcoin-main",
-            "mainnet",
+            "dev",
             "0x2727272727272727272727272727272727272727",
             "none",
         ) {
@@ -10806,7 +10806,7 @@ mod tests {
         if crate::helpers::test_env::isolated_chain_domain(
             "tests::transactions_submit_accepts_passkey_transfer_only_once_active_at_next_height",
             "wrfcoin-main",
-            "mainnet",
+            "dev",
             "0x3400340034003400340034003400340034003400",
             "none",
         ) {
@@ -10909,7 +10909,7 @@ mod tests {
         if crate::helpers::test_env::isolated_chain_domain(
             "tests::transactions_submit_accepts_sponsorship_only_once_paymaster_active_at_next_height",
             "wrfcoin-main",
-            "mainnet",
+            "dev",
             "0x1101110111011101110111011101110111011101",
             "none",
         ) {
@@ -11007,7 +11007,7 @@ mod tests {
         if crate::helpers::test_env::isolated_chain_domain(
             "tests::transactions_submit_declares_and_enforces_the_transfer_fee_at_next_height",
             "wrfcoin-main",
-            "mainnet",
+            "dev",
             "0x1101110111011101110111011101110111011101",
             "none",
         ) {
@@ -12063,7 +12063,7 @@ mod tests {
         if crate::helpers::test_env::isolated_chain_domain(
             "tests::mine_block_applies_explicit_transparent_opt_out_transfer",
             "wrfcoin-main",
-            "mainnet",
+            "dev",
             "0x2727272727272727272727272727272727272727",
             "none",
         ) {

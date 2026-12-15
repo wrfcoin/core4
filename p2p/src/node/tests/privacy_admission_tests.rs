@@ -296,17 +296,26 @@ async fn privacy_admission_feature_off_consensus_golden_bytes() {
     ] {
         let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
         let raw = hex::decode(fixture["block_bytes"].as_str().unwrap()).unwrap();
-        let mut block: Block = bincode::deserialize(&raw).unwrap();
+        let frozen: Block = bincode::deserialize(&raw).unwrap();
         let consensus_bytes = hex::decode(fixture["consensus_bytes"].as_str().unwrap()).unwrap();
         let identity = ChainIdentity::new("", "");
         assert_eq!(
             // secret-leak-ok: public synthetic block signing preimage and golden consensus bytes; no private key material
-            block.signing_preimage_for(&identity, SigningProtocolVersion::V1),
+            frozen.signing_preimage_for(&identity, SigningProtocolVersion::V1),
             consensus_bytes
         );
-        assert_eq!(block.hash, Some(block.calculate_hash()));
+        assert_eq!(frozen.hash, Some(frozen.calculate_hash()));
         let mut peer = ProofOfPublishing::new(1, 60, 0, 10);
         peer.set_clock(Arc::new(PinnedClock));
+        // These pre-mainnet vectors used the old fallback identity. Check
+        // their exact signed bytes above and reject them as fresh mainnet
+        // cuts. Exercise the original admission verdict on a dev-only copy.
+        assert_eq!(frozen.metadata["network_id"], "mainnet");
+        assert_eq!(frozen.metadata["chain_id"], "wrfcoin-main");
+        assert!(!peer.verify_block(&frozen, &Default::default(), 1, &[]).await.unwrap());
+        let mut block = frozen.clone();
+        block.metadata.insert("network_id".into(), "dev".into());
+        block.set_hash(block.calculate_hash());
         assert_eq!(
             peer.verify_block(&block, &Default::default(), 1, &[])
                 .await
@@ -331,6 +340,9 @@ async fn privacy_admission_feature_off_consensus_golden_bytes() {
             historical.state.state_root.to_string(),
             fixture["state_root"].as_str().unwrap()
         );
+        // Undo exactly the fixture label change before comparing every
+        // consensus byte produced by replay with the original golden.
+        assert_eq!(block.metadata.insert("network_id".into(), frozen.metadata["network_id"].clone()), Some("dev".into()));
         assert_eq!(
             // secret-leak-ok: public synthetic block signing preimage and golden consensus bytes; no private key material
             block.signing_preimage_for(&identity, SigningProtocolVersion::V1),

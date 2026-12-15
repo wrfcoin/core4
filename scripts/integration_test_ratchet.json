@@ -764,6 +764,10 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "mainnet_emission"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "gross_outlier_guard_activation_3131"
     },
     {

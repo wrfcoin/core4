@@ -396,7 +396,7 @@ impl ConsensusEngine for PopConsensusAdapter {
             );
             return Ok(false);
         }
-        pop.set_verification_genesis(chain.state.genesis_emission_config.clone());
+        pop.set_verification_parent(&chain.state);
         let recent_timestamps: Vec<i64> = chain
             .blocks()
             .values()
