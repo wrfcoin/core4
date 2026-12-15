@@ -115,6 +115,8 @@ mod tests {
             state.clone(),
             web::Json(MineBlockRequest {
                 miner_address: MINER.into(),
+                expected_parent: None,
+                expected_parent_height: None,
             }),
             Some(&fault),
         )
@@ -231,6 +233,8 @@ mod tests {
             state.clone(),
             web::Json(MineBlockRequest {
                 miner_address: MINER.into(),
+                expected_parent: None,
+                expected_parent_height: None,
             }),
             Some(&ctrl),
         );
@@ -299,6 +303,8 @@ mod tests {
             state.clone(),
             web::Json(MineBlockRequest {
                 miner_address: MINER.into(),
+                expected_parent: None,
+                expected_parent_height: None,
             }),
             Some(&ctrl),
         )
