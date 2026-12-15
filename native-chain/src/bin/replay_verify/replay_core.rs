@@ -325,7 +325,12 @@ where
             return Err((committed.clone(), applied));
         }
         Ok(true)
-    } else if protocol_version_at(height) >= SigningProtocolVersion::V2 {
+    } else if protocol_version_at(height) >= SigningProtocolVersion::V2
+        || wrfcoin_shared_protocol::crypto::chain_binding::feature_active(
+            wrfcoin_shared_protocol::crypto::chain_binding::ConsensusFeature::StateRootCheckV1,
+            height,
+        )
+    {
         // V2+ finalization requires a commitment even if another height has
         // a matching checkpoint. Signing semantics come from the chain's
         // installed schedule, not the block header's version (#3317).

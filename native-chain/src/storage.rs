@@ -434,7 +434,13 @@ pub fn verify_tip_state_root_commitment_at(
     use wrfcoin_shared_protocol::blockchain::block::STATE_ROOT_METADATA_KEY;
     use wrfcoin_shared_protocol::crypto::chain_binding::SigningProtocolVersion;
 
-    if version < SigningProtocolVersion::V2 || blockchain.height == 0 {
+    // `state_root_check_v1`: a tip at or above its activation committed a
+    // root at V1 too, so it is checked like a V2 tip.
+    let v1_checked = wrfcoin_shared_protocol::crypto::chain_binding::feature_active(
+        wrfcoin_shared_protocol::crypto::chain_binding::ConsensusFeature::StateRootCheckV1,
+        blockchain.height,
+    );
+    if (version < SigningProtocolVersion::V2 && !v1_checked) || blockchain.height == 0 {
         return Ok(());
     }
     // FAIL CLOSED on a missing tip block (gpt review of PR #2357): the

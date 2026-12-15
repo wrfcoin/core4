@@ -31,7 +31,14 @@ fn feature_is_registered_last_unscheduled_and_fail_closed() {
         (ordinal as u32).to_le_bytes()
     );
     // Only features appended after it follow it.
-    const APPENDED_AFTER: &[ConsensusFeature] = &[ConsensusFeature::NftMutationV1];
+    const APPENDED_AFTER: &[ConsensusFeature] = &[
+        ConsensusFeature::NftMutationV1,
+        ConsensusFeature::StateRootCheckV1,
+        ConsensusFeature::ProducerSetChangeV1,
+        ConsensusFeature::ProducerTurnOrderV1,
+        ConsensusFeature::ProducerEquivocationV1,
+        ConsensusFeature::AttesterEquivocationV1,
+    ];
     assert_eq!(&ConsensusFeature::ALL[ordinal + 1..], APPENDED_AFTER);
     // Every earlier ordinal is where it was.
     for (ordinal, earlier) in ConsensusFeature::ALL.iter().enumerate().take(ordinal) {

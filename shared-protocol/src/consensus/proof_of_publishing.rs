@@ -4519,7 +4519,8 @@ impl ProofOfPublishing {
         // an earlier write would commit a pre-finalization root and every
         // honest applier would reject the block via
         // apply_block_finalization_checked.
-        if feature_active(ConsensusFeature::SigningV2, block.height) {
+        // `state_root_check_v1` makes the same commitment at V1.
+        if crate::blockchain::block::state_root_commitment_required(block.height) {
             block.metadata.insert(
                 STATE_ROOT_METADATA_KEY.to_string(),
                 staged.state_root.to_string(),
@@ -5107,7 +5108,7 @@ impl ProofOfPublishing {
         chain.state.validate_node_finalized(block.height)?;
         // #2219: mirror the producer's post-state-root commitment so blocks
         // built through this path stay production-shaped at V2.
-        if feature_active(ConsensusFeature::SigningV2, block.height) {
+        if crate::blockchain::block::state_root_commitment_required(block.height) {
             block.metadata.insert(
                 STATE_ROOT_METADATA_KEY.to_string(),
                 chain.state.state_root.to_string(),
@@ -8899,12 +8900,14 @@ impl ProofOfPublishing {
         // State::apply_block_finalization_checked, the shared finalization
         // sink. Deterministic over the block bytes, so producer, applier and
         // WAL replay agree.
-        if feature_active(ConsensusFeature::SigningV2, block.height)
+        // `state_root_check_v1` requires the same commitment at V1.
+        if crate::blockchain::block::state_root_commitment_required(block.height)
             && !block.has_well_formed_state_root_commitment()
         {
             warn!(
                 "Block at height {} is missing a well-formed post-state-root \
-                 commitment in metadata[\"{}\"], required at signing protocol V2 (#2219)",
+                 commitment in metadata[\"{}\"], required at signing protocol V2 \
+                 and by state_root_check_v1 (#2219)",
                 block.height, STATE_ROOT_METADATA_KEY
             );
             return Ok(false);

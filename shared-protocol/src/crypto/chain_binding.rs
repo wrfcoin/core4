@@ -1536,6 +1536,42 @@ pub enum ConsensusFeature {
     /// produce; an earlier binary does not know the name and stops at the
     /// activation height.
     NftMutationV1,
+    /// Post-state commitment at block version 1 (`state_root_check_v1`).
+    /// Before this, only a V2 block carries and has its `state_root` checked.
+    /// From its activation every block, whatever its signing version, must
+    /// carry a well-formed `state_root` in its signed metadata, the producer
+    /// writes it, and every applier compares it with the root it reached and
+    /// rejects the block on a difference. The block hash and the signing
+    /// preimage are unchanged (the key already rides the signed metadata).
+    ///
+    /// Appended LAST at wire ordinal 50. Ships UNSCHEDULED. Inactive, no
+    /// V1 block gains the key and no V1 block is compared, byte for byte as
+    /// before; an earlier binary does not know the name and stops at the
+    /// activation height.
+    StateRootCheckV1,
+    /// On-chain producer-set changes (`producer_set_change_v1`): a
+    /// `ProducerSetChange` transaction carrying the owner-signed
+    /// `ProducerSetChangeEnvelope`, verified against the chain's
+    /// genesis-recorded governance keys, applied through the existing
+    /// `ApplyProducerSetChange` validation. Wire ordinal 51. Ships UNSCHEDULED;
+    /// inactive, every stage refuses the transaction.
+    ProducerSetChangeV1,
+    /// Producer turn order (`producer_turn_order_v1`): from its activation a
+    /// block is valid only when its producer's turn has come (round-robin
+    /// over the producer set in `producer_id` order, a minimum spacing after
+    /// the parent, then ranked fallback steps). Wire ordinal 52. Ships
+    /// UNSCHEDULED; inactive, any seated producer may sign any height.
+    ProducerTurnOrderV1,
+    /// Producer equivocation evidence (`producer_equivocation_v1`): two
+    /// signed blocks at one height from one producer key remove that seat
+    /// and forfeit the bond bound to it. Wire ordinal 53. Ships UNSCHEDULED;
+    /// inactive, every stage refuses the evidence.
+    ProducerEquivocationV1,
+    /// Attester equivocation evidence (`attester_equivocation_v1`): an
+    /// approve and a reject vote signed by one attester for one decision
+    /// forfeit the bond bound to that attester. Wire ordinal 54. Ships
+    /// UNSCHEDULED; inactive, every stage refuses the evidence.
+    AttesterEquivocationV1,
 }
 
 /// The retirement feature for each slot of a `BOND_ADMISSION_KEY_PINS` row,
@@ -1821,6 +1857,11 @@ impl ConsensusFeature {
         Self::PasskeyStationOwner,
         Self::WeatherContractV1,
         Self::NftMutationV1,
+        Self::StateRootCheckV1,
+        Self::ProducerSetChangeV1,
+        Self::ProducerTurnOrderV1,
+        Self::ProducerEquivocationV1,
+        Self::AttesterEquivocationV1,
     ];
 
     /// The stable name the genesis schedule carries.
@@ -1876,6 +1917,11 @@ impl ConsensusFeature {
             Self::PasskeyStationOwner => "passkey_station_owner",
             Self::WeatherContractV1 => "weather_contract_v1",
             Self::NftMutationV1 => "nft_mutation_v1",
+            Self::StateRootCheckV1 => "state_root_check_v1",
+            Self::ProducerSetChangeV1 => "producer_set_change_v1",
+            Self::ProducerTurnOrderV1 => "producer_turn_order_v1",
+            Self::ProducerEquivocationV1 => "producer_equivocation_v1",
+            Self::AttesterEquivocationV1 => "attester_equivocation_v1",
         }
     }
 
@@ -1980,6 +2026,14 @@ impl ConsensusFeature {
             | Self::NftMutationV1 => false,
             // Joint admission and activation enforced in schedule_extension.
             Self::Paymaster | Self::TransferFeeBurn => true,
+            // Opening block production: the five consensus pieces ship in ONE
+            // flagged release (owner ruling 2026-11-09). Each stays held until
+            // all five are wired, so none can be scheduled on its own.
+            Self::StateRootCheckV1
+            | Self::ProducerSetChangeV1
+            | Self::ProducerTurnOrderV1
+            | Self::ProducerEquivocationV1
+            | Self::AttesterEquivocationV1 => false,
             Self::NodeShareSettlement => node_share_activation_ready(node_genesis_hash),
             Self::DomainSeparatedPreimages
             | Self::AccountAuthorizationDispatch
@@ -2126,6 +2180,14 @@ impl ConsensusFeature {
             Self::WeatherContractV1 => false,
             // NFT action admission, block validation and apply read it.
             Self::NftMutationV1 => true,
+            // The producer's commitment write, verify_block's presence check and
+            // the checked finalization comparison read it.
+            Self::StateRootCheckV1 => true,
+            // Registered ahead of their wiring slices (same release).
+            Self::ProducerSetChangeV1
+            | Self::ProducerTurnOrderV1
+            | Self::ProducerEquivocationV1
+            | Self::AttesterEquivocationV1 => false,
             // The contribution reward reads it (late-data reduction).
             Self::LateDataPay => true,
             // The owner-action extractor, admission, apply and the commit check read it.
@@ -2255,11 +2317,17 @@ mod forecast_skill_baseline_tests {
             (48, ConsensusFeature::WeatherContractV1),
             // Weather NFTs through blocks, appended at 49.
             (49, ConsensusFeature::NftMutationV1),
+            // Opening block production, appended at 50..=54.
+            (50, ConsensusFeature::StateRootCheckV1),
+            (51, ConsensusFeature::ProducerSetChangeV1),
+            (52, ConsensusFeature::ProducerTurnOrderV1),
+            (53, ConsensusFeature::ProducerEquivocationV1),
+            (54, ConsensusFeature::AttesterEquivocationV1),
         ] {
             assert_eq!(ConsensusFeature::ALL[ordinal as usize], feature);
             assert_eq!(bincode::serialize(&feature).unwrap(), ordinal.to_le_bytes());
         }
-        assert_eq!(ConsensusFeature::ALL.len(), 50);
+        assert_eq!(ConsensusFeature::ALL.len(), 55);
         assert_eq!(
             ConsensusFeature::ALL[13],
             ConsensusFeature::ScheduleExtension
@@ -3737,6 +3805,10 @@ mod tests {
                     ConsensusFeature::StakeSubmissionNonce
                         | ConsensusFeature::ForecastLateScore
                         | ConsensusFeature::WeatherContractV1
+                        | ConsensusFeature::ProducerSetChangeV1
+                        | ConsensusFeature::ProducerTurnOrderV1
+                        | ConsensusFeature::ProducerEquivocationV1
+                        | ConsensusFeature::AttesterEquivocationV1
                 ),
                 "{feature}"
             );
@@ -3805,6 +3877,11 @@ mod tests {
             ConsensusFeature::ForecastLateScore,
             ConsensusFeature::WeatherContractV1,
             ConsensusFeature::NftMutationV1,
+            ConsensusFeature::StateRootCheckV1,
+            ConsensusFeature::ProducerSetChangeV1,
+            ConsensusFeature::ProducerTurnOrderV1,
+            ConsensusFeature::ProducerEquivocationV1,
+            ConsensusFeature::AttesterEquivocationV1,
         ] {
             assert!(!held.schedulable(None), "{held} must not be schedulable yet");
         }

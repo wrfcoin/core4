@@ -1291,6 +1291,14 @@
     {
       "package": "wrfcoin-shared-protocol",
       "target": "producer_reprune_guard"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "state_root_check_v1"
+    },
+    {
+      "package": "wrfcoin-native-chain",
+      "target": "state_root_check_v1_parity"
     }
   ],
   "external_coverage": [
