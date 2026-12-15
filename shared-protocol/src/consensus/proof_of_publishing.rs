@@ -1184,6 +1184,10 @@ pub struct EmissionPartitionLedger {
     reserved: [u128; EMISSION_ROLE_COUNT],
     #[serde(skip)]
     cached_supply: Option<u128>,
+    /// Block-local credit counter. Only paid station decisions count, even
+    /// if forecast credits share the partition. Rebuilt during block replay.
+    #[serde(skip)]
+    pub(crate) station_minted: u128,
 }
 
 impl EmissionPartitionLedger {
@@ -1195,6 +1199,7 @@ impl EmissionPartitionLedger {
             spent: [0u128; EMISSION_ROLE_COUNT],
             reserved: [0u128; EMISSION_ROLE_COUNT],
             cached_supply: None,
+            station_minted: 0,
         }
     }
 
@@ -1208,6 +1213,7 @@ impl EmissionPartitionLedger {
             spent: [0u128; EMISSION_ROLE_COUNT],
             reserved: [0u128; EMISSION_ROLE_COUNT],
             cached_supply: None,
+            station_minted: 0,
         }
     }
 
@@ -5257,31 +5263,8 @@ impl ProofOfPublishing {
     /// learns which decisions the producer says crossed here; it is not how the
     /// follower learns who to pay.
     fn stage_attester_settlements(state: &State, block: &mut Block) -> Vec<StateTransition> {
-        // The outstanding debt, not a per-block crossing scan (#2846 review 2).
-        //
-        // `commits_crossing_quorum_in_block` selected only decisions that
-        // crossed in THIS block, which made the crossing block the sole block
-        // that could ever pay: a producer that omitted the settlement metadata
-        // stranded the payment permanently, because every later honest producer
-        // would find the decision in `had_quorum_before_block` and skip it.
-        //
-        // `attester_settlement_due` is written by the apply path when quorum is
-        // crossed and cleared only by settlement, so it carries forward. A
-        // producer that declines to settle now leaves the debt for the next
-        // block instead of destroying it.
-        let crossing: Vec<String> = state.attester_settlement_due.keys().cloned().collect();
-        let attester_slice = state.emission_ledger.remaining(EmissionRole::Attester);
-        // The SAME derivation the applier runs. An honest producer cannot emit a
-        // record its own peers would reject, because there is one implementation
-        // and both sides call it.
-        //
-        // `crossing` is the outstanding debt (decisions that crossed their
-        // threshold on the apply path and carry no terminal marker), so this
-        // cannot error on an honest block; a failure means the producer's own
-        // state disagrees with itself, and emitting nothing is the right answer.
-        let records = state
-            .derive_attester_settlements(&crossing, block.height, attester_slice)
-            .unwrap_or_default();
+        // The applier derives the identical mandatory batch from frozen votes.
+        let records = state.derive_due_attester_settlements(block.height).unwrap_or_default();
 
         block.metadata.insert(
             ATTESTER_SETTLEMENT_DECISION_COUNT_METADATA_KEY.to_string(),
@@ -5404,24 +5387,18 @@ impl ProofOfPublishing {
         }
         let late_quorum_commit_ids_csv = late_quorum_commit_ids.join(",");
 
-        // ADR-003 Phase A attester settlement (#2846). Staged BEFORE the
-        // empty-batch early return below, because the late-quorum case lands in
-        // exactly that branch: an attestation-only block reveals nothing and
-        // mints no contribution reward, but it is still the block that carries a
-        // decision across its quorum threshold — and rule 1 says the crossing
-        // block owns and pays the settlement. Staging after the early return
-        // would leave every straggler quorum unpaid, which is the same shape of
-        // gap #2464 found on the contribution side.
-        // Producer settlement follows the coinbase and faucet, before attester
-        // and contribution payouts. Derivation sees the exact supply headroom
-        // that the applier sees at this point in its batch.
-        let producer_settlement_transitions = Self::stage_producer_settlement(state, block);
-        for transition in producer_settlement_transitions {
-            // Both exits below already recompute the final reward root. Keep
-            // this staged-state mutation in that same finalization pass.
-            state.apply_transition_without_root_recompute(transition)?;
-        }
-        let attester_settlement_transitions = Self::stage_attester_settlements(state, block);
+        // Historical chains settle before station decisions, including late
+        // quorum on an attestation-only block. Mainnet must see actual
+        // credits first. Unpaid crossings expire at finalization.
+        let proportional = state.station_scaled_settlement();
+        let attester_settlement_transitions = if proportional {
+            Vec::new()
+        } else {
+            for transition in Self::stage_producer_settlement(state, block) {
+                state.apply_transition_without_root_recompute(transition)?;
+            }
+            Self::stage_attester_settlements(state, block)
+        };
 
         let has_ready_deferred_reward = state
             .contribution_reward_records
@@ -5539,13 +5516,18 @@ impl ProofOfPublishing {
             // mints no contribution reward can still settle attesters. It is
             // still the SAME shared sink, so the root is recomputed once here
             // exactly as the applier does.
-            root.apply_batch(state, attester_settlement_transitions)
+            let settlements = if proportional {
+                Self::stage_attester_settlements(state, block)
+            } else {
+                attester_settlement_transitions
+            };
+            root.apply_batch(state, settlements)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
             return Ok(());
         }
 
         let mut reward_state = state.clone();
-        // Attester settlements lead the batch (#2846). They draw the attester
+        // On legacy chains attester settlements lead the batch (#2846). They draw the attester
         // slice and contribution rewards draw the contribution slice, so no
         // slice borrows from another and the order cannot change what either
         // gets — but a fixed order keeps the serialized transition list, and
@@ -6583,8 +6565,17 @@ impl ProofOfPublishing {
             .filter(|(id, _)| !state.finalized_contribution_rewards.contains(id))
             .collect();
 
-        root.apply_batch(state, reward_transitions)
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if proportional {
+            // Defer the root until both settlement roles have been applied.
+            state.apply_transitions_batch_deferring_root(reward_transitions)?;
+            for transition in Self::stage_producer_settlement(state, block) {
+                state.apply_transition_without_root_recompute(transition)?;
+            }
+            let votes = Self::stage_attester_settlements(state, block);
+            root.apply_batch(state, votes)?;
+        } else {
+            root.apply_batch(state, reward_transitions)?;
+        }
 
         // MINTED = what the state actually credited (#3021), read back from
         // the state machine's own bookkeeping rather than recomputed here: a

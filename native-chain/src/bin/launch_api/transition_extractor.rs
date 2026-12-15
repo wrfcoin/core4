@@ -497,6 +497,7 @@ pub fn extract_transitions(
         }
     }
 
+    let settlement_start = transitions.len();
     // Phase B: the header key authorizes roster lookup; the metadata is checked
     // against that derivation before any Producer slice is charged.
     if let Some(encoded) = block.metadata.get(
@@ -555,23 +556,18 @@ pub fn extract_transitions(
                 // could ever pay a decision, so skipping here DESTROYED the
                 // payment rather than postponing it.
                 //
-                // Both are fixed at the source. `State.attester_settlement_due`
-                // records the debt on the apply path when quorum is crossed, so
-                // dropping a malformed settlement here defers the payment to the
-                // next honest block. That is what makes it safe to keep replay
-                // going rather than halting a follower on a malformed optional
-                // key — the concern that motivated this branch is still real,
-                // and is now met without the strand.
+                // Mainnet closes any unpaid crossing at finalization. On
+                // legacy chains the existing durable obligation remains.
                 log::warn!(
                     "block {}: attester settlement metadata failed to parse ({error}) — \
-                     no attester payment replayed for this block; the debt stays \
-                     recorded and a later block settles it (#2846)",
+                     no attester payment replayed for this block",
                     block.height
                 );
             },
         }
     }
 
+    let settlement_count = transitions.len() - settlement_start;
     // Contribution/forecast reward transitions serialized by the miner into
     // block metadata (see process_contribution_rewards in proof_of_publishing.rs).
     if let Some(entries_json) = block.metadata.get(REWARD_ENTRIES_METADATA_KEY) {
@@ -592,6 +588,13 @@ pub fn extract_transitions(
         }
     }
 
+    // WAL and live replay must see paid station credits before either
+    // settlement, but preserve the original transition bytes on testnets.
+    if state.station_scaled_settlement() || (block_height == 1 &&
+        wrfcoin_shared_protocol::crypto::chain_binding::GenesisEmissionConfig::from_block(block)
+            .is_some_and(|c| c.uses_headroom())) {
+        transitions[settlement_start..].rotate_left(settlement_count);
+    }
     transitions
 }
 
