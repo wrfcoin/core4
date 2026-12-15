@@ -197,6 +197,12 @@ pub enum TransactionType {
     /// self-screen, block validation and apply unless
     /// `ConsensusFeature::NftMutationV1` is active.
     NftAction,
+    /// An owner-signed producer-set change
+    /// (`consensus::producer_set_tx::ProducerSetChangePayload` in `data`),
+    /// append-only index 47. Refused at admission, producer self-screen, block
+    /// validation and apply unless `ConsensusFeature::ProducerSetChangeV1` is
+    /// active.
+    ProducerSetChange,
 }
 
 impl fmt::Display for TransactionType {
@@ -247,6 +253,7 @@ impl fmt::Display for TransactionType {
             TransactionType::ForecastScore => write!(f, "ForecastScore"),
             TransactionType::TaggedKeyUpgrade => write!(f, "TaggedKeyUpgrade"),
             TransactionType::NftAction => write!(f, "NftAction"),
+            TransactionType::ProducerSetChange => write!(f, "ProducerSetChange"),
             TransactionType::SlashEvidenceReport => write!(f, "SlashEvidenceReport"),
             TransactionType::SessionKeyAction => write!(f, "SessionKeyAction"),
         }

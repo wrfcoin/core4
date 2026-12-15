@@ -34,6 +34,7 @@ pub mod rewards;
 pub mod scarcity;
 pub mod session_keys;
 pub mod schedule_extension;
+pub mod producer_set;
 pub mod signing_keys;
 pub mod snapshot;
 pub mod sybil;
@@ -299,6 +300,10 @@ pub fn configure_launch_routes(cfg: &mut web::ServiceConfig) {
         .route(
             "/transactions/contributions/observations",
             web::get().to(transactions::get_all_contribution_observations),
+        )
+        .route(
+            "/transactions/governance/producer-set-changes",
+            web::post().to(producer_set::submit_producer_set_change),
         )
         .route(
             "/transactions/contributions/{station_id}/observations",

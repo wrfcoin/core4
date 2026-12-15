@@ -5671,6 +5671,15 @@ impl State {
                 })?;
                 self.producer_set_history.push(change);
             },
+            StateTransition::ApplyProducerSetChangeTx { payload, block_height } => {
+                use crate::consensus::producer_set_tx::{governance_context, validate_against_state};
+                let (identity, keys) = governance_context().ok_or_else(|| {
+                    StateError::Governance("SP_PRODUCER_SET_NO_AUTHORITY".into())
+                })?;
+                let change = validate_against_state(self, &payload, block_height, &identity, &keys)
+                    .map_err(|e| StateError::Governance(e.to_string()))?;
+                self.producer_set_history.push(change);
+            },
             StateTransition::ApplyOracleRegistration {
                 oracle_set,
                 oracle_quorum,
@@ -9263,6 +9272,9 @@ impl State {
             // (`StateTransition::ApplyNftAction`, which carries the block
             // timestamp), never from this sink.
             TransactionType::NftAction => Err(StateError::InvalidTransition),
+            // A producer-set change derives only from launch extraction
+            // (`StateTransition::ApplyProducerSetChangeTx`), never from this sink.
+            TransactionType::ProducerSetChange => Err(StateError::InvalidTransition),
             // A forecast score derives only from launch extraction
             // (`StateTransition::ApplyForecastScore`, which carries the block
             // timestamp), never from this sink.
@@ -12494,6 +12506,16 @@ pub enum StateTransition {
         block_height: u64,
         block_timestamp: i64,
     },
+    /// `producer_set_change_v1`: an owner-signed producer-set change carried
+    /// by a `ProducerSetChange` transaction. Every rule
+    /// (`consensus::producer_set_tx::validate_against_state`) is re-checked
+    /// here against the parent state, so producer, applier and WAL replay
+    /// append the same history. APPENDED LAST (bincode is positional) and never
+    /// emitted while the feature is inactive.
+    ApplyProducerSetChangeTx {
+        payload: crate::consensus::producer_set_tx::ProducerSetChangePayload,
+        block_height: u64,
+    },
 }
 
 /// #3345: do two registered `owner_address` strings name the same owner?
@@ -12655,7 +12677,8 @@ mod tests {
         match tx_type {
             TransactionType::SlashEvidenceReport | TransactionType::NodeBondLifecycle | TransactionType::NodeServiceBatch | TransactionType::NodeFraudReport | TransactionType::SessionKeyAction
             | TransactionType::ForecastScore
-            | TransactionType::NftAction => ProtocolDispatchIntent::Refused,
+            | TransactionType::NftAction
+            | TransactionType::ProducerSetChange => ProtocolDispatchIntent::Refused,
             TransactionType::Transfer
             | TransactionType::GovernanceProposal
             | TransactionType::GovernanceVote

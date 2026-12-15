@@ -107,6 +107,7 @@ that exploitation is currently demonstrated.
 | `POST /transactions/oracle/attestation` | `http` | `native-chain/src/bin/launch_api/routes/oracle.rs:oracle::submit_oracle_attestation` | `authenticated` | yes | no | global-write |
 | `POST /transactions/oracle/registrations` | `http` | `native-chain/src/bin/launch_api/routes/oracle.rs:oracle::submit_oracle_registrations` | `admin` | yes | no | global-write |
 | `POST /transactions/governance/schedule-extensions` | `http` | `native-chain/src/bin/launch_api/routes/schedule_extension.rs:schedule_extension::submit_schedule_extension` | `admin` | yes | no | global-write |
+| `POST /transactions/governance/producer-set-changes` | `http` | `native-chain/src/bin/launch_api/routes/producer_set.rs:producer_set::submit_producer_set_change` | `admin` | yes | no | global-write |
 | `POST /transactions/oracle/operators` | `http` | `native-chain/src/bin/launch_api/routes/oracle.rs:oracle::register_oracle_operator` | `admin` | yes | no | global-write |
 | `POST /transactions/station/registrations` | `http` | `native-chain/src/bin/launch_api/routes/station.rs:station::submit_station_registrations` | `admin` | yes | no | global-write |
 | `GET /transactions/station/registrations` | `http` | `native-chain/src/bin/launch_api/routes/station.rs:station::list_station_registrations` | `admin` | no | no (O(1) registry ceiling, bounded page selection) | global-read |

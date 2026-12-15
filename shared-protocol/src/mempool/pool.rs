@@ -420,6 +420,9 @@ impl Mempool {
             // the key whose address is the bucket. A verify is checked against
             // the oracle's registered key only at apply, so it is not proof
             // here and goes to the unauthenticated lane.
+            // `producer_set_tx::verify_stateless` (admission) checks the
+            // governance signature, so the bucket is the authority's.
+            TransactionType::ProducerSetChange => Signed("producer-set-authority".to_string()),
             TransactionType::NftAction => crate::nft::mutation::NftActionPayload::parse(tx)
                 .and_then(|a| crate::nft::mutation::admission_identity(&a))
                 .map_or(Unauthenticated, Signed),
@@ -923,6 +926,14 @@ impl Mempool {
             let action = NftActionPayload::parse(&tx).ok_or_else(|| anyhow!("SP_NFT_ACTION_PAYLOAD"))?;
             let chain_id = &crate::crypto::chain_binding::ChainIdentity::active().chain_id;
             verify_stateless(&action, chain_id).map_err(|e| anyhow!("SP_NFT_ACTION_AUTHORIZATION: {e}"))?;
+        }
+        if tx.tx_type == TransactionType::ProducerSetChange {
+            use crate::consensus::producer_set_tx::{ProducerSetChangePayload, governance_context, verify_stateless};
+            let height = current_height.ok_or_else(|| anyhow!("SP_PRODUCER_SET_HEIGHT_REQUIRED"))?;
+            let payload = ProducerSetChangePayload::parse(&tx).ok_or_else(|| anyhow!("SP_PRODUCER_SET_PAYLOAD"))?;
+            let (identity, keys) = governance_context().ok_or_else(|| anyhow!("SP_PRODUCER_SET_NO_AUTHORITY"))?;
+            // Admitted for the block it would be mined in (tip + 1).
+            verify_stateless(&payload, height.saturating_add(1), &identity, &keys).map_err(|e| anyhow!("{e}"))?;
         }
         if tx.tx_type == TransactionType::SlashEvidenceReport {
             return Err(anyhow!("SP_SLASH_EVIDENCE_NOT_SUPPORTED"));

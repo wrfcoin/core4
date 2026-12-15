@@ -563,6 +563,7 @@ fn transition_name(t: &StateTransition) -> &'static str {
             "ApplyOracleRegistrationWithPayoutBond"
         },
         StateTransition::ApplyNftAction { .. } => "ApplyNftAction",
+        StateTransition::ApplyProducerSetChangeTx { .. } => "ApplyProducerSetChangeTx",
     }
 }
 
@@ -845,6 +846,21 @@ fn sweep_transition(ordinal: u32) -> StateTransition {
             block_height: fixture::A,
             block_timestamp: 0,
         },
+        // `producer_set_change_v1` (unscheduled here, so refused).
+        65 => StateTransition::ApplyProducerSetChangeTx {
+            payload: wrfcoin_shared_protocol::consensus::producer_set_tx::ProducerSetChangePayload {
+                envelope: wrfcoin_shared_protocol::consensus::producer_set::ProducerSetChangeEnvelope {
+                    change: wrfcoin_shared_protocol::consensus::producer_set::ProducerSetChange::new(
+                        1,
+                        fixture::A + 1_000,
+                        Vec::new(),
+                    ),
+                    authorizer_pubkey: fixture::pk(20),
+                    signature: vec![0; 64],
+                },
+            },
+            block_height: fixture::A,
+        },
         _ => {
             // Synthetic zero-value fixtures, preserving the original sweep inputs.
             // StateTransition is not a protocol bincode boundary; keep fixtures JSON.
@@ -926,6 +942,7 @@ fn funded_rejection_sweep_covers_every_transition_variant() {
         "ApplyStationSubmitterKey",
         "ApplyOracleRegistrationWithPayoutBond",
         "ApplyNftAction",
+        "ApplyProducerSetChangeTx",
     ];
     let mut late_rejections = 0;
     for (ordinal, name) in names.into_iter().enumerate() {
