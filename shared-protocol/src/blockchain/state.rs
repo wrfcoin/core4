@@ -2774,32 +2774,73 @@ impl State {
             .collect()
     }
 
+    /// The transaction types the block's governance batch applies
+    /// ([`Self::governance_transitions_for_block`]), each as a
+    /// `ProcessGovernanceTransaction` that carries a copy of the transaction
+    /// (and so is written again into the block's `governance_transitions`
+    /// metadata). The sink matches on this, so the two cannot drift.
+    pub const fn is_governance_routed(kind: TransactionType) -> bool {
+        matches!(
+            kind,
+            TransactionType::Transfer
+            | TransactionType::GovernanceProposal
+            | TransactionType::GovernanceVote
+            | TransactionType::ConfidentialTransfer
+            | TransactionType::ShieldedDeposit
+            | TransactionType::ShieldedWithdrawal
+            | TransactionType::RewardClaim
+            | TransactionType::SecurityKeyAction
+            // Stage 2B account PQ upgrades apply through the same shared sink.
+            | TransactionType::TaggedKeyUpgrade
+            // Applied through the same shared sink as Transfer, so producer
+            // == applier == WAL replay. Its arm refuses it pre-activation.
+            | TransactionType::SendAllowlist
+            // Advisory governance: same shared sink; refused pre-activation.
+            | TransactionType::AdvisoryGovernance
+        )
+    }
+
     pub fn governance_transitions_for_block(
         &self,
         transactions: &[Transaction],
         current_block: u64,
         current_timestamp: i64,
     ) -> Vec<StateTransition> {
+        self.governance_transitions_and_drops_for_block(transactions, current_block, current_timestamp)
+            .0
+    }
+
+    /// Producer selection only: the indices (into `transactions`, ascending)
+    /// of the governance-routed transactions that
+    /// [`Self::governance_transitions_for_block`] drops because they fail to
+    /// apply. Such a transaction stays in a block body but applies nothing,
+    /// so the producer leaves it out. Never used by validation or apply.
+    pub fn governance_dropped_indices_for_block(
+        &self,
+        transactions: &[Transaction],
+        current_block: u64,
+        current_timestamp: i64,
+    ) -> Vec<usize> {
+        self.governance_transitions_and_drops_for_block(transactions, current_block, current_timestamp)
+            .1
+    }
+
+    /// The one loop behind [`Self::governance_transitions_for_block`] and
+    /// [`Self::governance_dropped_indices_for_block`], so the two cannot
+    /// disagree about which transaction applies.
+    fn governance_transitions_and_drops_for_block(
+        &self,
+        transactions: &[Transaction],
+        current_block: u64,
+        current_timestamp: i64,
+    ) -> (Vec<StateTransition>, Vec<usize>) {
         let mut transitions = Vec::new();
+        let mut dropped = Vec::new();
         let mut simulated = self.clone();
 
-        for tx in transactions {
+        for (index, tx) in transactions.iter().enumerate() {
             match tx.tx_type {
-                TransactionType::Transfer
-                | TransactionType::GovernanceProposal
-                | TransactionType::GovernanceVote
-                | TransactionType::ConfidentialTransfer
-                | TransactionType::ShieldedDeposit
-                | TransactionType::ShieldedWithdrawal
-                | TransactionType::RewardClaim
-                | TransactionType::SecurityKeyAction
-                // Stage 2B account PQ upgrades apply through the same shared sink.
-                | TransactionType::TaggedKeyUpgrade
-                // Applied through the same shared sink as Transfer, so producer
-                // == applier == WAL replay. Its arm refuses it pre-activation.
-                | TransactionType::SendAllowlist
-                // Advisory governance: same shared sink; refused pre-activation.
-                | TransactionType::AdvisoryGovernance => {
+                kind if Self::is_governance_routed(kind) => {
                     let transition = StateTransition::ProcessGovernanceTransaction {
                         tx: tx.clone(),
                         current_block,
@@ -2827,6 +2868,7 @@ impl State {
                                 tx_id, tx.tx_type, reason, err, current_block
                             );
                             CORE_METRICS.inc_tx_dropped(reason);
+                            dropped.push(index);
                         },
                     }
                 },
@@ -2851,7 +2893,7 @@ impl State {
             transitions.push(StateTransition::FinalizeAdvisoryProposal { proposal_id, current_block });
         }
 
-        transitions
+        (transitions, dropped)
     }
 
     fn governance_electorate_snapshot(&self) -> Result<(u64, FxHashMap<String, u64>), StateError> {
@@ -6497,12 +6539,16 @@ impl State {
                     crate::crypto::chain_binding::ConsensusFeature::StationOwnerConsent,
                     block_height,
                 )?;
-                let result = self.apply_station_owner_transfer(
-                    &station_id,
-                    &from_owner_address,
-                    &to_owner_address,
-                    transfer_nonce,
-                );
+                let result = self
+                    .refuse_classical_owner_after_upgrade(&from_owner_address, block_height)
+                    .and_then(|()| {
+                        self.apply_station_owner_transfer(
+                            &station_id,
+                            &from_owner_address,
+                            &to_owner_address,
+                            transfer_nonce,
+                        )
+                    });
                 Self::log_station_owner_refusal("transfer", &station_id, block_height, result);
             }
             StateTransition::ApplyStationOwnerAction {
@@ -6516,13 +6562,17 @@ impl State {
                     crate::crypto::chain_binding::ConsensusFeature::StationOwnerActions,
                     block_height,
                 )?;
-                let result = self.apply_station_owner_action(
-                    &station_id,
-                    &owner_address,
-                    action,
-                    action_nonce,
-                    block_height,
-                );
+                let result = self
+                    .refuse_classical_owner_after_upgrade(&owner_address, block_height)
+                    .and_then(|()| {
+                        self.apply_station_owner_action(
+                            &station_id,
+                            &owner_address,
+                            action,
+                            action_nonce,
+                            block_height,
+                        )
+                    });
                 Self::log_station_owner_refusal("action", &station_id, block_height, result);
             }
             StateTransition::ApplyStationSubmitterKey {
@@ -6540,13 +6590,17 @@ impl State {
                     crate::crypto::chain_binding::ConsensusFeature::StationSubmitterKey,
                     block_height,
                 )?;
-                let result = self.apply_station_submitter_key(
-                    &station_id,
-                    &owner_address,
-                    action_nonce,
-                    submitter,
-                    block_height,
-                );
+                let result = self
+                    .refuse_classical_owner_after_upgrade(&owner_address, block_height)
+                    .and_then(|()| {
+                        self.apply_station_submitter_key(
+                            &station_id,
+                            &owner_address,
+                            action_nonce,
+                            submitter,
+                            block_height,
+                        )
+                    });
                 Self::log_station_owner_refusal("set submitter key", &station_id, block_height, result);
             }
             StateTransition::ApplyStationOwnerRecoveryFiling {
@@ -6579,12 +6633,16 @@ impl State {
                     crate::crypto::chain_binding::ConsensusFeature::StationOwnerConsent,
                     block_height,
                 )?;
-                let result = self.apply_station_owner_recovery_cancel(
-                    &station_id,
-                    &owner_address,
-                    recovery_nonce,
-                    block_height,
-                );
+                let result = self
+                    .refuse_classical_owner_after_upgrade(&owner_address, block_height)
+                    .and_then(|()| {
+                        self.apply_station_owner_recovery_cancel(
+                            &station_id,
+                            &owner_address,
+                            recovery_nonce,
+                            block_height,
+                        )
+                    });
                 Self::log_station_owner_refusal(
                     "recovery cancel",
                     &station_id,
@@ -8821,6 +8879,13 @@ impl State {
         let identity = crate::crypto::chain_binding::ChainIdentity::active();
         signed.verify(&identity.chain_id, &identity.network_id).map_err(refuse)?;
         let signer = signed.account;
+        // Advisory actions are signed only with a classical key (ed25519 or
+        // passkey P-256), which stops speaking for an upgraded account.
+        if self.classical_signing_disabled(&signer, current_block) {
+            return Err(refuse(
+                "the account has upgraded to a tagged key; a classical signature no longer authorizes it",
+            ));
+        }
 
         // Strict nonce: the account must exist and the signed nonce (equal to
         // `tx.nonce` by `parse`) must be its current nonce. Not the
@@ -9114,6 +9179,35 @@ impl State {
         Ok(())
     }
 
+    /// Whether `account` owns a node bond (or a frozen node epoch) the bond
+    /// registry still tracks. See `NodeBondRegistry::has_owner`.
+    pub fn owns_node_bond(&self, account: &Address) -> bool {
+        self.node_bond_registry
+            .as_ref()
+            .is_some_and(|registry| registry.has_owner(account))
+    }
+
+    /// Whether `account` has upgraded to a tagged key that disables
+    /// classical-only signing (`crypto_agility_v1` downgrade lock), so an
+    /// ed25519 or passkey P-256 signature alone no longer speaks for it.
+    ///
+    /// In force from `pq_hybrid_sig_v1`. No account can hold such a key
+    /// before it: `TaggedKeyUpgrade` (the only writer of a `TaggedKey` rule;
+    /// `DeclareAuthorization` refuses one) is refused below
+    /// `tagged_key_upgrade_active`, which requires `pq_hybrid_sig_v1`. So below
+    /// it this is `false` at every height and nothing changes.
+    pub fn classical_signing_disabled(&self, account: &Address, height: u64) -> bool {
+        crate::crypto::chain_binding::feature_active(
+            crate::crypto::chain_binding::ConsensusFeature::PqHybridSigV1,
+            height,
+        ) && self
+            .authorization_declarations
+            .get(account)
+            .and_then(|declaration| declaration.current.as_ref())
+            .and_then(|current| current.declared.as_ref())
+            .is_some_and(crate::accounts::authorization::AuthorizationRule::disables_classical_only)
+    }
+
     fn apply_protocol_transaction(
         &mut self,
         tx: &Transaction,
@@ -9147,6 +9241,16 @@ impl State {
                     .ok_or_else(|| StateError::Governance(
                         "SP_SEND_ALLOWLIST_PAYLOAD_INVALID: invalid send allowlist payload".to_string(),
                     ))?;
+                // An allowlist action is signed only with the account's
+                // classical (ed25519) key, which stops speaking for an
+                // account that has upgraded to a tagged key.
+                if self.classical_signing_disabled(&signed.account, current_block) {
+                    return Err(StateError::Governance(
+                        "SP_SEND_ALLOWLIST_ACTION_REFUSED: the account has upgraded to a tagged key; \
+                         a classical signature no longer authorizes its allowlist"
+                            .to_string(),
+                    ));
+                }
                 crate::accounts::send_allowlist::apply(
                     &mut self.send_allowlists,
                     &signed,
@@ -9223,6 +9327,24 @@ impl State {
                             .to_string(),
                     )
                 })?;
+                // A node bond owner signs bond, exit, withdrawal and receipt
+                // steps with the account's classical key only, which the
+                // upgrade would retire: the bond and node pay would be stuck.
+                // Refuse the upgrade while the account owns a live bond. Only
+                // reachable from `tagged_key_upgrade_active` (above), so no
+                // earlier block is affected.
+                if payload
+                    .account
+                    .trim()
+                    .parse::<Address>()
+                    .is_ok_and(|account| self.owns_node_bond(&account))
+                {
+                    return Err(StateError::Governance(
+                        "SP_TAGGED_KEY_UPGRADE_REJECTED: the account owns a node bond; \
+                         withdraw it before upgrading the account key"
+                            .to_string(),
+                    ));
+                }
                 let identity = crate::crypto::chain_binding::ChainIdentity::active();
                 let (account, _suite) = crate::accounts::tagged_key::apply_upgrade(
                     &mut self.authorization_declarations,

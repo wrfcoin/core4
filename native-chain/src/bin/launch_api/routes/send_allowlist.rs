@@ -86,6 +86,14 @@ pub async fn submit(
     // nonce or a cooldown now instead of seeing a silent drop.
     {
         let chain = state.blockchain.read().await;
+        if chain.state.classical_signing_disabled(&signed.account, tip.saturating_add(1)) {
+            return envelope_error(
+                &req,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "SEND_ALLOWLIST_REFUSED",
+                "the account has upgraded to a tagged key; a classical signature no longer authorizes its allowlist",
+            );
+        }
         let mut scratch = chain.state.send_allowlists.clone();
         if let Err(error) =
             send_allowlist::apply(&mut scratch, &signed, tip.saturating_add(1), &ChainIdentity::active().chain_id)

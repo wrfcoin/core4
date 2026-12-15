@@ -3318,6 +3318,20 @@ pub(crate) fn admissible_gossip_txs(
         })
         .filter(|tx| oracle_attestation_admissible(state, tx))
         .filter(|tx| forecast_score_admissible(state, tx))
+        // A debit authorized only by a tagged (post-quantum) key proof is
+        // offered to the pool only if that key speaks for the account in
+        // chain state at the next block, as the submit route checks.
+        .filter(|tx| {
+            let ok = wrfcoin_shared_protocol::mempool::tagged_spend_admission::tagged_spend_admissible(
+                state,
+                tx,
+                height.saturating_add(1),
+            );
+            if !ok {
+                log::debug!("P2P tagged-key debit not admitted: the key does not authorize the account");
+            }
+            ok
+        })
         .collect()
 }
 
@@ -6040,6 +6054,59 @@ mod tests {
         let outside = oracle_attestation_tx(&outside_id, &outside_sk, "outside-set", 10);
         pool.add_transaction_with_signing_keys(outside, Some(&chain.state.signing_keys))
             .expect("the pool alone cannot see the oracle set");
+    }
+
+    #[test]
+    fn gossip_refuses_a_debit_whose_only_authorization_is_a_tagged_proof_the_state_does_not_back() {
+        use wrfcoin_shared_protocol::blockchain::transaction::{TransactionType, TransparentTransferPayload};
+        use wrfcoin_shared_protocol::common::types::Address;
+        use wrfcoin_shared_protocol::crypto::signature::{PrivateKey, PublicKey};
+
+        let sk = PrivateKey::from_bytes(&[0x5a; 32]).unwrap();
+        let from = Address::from_public_key(&PublicKey::from_private_key(&sk));
+        let to = Address([0xCD; 20]);
+        let transfer = |payload: &TransparentTransferPayload, tagged: bool| {
+            let mut value = serde_json::to_value(payload).unwrap();
+            if tagged {
+                value.as_object_mut().unwrap().insert(
+                    wrfcoin_shared_protocol::accounts::tagged_key::TAGGED_KEY_AUTH_MEMBER.to_string(),
+                    serde_json::json!({ "public_key": "10", "signature": "10" }),
+                );
+            }
+            let mut tx = Transaction::new(vec![], vec![]);
+            tx.tx_type = TransactionType::Transfer;
+            tx.sender_address = from;
+            tx.nonce = 0;
+            tx.data = Some(serde_json::to_string(&value).unwrap());
+            tx.set_id();
+            tx
+        };
+        let mut payload = TransparentTransferPayload {
+            from: from.to_hex(),
+            to: to.to_hex(),
+            amount: 5,
+            transparent_opt_out: true,
+            opt_out_audit_tag: None,
+            auth_pubkey: None,
+            auth_signature: None,
+            authority: None,
+            authority_signature: None,
+            passkey_auth: None,
+            session_key_auth: None,
+            sponsorship: None,
+        };
+        let tagged_only = transfer(&payload, true);
+        payload.sign_authorization(&sk, 0);
+        let classical = transfer(&payload, false);
+
+        let chain = Blockchain::default();
+        let admitted =
+            super::admissible_gossip_txs(&chain.state, chain.height, vec![tagged_only, classical.clone()]);
+        assert_eq!(
+            admitted.iter().map(|tx| tx.id).collect::<Vec<_>>(),
+            vec![classical.id],
+            "a tagged-only debit the chain state does not back is not offered to the pool"
+        );
     }
 
     #[tokio::test]

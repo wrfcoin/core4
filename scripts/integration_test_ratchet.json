@@ -536,6 +536,14 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "pq_hybrid_sig_v1_admission_binding"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "pq_upgrade_downgrade_lock_paths"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "privacy_legacy_3413"
     },
     {
@@ -1126,6 +1134,10 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "station_owner_tagged_key_upgrade"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "pinned_key_retirement"
     },
     {
@@ -1267,6 +1279,10 @@
     {
       "package": "wrfcoin-shared-protocol",
       "target": "station_registrar_web_v1_preactivation_digest"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "producer_drops_unapplied_governance_txs"
     },
     {
       "package": "wrfcoin-shared-protocol",
