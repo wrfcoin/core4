@@ -16018,6 +16018,55 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn opaque_chain_id_crosses_native_boundaries() {
+        use wrfcoin_cli::forecast_receipt::binding_from_env;
+        use wrfcoin_p2p::{genesis_handshake::GenesisHandshakeMessage, P2pConfig};
+        use wrfcoin_shared_protocol::{
+            blockchain::transaction::transparent_transfer_authorization_message,
+            crypto::{chain_binding::ChainIdentity, domain_signing::declared_chain_identity},
+        };
+
+        if crate::helpers::test_env::isolated_chain_domain(
+            "tests::opaque_chain_id_crosses_native_boundaries", "001", "mainnet", "", "",
+        ) {
+            return;
+        }
+
+        let declared = declared_chain_identity().unwrap();
+        assert_eq!(declared.chain_id, "001");
+        let genesis = ChainIdentity::from_genesis_metadata([
+            ("chain_id", "001"), ("network_id", "mainnet"),
+        ]).unwrap();
+        assert_eq!(ChainIdentity::active(), &genesis);
+
+        let app = test::init_service(test_app(test_state(None))).await;
+        let info: serde_json::Value = test::call_and_read_body_json(
+            &app, test::TestRequest::get().uri("/network/info").to_request(),
+        ).await;
+        assert_eq!(info["chain_id"].as_str(), Some("001"));
+        assert_eq!(info["network_id"].as_str(), Some("mainnet"));
+
+        let config = P2pConfig::default();
+        let hello = GenesisHandshakeMessage::new(
+            config.network_id, config.chain_id, "ab".repeat(32), 2,
+        );
+        let peer = GenesisHandshakeMessage::from_bytes(&hello.to_bytes().unwrap()).unwrap();
+        assert_eq!(peer.chain_id, "001");
+        hello.verify_match(&peer).unwrap();
+        let other = GenesisHandshakeMessage { chain_id: "1".into(), ..peer };
+        assert!(hello.verify_match(&other).is_err());
+
+        let binding = binding_from_env("001", "mainnet").unwrap();
+        assert_eq!(binding.chain_id(), "001");
+        assert!(binding_from_env("1", "mainnet").is_err());
+
+        // Independent length-prefixed bytes, not another call to the encoder.
+        let wallet = transparent_transfer_authorization_message("from", "to", 9, 1);
+        let domain = b"\x03\0\0\x00001\x07\0\0\0mainnet";
+        assert!(wallet.windows(domain.len()).any(|bytes| bytes == domain));
+    }
+
+    #[actix_web::test]
     async fn network_info_includes_network_id_and_chain_id() {
         let state = test_state(None);
         let app = test::init_service(test_app(state.clone())).await;
