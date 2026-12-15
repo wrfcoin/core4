@@ -5343,6 +5343,7 @@ async fn handle_behaviour_event(
                 // the reported link, preserving any parallel TCP/QUIC path.
                 // ConnectionClosed handles cleanup and bootstrap redial.
                 if swarm.close_connection(event.connection) {
+                    wrfcoin_shared_protocol::monitoring::CORE_METRICS.p2p_ping_closes_total.inc();
                     warn!(
                         "Closing connection {} to {} after ping failure: {error}",
                         event.connection, event.peer
