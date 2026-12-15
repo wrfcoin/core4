@@ -19,9 +19,17 @@
 //! - **Outsiders hold under one third of the seats**, so under one third of
 //!   the turns. A *house* producer is one whose `producer_id` is in the
 //!   genesis set (the epoch-0 change); every other member is an outsider.
-//! - **Outsiders are bonded attesters.** An outsider's `producer_id` must be
-//!   an attester identity bound to a live node bond
-//!   (`State::attester_payout_bonds`), so equivocation has a bond to forfeit.
+//! - **Outsider entry policy**, for every outsider in the change:
+//!   - *Tenure*: its `producer_id` is a seated attester identity whose first
+//!     oracle key epoch was activated at least [`ATTESTER_TENURE_SECS`] (90
+//!     days) before the carrying block's header timestamp.
+//!   - *Producer bond*: it holds a producer bond of at least
+//!     [`PRODUCER_BOND_MIN_UNITS`] (10x the node bond). No producer bond exists
+//!     in this release ([`producer_bond_units`] is always `None`), so **every
+//!     outsider seat is refused** until the release that adds producer bonds.
+//!   - *Hardware key*: not checkable on chain. The owner's signature on the
+//!     change is the attestation that each member key is held in a hardware
+//!     key (YubiKey); the owner checks it before signing.
 //!
 //! Replay: a change applies at most once, because its `epoch` must exceed the
 //! last applied one. Inactive (`producer_set_change_v1` not in force at the
@@ -121,7 +129,8 @@ pub enum ProducerSetTxError {
     Invalid(String),
     NoGenesisSet,
     OutsiderShare { outsiders: usize, members: usize },
-    OutsiderUnbonded { producer_id: String },
+    OutsiderTenure { producer_id: String },
+    OutsiderBond { producer_id: String },
 }
 
 impl ProducerSetTxError {
@@ -136,7 +145,8 @@ impl ProducerSetTxError {
             Self::Invalid(_) => "SP_PRODUCER_SET_INVALID",
             Self::NoGenesisSet => "SP_PRODUCER_SET_NO_GENESIS_SET",
             Self::OutsiderShare { .. } => "SP_PRODUCER_SET_OUTSIDER_SHARE",
-            Self::OutsiderUnbonded { .. } => "SP_PRODUCER_SET_OUTSIDER_UNBONDED",
+            Self::OutsiderTenure { .. } => "SP_PRODUCER_SET_OUTSIDER_TENURE",
+            Self::OutsiderBond { .. } => "SP_PRODUCER_SET_OUTSIDER_BOND",
         }
     }
 }
@@ -205,27 +215,39 @@ pub fn check_outsider_share(change: &ProducerSetChange, house: &BTreeSet<String>
     Ok(())
 }
 
-/// The live node bond an attester identity is bound to: bound in
-/// `attester_payout_bonds`, registered with its full principal, not exiting
-/// and not jailed. `None` otherwise.
-pub fn live_bound_bond(state: &State, identity: &str) -> Option<[u8; 32]> {
-    let id = *state.attester_payout_bonds.get(identity)?;
-    let registry = state.node_bond_registry.as_ref()?;
-    let r = registry.registrations.get(&id)?;
-    let jailed = state.node_fraud.as_ref().is_some_and(|f| f.jailed.contains(&id));
-    (r.principal_units == crate::consensus::node_bond_registry::NODE_BOND_UNITS
-        && r.exit_effective_height.is_none()
-        && !jailed)
-        .then_some(id)
+/// Minimum attester tenure for an outside producer: 90 days, in seconds.
+pub const ATTESTER_TENURE_SECS: i64 = 90 * 86_400;
+
+/// Minimum producer bond for an outside producer: 10x the node bond.
+pub const PRODUCER_BOND_MIN_UNITS: u64 = 10 * crate::consensus::node_bond_registry::NODE_BOND_UNITS;
+
+/// The producer bond (in base units) held for `producer_id`. No producer bond
+/// type exists in this release, so this is always `None` and no outsider can
+/// meet [`PRODUCER_BOND_MIN_UNITS`]. The release that adds producer bonds
+/// replaces this (and binds the bond to the seat for as long as it is held).
+pub fn producer_bond_units(_state: &State, _producer_id: &str) -> Option<u64> {
+    None
+}
+
+/// Whether `identity` is a seated attester whose first oracle key epoch was
+/// activated at least [`ATTESTER_TENURE_SECS`] before `block_timestamp`.
+pub fn attester_tenure_met(state: &State, identity: &str, block_timestamp: i64) -> bool {
+    state.oracle_set.contains(identity)
+        && state
+            .signing_keys
+            .earliest_activation(identity, crate::security::key_registry::SigningRole::Oracle)
+            .is_some_and(|since| block_timestamp.saturating_sub(since) >= ATTESTER_TENURE_SECS)
 }
 
 /// Every check against the parent state: the state-free ones, the existing
 /// history rules (future-dated, monotonic, well-formed members), the outsider
-/// share and the outsiders' bonds. Returns the change to append.
+/// share and the outsider entry policy (tenure, then producer bond), judged
+/// at the carrying block's height and header timestamp.
 pub fn validate_against_state(
     state: &State,
     payload: &ProducerSetChangePayload,
     height: u64,
+    block_timestamp: i64,
     identity: &ChainIdentity,
     governance_keys: &[String],
 ) -> Result<ProducerSetChange, ProducerSetTxError> {
@@ -236,8 +258,11 @@ pub fn validate_against_state(
     let house = house_producer_ids(&state.producer_set_history).ok_or(ProducerSetTxError::NoGenesisSet)?;
     check_outsider_share(change, &house)?;
     for m in change.members.iter().filter(|m| !house.contains(&m.producer_id)) {
-        if live_bound_bond(state, &m.producer_id).is_none() {
-            return Err(ProducerSetTxError::OutsiderUnbonded { producer_id: m.producer_id.clone() });
+        if !attester_tenure_met(state, &m.producer_id, block_timestamp) {
+            return Err(ProducerSetTxError::OutsiderTenure { producer_id: m.producer_id.clone() });
+        }
+        if !producer_bond_units(state, &m.producer_id).is_some_and(|units| units >= PRODUCER_BOND_MIN_UNITS) {
+            return Err(ProducerSetTxError::OutsiderBond { producer_id: m.producer_id.clone() });
         }
     }
     Ok(change.clone())

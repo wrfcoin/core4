@@ -231,7 +231,7 @@ async fn run(feature_on: bool) {
     ))
     .unwrap();
     assert!(forced
-        .apply_transitions_batch_at_height(H - 1, vec![StateTransition::ApplyProducerSetChangeTx { payload, block_height: H - 1 }])
+        .apply_transitions_batch_at_height(H - 1, vec![StateTransition::ApplyProducerSetChangeTx { payload, block_height: H - 1, block_timestamp: 0 }])
         .is_err());
     drop(storage);
     std::fs::remove_file(db).unwrap();

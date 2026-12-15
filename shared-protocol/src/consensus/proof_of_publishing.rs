@@ -6843,7 +6843,7 @@ impl ProofOfPublishing {
             TransactionType::ProducerSetChange => {
                 let payload = crate::consensus::producer_set_tx::ProducerSetChangePayload::parse(tx)
                     .ok_or(ConsensusInvariantError::MissingPopPayload { height: block_height, tx_index, tx_type: tx.tx_type })?;
-                Ok(Some(StateTransition::ApplyProducerSetChangeTx { payload, block_height }))
+                Ok(Some(StateTransition::ApplyProducerSetChangeTx { payload, block_height, block_timestamp }))
             },
             TransactionType::ForecastScore => {
                 let payload = crate::consensus::forecast_late_score::ForecastScorePayload::parse(tx)

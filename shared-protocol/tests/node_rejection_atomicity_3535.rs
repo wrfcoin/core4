@@ -860,6 +860,7 @@ fn sweep_transition(ordinal: u32) -> StateTransition {
                 },
             },
             block_height: fixture::A,
+            block_timestamp: 0,
         },
         _ => {
             // Synthetic zero-value fixtures, preserving the original sweep inputs.

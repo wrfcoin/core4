@@ -99,7 +99,7 @@ pub fn extract_transitions(
             // apply arm re-checks every rule and fails closed.
             TransactionType::ProducerSetChange => {
                 if let Some(payload) = wrfcoin_shared_protocol::consensus::producer_set_tx::ProducerSetChangePayload::parse(tx) {
-                    let transition = StateTransition::ApplyProducerSetChangeTx { payload, block_height };
+                    let transition = StateTransition::ApplyProducerSetChangeTx { payload, block_height, block_timestamp };
                     launch_transitions.push(transition.clone()); transitions.push(transition);
                 }
             },

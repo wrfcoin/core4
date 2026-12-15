@@ -53,7 +53,11 @@ pub async fn submit_producer_set_change(
     let (next_height, validity) = {
         let chain = state.blockchain.read().await;
         let next_height = chain.height.saturating_add(1);
-        (next_height, validate_against_state(&chain.state, &payload, next_height, &identity, &keys))
+        // The tenure rule is judged at the carrying block's header timestamp,
+        // which is never earlier than the tip's; the tip's timestamp is the
+        // conservative estimate (a change passing here also passes at apply).
+        let tip_timestamp = chain.blocks().get(&chain.height).map_or(0, |tip| tip.timestamp.timestamp());
+        (next_height, validate_against_state(&chain.state, &payload, next_height, tip_timestamp, &identity, &keys))
     };
     if let Err(e) = validity {
         return envelope_error(

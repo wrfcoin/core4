@@ -1,22 +1,18 @@
 //! `producer_set_change_v1`: owner-signed producer-set changes, applied with
 //! the feature scheduled at `H` (one process-wide schedule, serial lock).
 
-use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use wrfcoin_shared_protocol::blockchain::state::{State, StateTransition};
 use wrfcoin_shared_protocol::common::types::Address;
-use wrfcoin_shared_protocol::consensus::node_bond_registry::{
-    NODE_BOND_UNITS, NodeBondRegistration, NodeBondRegistry,
-};
-use wrfcoin_shared_protocol::consensus::node_share_contracts::{NodeBondAction, NodeBondAuthorization};
 use wrfcoin_shared_protocol::consensus::producer_authority::GovernanceProducers;
 use wrfcoin_shared_protocol::consensus::producer_set::{
     ProducerMember, ProducerSetChange, ProducerSetChangeEnvelope,
 };
 use wrfcoin_shared_protocol::consensus::producer_set_tx::{
-    PRODUCER_SET_CHANGE_MIN_LEAD_BLOCKS, PRODUCER_SET_SIGNING_VERSION, ProducerSetChangePayload, ProducerSetTxError,
-    check_outsider_share, governance_context, house_producer_ids, validate_against_state,
+    ATTESTER_TENURE_SECS, PRODUCER_BOND_MIN_UNITS, PRODUCER_SET_CHANGE_MIN_LEAD_BLOCKS,
+    PRODUCER_SET_SIGNING_VERSION, ProducerSetChangePayload, ProducerSetTxError, attester_tenure_met,
+    check_outsider_share, producer_bond_units, governance_context, house_producer_ids, validate_against_state,
     verify_stateless,
 };
 use wrfcoin_shared_protocol::crypto::chain_binding::{
@@ -25,11 +21,14 @@ use wrfcoin_shared_protocol::crypto::chain_binding::{
 use wrfcoin_shared_protocol::crypto::protocol_support::KNOWN_FEATURES;
 use wrfcoin_shared_protocol::crypto::signature::{PrivateKey, PublicKey};
 use wrfcoin_shared_protocol::governance::schedule_extension::install_schedule_extension_authority_for_tests;
+use wrfcoin_shared_protocol::security::key_registry::SigningRole;
 
 const H: u64 = 10;
 const NAME: &str = "producer_set_change_v1";
 const CHAIN: &str = "psc-test";
 const NETWORK: &str = "testnet";
+/// The carrying blocks' header timestamp in these tests.
+const NOW: i64 = 1_800_000_000;
 
 fn key(seed: u8) -> PrivateKey {
     PrivateKey::from_bytes(&[seed; 32]).unwrap()
@@ -85,7 +84,7 @@ fn signed(change: ProducerSetChange, signer: &PrivateKey, _at: u64) -> ProducerS
 
 fn apply(state: &mut State, payload: ProducerSetChangePayload, height: u64) -> Result<(), String> {
     state
-        .apply_transition(StateTransition::ApplyProducerSetChangeTx { payload, block_height: height })
+        .apply_transition(StateTransition::ApplyProducerSetChangeTx { payload, block_height: height, block_timestamp: NOW })
         .map_err(|e| e.to_string())
 }
 
@@ -93,44 +92,12 @@ fn lead(at: u64) -> u64 {
     at + PRODUCER_SET_CHANGE_MIN_LEAD_BLOCKS
 }
 
-/// A bonded attester `identity` bound to a live node bond.
-fn bond_attester(state: &mut State, identity: &str, id_byte: u8) {
-    let deployment_id = [id_byte; 32];
-    let binding = NodeBondAuthorization {
-        genesis_hash: [0xAB; 32],
-        deployment_id,
-        owner_account: Address([0x70; 20]),
-        escrow_account: Address([0x71; 20]),
-        payout_account: Address([0x72; 20]),
-        server_key: [0x73; 32],
-        consumer_key: [0x74; 32],
-        service_alias: "bonded".into(),
-        action: NodeBondAction::Deposit,
-        amount_units: NODE_BOND_UNITS,
-        expected_nonce: 0,
-        effective_epoch: 1,
-    };
-    let registry = state.node_bond_registry.get_or_insert_with(|| NodeBondRegistry {
-        activation_height: 1,
-        genesis_hash: [0xAB; 32],
-        block_height: 0,
-        lifecycle_tx_count: 0,
-        sequence: 0,
-        registrations: BTreeMap::new(),
-        frozen_epochs: BTreeMap::new(),
-    });
-    registry.registrations.insert(
-        deployment_id,
-        NodeBondRegistration {
-            binding,
-            pending_binding: None,
-            registered_epoch: 0,
-            last_change_epoch: 0,
-            exit_effective_height: None,
-            principal_units: NODE_BOND_UNITS,
-        },
-    );
-    state.attester_payout_bonds.insert(identity.into(), deployment_id);
+/// Seat `identity` as an attester whose first oracle key epoch activated at
+/// `since` (unix seconds).
+fn seat_attester(state: &mut State, identity: &str, since: i64) {
+    state.oracle_set.insert(identity.into());
+    let key_hex = PublicKey::from_private_key(&key(0x77)).to_hex();
+    state.signing_keys.register_key_epoch(identity, SigningRole::Oracle, 0, key_hex, since).unwrap();
 }
 
 #[test]
@@ -186,7 +153,7 @@ fn refusals_signer_chain_lead_and_outsiders() {
 
     // Not a governance key.
     let p = signed(ProducerSetChange::new(1, lead(H), two_house()), &key(0x61), H);
-    assert_eq!(validate_against_state(&state, &p, H, &id, &keys), Err(ProducerSetTxError::NotAGovernanceKey));
+    assert_eq!(validate_against_state(&state, &p, H, NOW, &id, &keys), Err(ProducerSetTxError::NotAGovernanceKey));
     // Signed under a different chain identity: refused.
     let other = ProducerSetChangePayload {
         envelope: ProducerSetChangeEnvelope::sign(
@@ -196,7 +163,7 @@ fn refusals_signer_chain_lead_and_outsiders() {
             PRODUCER_SET_SIGNING_VERSION,
         ),
     };
-    assert_eq!(validate_against_state(&state, &other, H, &id, &keys), Err(ProducerSetTxError::BadSignature));
+    assert_eq!(validate_against_state(&state, &other, H, NOW, &id, &keys), Err(ProducerSetTxError::BadSignature));
     // Signed in the V1 frame: refused (envelopes are verified in the V2 frame).
     let v1 = ProducerSetChangePayload {
         envelope: ProducerSetChangeEnvelope::sign(
@@ -206,14 +173,14 @@ fn refusals_signer_chain_lead_and_outsiders() {
             SigningProtocolVersion::V1,
         ),
     };
-    assert_eq!(validate_against_state(&state, &v1, H, &id, &keys), Err(ProducerSetTxError::BadSignature));
+    assert_eq!(validate_against_state(&state, &v1, H, NOW, &id, &keys), Err(ProducerSetTxError::BadSignature));
     // Tampered after signing.
     let mut tampered = signed(ProducerSetChange::new(1, lead(H), two_house()), &governance(), H);
     tampered.envelope.change.members.push(member(4, "house-d"));
-    assert_eq!(validate_against_state(&state, &tampered, H, &id, &keys), Err(ProducerSetTxError::BadSignature));
+    assert_eq!(validate_against_state(&state, &tampered, H, NOW, &id, &keys), Err(ProducerSetTxError::BadSignature));
     // Run-up shorter than one epoch.
     let p = signed(ProducerSetChange::new(1, lead(H) - 1, two_house()), &governance(), H);
-    assert!(matches!(validate_against_state(&state, &p, H, &id, &keys), Err(ProducerSetTxError::LeadTooShort { .. })));
+    assert!(matches!(validate_against_state(&state, &p, H, NOW, &id, &keys), Err(ProducerSetTxError::LeadTooShort { .. })));
     // One outsider among three seats is one third: refused.
     let p = signed(
         ProducerSetChange::new(1, lead(H), vec![member(1, "house-a"), member(2, "house-b"), member(7, "outsider")]),
@@ -221,42 +188,55 @@ fn refusals_signer_chain_lead_and_outsiders() {
         H,
     );
     assert_eq!(
-        validate_against_state(&state, &p, H, &id, &keys),
+        validate_against_state(&state, &p, H, NOW, &id, &keys),
         Err(ProducerSetTxError::OutsiderShare { outsiders: 1, members: 3 })
     );
-    // One outsider among four, but not a bonded attester: refused.
+    // One outsider among four, not a seated attester: refused on tenure.
     let mut four = house();
     four.push(member(7, "outsider"));
     let p = signed(ProducerSetChange::new(1, lead(H), four), &governance(), H);
     assert_eq!(
-        validate_against_state(&state, &p, H, &id, &keys),
-        Err(ProducerSetTxError::OutsiderUnbonded { producer_id: "outsider".into() })
+        validate_against_state(&state, &p, H, NOW, &id, &keys),
+        Err(ProducerSetTxError::OutsiderTenure { producer_id: "outsider".into() })
     );
 }
 
 #[test]
-fn a_bonded_attester_takes_a_fourth_seat_but_not_a_fifth() {
+fn outsider_entry_policy_tenure_then_a_producer_bond_no_outsider_seated_in_this_release() {
     let _g = install();
-    let mut state = genesis_state();
-    bond_attester(&mut state, "outsider-1", 0x41);
-    bond_attester(&mut state, "outsider-2", 0x42);
+    let (id, keys) = governance_context().unwrap();
     let mut four = house();
-    four.push(member(7, "outsider-1"));
-    apply(&mut state, signed(ProducerSetChange::new(1, lead(H), four.clone()), &governance(), H), H)
-        .expect("3 house + 1 bonded outsider");
-    let mut five = four;
-    five.push(member(8, "outsider-2"));
-    let err = apply(&mut state, signed(ProducerSetChange::new(2, lead(H) + 1, five), &governance(), H), H).unwrap_err();
-    assert!(err.contains("SP_PRODUCER_SET_OUTSIDER_SHARE"), "2 of 5 is not under one third: {err}");
-    // An exiting bond no longer qualifies.
-    let mut state2 = genesis_state();
-    bond_attester(&mut state2, "outsider-1", 0x41);
-    let id = state2.attester_payout_bonds["outsider-1"];
-    state2.node_bond_registry.as_mut().unwrap().registrations.get_mut(&id).unwrap().exit_effective_height = Some(99);
-    let mut four = house();
-    four.push(member(7, "outsider-1"));
-    let err = apply(&mut state2, signed(ProducerSetChange::new(1, lead(H), four), &governance(), H), H).unwrap_err();
-    assert!(err.contains("SP_PRODUCER_SET_OUTSIDER_UNBONDED"), "{err}");
+    four.push(member(7, "outsider"));
+    let change = || signed(ProducerSetChange::new(1, lead(H), four.clone()), &governance(), H);
+
+    // Attester for one second less than 90 days: tenure refused.
+    let mut short = genesis_state();
+    seat_attester(&mut short, "outsider", NOW - ATTESTER_TENURE_SECS + 1);
+    assert!(!attester_tenure_met(&short, "outsider", NOW));
+    assert_eq!(
+        validate_against_state(&short, &change(), H, NOW, &id, &keys),
+        Err(ProducerSetTxError::OutsiderTenure { producer_id: "outsider".into() })
+    );
+    // Key registered but no longer in the attester set: refused on tenure.
+    let mut unseated = genesis_state();
+    seat_attester(&mut unseated, "outsider", NOW - ATTESTER_TENURE_SECS);
+    unseated.oracle_set.remove("outsider");
+    assert!(!attester_tenure_met(&unseated, "outsider", NOW));
+
+    // Exactly 90 days: tenure met, but no producer bond exists in this
+    // release, so the seat is still refused (owner Q1: producer bond first).
+    let mut long = genesis_state();
+    seat_attester(&mut long, "outsider", NOW - ATTESTER_TENURE_SECS);
+    assert!(attester_tenure_met(&long, "outsider", NOW));
+    assert_eq!(producer_bond_units(&long, "outsider"), None);
+    assert_eq!(PRODUCER_BOND_MIN_UNITS, 10 * wrfcoin_shared_protocol::consensus::node_bond_registry::NODE_BOND_UNITS);
+    assert_eq!(
+        validate_against_state(&long, &change(), H, NOW, &id, &keys),
+        Err(ProducerSetTxError::OutsiderBond { producer_id: "outsider".into() })
+    );
+    let err = apply(&mut long, change(), H).unwrap_err();
+    assert!(err.contains("SP_PRODUCER_SET_OUTSIDER_BOND"), "{err}");
+    assert_eq!(long.producer_set_history.len(), 1, "nothing appended");
 }
 
 #[test]
@@ -273,4 +253,21 @@ fn outsider_share_rule_is_strictly_under_one_third() {
     assert!(check_outsider_share(&set(1, 3), &house_ids).is_ok()); // 1/4
     assert!(check_outsider_share(&set(1, 2), &house_ids).is_err()); // 1/3
     assert!(check_outsider_share(&set(2, 3), &house_ids).is_err()); // 2/5
+}
+
+#[test]
+fn relay_gate_opens_at_the_first_eligible_height() {
+    use wrfcoin_shared_protocol::consensus::producer_set_tx::producer_set_change_transaction;
+    use wrfcoin_shared_protocol::mempool::feature_gated_kind_inactive;
+    let _g = install();
+    let tx = producer_set_change_transaction(
+        signed(ProducerSetChange::new(1, lead(H), house()), &governance(), H).envelope,
+    );
+    // `next_height` is the relaying node's tip + 1.
+    assert!(feature_gated_kind_inactive(&tx, H - 1), "a node at tip H - 2 does not relay it");
+    assert!(!feature_gated_kind_inactive(&tx, H), "a node at tip H - 1 relays it (first eligible block)");
+    assert!(!feature_gated_kind_inactive(&tx, H + 1));
+    let mut transfer = tx.clone();
+    transfer.tx_type = wrfcoin_shared_protocol::blockchain::transaction::TransactionType::Transfer;
+    assert!(!feature_gated_kind_inactive(&transfer, H - 1), "ungated kinds are untouched");
 }

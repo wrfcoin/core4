@@ -5671,12 +5671,12 @@ impl State {
                 })?;
                 self.producer_set_history.push(change);
             },
-            StateTransition::ApplyProducerSetChangeTx { payload, block_height } => {
+            StateTransition::ApplyProducerSetChangeTx { payload, block_height, block_timestamp } => {
                 use crate::consensus::producer_set_tx::{governance_context, validate_against_state};
                 let (identity, keys) = governance_context().ok_or_else(|| {
                     StateError::Governance("SP_PRODUCER_SET_NO_AUTHORITY".into())
                 })?;
-                let change = validate_against_state(self, &payload, block_height, &identity, &keys)
+                let change = validate_against_state(self, &payload, block_height, block_timestamp, &identity, &keys)
                     .map_err(|e| StateError::Governance(e.to_string()))?;
                 self.producer_set_history.push(change);
             },
@@ -12515,6 +12515,9 @@ pub enum StateTransition {
     ApplyProducerSetChangeTx {
         payload: crate::consensus::producer_set_tx::ProducerSetChangePayload,
         block_height: u64,
+        /// The carrying block's header timestamp (unix seconds): the outsider
+        /// tenure rule is judged at it.
+        block_timestamp: i64,
     },
 }
 
