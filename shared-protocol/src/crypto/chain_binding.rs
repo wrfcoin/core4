@@ -48,7 +48,6 @@ pub const SIGNING_PROTOCOL_VERSION_ENV: &str = "WRFCOIN_SIGNING_PROTOCOL_VERSION
 
 /// Key under which the genesis block records its chain id.
 pub const GENESIS_CHAIN_ID_KEY: &str = "chain_id";
-
 /// Optional faucet sink recorded in block 1. Absence or an invalid address
 /// leaves the faucet slice unclaimed; followers never consult local config.
 pub const GENESIS_FAUCET_ADDRESS_KEY: &str = "faucet_address";
@@ -183,6 +182,9 @@ pub fn validate_testnet_genesis(block: &crate::blockchain::block::Block) -> Resu
             block.metadata.get(GENESIS_CHAIN_ID_KEY).map_or("", String::as_str),
             block.metadata.get(GENESIS_NETWORK_ID_KEY).map_or("", String::as_str),
         )?;
+        if block.metadata.get(GENESIS_CHAIN_ID_KEY).is_some_and(|id| id == super::mainnet::CHAIN_ID) {
+            return super::mainnet::validate_genesis(block);
+        }
     }
     if block.height != 1
         || block.metadata.get(GENESIS_NETWORK_ID_KEY).map(String::as_str) != Some("testnet")
@@ -3136,6 +3138,12 @@ pub fn resolve_uncut_chain_protocol_with_schedule(
     schedule_raw: Option<&str>,
 ) -> Result<UncutChainProtocol, Box<dyn std::error::Error + Send + Sync>> {
     super::mainnet::validate_identity(&identity.chain_id, &identity.network_id)?;
+    if identity.chain_id == super::mainnet::CHAIN_ID {
+        if configured != Some(SigningProtocolVersion::V2) {
+            return Err("mainnet requires explicit V2 signing".into());
+        }
+        super::mainnet::validate_schedule(schedule_raw.unwrap_or_default())?;
+    }
     if identity.network_id == "testnet" && identity.chain_id != "777"
         && schedule_raw.is_none_or(|raw| raw.trim().is_empty()) {
         return Err("new testnet cut requires WRFCOIN_GENESIS_ACTIVATION_SCHEDULE".into());
