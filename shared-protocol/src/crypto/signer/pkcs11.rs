@@ -1185,7 +1185,8 @@ mod tests {
     /// the context, its function list and the split-sign entry points must all
     /// be copy `a`'s single load: exactly one instance of the module is loaded,
     /// the context's function table is that load's, every entry point lies in
-    /// that module handle, and split signing does not open the path again.
+    /// that module handle, split signing does not open the path again, and the
+    /// module is held by that one load only (releasing one reference unloads it).
     #[cfg(windows)]
     #[test]
     #[ignore = "needs a PKCS#11 module fixture; run by the Windows CI job with --ignored"]
@@ -1297,6 +1298,25 @@ mod tests {
                 "{name} is not in the module the context was built from"
             );
         }
+
+        // The module is held by exactly one load. Windows hands an already-loaded
+        // module back for the same path string, so a second open of the path is not
+        // visible as a second instance, only as a second reference: releasing the one
+        // reference the context's load holds must unload the module. (Last step: the
+        // cached context is unusable after this; the test process ends here.)
+        // SAFETY: `hmodule` is that load's handle; nothing in this test uses the module after.
+        let freed = unsafe {
+            windows_sys::Win32::Foundation::FreeLibrary(
+                entry_points.hmodule as windows_sys::Win32::Foundation::HMODULE,
+            )
+        };
+        assert!(freed != 0, "FreeLibrary failed");
+        let still_loaded = loaded_modules_named(&file);
+        assert!(
+            still_loaded.is_empty(),
+            "the module is still loaded after its one reference was released: the path was \
+             opened more than once ({still_loaded:?})"
+        );
     }
 
     /// Handles of every loaded module in this process whose file name is `file`.
