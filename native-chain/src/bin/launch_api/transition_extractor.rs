@@ -497,7 +497,16 @@ pub fn extract_transitions(
         }
     }
 
-    let settlement_start = transitions.len();
+    // On mainnet, defer both claims until after the station decisions.
+    // Legacy chains append them here, preserving the original WAL order.
+    let mut after_station = Vec::new();
+    let settlements = if state.station_scaled_settlement() || (block_height == 1 &&
+        wrfcoin_shared_protocol::crypto::chain_binding::GenesisEmissionConfig::from_block(block)
+            .is_some_and(|c| c.uses_headroom())) {
+        &mut after_station
+    } else {
+        &mut transitions
+    };
     // Phase B: the header key authorizes roster lookup; the metadata is checked
     // against that derivation before any Producer slice is charged.
     if let Some(encoded) = block.metadata.get(
@@ -506,56 +515,24 @@ pub fn extract_transitions(
         if let Ok(record) = serde_json::from_str::<
             wrfcoin_shared_protocol::oracle::attestation::ProducerSettlementRecord,
         >(encoded) {
-            transitions.push(StateTransition::ApplyProducerSettlement {
+            settlements.push(StateTransition::ApplyProducerSettlement {
                 producer_pubkey: block.producer_pubkey, record,
             });
         }
     }
 
-    // ADR-003 Phase A attester settlements (#2846), serialized by the producer
-    // in `stage_attester_settlements`.
-    //
-    // THE METADATA IS A CLAIM, NOT AN AUTHORIZATION. What a follower genuinely
-    // cannot recover from post-state is WHICH decisions crossed their threshold
-    // in this block: that needs the pre-transition quorum snapshot, and
-    // `AttestationSet::add` REPLACES an oracle's record so a re-attestation is
-    // indistinguishable from a first vote afterwards. That — and only that — is
-    // what these records carry authority over.
-    //
-    // Who gets paid and how much is DERIVED from the follower's own state by
-    // `State::derive_attester_settlements`, and a record that does not match is
-    // rejected. Trusting the record here would let a producer write a canonical,
-    // in-slice settlement for an invented decision paying arbitrary addresses:
-    // every peer would replay it identically, so the state roots would agree and
-    // the E(t) bound would hold, and the payment would still be theft.
-    //
-    // Staged BEFORE the reward entries to match the producer's batch order.
+    // The applier rederives the entire decision set, payees and amounts
+    // from chain state before accepting the producer's claim.
     if let Some(settlements_json) = block.metadata.get(ATTESTER_SETTLEMENTS_METADATA_KEY) {
         match serde_json::from_str::<Vec<AttesterSettlementRecord>>(settlements_json) {
             Ok(records) if !records.is_empty() => {
                 // One transition for the whole block: ADR-003 rule 5 divides the
                 // attester slice ACROSS decisions, so the apply path has to see
                 // them together to derive — and therefore to CHECK — the split.
-                transitions.push(StateTransition::ApplyAttesterSettlements { records });
+                settlements.push(StateTransition::ApplyAttesterSettlements { records });
             },
             Ok(_) => {},
             Err(error) => {
-                // Deferral, not loss — and the earlier version of this comment
-                // was WRONG about why (#2846 review 2).
-                //
-                // It claimed unparsable metadata "cannot be distinguished here
-                // from a block that simply settles nothing". That is false at
-                // this call site: `apply_p2p_block_at` calls
-                // `extract_transitions(&chain.state, &block, ..)` BEFORE
-                // mutating state, so a follower holds both the pre-state quorum
-                // snapshot and the ordered block — consensus inputs, not local
-                // timing. It could tell.
-                //
-                // Worse, the branch called itself "conservative" when it was
-                // PERMANENT: the crossing block used to be the only block that
-                // could ever pay a decision, so skipping here DESTROYED the
-                // payment rather than postponing it.
-                //
                 // Mainnet closes any unpaid crossing at finalization. On
                 // legacy chains the existing durable obligation remains.
                 log::warn!(
@@ -567,7 +544,6 @@ pub fn extract_transitions(
         }
     }
 
-    let settlement_count = transitions.len() - settlement_start;
     // Contribution/forecast reward transitions serialized by the miner into
     // block metadata (see process_contribution_rewards in proof_of_publishing.rs).
     if let Some(entries_json) = block.metadata.get(REWARD_ENTRIES_METADATA_KEY) {
@@ -588,13 +564,7 @@ pub fn extract_transitions(
         }
     }
 
-    // WAL and live replay must see paid station credits before either
-    // settlement, but preserve the original transition bytes on testnets.
-    if state.station_scaled_settlement() || (block_height == 1 &&
-        wrfcoin_shared_protocol::crypto::chain_binding::GenesisEmissionConfig::from_block(block)
-            .is_some_and(|c| c.uses_headroom())) {
-        transitions[settlement_start..].rotate_left(settlement_count);
-    }
+    transitions.extend(after_station);
     transitions
 }
 

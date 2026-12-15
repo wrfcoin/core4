@@ -331,16 +331,19 @@ async fn station_earnings_drive_both_settlements() {
     use wrfcoin_native_chain::storage::{DEFAULT_CHECKPOINT_INTERVAL, Storage};
     let directory = tempfile::tempdir().unwrap();
     let db = directory.path().join("station.redb");
-    let mut storage = Storage::open(&db, DEFAULT_CHECKPOINT_INTERVAL).unwrap();
+    // Exercise a real checkpoint in the short CI run too.
+    let long = std::env::var_os("WRFCOIN_LONG_STATION_TEST").is_some();
+    let interval = if long {
+        DEFAULT_CHECKPOINT_INTERVAL
+    } else {
+        20
+    };
+    let mut storage = Storage::open(&db, interval).unwrap();
     let mut wal = follower.state.clone();
     let mut queue = vec![];
     let mut accounts = vec![Address([4; 20]), sponsor, Address([6; 20])];
     accounts.extend((12..=26).chain([30, 31, 32]).map(addr));
-    let last_height = if std::env::var_os("WRFCOIN_LONG_STATION_TEST").is_some() {
-        360u64
-    } else {
-        22u64
-    };
+    let last_height = if long { 360u64 } else { 22u64 };
     for h in 1..=last_height {
         let now = 1800000000 + ((h - 1) * 14400) as i64;
         clock.seconds.store(now, Ordering::SeqCst);
@@ -469,19 +472,41 @@ async fn station_earnings_drive_both_settlements() {
             h,
             block.timestamp.timestamp(),
         );
+        let checkpoint = storage.checkpoint_state_bytes(h, state).unwrap();
+        let due = storage.needs_checkpoint(h);
+        assert_eq!(checkpoint.is_some(), due, "checkpoint at {h}");
         storage
-            .persist_block(block.clone(), steps, None)
+            .persist_block(block.clone(), steps.clone(), checkpoint)
             .await
             .unwrap();
-        if h == 20 {
+        if h == 20 || due {
             drop(storage);
-            storage = Storage::open(&db, DEFAULT_CHECKPOINT_INTERVAL).unwrap();
+            storage = Storage::open(&db, interval).unwrap();
         }
-        let rows = storage.load_wal_transitions_range(h, h).unwrap();
-        wal.apply_transitions_batch_at_height(h, rows.into_iter().map(|(_, t)| t))
-            .unwrap();
+        // A successful checkpoint can prune WAL rows through this height.
+        // Still verify the extracted batch against its parent before resuming
+        // from the persisted checkpoint.
+        let replay = if due {
+            steps
+        } else {
+            storage
+                .load_wal_transitions_range(h, h)
+                .unwrap()
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect()
+        };
+        wal.apply_transitions_batch_at_height(h, replay).unwrap();
         wal.apply_block_finalization_checked(&block)
             .unwrap_or_else(|e| panic!("WAL height {h}: {e}"));
+        assert_eq!(wal.state_root, state.state_root);
+        if due {
+            wal = storage
+                .load_checkpoint_at(h)
+                .unwrap()
+                .expect("durable checkpoint");
+            wal.recalculate_state_root();
+        }
         assert_eq!(wal.state_root, state.state_root);
         assert_eq!(wal.mainnet_supply(), state.mainnet_supply());
         verify.set_verification_parent(&follower.state);
