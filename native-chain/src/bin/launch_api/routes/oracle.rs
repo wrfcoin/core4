@@ -897,7 +897,10 @@ pub struct PendingAttestationObservation {
     /// The attester recomputes a reveal's `pressure_sea_level_hpa` from the
     /// raw `pressure_hpa` and this elevation before trusting it. Read-only,
     /// off-consensus context, like `provenance_class`; older attesters ignore
-    /// the field.
+    /// the field. Only the node operator and the attester (Oracle role) get
+    /// it: exact elevation plus the public 0.1 degree cell narrows a station
+    /// to one contour line, so every other role (Reader, Contributor,
+    /// Registrar) gets `None`, as on the per-station read and the station list.
     // determinism-ok: read-only API echo of the registry's Option<f64> elevation; nothing here is consensus arithmetic
     pub elevation_meters: Option<f64>,
     /// #3240: the registered station's location, so a service-side
@@ -1110,6 +1113,9 @@ pub async fn get_pending_attestations(
     // Exact coordinates only for the node operator; everyone else, attesters
     // included, gets the public 0.1 degree grid.
     let exact_location = caller == ApiRole::Operator;
+    // Exact registered elevation (#3285) only for the node operator and the
+    // attester (Oracle role), which recomputes sea-level pressure against it.
+    let exact_elevation = matches!(caller, ApiRole::Operator | ApiRole::Oracle);
     // The local attester polls here with its Oracle-role token: the status
     // page reads this as "the attester is running".
     if caller == ApiRole::Oracle {
@@ -1202,7 +1208,11 @@ pub async fn get_pending_attestations(
         let provenance_class = registered_station
             .map(|s| s.provenance_class)
             .unwrap_or_default();
-        let elevation_meters = registered_station.and_then(|s| s.location.elevation_meters);
+        let elevation_meters = if exact_elevation {
+            registered_station.and_then(|s| s.location.elevation_meters)
+        } else {
+            None
+        };
         let station_location =
             registered_station.and_then(|s| PendingStationLocation::for_caller(&s.location, exact_location));
         let observation = PendingAttestationObservation {
@@ -1266,7 +1276,11 @@ pub async fn get_pending_attestations(
         let provenance_class = registered_station
             .map(|s| s.provenance_class)
             .unwrap_or_default();
-        let elevation_meters = registered_station.and_then(|s| s.location.elevation_meters);
+        let elevation_meters = if exact_elevation {
+            registered_station.and_then(|s| s.location.elevation_meters)
+        } else {
+            None
+        };
         let station_location =
             registered_station.and_then(|s| PendingStationLocation::for_caller(&s.location, exact_location));
         observations.push(PendingAttestationObservation {

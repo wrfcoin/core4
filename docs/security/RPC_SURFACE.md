@@ -230,8 +230,9 @@ within that cell keeps the old DEM elevation. Note that
 `GET /transactions/station/registrations/{station_id}` does **not** return
 location, so this is the first dedicated HTTP read of it. That is why it is
 coarsened rather than echoed. (`elevation_meters`, added to the same entries by
-#3285 for the sea-level pressure recompute, is vertical only and carries no
-horizontal position.) The field is unsigned and
+#3285 for the sea-level pressure recompute, is served exactly only to the
+Operator and Oracle tokens; every other token gets `null`, because exact
+elevation inside a known 0.1° cell narrows a station to one contour line.) The field is unsigned and
 read-only, and it is derived from existing state. It is not part of any
 transaction, signing preimage or state root, and the method/path/handler triple
 is unchanged.

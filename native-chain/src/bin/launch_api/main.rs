@@ -18409,6 +18409,66 @@ mod tests {
         }
     }
 
+    /// Exact registered elevation (#3285) plus the public 0.1 degree cell
+    /// narrows a station to one contour line, so the pending surface gives it
+    /// only to the node operator and the attester (Oracle role), which
+    /// recomputes sea-level pressure against it. Reader, Contributor and the
+    /// registrar's scoped token get `null`, as on the per-station read.
+    #[actix_web::test]
+    async fn pending_attestations_give_exact_elevation_only_to_the_operator_and_oracle() {
+        let state = test_state(None);
+        // PWS-A is seeded from canonical_station_2780: elevation 350 m.
+        seed_station_list_3342(&state, &["PWS-A"]).await;
+        let station_id = "PWS-A";
+        let nonce = "elevation-roles-nonce";
+        let timestamp = 1_700_000_000_i64;
+        let data = json!({ "pressure_hpa": 1001.5 });
+        let commit_id =
+            Transaction::compute_commit_id(&data, nonce, station_id, timestamp, "weather_observation");
+        let mut reveal = age_test_entry("elevation-roles-reveal");
+        reveal.tx_type = TransactionType::ContributionReveal;
+        reveal.sender_address = Address::new([0x5c; 20]);
+        reveal.data = Some(
+            json!({
+                "commit_id": commit_id,
+                "station_id": station_id,
+                "timestamp": timestamp,
+                "contribution_type": "weather_observation",
+                "data": data,
+                "nonce": nonce,
+            })
+            .to_string(),
+        );
+        reveal.set_id();
+        state.mempool.write().await.add_transaction(reveal).expect("reveal admitted");
+        let app = test::init_service(test_app(state)).await;
+
+        let cases: [(&str, &str, bool); 5] = [
+            ("reader", TEST_READER_TOKEN, false), // secret-leak-ok: test-only constant token
+            ("contributor", TEST_CONTRIBUTOR_TOKEN, false), // secret-leak-ok: test-only constant token
+            ("registrar", TEST_REGISTRAR_TOKEN, false), // secret-leak-ok: test-only constant token
+            ("oracle", TEST_ORACLE_TOKEN, true), // secret-leak-ok: test-only constant token
+            ("operator", TEST_OPERATOR_TOKEN, true), // secret-leak-ok: test-only constant token
+        ];
+        for (role, token, exact) in cases {
+            let (status, body) =
+                get_station_list_3342!(&app, "/transactions/oracle/pending", Some(token));
+            assert_eq!(status, StatusCode::OK, "{role}");
+            let entry = body["observations"]
+                .as_array()
+                .expect("observations array")
+                .iter()
+                .find(|o| o["station_id"] == station_id)
+                .cloned()
+                .unwrap_or_else(|| panic!("{role}: the reveal must be listed"));
+            if exact {
+                assert_eq!(entry["elevation_meters"], 350.0, "{role}: {entry}");
+            } else {
+                assert!(entry["elevation_meters"].is_null(), "{role}: {entry}");
+            }
+        }
+    }
+
     /// #3343 review: a tiny page must not collect or sort the registry. With
     /// limit = 1 over 20,000 stations the selection heap never holds more than
     /// 2 entries and uses O(n) comparisons, far below a full sort (~n log2 n).
@@ -18598,8 +18658,9 @@ mod tests {
         );
         assert_eq!(body["provenance_class"], "real");
         assert_eq!(body["is_active"], true);
-        // #3285: the registered elevation, for the collectors' sea-level key.
-        assert_eq!(body["elevation_meters"], 350.0);
+        // #3285: the registered elevation is the operator's only (see
+        // canonical_station_reader_gives_exact_elevation_to_the_operator_only).
+        assert!(body["elevation_meters"].is_null(), "{body}");
         assert_eq!(body["observed_at_height"], 150);
         assert_eq!(body["settled_height"], 120);
         assert_eq!(body["state_root_hex"], expected_root);
@@ -18811,6 +18872,53 @@ mod tests {
         assert_eq!(body["error"]["code"], "OWNER_TX_FEATURE_NOT_ACTIVE");
     }
 
+    /// Exact elevation plus the public 0.1 degree cell narrows a station to
+    /// one contour line, so the per-station read gives it to the node
+    /// operator's token only; Reader and the registrar's scoped token get
+    /// `null`, as on the station list.
+    #[actix_web::test]
+    async fn canonical_station_reader_gives_exact_elevation_to_the_operator_only() {
+        use wrfcoin_shared_protocol::station_registry::ContributionProvenanceClass;
+
+        let state = test_state(None);
+        {
+            let mut blockchain = state.blockchain.write().await;
+            blockchain
+                .apply_state_transition(StateTransition::ApplyStationRegistration {
+                    station: canonical_station_2780(
+                        "0x465230af3383c16d024c5f4b87ed2d1b595be148",
+                        ContributionProvenanceClass::Real,
+                        true,
+                    ),
+                })
+                .expect("canonical station transition should apply");
+        }
+        let app = test::init_service(test_app(state)).await;
+        for (token, expect_exact) in [
+            (TEST_OPERATOR_TOKEN, true),
+            (TEST_READER_TOKEN, false),
+            (TEST_REGISTRAR_TOKEN, false),
+            (TEST_ORACLE_TOKEN, false),
+        ] {
+            let response = test::call_service(
+                &app,
+                test::TestRequest::get()
+                    .uri("/transactions/station/registrations/PWS-EXAMPLE-AMBIENT-01")
+                    .insert_header(("Authorization", format!("Bearer {token}"))) // secret-leak-ok: a test-only constant token, never a real credential
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{token}"); // secret-leak-ok: the role name of a test-only constant token
+            let body: serde_json::Value = test::read_body_json(response).await;
+            assert_eq!(body["station_id"], "PWS-EXAMPLE-AMBIENT-01", "{token}"); // secret-leak-ok: the role name of a test-only constant token
+            if expect_exact {
+                assert_eq!(body["elevation_meters"], 350.0, "{token}: {body}"); // secret-leak-ok: the role name of a test-only constant token
+            } else {
+                assert!(body["elevation_meters"].is_null(), "{token}: {body}"); // secret-leak-ok: the role name of a test-only constant token
+            }
+        }
+    }
+
     /// #3285: a station registered without an elevation reports `null`, so
     /// a collector submits no sea-level pressure key rather than guessing.
     #[actix_web::test]
@@ -18835,7 +18943,7 @@ mod tests {
             &app,
             test::TestRequest::get()
                 .uri("/transactions/station/registrations/PWS-EXAMPLE-AMBIENT-01")
-                .insert_header(("Authorization", format!("Bearer {TEST_READER_TOKEN}"))) // secret-leak-ok: a test-only constant token, never a real credential
+                .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}"))) // secret-leak-ok: a test-only constant token, never a real credential
                 .to_request(),
         )
         .await;
@@ -19616,6 +19724,12 @@ mod tests {
             assert!(
                 routes.iter().any(|(m, p)| m == allowed.0 && p == allowed.1),
                 "REGISTRAR_ROUTES names {allowed:?}, which routes/mod.rs does not register"
+            );
+        }
+        for budget_only in crate::helpers::REGISTRAR_BUDGET_ONLY_ROUTES {
+            assert!(
+                routes.iter().any(|(m, p)| m == budget_only.0 && p == budget_only.1),
+                "REGISTRAR_BUDGET_ONLY_ROUTES names {budget_only:?}, which routes/mod.rs does not register"
             );
         }
         let mut refused = 0;

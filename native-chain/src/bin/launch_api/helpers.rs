@@ -378,7 +378,8 @@ pub fn principal_for_token<'a>(
 /// (`WRFCOIN_REGISTRAR_TOKEN`, [`ApiRole::Registrar`]) is admitted on. They are
 /// the node calls the station registrar service makes (infra
 /// `testnet/services/station-registrar/server.js`), minus `GET /network/info`,
-/// which takes no token at all. Patterns are compared against actix's matched
+/// which takes no token at all (there the token earns only the rate budget:
+/// [`REGISTRAR_BUDGET_ONLY_ROUTES`]). Patterns are compared against actix's matched
 /// resource pattern, so a path parameter can never widen the list. Any other
 /// route that checks a role answers the registrar token with 403.
 pub const REGISTRAR_ROUTES: &[(&str, &str)] = &[
@@ -395,11 +396,22 @@ pub const REGISTRAR_ROUTES: &[(&str, &str)] = &[
     ("GET", "/transactions/oracle/pending"),
 ];
 
+/// Public routes the registrar service also reads on every request and tick.
+/// The registrar token earns the authenticated rate BUDGET on them, so its
+/// reads are not counted against the anonymous per-IP limit shared with
+/// everything else from its address. They are NOT in [`REGISTRAR_ROUTES`]: the
+/// token gains no role on them (they check none).
+pub const REGISTRAR_BUDGET_ONLY_ROUTES: &[(&str, &str)] = &[("GET", "/network/info")];
+
 /// The same list matched against a raw method and path (no query), for code
 /// that runs before routing (the rate limiter): each `{param}` in a pattern
 /// matches exactly one non-empty path segment.
 pub fn registrar_path_allowed(method: &str, path: &str) -> bool {
-    REGISTRAR_ROUTES.iter().any(|(allowed_method, pattern)| {
+    route_list_matches(REGISTRAR_ROUTES, method, path)
+}
+
+fn route_list_matches(routes: &[(&str, &str)], method: &str, path: &str) -> bool {
+    routes.iter().any(|(allowed_method, pattern)| {
         if *allowed_method != method {
             return false;
         }
@@ -422,7 +434,8 @@ pub fn registrar_path_allowed(method: &str, path: &str) -> bool {
 
 /// Does this bearer earn the authenticated rate budget on this request? Any
 /// configured token does, except the registrar's scoped token, which earns it
-/// only on its own routes and is counted as anonymous everywhere else.
+/// only on its own routes and [`REGISTRAR_BUDGET_ONLY_ROUTES`], and is counted
+/// as anonymous everywhere else.
 pub fn bearer_earns_authenticated_budget(
     store: &FxHashMap<String, AuthPrincipal>,
     token: &str,
@@ -432,6 +445,7 @@ pub fn bearer_earns_authenticated_budget(
     match principal_for_token(store, token) {
         Some(principal) if principal.role == ApiRole::Registrar => {
             registrar_path_allowed(method, path)
+                || route_list_matches(REGISTRAR_BUDGET_ONLY_ROUTES, method, path)
         },
         Some(_) => true,
         None => false,
