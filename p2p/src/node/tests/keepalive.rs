@@ -51,6 +51,7 @@ async fn connect(h: &mut BehaviourHarness, supports_ping: bool) -> Swarm<Toggle<
 }
 
 #[tokio::test]
+#[serial_test::serial(ping_closes)]
 async fn idle_pings_repeat_and_a_silent_connection_is_closed() {
     tokio::time::timeout(Duration::from_secs(40), async {
         let (mut h, _rx) = BehaviourHarness::new();
@@ -110,6 +111,7 @@ async fn idle_pings_repeat_and_a_silent_connection_is_closed() {
 }
 
 #[tokio::test]
+#[serial_test::serial(ping_closes)]
 async fn older_peer_without_ping_stays_connected() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (mut h, _rx) = BehaviourHarness::new();
