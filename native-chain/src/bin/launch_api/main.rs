@@ -13302,6 +13302,47 @@ mod tests {
 
         /// Privacy POST endpoints paired with minimally valid JSON bodies.
         fn privacy_post_endpoints_with_bodies() -> Vec<(&'static str, serde_json::Value)> {
+            all_privacy_post_endpoints_with_bodies()
+                .into_iter()
+                .filter(|(path, _)| {
+                    cfg!(feature = "privacy-server-keys") || !CUSTODY_ROUTES.contains(path)
+                })
+                .collect()
+        }
+
+        /// Routes that hold or use private keys on the node: compiled only
+        /// with `privacy-server-keys`.
+        const CUSTODY_ROUTES: [&str; 5] = [
+            "/privacy/keys/register",
+            "/privacy/stealth-keys/generate",
+            "/privacy/stealth-address/create",
+            "/privacy/ring-signature/create",
+            "/privacy/payload/decrypt",
+        ];
+
+        #[cfg(not(feature = "privacy-server-keys"))]
+        #[actix_web::test]
+        async fn key_custody_routes_absent_by_default() {
+            let state = test_state(None);
+            let app = test::init_service(test_app(state.clone())).await;
+            for (endpoint, body) in all_privacy_post_endpoints_with_bodies() {
+                if !CUSTODY_ROUTES.contains(&endpoint) {
+                    continue;
+                }
+                let resp = test::call_service(
+                    &app,
+                    test::TestRequest::post()
+                        .uri(endpoint)
+                        .insert_header(("Authorization", format!("Bearer {TEST_CONTRIBUTOR_TOKEN}"))) // secret-leak-ok: a test-only constant token, never a real credential
+                        .set_json(&body)
+                        .to_request(),
+                )
+                .await;
+                assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{endpoint} must not be served");
+            }
+        }
+
+        fn all_privacy_post_endpoints_with_bodies() -> Vec<(&'static str, serde_json::Value)> {
             vec![
                 ("/privacy/stealth-keys/generate", json!({})),
                 (
@@ -13436,6 +13477,7 @@ mod tests {
             }
         }
 
+        #[cfg(feature = "privacy-server-keys")]
         #[actix_web::test]
         async fn privacy_stealth_keys_generate_succeeds_with_auth() {
             let state = test_state(None);
@@ -13453,6 +13495,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK);
         }
 
+        #[cfg(feature = "privacy-server-keys")]
         #[actix_web::test]
         async fn privacy_key_register_returns_key_id() {
             let state = test_state(None);
@@ -13479,6 +13522,7 @@ mod tests {
             );
         }
 
+        #[cfg(feature = "privacy-server-keys")]
         #[actix_web::test]
         async fn ring_signature_create_uses_key_id_not_raw_private_key() {
             let state = test_state(None);
@@ -13521,6 +13565,7 @@ mod tests {
             assert_ne!(resp.status(), StatusCode::NOT_FOUND);
         }
 
+        #[cfg(feature = "privacy-server-keys")]
         #[actix_web::test]
         async fn ring_signature_create_rejects_unknown_key_id() {
             let state = test_state(None);
@@ -13542,6 +13587,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         }
 
+        #[cfg(feature = "privacy-server-keys")]
         #[actix_web::test]
         async fn ring_signature_api_signs_binary_canonical_preimages_2121() {
             let state = test_state(None);
@@ -13607,6 +13653,7 @@ mod tests {
             assert_eq!(verify_body["valid"], true);
         }
 
+        #[cfg(feature = "privacy-server-keys")]
         #[actix_web::test]
         async fn payload_decrypt_uses_key_id() {
             let state = test_state(None);

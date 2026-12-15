@@ -270,7 +270,9 @@ async fn step(
 
 /// Golden bytes produced by unmodified B3 (65134a64), over a real local TCP
 /// gossip connection, with full-mining,p2p,hsm,upgrade-notice-fetch and no zk.
-/// Node admission policy must never reinterpret these historical blocks.
+/// The block bytes are unchanged. Because privacy transactions are now refused
+/// at every height, `verify_block` refuses both blocks and the replayed
+/// post-state differs from B3's (see the loop below).
 #[tokio::test]
 async fn privacy_admission_feature_off_consensus_golden_bytes() {
     use std::sync::Arc;
@@ -290,9 +292,24 @@ async fn privacy_admission_feature_off_consensus_golden_bytes() {
             chrono::DateTime::from_timestamp(1_800_000_060, 0).unwrap()
         }
     }
-    for fixture in [
-        include_str!("fixtures/b3-ConfidentialTransfer.json"),
-        include_str!("fixtures/b3-RewardClaim.json"),
+    // B3's own replay applied these privacy transactions (each fixture's
+    // `state_root`), and B3's `verify_block` accepted the RewardClaim block
+    // (its `accepted` is true). This node refuses `ConfidentialTransfer` and
+    // `RewardClaim` at every height, so `verify_block` refuses both blocks and
+    // the replay leaves no trace of the transaction. The second value is the
+    // expected verdict, the third the expected post-state root. The fixture
+    // bytes are unchanged.
+    for (fixture, expect_accepted, refused_root) in [
+        (
+            include_str!("fixtures/b3-ConfidentialTransfer.json"),
+            false,
+            "666978ba7df7612f5fdf796e6868b9fbc78a53466942760919af0c13bfe611f1", // pragma: allowlist secret -- state root, not a key
+        ),
+        (
+            include_str!("fixtures/b3-RewardClaim.json"),
+            false,
+            "666978ba7df7612f5fdf796e6868b9fbc78a53466942760919af0c13bfe611f1", // pragma: allowlist secret -- state root, not a key
+        ),
     ] {
         let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
         let raw = hex::decode(fixture["block_bytes"].as_str().unwrap()).unwrap();
@@ -320,7 +337,7 @@ async fn privacy_admission_feature_off_consensus_golden_bytes() {
             peer.verify_block(&block, &Default::default(), 1, &[])
                 .await
                 .unwrap(),
-            fixture["accepted"].as_bool().unwrap()
+            expect_accepted
         );
         let mut historical = Blockchain::default();
         historical
@@ -332,14 +349,42 @@ async fn privacy_admission_feature_off_consensus_golden_bytes() {
             historical.state.station_registry.register(station).unwrap();
         }
         historical.state.recalculate_state_root();
-        // Replay is independent of admission. This does not claim a B3 peer
-        // accepts the confidential block: the verdict above must remain false.
+        // The protocol sink refuses the privacy transaction and leaves the
+        // state root unchanged.
+        let privacy = block
+            .transactions
+            .iter()
+            .find(|t| {
+                matches!(
+                    t.tx_type,
+                    TransactionType::ConfidentialTransfer | TransactionType::RewardClaim
+                )
+            })
+            .expect("fixture carries a privacy transaction")
+            .clone();
+        let mut probe = historical.state.clone();
+        let root_before = probe.state_root;
+        let refusal = probe
+            .apply_transition(
+                wrfcoin_shared_protocol::blockchain::state::StateTransition::ProcessGovernanceTransaction {
+                    tx: privacy,
+                    current_block: 1,
+                },
+            )
+            .expect_err("the sink must refuse a privacy transaction at every height")
+            .to_string();
+        assert!(refusal.contains("SP_PRIVACY_TRANSFERS_INACTIVE"), "{refusal}");
+        assert_eq!(probe.state_root, root_before);
+        // Replay is independent of admission and of the verdict above; it is
+        // the historical-replay path, so it is checked separately.
         peer.replay_received_block_for_test_support(&mut historical, &mut block)
             .unwrap();
-        assert_eq!(
-            historical.state.state_root.to_string(),
-            fixture["state_root"].as_str().unwrap()
-        );
+        let replayed_root = historical.state.state_root.to_string();
+        assert_ne!(replayed_root, fixture["state_root"].as_str().unwrap());
+        assert!(historical.state.privacy_commitments.is_empty());
+        assert!(historical.state.privacy_spent_key_images.is_empty());
+        assert!(historical.state.reward_claim_key_images.is_empty());
+        assert_eq!(replayed_root, refused_root);
         // Undo exactly the fixture label change before comparing every
         // consensus byte produced by replay with the original golden.
         assert_eq!(block.metadata.insert("network_id".into(), frozen.metadata["network_id"].clone()), Some("dev".into()));

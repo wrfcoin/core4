@@ -596,58 +596,29 @@ pub fn configure_launch_routes(cfg: &mut web::ServiceConfig) {
     #[cfg(feature = "privacy")]
     let scope = {
         use privacy::privacy_handlers;
-        scope.route(
-            "/privacy/keys/register",
-            web::post().to(privacy_handlers::register_key),
-        )
-        .route(
-            "/privacy/stealth-keys/generate",
-            web::post().to(privacy_handlers::generate_stealth_keys),
-        )
-        .route(
-            "/privacy/stealth-address/create",
-            web::post().to(privacy_handlers::create_stealth_address),
-        )
-        .route(
-            "/privacy/stealth-address/check",
-            web::post().to(privacy_handlers::check_stealth_address),
-        )
-        .route(
-            "/privacy/commitment/create",
-            web::post().to(privacy_handlers::create_commitment),
-        )
-        .route(
-            "/privacy/commitment/verify",
-            web::post().to(privacy_handlers::verify_commitment),
-        )
-        .route(
-            "/privacy/range-proof/create",
-            web::post().to(privacy_handlers::create_range_proof),
-        )
-        .route(
-            "/privacy/range-proof/verify",
-            web::post().to(privacy_handlers::verify_range_proof),
-        )
-        .route(
-            "/privacy/ring-signature/create",
-            web::post().to(privacy_handlers::create_ring_signature),
-        )
-        .route(
-            "/privacy/ring-signature/verify",
-            web::post().to(privacy_handlers::verify_ring_signature),
-        )
-        .route(
-            "/privacy/payload/encrypt",
-            web::post().to(privacy_handlers::encrypt_payload),
-        )
-        .route(
-            "/privacy/payload/decrypt",
-            web::post().to(privacy_handlers::decrypt_payload),
-        )
-        .route(
-            "/privacy/key-images",
-            web::get().to(privacy_handlers::get_key_images),
-        )
+        scope
+        .route("/privacy/stealth-address/check", web::post().to(privacy_handlers::check_stealth_address))
+        .route("/privacy/commitment/create", web::post().to(privacy_handlers::create_commitment))
+        .route("/privacy/commitment/verify", web::post().to(privacy_handlers::verify_commitment))
+        .route("/privacy/range-proof/create", web::post().to(privacy_handlers::create_range_proof))
+        .route("/privacy/range-proof/verify", web::post().to(privacy_handlers::verify_range_proof))
+        .route("/privacy/ring-signature/verify", web::post().to(privacy_handlers::verify_ring_signature))
+        .route("/privacy/payload/encrypt", web::post().to(privacy_handlers::encrypt_payload))
+        .route("/privacy/key-images", web::get().to(privacy_handlers::get_key_images))
+    };
+    // Routes that generate, accept or use PRIVATE keys on the node. Key
+    // generation and signing belong in the wallet, so these are compiled only
+    // with the explicit `privacy-server-keys` feature, which no release,
+    // image or testnet build enables.
+    #[cfg(all(feature = "privacy", feature = "privacy-server-keys"))]
+    let scope = {
+        use privacy::privacy_handlers;
+        scope
+        .route("/privacy/keys/register", web::post().to(privacy_handlers::register_key))
+        .route("/privacy/stealth-keys/generate", web::post().to(privacy_handlers::generate_stealth_keys))
+        .route("/privacy/stealth-address/create", web::post().to(privacy_handlers::create_stealth_address))
+        .route("/privacy/ring-signature/create", web::post().to(privacy_handlers::create_ring_signature))
+        .route("/privacy/payload/decrypt", web::post().to(privacy_handlers::decrypt_payload))
     };
 
     cfg.service(scope);

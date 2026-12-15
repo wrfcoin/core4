@@ -9328,6 +9328,7 @@ impl State {
                 Ok(())
             },
             TransactionType::ConfidentialTransfer => {
+                privacy_transfers_refused()?;
                 let payload = tx.parse_confidential_transfer_payload().ok_or_else(|| {
                     StateError::Privacy(
                         "SP_PRIVACY_CONFIDENTIAL_PAYLOAD_INVALID: invalid confidential payload"
@@ -9409,6 +9410,7 @@ impl State {
                 }
             },
             TransactionType::RewardClaim => {
+                privacy_transfers_refused()?;
                 let payload = tx.parse_reward_claim_payload().ok_or_else(|| {
                     StateError::Privacy(
                         "SP_PRIVACY_REWARD_CLAIM_PAYLOAD_INVALID: invalid reward claim payload"
@@ -11065,6 +11067,18 @@ fn stage_unique_privacy_entries(
     }
     // Preserve payload order, including deterministic map insertion order.
     Ok(entries.to_vec())
+}
+
+/// `ConfidentialTransfer` and `RewardClaim` are refused at every height
+/// (mirrors the block classifier). Gate-off transitions are unchanged.
+fn privacy_transfers_refused() -> Result<(), StateError> {
+    if crate::crypto::chain_binding::privacy_transfers_allowed() {
+        Ok(())
+    } else {
+        Err(StateError::Privacy(
+            "SP_PRIVACY_TRANSFERS_INACTIVE: privacy transactions are not active".to_string(),
+        ))
+    }
 }
 
 fn validate_hex_blob(
@@ -14609,6 +14623,8 @@ mod tests {
 
     #[test]
     fn process_governance_transaction_enforces_selective_disclosure_expiry() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let mut state = State::new();
         let sender = addr(37);
         state.create_account(sender, Balance::new(50));
@@ -20725,6 +20741,8 @@ mod tests {
 
     #[test]
     fn reward_claim_happy_path() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let (mut state, payload, current_block) = setup_reward_claim(8); // 8 stations = ring size 8
         // Build transaction.
         let mut tx = Transaction::new(vec![], vec![]);
@@ -20765,6 +20783,8 @@ mod tests {
 
     #[test]
     fn reward_claim_double_claim_rejected() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let (mut state, payload, current_block) = setup_reward_claim(8);
         // First claim should succeed.
         let mut tx1 = Transaction::new(vec![], vec![]);
@@ -20790,6 +20810,8 @@ mod tests {
     }
     #[test]
     fn reward_claim_wrong_epoch() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let (mut state, mut payload, _current_block) = setup_reward_claim(8);
         // Set wrong epoch.
         payload.epoch = 999;
@@ -20808,6 +20830,8 @@ mod tests {
     }
     #[test]
     fn reward_claim_ring_too_small() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         // Build a valid claim first, then tamper the signature ring below minimum size.
         let (mut state, mut payload, current_block) = setup_reward_claim(8);
         let mut sig: MLSAGSignature =
@@ -22139,6 +22163,8 @@ mod tests {
 
     #[test]
     fn reward_claim_advances_sender_nonce() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         // End-to-end proof that RewardClaim now participates in nonce
         // enforcement: a successful claim advances the sender's account nonce
         // from 0 to 1. Reuses the `setup_reward_claim` helper which builds a
@@ -23590,6 +23616,8 @@ mod tests {
     /// `reward_claim_advances_sender_nonce`.
     #[test]
     fn reward_claim_nonce_enforced_before_ring_sig_validation() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         use crate::blockchain::transaction::RewardClaimPayload;
 
         let mut state = State::new();
@@ -23750,6 +23778,8 @@ mod tests {
     /// with a wrong nonce.
     #[test]
     fn confidential_transfer_nonce_enforced_in_apply_protocol_transaction() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let mut state = State::new();
         let sender = addr(0xDD);
         state.create_account(sender, Balance::new(1_000));
@@ -24109,6 +24139,8 @@ mod tests {
     /// tx types too.
     #[test]
     fn transfer_nonce_blocks_cross_type_replay_as_confidential_transfer() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let mut state = State::new();
         let sender = addr(0x3C);
         let recipient = addr(0x3D);
