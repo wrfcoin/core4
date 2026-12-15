@@ -1311,6 +1311,14 @@
     {
       "package": "wrfcoin-native-chain",
       "target": "producer_set_change_v1_parity"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "producer_turn_order_v1"
+    },
+    {
+      "package": "wrfcoin-native-chain",
+      "target": "producer_turn_order_v1_parity"
     }
   ],
   "external_coverage": [

@@ -2185,9 +2185,10 @@ impl ConsensusFeature {
             Self::StateRootCheckV1 => true,
             // Admission, the block classifier and the apply arm read it.
             Self::ProducerSetChangeV1 => true,
+            // The acceptance boundary and the producer's append gate read it.
+            Self::ProducerTurnOrderV1 => true,
             // Registered ahead of their wiring slices (same release).
-            Self::ProducerTurnOrderV1
-            | Self::ProducerEquivocationV1
+            Self::ProducerEquivocationV1
             | Self::AttesterEquivocationV1 => false,
             // The contribution reward reads it (late-data reduction).
             Self::LateDataPay => true,
@@ -3806,7 +3807,6 @@ mod tests {
                     ConsensusFeature::StakeSubmissionNonce
                         | ConsensusFeature::ForecastLateScore
                         | ConsensusFeature::WeatherContractV1
-                        | ConsensusFeature::ProducerTurnOrderV1
                         | ConsensusFeature::ProducerEquivocationV1
                         | ConsensusFeature::AttesterEquivocationV1
                 ),

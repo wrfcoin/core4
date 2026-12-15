@@ -14,6 +14,8 @@ pub mod producer_authority;
 pub mod producer_set;
 /// On-chain producer-set changes (`producer_set_change_v1`).
 pub mod producer_set_tx;
+/// Producer turn order (`producer_turn_order_v1`).
+pub mod producer_turns;
 pub mod proof_of_publishing;
 pub mod task_orchestrator;
 pub mod validator_set;
