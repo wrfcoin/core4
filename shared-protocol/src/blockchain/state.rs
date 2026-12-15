@@ -4362,6 +4362,9 @@ impl State {
             StateTransition::ApplyNodeFraudReport { payload, block_height } => {
                 crate::consensus::node_fraud::apply(self, &payload, block_height)?;
             },
+            StateTransition::ApplyEquivocationEvidence { evidence, block_height } => {
+                crate::consensus::equivocation::apply(self, &evidence, block_height)?;
+            },
             StateTransition::ApplyNodeServiceBatch { payload, block_height } => {
                 crate::consensus::node_receipt_registry::apply_submission(self, &payload, block_height)?;
             },
@@ -9275,6 +9278,9 @@ impl State {
             // A producer-set change derives only from launch extraction
             // (`StateTransition::ApplyProducerSetChangeTx`), never from this sink.
             TransactionType::ProducerSetChange => Err(StateError::InvalidTransition),
+            // Equivocation evidence derives only from launch extraction
+            // (`StateTransition::ApplyEquivocationEvidence`), never from this sink.
+            TransactionType::EquivocationEvidence => Err(StateError::InvalidTransition),
             // A forecast score derives only from launch extraction
             // (`StateTransition::ApplyForecastScore`, which carries the block
             // timestamp), never from this sink.
@@ -12519,6 +12525,14 @@ pub enum StateTransition {
         /// tenure rule is judged at it.
         block_timestamp: i64,
     },
+    /// `producer_equivocation_v1`: self-proving equivocation evidence. Removes
+    /// an equivocating producer's seat (`consensus::equivocation::apply`). APPENDED LAST (bincode is
+    /// positional) and never emitted while the feature for its kind is
+    /// inactive.
+    ApplyEquivocationEvidence {
+        evidence: crate::consensus::equivocation::EquivocationEvidence,
+        block_height: u64,
+    },
 }
 
 /// #3345: do two registered `owner_address` strings name the same owner?
@@ -12681,7 +12695,8 @@ mod tests {
             TransactionType::SlashEvidenceReport | TransactionType::NodeBondLifecycle | TransactionType::NodeServiceBatch | TransactionType::NodeFraudReport | TransactionType::SessionKeyAction
             | TransactionType::ForecastScore
             | TransactionType::NftAction
-            | TransactionType::ProducerSetChange => ProtocolDispatchIntent::Refused,
+            | TransactionType::ProducerSetChange
+            | TransactionType::EquivocationEvidence => ProtocolDispatchIntent::Refused,
             TransactionType::Transfer
             | TransactionType::GovernanceProposal
             | TransactionType::GovernanceVote

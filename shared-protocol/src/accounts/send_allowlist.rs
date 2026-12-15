@@ -635,6 +635,8 @@ pub const fn value_movement(tx_type: TransactionType) -> ValueMovement {
         // Owner-signed producer-set change (`producer_set_change_v1`):
         // replaces the producer set, moves no balance.
         T::ProducerSetChange => V::NotADebit,
+        // Equivocation evidence: removes a producer seat; moves no balance.
+        T::EquivocationEvidence => V::NotADebit,
         // Credits, protocol records, or types with no state-machine effect on
         // account balances in this binary (the transition extractor and
         // `apply_protocol_transaction` emit nothing that debits for them).

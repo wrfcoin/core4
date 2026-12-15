@@ -211,7 +211,9 @@ impl State {
             | BeginNodeServiceBlock { .. }
             | ApplyNodeBondLifecycle { .. }
             | ApplyNodeServiceBatch { .. }
-            | ApplyNodeFraudReport { .. } => false,
+            | ApplyNodeFraudReport { .. }
+            // Rewrites the producer-set history only; never an account.
+            | ApplyEquivocationEvidence { .. } => false,
         };
         if forbidden {
             return Err(StateError::Governance("SP_NODE_ESCROW_PROTECTED".into()));

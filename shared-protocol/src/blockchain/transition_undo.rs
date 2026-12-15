@@ -414,6 +414,8 @@ fn write_fields(transition: &StateTransition) -> &'static [&'static str] {
         | ApplyNodeBondLifecycle { .. }
         | ApplyNodeServiceBatch { .. }
         | ApplyNodeFraudReport { .. } => NODE,
+        // A producer removal rewrites the not-yet-effective tail of the history.
+        ApplyEquivocationEvidence { .. } => &["producer_set_history"],
         // Writes the record; the deposit refund is a balance (COMMON).
         FinalizeAdvisoryProposal { .. } => &["advisory_proposals"],
         // Scores and bucket closes write only the lane's own state; the
@@ -479,6 +481,7 @@ fn transition_name(t: &StateTransition) -> &'static str {
         StateTransition::SetOracleConfig { .. } => "SetOracleConfig",
         StateTransition::ApplyProducerSetChange { .. } => "ApplyProducerSetChange",
         StateTransition::ApplyProducerSetChangeTx { .. } => "ApplyProducerSetChangeTx",
+        StateTransition::ApplyEquivocationEvidence { .. } => "ApplyEquivocationEvidence",
         StateTransition::ApplyOracleRegistration { .. } => "ApplyOracleRegistration",
         StateTransition::ApplyStationRegistration { .. } => "ApplyStationRegistration",
         StateTransition::RegisterSigningKeyEpoch { .. } => "RegisterSigningKeyEpoch",

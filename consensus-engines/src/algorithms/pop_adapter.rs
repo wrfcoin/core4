@@ -116,6 +116,14 @@ impl PopConsensusAdapter {
         self.pop.write().await.set_producer_signer(signer);
     }
 
+    /// Install the durable producer signing watermark (`producer_equivocation_v1`).
+    pub async fn set_producer_signing_guard(
+        &self,
+        guard: Arc<dyn wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard>,
+    ) {
+        self.pop.write().await.set_producer_signing_guard(guard);
+    }
+
     /// Bind this producer to its authorized-set member payout address (#2290
     /// §R2 / P1-3), so every block built here pays that canonical `Address` or
     /// production is refused. Call at startup alongside

@@ -16,6 +16,8 @@ pub mod producer_set;
 pub mod producer_set_tx;
 /// Producer turn order (`producer_turn_order_v1`).
 pub mod producer_turns;
+/// Producer and attester equivocation evidence.
+pub mod equivocation;
 pub mod proof_of_publishing;
 pub mod task_orchestrator;
 pub mod validator_set;

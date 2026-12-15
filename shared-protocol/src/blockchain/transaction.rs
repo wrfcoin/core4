@@ -203,6 +203,13 @@ pub enum TransactionType {
     /// validation and apply unless `ConsensusFeature::ProducerSetChangeV1` is
     /// active.
     ProducerSetChange,
+    /// Self-proving equivocation evidence
+    /// (`consensus::equivocation::EquivocationEvidence` in `data`), append-only
+    /// index 48. Refused at admission, producer self-screen, block validation
+    /// and apply unless the feature for its kind
+    /// (`ConsensusFeature::ProducerEquivocationV1` /
+    /// `ConsensusFeature::AttesterEquivocationV1`) is active.
+    EquivocationEvidence,
 }
 
 impl fmt::Display for TransactionType {
@@ -254,6 +261,7 @@ impl fmt::Display for TransactionType {
             TransactionType::TaggedKeyUpgrade => write!(f, "TaggedKeyUpgrade"),
             TransactionType::NftAction => write!(f, "NftAction"),
             TransactionType::ProducerSetChange => write!(f, "ProducerSetChange"),
+            TransactionType::EquivocationEvidence => write!(f, "EquivocationEvidence"),
             TransactionType::SlashEvidenceReport => write!(f, "SlashEvidenceReport"),
             TransactionType::SessionKeyAction => write!(f, "SessionKeyAction"),
         }

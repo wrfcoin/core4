@@ -2364,6 +2364,8 @@ struct BlockTxValidationAccumulators {
     session_key_action_count: usize,
     /// `ProducerSetChange` transactions seen so far (`producer_set_change_v1`).
     producer_set_change_count: usize,
+    /// `EquivocationEvidence` transactions seen so far.
+    equivocation_evidence_count: usize,
     /// `NftAction` transactions seen so far (`nft_mutation_v1`).
     nft_action_count: usize,
     /// Advisory-governance proposals seen so far (`advisory_governance`).
@@ -2912,6 +2914,9 @@ pub struct ProofOfPublishing {
     /// (`producer_sig` empty), which the verifier admits only below the
     /// activation height. Mirrors `zk_verifier`'s inject-at-startup pattern.
     producer_signer: Option<Arc<dyn crate::crypto::signer::BlockSigner>>,
+    /// Durable signing watermark (`producer_equivocation_v1`): consulted
+    /// before every block signature while the feature is in force.
+    producer_signing_guard: Option<Arc<dyn crate::consensus::block_producer_auth::ProducerSigningGuard>>,
 
     /// The oracle posture to declare in block 1 (#2523), as the canonical
     /// `(oracle_set, oracle_quorum)` metadata encoding.
@@ -3258,6 +3263,7 @@ impl ProofOfPublishing {
             clock: Arc::new(SystemClock),
             zk_verifier: Arc::new(crate::consensus::zk_verification::RejectAllZkVerifier),
             producer_signer: None,
+            producer_signing_guard: None,
             genesis_oracle_declaration: None,
             producer_payout_address: None,
             genesis_faucet_address: None,
@@ -3396,6 +3402,15 @@ impl ProofOfPublishing {
 
     /// Inject the producer signer (#2290) at startup, so `create_next_block`
     /// authenticates the blocks it produces. Mirrors [`Self::set_zk_verifier`].
+    /// Install the durable producer signing watermark
+    /// ([`crate::consensus::block_producer_auth::ProducerSigningGuard`]).
+    pub fn set_producer_signing_guard(
+        &mut self,
+        guard: Arc<dyn crate::consensus::block_producer_auth::ProducerSigningGuard>,
+    ) {
+        self.producer_signing_guard = Some(guard);
+    }
+
     pub fn set_producer_signer(
         &mut self,
         signer: Arc<dyn crate::crypto::signer::BlockSigner>,
@@ -3637,6 +3652,23 @@ impl ProofOfPublishing {
     /// production fails loudly rather than emitting an unsigned block peers reject.
     pub fn attach_producer_signature(&self, block: &mut Block) -> Result<()> {
         if let Some(signer) = self.producer_signer.as_ref() {
+            // `producer_equivocation_v1`: reserve (height, digest) in the
+            // durable watermark BEFORE signing, so this node never signs two
+            // different blocks at one height (restart and reorg included).
+            // A node with no watermark configured refuses to sign while the
+            // feature is in force. Inactive, nothing is read or written.
+            if feature_active(ConsensusFeature::ProducerEquivocationV1, block.height) {
+                let digest = crate::consensus::block_producer_auth::block_producer_signing_digest(
+                    block,
+                    &block.producer_pubkey,
+                    crate::crypto::chain_binding::ChainIdentity::active(),
+                    protocol_version_at(block.height),
+                );
+                let guard = self.producer_signing_guard.as_ref().ok_or_else(|| {
+                    anyhow!("SP_CONS_PRODUCER_WATERMARK: no producer signing watermark is configured")
+                })?;
+                guard.reserve(block.height, digest)?;
+            }
             let attestation = crate::consensus::block_producer_auth::attest_block_producer(
                 block,
                 signer.as_ref(),
@@ -6862,6 +6894,14 @@ impl ProofOfPublishing {
                     .ok_or(ConsensusInvariantError::MissingPopPayload { height: block_height, tx_index, tx_type: tx.tx_type })?;
                 Ok(Some(StateTransition::ApplyProducerSetChangeTx { payload, block_height, block_timestamp }))
             },
+            // Equivocation evidence: the SAME parse the P2P/WAL extractor uses.
+            // The apply arm re-verifies and fails closed (including evidence
+            // that would change nothing), so the producer prunes it.
+            TransactionType::EquivocationEvidence => {
+                let evidence = crate::consensus::equivocation::EquivocationEvidence::parse(tx)
+                    .ok_or(ConsensusInvariantError::MissingPopPayload { height: block_height, tx_index, tx_type: tx.tx_type })?;
+                Ok(Some(StateTransition::ApplyEquivocationEvidence { evidence, block_height }))
+            },
             TransactionType::ForecastScore => {
                 let payload = crate::consensus::forecast_late_score::ForecastScorePayload::parse(tx)
                     .ok_or(ConsensusInvariantError::MissingPopPayload { height: block_height, tx_index, tx_type: tx.tx_type })?;
@@ -9996,6 +10036,27 @@ impl ProofOfPublishing {
             };
             if let Err(code) = verified {
                 return Some(code);
+            }
+        }
+        // Equivocation evidence: refused outright below the feature for its
+        // kind, capped per block, and the state-free proof must verify. The
+        // stateful half (seat, bond, attester key) runs in the apply arm.
+        if tx.tx_type == TransactionType::EquivocationEvidence {
+            use crate::consensus::equivocation::{
+                EquivocationEvidence, MAX_EQUIVOCATION_EVIDENCE_PER_BLOCK, verify_stateless,
+            };
+            let Some(evidence) = EquivocationEvidence::parse(tx) else {
+                return Some("SP_EQUIVOCATION_PAYLOAD".into());
+            };
+            if !evidence.active_at(ctx.height) {
+                return Some("SP_EQUIVOCATION_INACTIVE".into());
+            }
+            acc.equivocation_evidence_count += 1;
+            if acc.equivocation_evidence_count > MAX_EQUIVOCATION_EVIDENCE_PER_BLOCK {
+                return Some("SP_EQUIVOCATION_BLOCK_CAP".into());
+            }
+            if let Err(e) = verify_stateless(&evidence, ctx.height) {
+                return Some(e.to_string());
             }
         }
         if tx.tx_type == TransactionType::SlashEvidenceReport {

@@ -38,6 +38,10 @@ const META_FINALIZED_HEIGHT: &str = "finalized_height";
 /// crash-restart self-equivocation across a competing fork. Additive META key
 /// with zero checkpoint-format impact.
 const META_BFT_LAST_VOTED: &str = "bft_last_voted";
+/// The producer signing watermark (`producer_equivocation_v1`): the last
+/// `(height, signing digest)` this node reserved before signing a block.
+/// 40 bytes, height u64 little-endian then the digest. Additive META key.
+const META_PRODUCER_LAST_SIGNED: &str = "producer_last_signed";
 /// Key for the permissionless-replay dedup map persisted in the meta table (#1845).
 const META_PERMISSIONLESS_REPLAY: &str = "permissionless_replay_seen";
 /// #3093: the consensus protocol version of the binary that last ran this
@@ -1569,6 +1573,11 @@ impl Storage {
         .map_err(|e| StorageError::SpawnBlocking(e.to_string()))?
     }
 
+    /// This database's durable producer signing watermark.
+    pub fn producer_signing_guard(&self) -> StorageProducerSigningGuard {
+        StorageProducerSigningGuard { db: Arc::clone(&self.db), encryption: self.encryption.clone() }
+    }
+
     pub fn needs_checkpoint(&self, height: u64) -> bool {
         height > 0 && height % self.checkpoint_interval == 0
     }
@@ -2226,6 +2235,60 @@ fn persist_bft_last_voted_sync(
     }
     write_txn.commit()?;
     Ok(())
+}
+
+/// Durable producer signing watermark backed by this node's database
+/// (`producer_equivocation_v1`). See
+/// `wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard`.
+#[derive(Clone)]
+pub struct StorageProducerSigningGuard {
+    db: Arc<Database>,
+    encryption: Option<StorageEncryption>,
+}
+
+impl std::fmt::Debug for StorageProducerSigningGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StorageProducerSigningGuard")
+    }
+}
+
+impl StorageProducerSigningGuard {
+    /// The last reserved `(height, digest)`, if any.
+    pub fn last(&self) -> Result<Option<(u64, [u8; 32])>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let meta = read_txn.open_table(META_TABLE)?;
+        let Some(raw) = meta.get(META_PRODUCER_LAST_SIGNED)? else {
+            return Ok(None);
+        };
+        let plaintext = decrypt_value(self.encryption.as_ref(), raw.value())?;
+        Ok(Some(decode_bft_last_voted(&plaintext)?))
+    }
+}
+
+impl wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard for StorageProducerSigningGuard {
+    /// One write transaction: read the watermark, apply the rule, write the
+    /// new pair and commit (durable) before the caller signs.
+    fn reserve(&self, height: u64, digest: [u8; 32]) -> anyhow::Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut meta = write_txn.open_table(META_TABLE)?;
+            let last = match meta.get(META_PRODUCER_LAST_SIGNED)?.map(|g| g.value().to_vec()) {
+                Some(raw) => Some(decode_bft_last_voted(&decrypt_value(self.encryption.as_ref(), &raw)?)?),
+                None => None,
+            };
+            wrfcoin_shared_protocol::consensus::block_producer_auth::check_signing_watermark(last, height, digest)?;
+            if last == Some((height, digest)) {
+                return Ok(());
+            }
+            let mut payload = [0u8; 40];
+            payload[..8].copy_from_slice(&height.to_le_bytes());
+            payload[8..40].copy_from_slice(&digest);
+            let encrypted = encrypt_value(self.encryption.as_ref(), &payload)?;
+            meta.insert(META_PRODUCER_LAST_SIGNED, encrypted.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
 }
 
 /// Synchronous rollback: remove blocks and WAL entries above `target_height`.
@@ -3171,6 +3234,31 @@ fn is_legacy_json_incompatibility(error: &Box<bincode::ErrorKind>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// `producer_equivocation_v1`: the signing watermark is durable. After a
+    /// restart (reopen) the node still refuses a second, different block at the
+    /// last signed height and any lower height.
+    #[test]
+    fn producer_signing_watermark_survives_reopen() {
+        use wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.redb");
+        {
+            let storage = Storage::open(&path, 1).unwrap();
+            let guard = storage.producer_signing_guard();
+            assert_eq!(guard.last().unwrap(), None);
+            guard.reserve(7, [1; 32]).unwrap();
+            guard.reserve(7, [1; 32]).expect("the identical digest again");
+            assert!(guard.reserve(7, [2; 32]).is_err());
+        }
+        let storage = Storage::open(&path, 1).unwrap();
+        let guard = storage.producer_signing_guard();
+        assert_eq!(guard.last().unwrap(), Some((7, [1; 32])));
+        assert!(guard.reserve(7, [2; 32]).is_err(), "a different block at the signed height after restart");
+        assert!(guard.reserve(6, [3; 32]).is_err(), "a lower height after restart");
+        guard.reserve(8, [4; 32]).unwrap();
+        assert_eq!(guard.last().unwrap(), Some((8, [4; 32])));
+    }
+
     #[tokio::test]
     async fn produced_block_raw_bytes_match_legacy_encoding_3544() {
         let dir = tempfile::tempdir().unwrap();
