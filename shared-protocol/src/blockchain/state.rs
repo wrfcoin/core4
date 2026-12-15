@@ -4431,7 +4431,8 @@ impl State {
                 }
                 let allocation = config.policy.as_ref().map_or(0, |p| p.faucet_allocation);
                 if let Some(policy) = &config.policy {
-                    if config.chain_id == "777" || policy.network_id != "testnet"
+                    if config.chain_id == "777" || (policy.network_id != "testnet"
+                        && !(policy.is_mainnet_tail(&config.chain_id) && config.faucet_address.is_none()))
                         || policy.flat_reward_seconds.is_some_and(|s| s != 600)
                         || policy.flat_reward_seconds.is_some() != policy.flat_reward_base_units.is_some()
                         || policy.flat_reward_base_units.is_some_and(|v| v == 0 || v > 3_333_333_333 || policy.flat_reward_seconds != Some(600))
@@ -4450,7 +4451,7 @@ impl State {
                 }
                 self.genesis_emission_config = Some(config);
                 self.emission_ledger = EmissionPartitionLedger::open_with_partition(1,
-                    crate::consensus::proof_of_publishing::genesis_emission_partition(1, self.genesis_emission_config.as_ref()));
+                    self.parent_partition(1));
             },
             StateTransition::ApplyFaucetReward => {
                 let Some(address) = self.effective_faucet_address() else {
@@ -6825,6 +6826,21 @@ impl State {
         self.apply_transitions_batch(transitions)
     }
 
+    fn parent_partition(&self, height: u64) -> crate::consensus::proof_of_publishing::EmissionPartition {
+        crate::consensus::proof_of_publishing::partition_for_parent(
+            height, self.genesis_emission_config.as_ref(), || self.mint_headroom(),
+        )
+    }
+
+    /// Intra-block credits and burns only change the next block's budget.
+    pub(crate) fn partition_at(&self, height: u64) -> crate::consensus::proof_of_publishing::EmissionPartition {
+        if self.emission_ledger.height() == height && self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+            *self.emission_ledger.partition()
+        } else {
+            self.parent_partition(height)
+        }
+    }
+
     /// Open the ADR-003 emission partition ledger for `height` (#2846).
     ///
     /// MUST run once, before any transition, at the top of every block on every
@@ -6842,7 +6858,7 @@ impl State {
             return;
         }
         self.emission_ledger = EmissionPartitionLedger::open_with_partition(height,
-            crate::consensus::proof_of_publishing::genesis_emission_partition(height, self.genesis_emission_config.as_ref()));
+            self.parent_partition(height));
     }
 
     /// The faucet sink `ApplyFaucetReward` pays in the block being applied
@@ -7326,7 +7342,7 @@ impl State {
     /// only [`Self::charge_emission_allowance`] does, so the window anchor is
     /// set by the first successful charge, never by a peek.
     fn remaining_emission_allowance(&self, address: Address, height: u64) -> u128 {
-        let cap = crate::consensus::proof_of_publishing::genesis_contribution_decision_base(height, self.genesis_emission_config.as_ref())
+        let cap = crate::consensus::proof_of_publishing::partition_decision_base(self.partition_at(height))
             .saturating_mul(crate::consensus::proof_of_publishing::PER_USER_WINDOW_MAX_DECISIONS);
         if self.emission_window_rolls_at(height) {
             return cap;

@@ -91,7 +91,8 @@ impl<'de> serde::Deserialize<'de> for GenesisEmissionConfig {
         let (chain_id, policy) = if let Some(payload) = wire.chain_id.strip_prefix(GENESIS_POLICY_ENVELOPE) {
             let (chain, policy): (String, GenesisTestnetPolicy) = serde_json::from_str(payload)
                 .map_err(serde::de::Error::custom)?;
-            if chain.starts_with('\0') || chain == "777" || policy.network_id != "testnet"
+            if chain.starts_with('\0') || chain == "777" || (policy.network_id != "testnet"
+                && !(policy.is_mainnet_tail(&chain) && wire.faucet_address.is_none()))
                 || policy.flat_reward_seconds.is_some_and(|v| v != 600)
                 || policy.flat_reward_seconds.is_some() != policy.flat_reward_base_units.is_some()
                 || policy.flat_reward_base_units.is_some_and(|v| v == 0 || v > 3_333_333_333 || policy.flat_reward_seconds != Some(600))
@@ -104,7 +105,7 @@ impl<'de> serde::Deserialize<'de> for GenesisEmissionConfig {
     }
 }
 
-/// Optional, immutable emission declaration for a fresh testnet genesis.
+/// Immutable genesis policy. Retain the original type name and checkpoint layout.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GenesisTestnetPolicy {
     pub network_id: String,
@@ -112,6 +113,13 @@ pub struct GenesisTestnetPolicy {
     #[serde(default)]
     pub flat_reward_base_units: Option<u64>,
     pub faucet_allocation: u128,
+}
+
+impl GenesisTestnetPolicy {
+    pub(crate) fn is_mainnet_tail(&self, chain: &str) -> bool {
+        chain == "001" && self.network_id == "mainnet" && self.flat_reward_seconds.is_none()
+            && self.flat_reward_base_units.is_none() && self.faucet_allocation == 0
+    }
 }
 
 pub const GENESIS_FLAT_REWARD_KEY: &str = "testnet_flat_reward_seconds";
@@ -131,7 +139,16 @@ impl GenesisEmissionConfig {
         }
         let chain_id = block.metadata.get(GENESIS_CHAIN_ID_KEY)?.clone();
         // Preserve the historical 777 config and root encoding exactly.
-        let policy = if chain_id != "777"
+        let policy = if chain_id == "001"
+            && block.metadata.get(GENESIS_NETWORK_ID_KEY).map(String::as_str) == Some("mainnet")
+        {
+            Some(GenesisTestnetPolicy {
+                network_id: "mainnet".into(),
+                flat_reward_seconds: None,
+                flat_reward_base_units: None,
+                faucet_allocation: 0,
+            })
+        } else if chain_id != "777"
             && block.metadata.get(GENESIS_NETWORK_ID_KEY).map(String::as_str) == Some("testnet")
         {
             Some(GenesisTestnetPolicy {
@@ -254,8 +271,15 @@ pub fn genesis_schedule_governance_keys(block: &crate::blockchain::block::Block)
 }
 
 impl GenesisEmissionConfig {
+    pub fn uses_headroom(&self) -> bool {
+        self.policy.as_ref().is_some_and(|p| p.is_mainnet_tail(&self.chain_id))
+    }
+
+    /// Height-only compatibility view. A headroom budget needs state, so no
+    /// issuance can be authorized here for that policy.
     pub fn emission_partition(&self, height: u64) -> crate::consensus::proof_of_publishing::EmissionPartition {
         use crate::consensus::proof_of_publishing as pop;
+        if self.uses_headroom() { return pop::EmissionPartition::from_emission(0, None); }
         let testnet = self.policy.as_ref().is_some_and(|p| p.network_id == "testnet");
         let reward = if self.policy.as_ref().and_then(|p| p.flat_reward_seconds) == Some(600) {
             // The owner-selected 10-minute tier, held flat from the cut.

@@ -155,7 +155,7 @@ impl Blockchain {
     }
 
     pub fn calculate_block_reward(&self, block_height: u64) -> u64 {
-        crate::consensus::proof_of_publishing::genesis_emission_partition(block_height, self.state.genesis_emission_config.as_ref()).emission() as u64
+        self.state.partition_at(block_height).emission() as u64
     }
 
     pub fn add_block(&mut self, block: Block) -> Result<()> {
