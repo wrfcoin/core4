@@ -283,61 +283,270 @@ impl Pkcs11Config {
 /// Contexts are never evicted. A `Pkcs11` context is process-scoped by the
 /// PKCS#11 lifecycle, and dropping one while a `Session` borrowed from it is
 /// still alive would invalidate that session.
-static PKCS11_CONTEXTS: OnceLock<Mutex<HashMap<String, Arc<Pkcs11>>>> = OnceLock::new();
+///
+/// Each context is stored with the entry points of the same load it was built
+/// from ([`load_pkcs11`]), so split signing never has to open the path again.
+type SharedContext = (Arc<Pkcs11>, ModuleEntryPoints);
+static PKCS11_CONTEXTS: OnceLock<Mutex<HashMap<String, SharedContext>>> = OnceLock::new();
 
 /// Load and initialise `module_path` once per process, or return the context
 /// already initialised for it.
 fn shared_context(module_path: &str) -> Result<Arc<Pkcs11>> {
+    shared_context_with_entry_points(module_path).map(|(ctx, _)| ctx)
+}
+
+/// [`shared_context`] plus the entry points of the load the context came from.
+fn shared_context_with_entry_points(module_path: &str) -> Result<SharedContext> {
     let contexts = PKCS11_CONTEXTS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = contexts
         .lock()
         .map_err(|_| anyhow!("PKCS#11 context registry mutex poisoned"))?;
 
-    if let Some(existing) = guard.get(module_path) {
-        return Ok(Arc::clone(existing));
+    if let Some((existing, entry_points)) = guard.get(module_path) {
+        return Ok((Arc::clone(existing), *entry_points));
     }
 
-    let ctx = load_pkcs11(Path::new(module_path))?;
+    let (ctx, entry_points) = load_pkcs11(Path::new(module_path))?;
     ctx.initialize(CInitializeArgs::OsThreads)
         .context("PKCS#11 C_Initialize failed")?;
 
     let ctx = Arc::new(ctx);
-    guard.insert(module_path.to_owned(), Arc::clone(&ctx));
-    Ok(ctx)
+    guard.insert(module_path.to_owned(), (Arc::clone(&ctx), entry_points));
+    Ok((ctx, entry_points))
 }
+
+/// Where Yubico's PKCS#11 module usually is on this platform, for the error
+/// below only. Nothing loads it by default: the module is always the one
+/// `WRFCOIN_HSM_MODULE_PATH` names.
+#[cfg(windows)]
+const TYPICAL_YUBICO_MODULE: &str = r"C:\Program Files\Yubico\Yubico PIV Tool\bin\libykcs11.dll";
+#[cfg(not(windows))]
+const TYPICAL_YUBICO_MODULE: &str = "/usr/lib/x86_64-linux-gnu/libykcs11.so";
+
+/// The error for a PKCS#11 module that could not be loaded. Built only after
+/// the load has already failed, so it changes no outcome, only the message: it
+/// names the setting, says whether the file is there at all, and on Windows
+/// says how the module's own DLLs are found.
+fn module_load_error(module_path: &Path, cause: &dyn fmt::Display) -> anyhow::Error {
+    let var = env_vars::HSM_MODULE_PATH;
+    let shown = module_path.display();
+    if !module_path.is_file() {
+        return anyhow!(
+            "PKCS#11 module not found: {shown} is not a file. Set {var} to the full path of \
+             the PKCS#11 module (for a YubiKey, Yubico's libykcs11, usually \
+             {TYPICAL_YUBICO_MODULE}). ({cause})"
+        );
+    }
+    let windows_hint = if cfg!(windows) {
+        " On Windows the module's own DLLs (libykpiv, libcrypto, ...) are loaded only from the \
+         module's folder and System32, never from PATH or the current folder: keep them next \
+         to the module, as the Yubico PIV Tool installer does."
+    } else {
+        ""
+    };
+    anyhow!("failed to load PKCS#11 module at {shown} (set by {var}): {cause}.{windows_hint}")
+}
+
+/// The `LoadLibraryExW` flags a PKCS#11 module is loaded with on Windows: its
+/// own DLL dependencies are searched for only in the module's folder and in
+/// System32. With flags 0 (what `cryptoki` passes) Windows would also search
+/// the current folder and PATH, so a DLL planted there would run inside the
+/// signing process.
+#[cfg(windows)]
+const MODULE_LOAD_FLAGS: u32 = {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+};
+
+/// What split signing needs from the same load the context was built from.
+/// Windows: that load's module handle and its own `CK_FUNCTION_LIST`.
+/// Elsewhere: nothing (split signing opens the path itself, unchanged).
+#[derive(Debug, Clone, Copy)]
+struct ModuleEntryPoints {
+    #[cfg(windows)]
+    hmodule: usize,
+    #[cfg(windows)]
+    function_list: usize,
+}
+
+#[cfg(windows)]
+impl ModuleEntryPoints {
+    fn function_list(&self) -> &'static cryptoki_sys::CK_FUNCTION_LIST {
+        // SAFETY: `function_list` is the non-null pointer the module's C_GetFunctionList returned
+        // SAFETY: in `load_pkcs11`; PKCS#11 makes it point into the module, which stays loaded
+        // SAFETY: while the context built from the same load lives (contexts are never dropped).
+        unsafe { &*(self.function_list as *const cryptoki_sys::CK_FUNCTION_LIST) }
+    }
+}
+
+/// Test hook: runs right after the module is loaded and before the context is
+/// built from that load, so a test can change what the path names in between.
+#[cfg(all(test, windows))]
+static AFTER_MODULE_LOAD: Mutex<Option<fn()>> = Mutex::new(None);
 
 /// Load a PKCS#11 module exactly once and build the `cryptoki` context from
 /// that one load.
 ///
-/// `cryptoki` 0.7's own `Pkcs11::new` calls `C_GetFunctionList` through an
-/// `expect`, so a library without that export (a mistyped path naming some
-/// other `.so` or `.dll`) panicked the node or CLI at startup; the release
-/// profile aborts on panic, so nothing could catch it. Here the library is
-/// opened once, the export is checked on that same loaded object, and the
-/// context is built from it (`Pkcs11::new_from_loaded`, the one addition in
-/// vendor/cryptoki). A library that does not load keeps the loader's error.
-fn load_pkcs11(module_path: &Path) -> Result<Pkcs11> {
+/// `cryptoki` 0.7's own `Pkcs11::new` opens the path itself (on Windows with
+/// default DLL search flags) and calls `C_GetFunctionList` through an
+/// `expect`, so a library without that export panicked the node or CLI; the
+/// release profile aborts on panic. Here the library is opened once, the
+/// export is checked on that same loaded object, and the context is built
+/// from it (`Pkcs11::new_from_loaded`, the one addition in vendor/cryptoki).
+/// The path is never opened a second time. A library that does not load keeps
+/// the loader's error.
+///
+/// Windows: the path must be absolute, and the load uses [`MODULE_LOAD_FLAGS`]
+/// so the module's own DLLs resolve only from its folder and System32. The
+/// module's function list from this load is returned for split signing.
+fn load_pkcs11(module_path: &Path) -> Result<(Pkcs11, ModuleEntryPoints)> {
+    #[cfg(windows)]
+    let (lib, hmodule) = {
+        if !module_path.is_absolute() {
+            bail!(
+                "PKCS#11 module path {} is not absolute. On Windows {} must be the full path of \
+                 the module (for a YubiKey, usually {TYPICAL_YUBICO_MODULE}); a relative path \
+                 would be looked up in the current folder.",
+                module_path.display(),
+                env_vars::HSM_MODULE_PATH
+            );
+        }
+        // SAFETY: loading a library runs its DllMain, the same code `cryptoki` ran when it
+        // SAFETY: loaded this path; the flags only narrow where its dependencies come from.
+        // SAFETY: This is the only load: everything below uses this one object.
+        let lib = unsafe {
+            libloading::os::windows::Library::load_with_flags(module_path, MODULE_LOAD_FLAGS)
+        }
+        .map_err(|e| module_load_error(module_path, &e))?;
+        let hmodule = lib.into_raw();
+        // SAFETY: `hmodule` is the handle just taken out of `lib`; this gives its one reference
+        // SAFETY: back to a `Library`, which frees it on every early return below.
+        let lib = unsafe { libloading::os::windows::Library::from_raw(hmodule) };
+        // SAFETY: builds the symbol table from the loaded object; no symbol is called here.
+        let lib = unsafe { cryptoki_sys::Pkcs11::from_library(lib) }
+            .map_err(|e| module_load_error(module_path, &e))?;
+        (lib, hmodule as usize)
+    };
+    #[cfg(not(windows))]
     // SAFETY: loading a library runs its initialisers, exactly as `Pkcs11::new` did; this is
     // SAFETY: the only load of the module on this path, and no symbol is called until the
     // SAFETY: context below is built from this same object.
-    let lib = unsafe { cryptoki_sys::Pkcs11::new(module_path) }.with_context(|| {
-        format!("failed to load PKCS#11 module at {}", module_path.display())
-    })?;
-    if let Err(e) = &lib.C_GetFunctionList {
-        bail!(
+    let lib = unsafe { cryptoki_sys::Pkcs11::new(module_path) }
+        .map_err(|e| module_load_error(module_path, &e))?;
+
+    let get_function_list = match &lib.C_GetFunctionList {
+        Ok(f) => *f,
+        Err(e) => bail!(
             "{} is not a PKCS#11 module: it does not export C_GetFunctionList ({e}). Check {} \
              (for a YubiKey it is Yubico's libykcs11).",
             module_path.display(),
             env_vars::HSM_MODULE_PATH
-        );
+        ),
+    };
+
+    #[cfg(all(test, windows))]
+    if let Some(hook) = *AFTER_MODULE_LOAD.lock().unwrap_or_else(|e| e.into_inner()) {
+        hook();
     }
-    Pkcs11::new_from_loaded(lib).with_context(|| {
+
+    #[cfg(windows)]
+    let entry_points = {
+        let mut list: cryptoki_sys::CK_FUNCTION_LIST_PTR = std::ptr::null_mut();
+        // SAFETY: PKCS#11 allows C_GetFunctionList before C_Initialize; `list` is a valid out
+        // SAFETY: pointer for the call and is read only after CKR_OK. `lib` holds the module.
+        let rv = unsafe { get_function_list(&mut list) };
+        if rv != cryptoki_sys::CKR_OK || list.is_null() {
+            bail!(
+                "{}: C_GetFunctionList failed (CK_RV {rv:#x}); this is not a usable PKCS#11 \
+                 module",
+                module_path.display()
+            );
+        }
+        ModuleEntryPoints {
+            hmodule,
+            function_list: list as usize,
+        }
+    };
+    #[cfg(not(windows))]
+    let entry_points = {
+        let _ = get_function_list;
+        ModuleEntryPoints {}
+    };
+
+    let ctx = Pkcs11::new_from_loaded(lib).with_context(|| {
         format!(
             "{}: C_GetFunctionList failed; this is not a usable PKCS#11 module",
             module_path.display()
         )
-    })
+    })?;
+    Ok((ctx, entry_points))
 }
+
+/// The context-specific-login signing entry points. Windows: from the function
+/// list of the very load the signer's context was built from; the module path
+/// is not opened again.
+#[cfg(windows)]
+fn split_sign_entry_points(
+    context_login: &ContextLogin,
+) -> Result<(SplitSignInit, SplitSign, Option<cryptoki_sys::Pkcs11>)> {
+    let list = context_login.entry_points.function_list();
+    let sign_init = list
+        .C_SignInit
+        .ok_or_else(|| anyhow!("PKCS#11 module has no C_SignInit function"))?;
+    let sign = list
+        .C_Sign
+        .ok_or_else(|| anyhow!("PKCS#11 module has no C_Sign function"))?;
+    Ok((sign_init, sign, None))
+}
+
+/// The context-specific-login signing entry points. Elsewhere: the module's
+/// exported symbols, from a second handle on the same path that the caller
+/// keeps (third value) while it calls them (unchanged).
+#[cfg(not(windows))]
+fn split_sign_entry_points(
+    context_login: &ContextLogin,
+) -> Result<(SplitSignInit, SplitSign, Option<cryptoki_sys::Pkcs11>)> {
+    let module_path = context_login.module_path.as_str();
+    // SAFETY: `ContextLogin` is private and `Pkcs11Signer::new` clones this path from the same
+    // SAFETY: config used to create and retain `_ctx`; the returned `raw` keeps that module
+    // SAFETY: loaded while its symbols are called. Deployment must keep the path on that
+    // SAFETY: ABI-compatible PKCS#11 module; replacing it could misinterpret retained handles.
+    let raw = unsafe {
+        cryptoki_sys::Pkcs11::new(module_path).with_context(|| {
+            format!("failed to load PKCS#11 module at {module_path} for split signing")
+        })?
+    };
+    let sign_init = raw
+        .C_SignInit
+        .as_ref()
+        .map(|f| *f)
+        .map_err(|e| anyhow!("PKCS#11 module has no C_SignInit function: {e}"))?;
+    let sign = raw
+        .C_Sign
+        .as_ref()
+        .map(|f| *f)
+        .map_err(|e| anyhow!("PKCS#11 module has no C_Sign function: {e}"))?;
+    Ok((sign_init, sign, Some(raw)))
+}
+
+/// `C_SignInit` and `C_Sign` as `cryptoki-sys` declares them (raw symbols and
+/// function-list entries have the same signatures).
+// SAFETY: a type alias only; calling through it is unsafe and justified at each call site.
+type SplitSignInit = unsafe extern "C" fn(
+    cryptoki_sys::CK_SESSION_HANDLE,
+    *mut cryptoki_sys::CK_MECHANISM,
+    cryptoki_sys::CK_OBJECT_HANDLE,
+) -> cryptoki_sys::CK_RV;
+// SAFETY: a type alias only; calling through it is unsafe and justified at each call site.
+type SplitSign = unsafe extern "C" fn(
+    cryptoki_sys::CK_SESSION_HANDLE,
+    *mut cryptoki_sys::CK_BYTE,
+    cryptoki_sys::CK_ULONG,
+    *mut cryptoki_sys::CK_BYTE,
+    *mut cryptoki_sys::CK_ULONG,
+) -> cryptoki_sys::CK_RV;
 
 /// PKCS#11-backed signer. The `Session` is kept alive inside a `Mutex` so
 /// concurrent sign calls serialise on a single logged-in session.
@@ -386,7 +595,7 @@ impl Pkcs11Signer {
     ) -> Result<Self> {
         // #2724: one initialised context per module, per process. Constructing a
         // second signer here previously re-ran `C_Initialize` and failed.
-        let ctx = shared_context(&config.module_path)?;
+        let (ctx, entry_points) = shared_context_with_entry_points(&config.module_path)?;
 
         let slot = find_slot_by_token_label(&ctx, &config.token_label)?;
         let session = ctx
@@ -493,6 +702,7 @@ impl Pkcs11Signer {
             private_key_handle,
             context_login: requires_context_login.then(|| ContextLogin {
                 module_path: config.module_path.clone(),
+                entry_points,
                 credential: match context_credential {
                     ContextCredential::Environment(pin_env) => ContextPin::Environment(pin_env),
                     ContextCredential::RetainInMemory => ContextPin::InMemory(pin),
@@ -552,6 +762,9 @@ impl BlockSigner for Pkcs11Signer {
 
 struct ContextLogin {
     module_path: String,
+    /// The entry points of the load `_ctx` was built from (Windows split signing).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    entry_points: ModuleEntryPoints,
     credential: ContextPin,
 }
 
@@ -603,18 +816,9 @@ fn sign_with_context_login(
     payload: &[u8],
     context_login: &ContextLogin,
 ) -> Result<Vec<u8>> {
-    // SAFETY: `ContextLogin` is private and `Pkcs11Signer::new` clones this path from the same
-    // SAFETY: config used to create and retain `_ctx`; `raw` keeps that module loaded while its
-    // SAFETY: symbols are called. Deployment must keep the path on that ABI-compatible PKCS#11
-    // SAFETY: module; replacing it could make these symbols interpret the retained handles wrongly.
-    let raw = unsafe {
-        cryptoki_sys::Pkcs11::new(&context_login.module_path).with_context(|| {
-            format!(
-                "failed to load PKCS#11 module at {} for split signing",
-                context_login.module_path
-            )
-        })?
-    };
+    // Windows: the retained module's own entry points; elsewhere a second handle on the path,
+    // held in `_raw` until the calls below are done.
+    let (sign_init, sign, _raw) = split_sign_entry_points(context_login)?;
     let session_handle = raw_session_handle(session)?;
     let key_handle = raw_object_handle(private_key_handle)?;
     let mut mechanism = cryptoki_sys::CK_MECHANISM {
@@ -622,17 +826,6 @@ fn sign_with_context_login(
         pParameter: std::ptr::null_mut(),
         ulParameterLen: 0,
     };
-
-    let sign_init = raw
-        .C_SignInit
-        .as_ref()
-        .map(|f| *f)
-        .map_err(|e| anyhow!("PKCS#11 module has no C_SignInit function: {e}"))?;
-    let sign = raw
-        .C_Sign
-        .as_ref()
-        .map(|f| *f)
-        .map_err(|e| anyhow!("PKCS#11 module has no C_Sign function: {e}"))?;
 
     // SAFETY: `Pkcs11Signer` retains `_ctx`, and its `Mutex` guard keeps this session live and
     // SAFETY: exclusive; `key_handle` was resolved in that same session. `mechanism` is a fully
@@ -883,13 +1076,268 @@ mod tests {
         crate::crypto::signer::test_env_lock()
     }
 
-    /// `03` is the oracle-1 Key Management slot, measured on the ceremony token
-    /// (2026-08-04 `pkcs11-tool --list-objects --type pubkey`: `ID: 03`,
-    /// `label: Public key for Key Management`).
+    /// A module path that is not there names the setting and the usual Yubico
+    /// path instead of only echoing the loader's "cannot open" text; this is the
+    /// first thing a Windows owner sees with a mistyped libykcs11.dll path.
+    #[test]
+    fn a_missing_module_names_the_setting_and_the_usual_yubico_path() {
+        let missing = std::env::temp_dir().join("wrfcoin-no-such-pkcs11-module.dll");
+        assert!(
+            !missing.exists(),
+            "test precondition: {} must not exist",
+            missing.display()
+        );
+
+        let err = format!(
+            "{:#}",
+            shared_context(missing.to_str().unwrap()).err().unwrap()
+        );
+        assert!(err.contains("PKCS#11 module not found"), "{err}");
+        assert!(err.contains(env_vars::HSM_MODULE_PATH), "{err}");
+        assert!(err.contains(TYPICAL_YUBICO_MODULE), "{err}");
+        assert!(err.contains(&missing.display().to_string()), "{err}");
+
+        // The no-PIN token enumeration (`wrfcoin ceremony custody --check`) says the same.
+        let err = format!("{:#}", enumerate_public_keys(&missing).err().unwrap());
+        assert!(err.contains("PKCS#11 module not found"), "{err}");
+        assert!(err.contains(env_vars::HSM_MODULE_PATH), "{err}");
+    }
+
+    /// A file that exists but is not a loadable module is reported as a load
+    /// failure (not "not found"), naming the setting; on Windows the message also
+    /// says the module's own DLLs are looked up on PATH.
+    #[test]
+    fn an_unloadable_module_file_is_a_load_failure_naming_the_setting() {
+        let dir = std::env::temp_dir().join(format!("wrfcoin-pkcs11-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bogus = dir.join(if cfg!(windows) {
+            "libykcs11.dll"
+        } else {
+            "libykcs11.so"
+        });
+        std::fs::write(&bogus, b"not a shared library").unwrap();
+
+        let err = format!(
+            "{:#}",
+            shared_context(bogus.to_str().unwrap()).err().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!err.contains("not found:"), "{err}");
+        assert!(err.contains("failed to load PKCS#11 module at"), "{err}");
+        assert!(err.contains(env_vars::HSM_MODULE_PATH), "{err}");
+        assert_eq!(
+            err.contains("module's folder and System32"),
+            cfg!(windows),
+            "{err}"
+        );
+    }
+
+    /// Windows: a relative module path is refused before anything is loaded, by
+    /// both the signer and the no-PIN token enumeration, because Windows would
+    /// look a relative path up in the current folder.
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_a_relative_module_path() {
+        let err = format!("{:#}", shared_context("libykcs11.dll").err().unwrap());
+        assert!(err.contains("is not absolute"), "{err}");
+        assert!(err.contains(env_vars::HSM_MODULE_PATH), "{err}");
+        assert!(err.contains(TYPICAL_YUBICO_MODULE), "{err}");
+
+        let err = format!(
+            "{:#}",
+            enumerate_public_keys(Path::new(r"bin\libykcs11.dll"))
+                .err()
+                .unwrap()
+        );
+        assert!(err.contains("is not absolute"), "{err}");
+    }
+
+    /// Windows: a DLL that loads but is not a PKCS#11 module (no
+    /// `C_GetFunctionList`) is refused by the restricted load itself, before
+    /// `cryptoki` (which would panic on it) ever sees it. The restricted flags are
+    /// the module's own folder plus System32.
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_a_dll_that_is_not_a_pkcs11_module() {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        };
+        assert_eq!(
+            MODULE_LOAD_FLAGS,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+        );
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot is set on Windows");
+        let dll = std::path::PathBuf::from(system_root).join(r"System32\version.dll");
+        assert!(dll.is_file(), "test precondition: {} exists", dll.display());
+
+        let err = format!("{:#}", shared_context(dll.to_str().unwrap()).err().unwrap());
+        assert!(err.contains("is not a PKCS#11 module"), "{err}");
+        assert!(err.contains("C_GetFunctionList"), "{err}");
+    }
+
+    /// Windows, with a real PKCS#11 module as a benign fixture (OpenSC's
+    /// `opensc-pkcs11.dll`, no token needed; path in
+    /// `WRFCOIN_TEST_PKCS11_MODULE`, run with `--ignored` by the Windows CI job).
     ///
-    /// The unmapped assertions matter as much as the mapped ones: an unknown id
-    /// must stay `None` so the diagnostic degrades to printing the raw value
-    /// rather than naming a slot that was guessed.
+    /// The module is reached through a directory junction to copy `a`. Right
+    /// after the restricted load, before the context is built, a test hook
+    /// points the junction at copy `b`. Because the path is opened only once,
+    /// the context, its function list and the split-sign entry points must all
+    /// be copy `a`'s single load: exactly one instance of the module is loaded,
+    /// the context's function table is that load's, every entry point lies in
+    /// that module handle, and split signing does not open the path again.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs a PKCS#11 module fixture; run by the Windows CI job with --ignored"]
+    fn windows_context_and_split_sign_come_from_one_restricted_load() {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            GetModuleHandleExW,
+        };
+
+        let fixture = std::path::PathBuf::from(
+            std::env::var_os("WRFCOIN_TEST_PKCS11_MODULE")
+                .expect("WRFCOIN_TEST_PKCS11_MODULE names the PKCS#11 module fixture"),
+        );
+        assert!(
+            fixture.is_file(),
+            "fixture {} is missing",
+            fixture.display()
+        );
+        let file = fixture.file_name().unwrap().to_owned();
+
+        fn copy_dir(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() { // key-file-exempt: copies a PKCS#11 module folder (test fixture), reads no key
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+        fn junction(link: &Path, target: &Path) {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J {} {}", link.display(), target.display());
+        }
+
+        let base = std::env::temp_dir().join(format!("wrfcoin-pkcs11-bind-{}", std::process::id()));
+        let (a, b, link) = (base.join("a"), base.join("b"), base.join("module"));
+        copy_dir(fixture.parent().unwrap(), &a);
+        copy_dir(fixture.parent().unwrap(), &b);
+        junction(&link, &a);
+        let path = link.join(&file);
+        let path_str = path.to_str().unwrap();
+
+        // The read-only inventory through the junction (its context is dropped after).
+        let keys = enumerate_public_keys(&path).expect("token inventory through the fixture");
+        eprintln!("fixture inventory: {} key(s)", keys.len());
+
+        // Signer context, with the junction re-pointed at copy `b` between the
+        // restricted load and building the context from it.
+        static SWAP: OnceLock<(std::path::PathBuf, std::path::PathBuf)> = OnceLock::new();
+        SWAP.set((link.clone(), b.clone())).unwrap();
+        fn swap_junction() {
+            let (link, b) = SWAP.get().unwrap();
+            std::fs::remove_dir(link).unwrap();
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(b)
+                .status()
+                .unwrap();
+            assert!(status.success(), "re-pointing the junction failed");
+        }
+        *AFTER_MODULE_LOAD.lock().unwrap() = Some(swap_junction);
+        let loaded = shared_context_with_entry_points(path_str);
+        *AFTER_MODULE_LOAD.lock().unwrap() = None;
+        let (ctx, entry_points) = loaded.expect("signer context through the fixture");
+        let target = std::fs::read_link(&link).unwrap_or_default(); // key-file-exempt: reads a junction target (test), not a key
+        assert!(target.ends_with("b"), "the hook re-pointed the junction: {}", target.display());
+
+        // Exactly one instance of the module is loaded: the path was not opened again.
+        let instances = loaded_modules_named(&file);
+        assert_eq!(instances, vec![entry_points.hmodule], "module instances: {instances:?}");
+
+        // The context's function table is the one read from that load (cryptoki 0.7 shows
+        // its table only through Debug; this is a test-side check, not the binding).
+        let table = format!("{:?}", entry_points.function_list());
+        assert!(format!("{ctx:?}").contains(&table), "the context is not that load's");
+
+        // Split signing takes its entry points from that load, not from the path.
+        let login = ContextLogin {
+            module_path: path_str.to_owned(),
+            entry_points,
+            credential: ContextPin::Environment("UNUSED_TEST_PIN_ENV".to_owned()),
+        };
+        let (sign_init, sign, reopened) = split_sign_entry_points(&login).unwrap();
+        assert!(reopened.is_none(), "split signing opened the module path again");
+        for (name, address) in [("C_SignInit", sign_init as usize), ("C_Sign", sign as usize)] {
+            let mut owner: windows_sys::Win32::Foundation::HMODULE = std::ptr::null_mut();
+            // SAFETY: FROM_ADDRESS treats the name argument as an address inside a loaded module;
+            // SAFETY: UNCHANGED_REFCOUNT takes no reference; `owner` is a valid out pointer.
+            let found = unsafe {
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                        | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    address as *const u16,
+                    &mut owner,
+                )
+            };
+            assert!(found != 0, "{name} is in no loaded module");
+            assert_eq!(
+                owner as usize, entry_points.hmodule,
+                "{name} is not in the module the context was built from"
+            );
+        }
+    }
+
+    /// Handles of every loaded module in this process whose file name is `file`.
+    #[cfg(windows)]
+    fn loaded_modules_named(file: &std::ffi::OsStr) -> Vec<usize> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+        use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let mut modules = vec![std::ptr::null_mut(); 1024];
+        let mut needed = 0u32;
+        // SAFETY: `modules` has room for 1024 handles and its byte size is passed; the
+        // SAFETY: pseudo-handle from GetCurrentProcess needs no closing.
+        let ok = unsafe {
+            EnumProcessModules(
+                GetCurrentProcess(),
+                modules.as_mut_ptr(),
+                (modules.len() * std::mem::size_of::<windows_sys::Win32::Foundation::HMODULE>())
+                    as u32,
+                &mut needed,
+            )
+        };
+        assert!(ok != 0, "EnumProcessModules failed");
+        let count = needed as usize / std::mem::size_of::<windows_sys::Win32::Foundation::HMODULE>();
+        modules.truncate(count.min(1024));
+        modules
+            .into_iter()
+            .filter(|&m| {
+                let mut name = vec![0u16; 1024];
+                // SAFETY: `name` has room for 1024 UTF-16 units, as passed.
+                let len = unsafe { GetModuleFileNameW(m, name.as_mut_ptr(), name.len() as u32) };
+                let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(
+                    &name[..len as usize],
+                ));
+                path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(file))
+            })
+            .map(|m| m as usize)
+            .collect()
+    }
+
     #[test]
     fn piv_slot_for_cka_id_maps_the_measured_ids_only() {
         assert_eq!(piv_slot_for_cka_id("01"), Some("9A (PIV Authentication)"));
@@ -1680,7 +2128,7 @@ pub struct TokenPublicKey {
 /// a read-only session is an error so a wedged device is loud rather than
 /// silently absent.
 pub fn enumerate_public_keys(module_path: &Path) -> Result<Vec<TokenPublicKey>> {
-    let ctx = load_pkcs11(module_path)?;
+    let (ctx, _) = load_pkcs11(module_path)?;
     ctx.initialize(CInitializeArgs::OsThreads)
         .context("C_Initialize failed")?;
     let slots = ctx
