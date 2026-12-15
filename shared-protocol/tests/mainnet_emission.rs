@@ -7,7 +7,7 @@ use wrfcoin_shared_protocol::{
 
 fn ledger(supply: u128, height: u64) -> State {
     let mut block = Block::new(3, Hash::default(), vec![], 1, 1);
-    block.metadata.insert("chain_id".into(), "001".into());
+    block.metadata.insert("chain_id".into(), "111".into());
     block.metadata.insert("network_id".into(), "mainnet".into());
     let config = GenesisEmissionConfig::from_block(&block).unwrap();
     let bytes = bincode::serialize(&config).unwrap();
@@ -111,4 +111,78 @@ fn mainnet_journal_tracks_held_value_through_deposit_burn_and_return() {
         restored.supply_authorized_minting += 1;
         assert!(restored.restore_node_emission_runtime().is_err());
     }
+}
+
+#[test]
+fn mainnet_policy_uses_the_exact_opaque_chain_id() {
+    for (id, expected) in [("111", true), ("001", false), ("1", false), ("0111", false), ("111 ", false)] {
+        let mut block = Block::new(3, Hash::default(), vec![], 1, 1);
+        block.metadata.insert("chain_id".into(), id.into());
+        block.metadata.insert("network_id".into(), "mainnet".into());
+        let config = GenesisEmissionConfig::from_block(&block).unwrap();
+        assert_eq!(config.chain_id, id);
+        assert_eq!(config.uses_headroom(), expected, "{id:?}");
+    }
+}
+
+#[test]
+fn mainnet_refuses_any_other_or_missing_id_before_a_cut() {
+    use wrfcoin_shared_protocol::crypto::chain_binding::{
+        ChainIdentity, SigningProtocolVersion, resolve_uncut_chain_protocol_with_schedule,
+        validate_testnet_genesis,
+    };
+    for id in [None, Some(""), Some("1"), Some("0111"), Some("111 "), Some("888"), Some("wrfcoin-main")] {
+        let mut block = Block::new(3, Hash::default(), vec![], 1, 1);
+        block.metadata.insert("network_id".into(), "mainnet".into());
+        if let Some(id) = id {
+            block.metadata.insert("chain_id".into(), id.into());
+        }
+        assert!(validate_testnet_genesis(&block).is_err(), "{id:?}");
+        let identity = ChainIdentity::new(id.unwrap_or_default(), "mainnet");
+        assert!(resolve_uncut_chain_protocol_with_schedule(
+            Some(SigningProtocolVersion::V2), &identity, Some("0:v2"),
+        ).is_err());
+    }
+}
+
+#[test]
+fn leading_zero_literal_is_confined_to_opaque_id_controls() {
+    use std::{fs, path::Path};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let controls = [
+        ("native-chain/src/bin/launch_api/main.rs", "opaque_chain_id_crosses_native_boundaries"),
+        ("tools/cli/WrfcoinCLI/src/forecast_receipt.rs", "opaque_chain_id_receipt_keeps_leading_zeroes"),
+        ("shared-protocol/tests/mainnet_emission.rs", "mainnet_policy_uses_the_exact_opaque_chain_id"),
+    ];
+    let mut seen = [false; 3];
+    let needle = format!("{:?}", concat!("00", "1"));
+    for krate in ["shared-protocol", "native-chain", "consensus-engines", "tools/cli/WrfcoinCLI", "p2p", "forecast-score"] {
+        for sub in ["src", "tests"] {
+            let mut dirs = vec![root.join(krate).join(sub)];
+            while let Some(dir) = dirs.pop() {
+                if !dir.exists() { continue; }
+                for entry in fs::read_dir(dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    if entry.file_type().unwrap().is_dir() { dirs.push(path); continue; }
+                    if path.extension().is_none_or(|ext| ext != "rs") { continue; }
+                    let source = fs::read_to_string(&path).unwrap();
+                    for (offset, _) in source.match_indices(&needle) {
+                        let found = controls.iter().position(|(file, name)| {
+                            if path != root.join(file) { return false; }
+                            let start = source.find(&format!("fn {name}(")).unwrap();
+                            let end = source[start..].find("\n}").map_or(source.len(), |n| start + n);
+                            let indent = source[..start].rsplit_once('\n').unwrap().1;
+                            let close = format!("\n{}}}", " ".repeat(indent.len() - indent.trim_start().len()));
+                            let end = source[start..end].find(&close).map_or(end, |n| start + n);
+                            (start..end).contains(&offset)
+                        });
+                        let i = found.unwrap_or_else(|| panic!("unexpected old chain literal in {} at byte {offset}", path.display()));
+                        seen[i] = true;
+                    }
+                }
+            }
+        }
+    }
+    assert!(seen.into_iter().all(|v| v), "preserve all three leading-zero controls");
 }

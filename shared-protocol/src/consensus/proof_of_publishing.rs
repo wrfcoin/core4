@@ -10337,7 +10337,7 @@ mod tests {
     async fn mainnet_verification_budget_is_single_use_even_after_rejection() {
         let mut pop = ProofOfPublishing::new(1, 60, 0, 10);
         let mut genesis = Block::new(3, Hash::default(), vec![], 1, 1);
-        genesis.metadata.insert("chain_id".into(), "001".into());
+        genesis.metadata.insert("chain_id".into(), "111".into());
         genesis.metadata.insert("network_id".into(), "mainnet".into());
         let mut state = State::new();
         state.genesis_emission_config = crate::crypto::chain_binding::GenesisEmissionConfig::from_block(&genesis);

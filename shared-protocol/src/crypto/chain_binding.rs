@@ -48,6 +48,7 @@ pub const SIGNING_PROTOCOL_VERSION_ENV: &str = "WRFCOIN_SIGNING_PROTOCOL_VERSION
 
 /// Key under which the genesis block records its chain id.
 pub const GENESIS_CHAIN_ID_KEY: &str = "chain_id";
+
 /// Optional faucet sink recorded in block 1. Absence or an invalid address
 /// leaves the faucet slice unclaimed; followers never consult local config.
 pub const GENESIS_FAUCET_ADDRESS_KEY: &str = "faucet_address";
@@ -121,7 +122,7 @@ pub struct GenesisTestnetPolicy {
 
 impl GenesisTestnetPolicy {
     pub(crate) fn is_mainnet_tail(&self, chain: &str) -> bool {
-        chain == "001" && self.network_id == "mainnet" && self.recycling.is_some() && self.flat_reward_seconds.is_none()
+        super::mainnet::matches(chain, &self.network_id) && self.recycling.is_some() && self.flat_reward_seconds.is_none()
             && self.flat_reward_base_units.is_none() && self.faucet_allocation == 0
     }
 }
@@ -143,8 +144,9 @@ impl GenesisEmissionConfig {
         }
         let chain_id = block.metadata.get(GENESIS_CHAIN_ID_KEY)?.clone();
         // Preserve the historical 777 config and root encoding exactly.
-        let policy = if chain_id == "001"
-            && block.metadata.get(GENESIS_NETWORK_ID_KEY).map(String::as_str) == Some("mainnet")
+        let policy = if super::mainnet::matches(
+            &chain_id, block.metadata.get(GENESIS_NETWORK_ID_KEY).map_or("", String::as_str),
+        )
         {
             Some(GenesisTestnetPolicy {
                 network_id: "mainnet".into(),
@@ -177,6 +179,12 @@ impl GenesisEmissionConfig {
 }
 /// New-chain rules apply to recorded content, never verifier configuration.
 pub fn validate_testnet_genesis(block: &crate::blockchain::block::Block) -> Result<(), String> {
+    if block.height == 1 {
+        super::mainnet::validate_identity(
+            block.metadata.get(GENESIS_CHAIN_ID_KEY).map_or("", String::as_str),
+            block.metadata.get(GENESIS_NETWORK_ID_KEY).map_or("", String::as_str),
+        )?;
+    }
     if block.height != 1
         || block.metadata.get(GENESIS_NETWORK_ID_KEY).map(String::as_str) != Some("testnet")
         || block.metadata.get(GENESIS_CHAIN_ID_KEY).map(String::as_str) == Some("777")
@@ -3128,6 +3136,7 @@ pub fn resolve_uncut_chain_protocol_with_schedule(
     identity: &ChainIdentity,
     schedule_raw: Option<&str>,
 ) -> Result<UncutChainProtocol, Box<dyn std::error::Error + Send + Sync>> {
+    super::mainnet::validate_identity(&identity.chain_id, &identity.network_id)?;
     if identity.network_id == "testnet" && identity.chain_id != "777"
         && schedule_raw.is_none_or(|raw| raw.trim().is_empty()) {
         return Err("new testnet cut requires WRFCOIN_GENESIS_ACTIVATION_SCHEDULE".into());

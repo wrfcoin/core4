@@ -1,6 +1,6 @@
 # Mainnet emission specification
 
-Only block 1 with the exact strings `001` and `mainnet` selects this policy. The
+Only block 1 with the exact strings `111` and `mainnet` selects this policy. The
 genesis policy persists in the checkpoint envelope and state commitment. A
 height alone cannot authorize a mainnet reward. The testnet flat tier,
 including 888, and historical policies keep their existing arithmetic.
