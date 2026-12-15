@@ -296,4 +296,65 @@ mod tests {
         let all: serde_json::Value = test::call_and_read_body_json(&app, get("/chain/producers?limit=9999")).await;
         assert_eq!(all["data"]["blocks"].as_array().unwrap().len(), 3, "limit clamps; only 3 blocks exist");
     }
+
+    #[actix_web::test]
+    #[serial_test::serial(upgrade_deadline)]
+    async fn chain_producers_cross_the_persisted_boundary_and_clamp_at_the_list_limit() {
+        // 105 blocks, only the newest 5 in memory: the limit (100) and the persisted/in-memory seam both bite.
+        let state = test_state_with_block_capacity(None, 5);
+        let app = test::init_service(test_app(state.clone())).await;
+        for _ in 0..105 {
+            let resp = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri("/blocks/mine")
+                    .insert_header(("Authorization", ["Bearer ", TEST_OPERATOR_TOKEN].concat()))
+                    .set_json(json!({ "miner_address": MINER }))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        }
+        let first_in_memory = {
+            let chain = state.blockchain.read().await;
+            assert_eq!(chain.height, 105);
+            assert_eq!(chain.blocks().len(), 5, "only the newest 5 blocks stay in memory");
+            *chain.blocks().keys().next().unwrap()
+        };
+        assert_eq!(first_in_memory, 101);
+        let stored = state.storage.read().await.load_blocks_range(1, 105).unwrap();
+        assert_eq!(stored.len(), 105);
+        let expect = |h: u64| {
+            let b = &stored[(h - 1) as usize];
+            assert_eq!(b.height, h);
+            (
+                b.hash.unwrap_or_else(|| b.calculate_hash()).to_string(),
+                b.prev_block_hash.to_string(),
+                hex::encode(b.producer_pubkey),
+            )
+        };
+        for (uri, lo, n) in [
+            ("/chain/producers?limit=9999", 6u64, 100usize), // upper clamp: exactly 100, not all 105
+            ("/chain/producers?limit=100", 6, 100),
+            ("/chain/producers?limit=7", 99, 7), // 99,100 persisted + 101..105 in memory
+        ] {
+            let body: serde_json::Value =
+                test::call_and_read_body_json(&app, test::TestRequest::get().uri(uri).to_request()).await;
+            let entries = body["data"]["blocks"].as_array().unwrap();
+            assert_eq!(entries.len(), n, "{uri}");
+            assert_eq!(body["data"]["returned"].as_u64(), Some(n as u64), "{uri}");
+            assert_eq!(body["data"]["chain_height"].as_u64(), Some(105), "{uri}");
+            for (i, e) in entries.iter().enumerate() {
+                let h = lo + i as u64;
+                assert_eq!(e["height"].as_u64(), Some(h), "{uri}: oldest first, no gap at the seam");
+                let (hash, prev, producer) = expect(h);
+                assert_eq!(e["hash"], hash, "{uri} h{h}");
+                assert_eq!(e["prev_block_hash"], prev, "{uri} h{h}");
+                assert_eq!(e["producer_pubkey"], producer, "{uri} h{h}");
+                if i > 0 {
+                    assert_eq!(e["prev_block_hash"], entries[i - 1]["hash"], "{uri}: linked across h{h}");
+                }
+            }
+        }
+    }
 }
