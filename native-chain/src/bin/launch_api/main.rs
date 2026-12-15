@@ -13333,7 +13333,7 @@ mod tests {
                     &app,
                     test::TestRequest::post()
                         .uri(endpoint)
-                        .insert_header(("Authorization", format!("Bearer {TEST_CONTRIBUTOR_TOKEN}")))
+                        .insert_header(("Authorization", format!("Bearer {TEST_CONTRIBUTOR_TOKEN}"))) // secret-leak-ok: a test-only constant token, never a real credential
                         .set_json(&body)
                         .to_request(),
                 )

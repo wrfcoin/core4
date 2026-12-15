@@ -15,7 +15,7 @@ use wrfcoin_privacy::ring_signatures::{KeyImage, MLSAGSignature, RingMember};
 fn keypair() -> ([u8; 32], [u8; 32]) {
     use rand::RngCore;
     let mut wide = [0u8; 64];
-    rand::rngs::OsRng.fill_bytes(&mut wide);
+    rand::rngs::OsRng.fill_bytes(&mut wide); // determinism-ok: test-only key material
     let scalar = wrfcoin_privacy::Scalar::from_bytes_mod_order_wide(&wide);
     (scalar.to_bytes(), wrfcoin_privacy::scalar_to_public_key(&scalar))
 }
@@ -63,7 +63,7 @@ fn station(i: usize, pk: &[u8; 32]) -> WeatherStation {
     WeatherStation {
         station_id: format!("ct-v1-station-{i}"),
         owner_address: format!("owner-{i}"),
-        location: StationLocation { latitude: 0.0, longitude: 0.0, elevation_meters: None },
+        location: StationLocation { latitude: 0.0, longitude: 0.0, elevation_meters: None }, // determinism-ok: test fixture station location
         hardware_model: "test".into(),
         calibration_date: None,
         is_active: true,
@@ -102,7 +102,7 @@ fn reward_claim(sk: &[u8; 32], decoys: &[RingMember], height: u64, key_image_hex
 fn ctx_at(height: u64, empty: &FxHashSet<String>) -> BlockTxValidationCtx<'_> {
     BlockTxValidationCtx {
         height,
-        block_time: chrono::Utc::now().timestamp() as u64,
+        block_time: chrono::Utc::now().timestamp() as u64, // determinism-ok: test fixture block time, not consensus input
         check_quality: false,
         check_privacy: false,
         check_compute_fee: false,

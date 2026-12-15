@@ -134,11 +134,11 @@ fn sign_rejects_zero_private_key() {
 fn sign_rejects_duplicate_identity_or_self_decoys() {
     let (sk, pk) = keypair();
     let one = RingMember { public_key: keypair().1 };
-    assert!(MLSAGSignature::sign(b"m", &sk, &vec![one; MIN_RING_SIZE - 1]).is_err());
+    assert!(MLSAGSignature::sign(b"m", &sk, &vec![one; MIN_RING_SIZE - 1]).is_err()); // secret-leak-ok: test-only random key
     let mut ring = decoys(MIN_RING_SIZE - 2);
     ring.push(RingMember { public_key: [0u8; 32] });
-    assert!(MLSAGSignature::sign(b"m", &sk, &ring).is_err());
+    assert!(MLSAGSignature::sign(b"m", &sk, &ring).is_err()); // secret-leak-ok: test-only random key
     let mut ring = decoys(MIN_RING_SIZE - 2);
     ring.push(RingMember { public_key: pk });
-    assert!(MLSAGSignature::sign(b"m", &sk, &ring).is_err(), "decoy equal to the signer");
+    assert!(MLSAGSignature::sign(b"m", &sk, &ring).is_err(), "decoy equal to the signer"); // secret-leak-ok: test-only random key
 }

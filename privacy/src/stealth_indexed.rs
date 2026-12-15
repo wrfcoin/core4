@@ -173,11 +173,11 @@ mod tests {
         let mut images = std::collections::BTreeSet::new();
         for i in 0..4u32 {
             let out = IndexedStealthOutput::derive(&b, &a, &r, i, Some([i as u8; 8])).unwrap();
-            assert!(out.is_for_recipient(&a_sk, &b).unwrap());
+            assert!(out.is_for_recipient(&a_sk, &b).unwrap()); // secret-leak-ok: test-only fixed key
             let x = out.recover_private_key(&a_sk, &b_sk).unwrap();
             let p = (&Scalar::from_bytes_mod_order(x) * RISTRETTO_BASEPOINT_TABLE).compress().to_bytes();
             assert_eq!(p, out.one_time_public_key, "x_i G == P_i");
-            assert_eq!(out.decrypt_payment_id(&a_sk).unwrap(), Some([i as u8; 8]));
+            assert_eq!(out.decrypt_payment_id(&a_sk).unwrap(), Some([i as u8; 8])); // secret-leak-ok: test-only fixed key
             images.insert(crate::ring_signatures::KeyImage::generate(&x).unwrap().to_bytes());
             let (other, _) = keypair();
             assert!(!out.is_for_recipient(&other, &b).unwrap());
@@ -209,10 +209,10 @@ mod tests {
         assert!(IndexedStealthOutput::derive(&b, &a, &zero, 0, None).is_err(), "r = 0");
         let mut out = IndexedStealthOutput::derive(&b, &a, &r, 0, None).unwrap();
         out.transaction_key = zero;
-        assert!(out.is_for_recipient(&a_sk, &b).is_err(), "R");
+        assert!(out.is_for_recipient(&a_sk, &b).is_err(), "R"); // secret-leak-ok: test-only fixed key
         let mut out = IndexedStealthOutput::derive(&b, &a, &r, 0, None).unwrap();
         out.one_time_public_key = zero;
-        assert!(out.is_for_recipient(&a_sk, &b).is_err(), "P");
+        assert!(out.is_for_recipient(&a_sk, &b).is_err(), "P"); // secret-leak-ok: test-only fixed key
         // Non-canonical encoding (all 0xff is not a valid Ristretto encoding).
         assert!(IndexedStealthOutput::derive(&[0xff; 32], &a, &r, 0, None).is_err());
     }
