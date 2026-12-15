@@ -38,6 +38,10 @@ const META_FINALIZED_HEIGHT: &str = "finalized_height";
 /// crash-restart self-equivocation across a competing fork. Additive META key
 /// with zero checkpoint-format impact.
 const META_BFT_LAST_VOTED: &str = "bft_last_voted";
+/// The producer signing watermark (`producer_equivocation_v1`): the last
+/// `(height, signing digest)` this node reserved before signing a block.
+/// 40 bytes, height u64 little-endian then the digest. Additive META key.
+const META_PRODUCER_LAST_SIGNED: &str = "producer_last_signed";
 /// Key for the permissionless-replay dedup map persisted in the meta table (#1845).
 const META_PERMISSIONLESS_REPLAY: &str = "permissionless_replay_seen";
 /// #3093: the consensus protocol version of the binary that last ran this
@@ -154,9 +158,11 @@ pub const CHECKPOINT_ENVELOPE_MAGIC: [u8; 8] = *b"WRFCKPT\0";
 /// only when non-empty; while empty the format-19 or older writer is kept).
 /// Version21 appends the weather NFT id set (`nft_mutation_v1`; written only
 /// when non-empty; while empty the format-20 or older writer is kept).
+/// Version 22 appends queued producer authorization heights, consumed
+/// offences and pending seat removals. Empty metadata retains the previous writer and envelope.
 /// Version-3 through version-11 checkpoints
 /// migrate through registered, frozen layouts before decoding.
-pub const CHECKPOINT_FORMAT_VERSION: u32 = 21;
+pub const CHECKPOINT_FORMAT_VERSION: u32 = 22;
 
 /// Maximum number of decoded blocks [`Storage::scan_persisted_blocks`] holds in
 /// memory at once.
@@ -1569,6 +1575,11 @@ impl Storage {
         .map_err(|e| StorageError::SpawnBlocking(e.to_string()))?
     }
 
+    /// This database's durable producer signing watermark.
+    pub fn producer_signing_guard(&self) -> StorageProducerSigningGuard {
+        StorageProducerSigningGuard { db: Arc::clone(&self.db), encryption: self.encryption.clone() }
+    }
+
     pub fn needs_checkpoint(&self, height: u64) -> bool {
         height > 0 && height % self.checkpoint_interval == 0
     }
@@ -2228,6 +2239,60 @@ fn persist_bft_last_voted_sync(
     Ok(())
 }
 
+/// Durable producer signing watermark backed by this node's database
+/// (`producer_equivocation_v1`). See
+/// `wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard`.
+#[derive(Clone)]
+pub struct StorageProducerSigningGuard {
+    db: Arc<Database>,
+    encryption: Option<StorageEncryption>,
+}
+
+impl std::fmt::Debug for StorageProducerSigningGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StorageProducerSigningGuard")
+    }
+}
+
+impl StorageProducerSigningGuard {
+    /// The last reserved `(height, digest)`, if any.
+    pub fn last(&self) -> Result<Option<(u64, [u8; 32])>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let meta = read_txn.open_table(META_TABLE)?;
+        let Some(raw) = meta.get(META_PRODUCER_LAST_SIGNED)? else {
+            return Ok(None);
+        };
+        let plaintext = decrypt_value(self.encryption.as_ref(), raw.value())?;
+        Ok(Some(decode_bft_last_voted(&plaintext)?))
+    }
+}
+
+impl wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard for StorageProducerSigningGuard {
+    /// One write transaction: read the watermark, apply the rule, write the
+    /// new pair and commit (durable) before the caller signs.
+    fn reserve(&self, height: u64, digest: [u8; 32]) -> anyhow::Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut meta = write_txn.open_table(META_TABLE)?;
+            let last = match meta.get(META_PRODUCER_LAST_SIGNED)?.map(|g| g.value().to_vec()) {
+                Some(raw) => Some(decode_bft_last_voted(&decrypt_value(self.encryption.as_ref(), &raw)?)?),
+                None => None,
+            };
+            wrfcoin_shared_protocol::consensus::block_producer_auth::check_signing_watermark(last, height, digest)?;
+            if last == Some((height, digest)) {
+                return Ok(());
+            }
+            let mut payload = [0u8; 40];
+            payload[..8].copy_from_slice(&height.to_le_bytes());
+            payload[8..40].copy_from_slice(&digest);
+            let encrypted = encrypt_value(self.encryption.as_ref(), &payload)?;
+            meta.insert(META_PRODUCER_LAST_SIGNED, encrypted.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+}
+
 /// Synchronous rollback: remove blocks and WAL entries above `target_height`.
 fn rollback_to_height_sync(
     db: &Database,
@@ -2556,6 +2621,19 @@ fn decode_state_checkpoint_migrating(
                     .into()
                 });
         }
+        // Read an existing format 21 row without rewriting it. Do not
+        // interpret bytes beyond its frozen layout as producer metadata.
+        if found == 21 {
+            return decode_format21_lenient(&bytes[header_len..])
+                .and_then(|state| {
+                    state.validate_node_bond_anchor(height)
+                        .map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?;
+                    Ok((state, None))
+                })
+                .map_err(|e| StorageCorruptionError::SnapshotUnreadable {
+                    height, error: e.to_string(),
+                }.into());
+        }
         if found < CHECKPOINT_FORMAT_VERSION {
             // #3091: an OLDER supported format migrates in place — or refuses
             // by name when no path is registered. A body that does not decode
@@ -2646,7 +2724,7 @@ fn decode_state_checkpoint_migrating(
             });
             return Ok((state, pending));
         }
-        // Current format: NFT properties are JSON text (format 21).
+        // Current format retains the format-21 NFT property codec.
         return bounded_state_decode(&bytes[header_len..], true)
             .and_then(|state| { state.validate_node_bond_anchor(height).map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?; Ok((state, None)) })
             .map_err(|e| {
@@ -2709,7 +2787,21 @@ fn decode_format20_lenient(bytes: &[u8]) -> Result<State, bincode::Error> {
     let consumed = migrations::format20_layout_len(bytes)?;
     let mut body = bytes[..consumed].to_vec();
     body.extend_from_slice(&[0u8; migrations::EMPTY_WEATHER_NFT_IDS_BYTES]);
+    body.extend_from_slice(&[0; migrations::EMPTY_PRODUCER_DISCIPLINE_BYTES]);
     bounded_state_decode(&body, false)
+}
+
+fn decode_format21_lenient(bytes: &[u8]) -> Result<State, bincode::Error> {
+    use bincode::Options;
+    use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::with_positional_codec;
+    let mut cursor = std::io::Cursor::new(bytes);
+    let _: legacy::state_v21::State = with_positional_codec(|| {
+        bincode::DefaultOptions::new().with_fixint_encoding().allow_trailing_bytes()
+            .with_limit(bytes.len() as u64).deserialize_from(&mut cursor)
+    })?;
+    let mut body = bytes[..cursor.position() as usize].to_vec();
+    body.extend_from_slice(&[0; migrations::EMPTY_PRODUCER_DISCIPLINE_BYTES]);
+    bounded_state_decode(&body, true)
 }
 
 /// Decode a `State` with bincode's size limit set to the input length (#2881
@@ -2720,8 +2812,7 @@ fn decode_format20_lenient(bytes: &[u8]) -> Result<State, bincode::Error> {
 /// `bincode::serialize`'s default config (fixint + trailing bytes allowed);
 /// valid data reads at most its own length, so the limit never binds on it.
 ///
-/// `nft_properties_as_text` is true only for a body in the current format
-/// (21, written when a weather NFT id exists): `NFTMetadata::properties` is
+/// `nft_properties_as_text` is true for formats 21 and later: `NFTMetadata::properties` is
 /// JSON text there. Every older body is read with the codec its writer used,
 /// the JSON value itself, exactly as before `nft_mutation_v1`.
 fn bounded_state_decode(bytes: &[u8], nft_properties_as_text: bool) -> Result<State, bincode::Error> {
@@ -3171,6 +3262,31 @@ fn is_legacy_json_incompatibility(error: &Box<bincode::ErrorKind>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// `producer_equivocation_v1`: the signing watermark is durable. After a
+    /// restart (reopen) the node still refuses a second, different block at the
+    /// last signed height and any lower height.
+    #[test]
+    fn producer_signing_watermark_survives_reopen() {
+        use wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.redb");
+        {
+            let storage = Storage::open(&path, 1).unwrap();
+            let guard = storage.producer_signing_guard();
+            assert_eq!(guard.last().unwrap(), None);
+            guard.reserve(7, [1; 32]).unwrap();
+            guard.reserve(7, [1; 32]).expect("the identical digest again");
+            assert!(guard.reserve(7, [2; 32]).is_err());
+        }
+        let storage = Storage::open(&path, 1).unwrap();
+        let guard = storage.producer_signing_guard();
+        assert_eq!(guard.last().unwrap(), Some((7, [1; 32])));
+        assert!(guard.reserve(7, [2; 32]).is_err(), "a different block at the signed height after restart");
+        assert!(guard.reserve(6, [3; 32]).is_err(), "a lower height after restart");
+        guard.reserve(8, [4; 32]).unwrap();
+        assert_eq!(guard.last().unwrap(), Some((8, [4; 32])));
+    }
+
     #[tokio::test]
     async fn produced_block_raw_bytes_match_legacy_encoding_3544() {
         let dir = tempfile::tempdir().unwrap();
@@ -4487,7 +4603,7 @@ mod tests {
                 },
                 // Format 20 was the current format before `nft_mutation_v1`:
                 // it is read exactly as that reader read it, never rewritten.
-                Ok((state, None)) if version == 20 => {
+                Ok((state, None)) if version == 20 || version == 21 => {
                     assert_eq!(state.oracle_quorum, 1);
                     assert_eq!(state.pending_commits.len(), 1);
                     assert!(state.weather_nft_ids.is_empty());

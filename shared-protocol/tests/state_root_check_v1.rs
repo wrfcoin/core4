@@ -51,7 +51,7 @@ fn check(height: u64, root: Option<String>) -> Result<(), StateError> {
 }
 
 #[test]
-fn registered_at_ordinal_50_with_behaviour_held_and_unscheduled_by_default() {
+fn registered_at_ordinal_50_with_behaviour_schedulable_and_unscheduled_by_default() {
     let f = ConsensusFeature::StateRootCheckV1;
     assert_eq!(f.name(), NAME);
     assert_eq!(ConsensusFeature::parse(NAME), Some(f));
@@ -59,9 +59,9 @@ fn registered_at_ordinal_50_with_behaviour_held_and_unscheduled_by_default() {
     assert_eq!(bincode::serialize(&f).unwrap(), 50u32.to_le_bytes());
     assert_eq!(KNOWN_FEATURES.get(50), Some(&NAME));
     assert!(f.has_behaviour());
-    // Held until the whole open-production set is wired (one release).
+    // Schedulable (the owner signs it), unscheduled by default.
     for node in [None, Some("ab".repeat(32))] {
-        assert!(!f.schedulable(node.as_deref()), "{node:?}");
+        assert!(f.schedulable(node.as_deref()), "{node:?}");
     }
     assert!(!FeatureSchedule::default().active(f, u64::MAX));
 }

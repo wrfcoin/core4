@@ -564,6 +564,7 @@ fn transition_name(t: &StateTransition) -> &'static str {
         },
         StateTransition::ApplyNftAction { .. } => "ApplyNftAction",
         StateTransition::ApplyProducerSetChangeTx { .. } => "ApplyProducerSetChangeTx",
+        StateTransition::ApplyEquivocationEvidence { .. } => "ApplyEquivocationEvidence",
     }
 }
 
@@ -862,6 +863,25 @@ fn sweep_transition(ordinal: u32) -> StateTransition {
             block_height: fixture::A,
             block_timestamp: 0,
         },
+        // `attester_equivocation_v1` (unscheduled here, so refused).
+        66 => {
+            let vote = |approved| wrfcoin_shared_protocol::blockchain::transaction::OracleAttestationPayload {
+                commit_id: "sweep".into(),
+                oracle_id: hex::encode(fixture::pk(20)),
+                approved,
+                signature: None,
+                confidence: None,
+                timestamp: 0,
+                nonce: None,
+            };
+            StateTransition::ApplyEquivocationEvidence {
+                evidence: wrfcoin_shared_protocol::consensus::equivocation::EquivocationEvidence::Attester {
+                    a: vote(true),
+                    b: vote(false),
+                },
+                block_height: fixture::A,
+            }
+        },
         _ => {
             // Synthetic zero-value fixtures, preserving the original sweep inputs.
             // StateTransition is not a protocol bincode boundary; keep fixtures JSON.
@@ -944,6 +964,7 @@ fn funded_rejection_sweep_covers_every_transition_variant() {
         "ApplyOracleRegistrationWithPayoutBond",
         "ApplyNftAction",
         "ApplyProducerSetChangeTx",
+        "ApplyEquivocationEvidence",
     ];
     let mut late_rejections = 0;
     for (ordinal, name) in names.into_iter().enumerate() {

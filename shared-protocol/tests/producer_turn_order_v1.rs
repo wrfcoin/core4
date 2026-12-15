@@ -58,13 +58,14 @@ fn check_ms(height: u64, key: u8, after_parent_millis: i64) -> Result<(), TurnEr
 }
 
 #[test]
-fn registered_at_ordinal_52_with_behaviour_and_held() {
+fn registered_at_ordinal_52_with_behaviour_and_schedulable() {
     let f = ConsensusFeature::ProducerTurnOrderV1;
     assert_eq!(f.name(), NAME);
     assert_eq!(ConsensusFeature::ALL[52], f);
     assert_eq!(bincode::serialize(&f).unwrap(), 52u32.to_le_bytes());
     assert_eq!(KNOWN_FEATURES.get(52), Some(&NAME));
     assert!(f.has_behaviour());
+    assert!(f.schedulable(None), "the owner signs it");
     assert!(!FeatureSchedule::default().active(f, u64::MAX));
 }
 

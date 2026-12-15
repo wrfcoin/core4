@@ -101,13 +101,14 @@ fn seat_attester(state: &mut State, identity: &str, since: i64) {
 }
 
 #[test]
-fn registered_at_ordinal_51_with_behaviour_and_held() {
+fn registered_at_ordinal_51_with_behaviour_and_schedulable() {
     let f = ConsensusFeature::ProducerSetChangeV1;
     assert_eq!(f.name(), NAME);
     assert_eq!(ConsensusFeature::ALL[51], f);
     assert_eq!(bincode::serialize(&f).unwrap(), 51u32.to_le_bytes());
     assert_eq!(KNOWN_FEATURES.get(51), Some(&NAME));
     assert!(f.has_behaviour());
+    assert!(f.schedulable(None), "the owner signs it");
     assert!(!FeatureSchedule::default().active(f, u64::MAX));
 }
 

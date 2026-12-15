@@ -3315,6 +3315,10 @@ async fn main() -> std::io::Result<()> {
     };
     if let Some(producer_signer) = producer_signer {
         pop_adapter.set_producer_signer(producer_signer).await;
+        // `producer_equivocation_v1`: the durable signing watermark lives in
+        // this node's database, so a restart or reorg can never make this
+        // producer sign two different blocks at one height.
+        pop_adapter.set_producer_signing_guard(Arc::new(storage.producer_signing_guard())).await;
     }
     // #2290 §R2 / P1-3: bind the coinbase recipient to this producer's member
     // payout address, so a block that would pay anyone else is refused locally

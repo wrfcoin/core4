@@ -1562,15 +1562,17 @@ pub enum ConsensusFeature {
     /// the parent, then ranked fallback steps). Wire ordinal 52. Ships
     /// UNSCHEDULED; inactive, any seated producer may sign any height.
     ProducerTurnOrderV1,
-    /// Producer equivocation evidence (`producer_equivocation_v1`): two
-    /// signed blocks at one height from one producer key remove that seat
-    /// and forfeit the bond bound to it. Wire ordinal 53. Ships UNSCHEDULED;
-    /// inactive, every stage refuses the evidence.
+    /// Producer equivocation evidence (`producer_equivocation_v1`): from its
+    /// activation producers sign a compact header commitment behind a durable
+    /// signing watermark, and two signed headers at one height from one key
+    /// remove that seat. Wire ordinal 53. Ships UNSCHEDULED; inactive, every
+    /// stage refuses the evidence and signing is byte-identical to before.
     ProducerEquivocationV1,
     /// Attester equivocation evidence (`attester_equivocation_v1`): an
     /// approve and a reject vote signed by one attester for one decision
-    /// forfeit the bond bound to that attester. Wire ordinal 54. Ships
-    /// UNSCHEDULED; inactive, every stage refuses the evidence.
+    /// forfeit that attester's bond. Wire ordinal 54. REGISTRATION ONLY in this
+    /// release (`has_behaviour` and `schedulable` false): the evidence kind is
+    /// refused everywhere until bonds can be bound to an offence's height.
     AttesterEquivocationV1,
 }
 
@@ -2027,13 +2029,15 @@ impl ConsensusFeature {
             // Joint admission and activation enforced in schedule_extension.
             Self::Paymaster | Self::TransferFeeBurn => true,
             // Opening block production: the five consensus pieces ship in ONE
-            // flagged release (owner ruling 2026-11-09). Each stays held until
-            // all five are wired, so none can be scheduled on its own.
+            // flagged release (owner ruling 2026-11-09), all wired end to end;
+            // the binary accepts a schedule, the owner signs it (recommended:
+            // all five at one height).
             Self::StateRootCheckV1
             | Self::ProducerSetChangeV1
             | Self::ProducerTurnOrderV1
-            | Self::ProducerEquivocationV1
-            | Self::AttesterEquivocationV1 => false,
+            | Self::ProducerEquivocationV1 => true,
+            // Registration only in this release (no behaviour).
+            Self::AttesterEquivocationV1 => false,
             Self::NodeShareSettlement => node_share_activation_ready(node_genesis_hash),
             Self::DomainSeparatedPreimages
             | Self::AccountAuthorizationDispatch
@@ -2187,9 +2191,12 @@ impl ConsensusFeature {
             Self::ProducerSetChangeV1 => true,
             // The acceptance boundary and the producer's append gate read it.
             Self::ProducerTurnOrderV1 => true,
-            // Registered ahead of their wiring slices (same release).
-            Self::ProducerEquivocationV1
-            | Self::AttesterEquivocationV1 => false,
+            // Evidence admission, relay, the block classifier, the apply arm and
+            // the producer signing commitment and watermark read it.
+            Self::ProducerEquivocationV1 => true,
+            // Registered only: attester evidence is refused until bonds can be
+            // bound to an offence's height (a later release).
+            Self::AttesterEquivocationV1 => false,
             // The contribution reward reads it (late-data reduction).
             Self::LateDataPay => true,
             // The owner-action extractor, admission, apply and the commit check read it.
@@ -3807,7 +3814,6 @@ mod tests {
                     ConsensusFeature::StakeSubmissionNonce
                         | ConsensusFeature::ForecastLateScore
                         | ConsensusFeature::WeatherContractV1
-                        | ConsensusFeature::ProducerEquivocationV1
                         | ConsensusFeature::AttesterEquivocationV1
                 ),
                 "{feature}"
@@ -3857,6 +3863,14 @@ mod tests {
         // Ordinal 45: hybrid post-quantum signatures (Stage 2A/2B/2C-1);
         // unscheduled by default, owner signs it.
         expected.push("pq_hybrid_sig_v1");
+        // Ordinals 50..=54: opening block production (one flagged release);
+        // the binary accepts a schedule, the owner signs it.
+        expected.extend([
+            "state_root_check_v1",
+            "producer_set_change_v1",
+            "producer_turn_order_v1",
+            "producer_equivocation_v1",
+        ]);
         for node in [None, Some(other.as_str())] {
             let schedulable: Vec<&str> = ConsensusFeature::ALL
                 .iter()
@@ -3877,10 +3891,6 @@ mod tests {
             ConsensusFeature::ForecastLateScore,
             ConsensusFeature::WeatherContractV1,
             ConsensusFeature::NftMutationV1,
-            ConsensusFeature::StateRootCheckV1,
-            ConsensusFeature::ProducerSetChangeV1,
-            ConsensusFeature::ProducerTurnOrderV1,
-            ConsensusFeature::ProducerEquivocationV1,
             ConsensusFeature::AttesterEquivocationV1,
         ] {
             assert!(!held.schedulable(None), "{held} must not be schedulable yet");
@@ -3929,6 +3939,13 @@ mod tests {
         // Ordinal 45: hybrid post-quantum signatures (Stage 2A/2B/2C-1);
         // unscheduled by default, owner signs it.
         expected.push("pq_hybrid_sig_v1");
+        // Ordinals 50..=54: opening block production.
+        expected.extend([
+            "state_root_check_v1",
+            "producer_set_change_v1",
+            "producer_turn_order_v1",
+            "producer_equivocation_v1",
+        ]);
         assert_eq!(schedulable, expected);
     }
 

@@ -505,6 +505,7 @@ pub fn export_state_entries(state: &State) -> Result<Vec<(Vec<u8>, Vec<u8>)>, St
             // Attester payout bonds: absent while empty (always, until `attester_pay_v2`).
             || (name == "attester_payout_bonds" && state.attester_payout_bonds.is_empty())
             // Weather NFT ids: absent while empty (always, until `nft_mutation_v1`).
+            || (name == "producer_discipline" && state.producer_discipline.is_empty())
             || (name == "weather_nft_ids" && state.weather_nft_ids.is_empty()) {
             continue;
         }
@@ -606,6 +607,12 @@ fn import_state_entries_inner(
         {
             return Err(ApplySnapshotError::UnsupportedEntryType(key.to_string()));
         }
+        if field == "producer_discipline" && !height.is_some_and(|h| {
+            crate::consensus::producer_set_tx::producer_set_change_v1_active(h)
+                || crate::consensus::equivocation::producer_equivocation_v1_active(h)
+        }) {
+            return Err(ApplySnapshotError::UnsupportedEntryType(key.to_string()));
+        }
         let value = read_value(raw_value).map_err(|e| malformed(key, e))?;
         let slot = carried.entry(field.to_string()).or_default();
         match item {
@@ -655,6 +662,10 @@ fn import_state_entries_inner(
         } else if (name == "send_allowlists" || name == "advisory_proposals" || name == "forecast_late_score" || name == "station_submitters" || name == "attester_payout_bonds") && !carried.contains_key(name) {
             // Omitted by the exporter while empty; any format version.
             Value::Map(Vec::new())
+        } else if name == "producer_discipline" && !carried.contains_key(name) {
+            // Omit the field so serde supplies its empty default, never
+            // the receiving node's local record.
+            continue;
         } else if name == "weather_nft_ids" && !carried.contains_key(name) {
             // A set, so an empty array; omitted by the exporter while empty.
             Value::Array(Vec::new())
@@ -682,6 +693,11 @@ fn import_state_entries_inner(
         .map_err(|e| malformed("<state>", e))?
         .deserialized()
         .map_err(|e| malformed("<state>", e.to_string()))?;
+    if (!installed.producer_discipline.consumed.is_empty() || !installed.producer_discipline.pending_removals.is_empty())
+        && !height.is_some_and(crate::consensus::equivocation::producer_equivocation_v1_active)
+    {
+        return Err(malformed("producer_discipline", "inactive producer evidence".into()));
+    }
     installed.adopt_runtime_fields_from(local);
     installed.restore_node_emission_runtime().map_err(|e| malformed("emission_ledger", e.to_string()))?;
     if (version == Some(b"3".as_slice()) || version == Some(b"4".as_slice()) || version == Some(b"5".as_slice()) || version == Some(b"6".as_slice())) && installed.node_bond_registry.is_none() {
@@ -782,7 +798,7 @@ mod tests {
     // `weather_nft_ids`: an import refuses it until `nft_mutation_v1` is
     // scheduled, and nothing schedules it in this unit-test process; the
     // scheduled round trip is `shared-protocol/tests/nft_mutation_v1.rs`.
-    const FIXTURE_DEFAULT_FIELDS: &[&str] = &["weather_nft_ids"];
+    const FIXTURE_DEFAULT_FIELDS: &[&str] = &["weather_nft_ids", "producer_discipline"];
 
     fn a(byte: u8) -> Address {
         Address::new([byte; 20])

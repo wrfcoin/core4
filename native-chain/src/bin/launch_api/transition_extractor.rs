@@ -103,6 +103,14 @@ pub fn extract_transitions(
                     launch_transitions.push(transition.clone()); transitions.push(transition);
                 }
             },
+            // Equivocation evidence: the same parse as the PoP producer arm. The
+            // apply arm re-verifies and fails closed.
+            TransactionType::EquivocationEvidence => {
+                if let Some(evidence) = wrfcoin_shared_protocol::consensus::equivocation::EquivocationEvidence::parse(tx) {
+                    let transition = StateTransition::ApplyEquivocationEvidence { evidence, block_height };
+                    launch_transitions.push(transition.clone()); transitions.push(transition);
+                }
+            },
             // Forecast late score: the same parse as the PoP producer arm, with
             // the block's own height and timestamp, so producer == applier ==
             // WAL replay. The apply arm is gated and fails closed.

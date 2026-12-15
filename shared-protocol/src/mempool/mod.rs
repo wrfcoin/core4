@@ -37,6 +37,11 @@ pub fn feature_gated_kind_inactive(tx: &crate::blockchain::transaction::Transact
         TransactionType::ProducerSetChange => {
             !crate::consensus::producer_set_tx::producer_set_change_v1_active(next_height)
         },
+        // Evidence travels only once its kind is in force (attester evidence
+        // never is in this release); an unparseable body is not relayed either.
+        TransactionType::EquivocationEvidence => {
+            !crate::consensus::equivocation::EquivocationEvidence::parse(tx).is_some_and(|e| e.active_at(next_height))
+        },
         _ => false,
     }
 }

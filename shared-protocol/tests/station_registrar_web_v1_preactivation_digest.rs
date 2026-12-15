@@ -178,11 +178,12 @@ fn scenario() -> Vec<Transaction> {
 /// to `State` after this proof was written are stripped from the end, each
 /// only after asserting it holds its empty encoding (it is empty in every
 /// state this scenario builds): `weather_nft_ids` (`nft_mutation_v1`, one empty
-/// set, 8 zero bytes). Nothing else is touched, so GOLDEN stays the bytes
+/// set, 8 zero bytes) and producer discipline (three empty collections, 24
+/// zero bytes). Nothing else is touched, so GOLDEN stays the bytes
 /// main produced.
 fn state_bytes_as_of_7322bab(state: &State) -> Vec<u8> {
     let mut bytes = bincode::serialize(state).unwrap();
-    const APPENDED_EMPTY: [u8; 8] = [0; 8]; // weather_nft_ids
+    const APPENDED_EMPTY: [u8; 32] = [0; 32]; // weather_nft_ids + producer_discipline
     assert!(bytes.ends_with(&APPENDED_EMPTY), "an appended State field is not empty");
     bytes.truncate(bytes.len() - APPENDED_EMPTY.len());
     bytes

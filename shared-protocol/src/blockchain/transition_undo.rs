@@ -10,7 +10,7 @@ use super::{State, StateTransition};
 
 type Undo = Box<dyn FnOnce(&mut State)>;
 pub(super) struct TransitionUndo {
-    records: [Option<Undo>; 83],
+    records: [Option<Undo>; 84],
 }
 
 impl TransitionUndo {
@@ -100,6 +100,7 @@ impl TransitionUndo {
             station_submitters: _,
             attester_payout_bonds: _,
             weather_nft_ids: _,
+            producer_discipline: _,
         } = state;
         let fields = write_fields(transition);
         macro_rules! capture {
@@ -196,6 +197,7 @@ impl TransitionUndo {
             capture!(station_submitters),
             capture!(attester_payout_bonds),
             capture!(weather_nft_ids),
+            capture!(producer_discipline),
         ];
         Self { records }
     }
@@ -373,7 +375,7 @@ fn write_fields(transition: &StateTransition) -> &'static [&'static str] {
         SetOracleConfig { .. }
         | ApplyOracleRegistration { .. }
         | ApplyOracleRegistrationWithPayoutBond { .. } => ORACLE_CONFIG,
-        ApplyProducerSetChange { .. } | ApplyProducerSetChangeTx { .. } => &["producer_set_history"],
+        ApplyProducerSetChange { .. } | ApplyProducerSetChangeTx { .. } => &["producer_set_history", "producer_discipline"],
         RegisterSigningKeyEpoch { .. } | RevokeSigningKeyEpoch { .. } => &["signing_keys"],
         CreateGovernanceProposal { .. }
         | VoteGovernanceProposal { .. }
@@ -414,6 +416,8 @@ fn write_fields(transition: &StateTransition) -> &'static [&'static str] {
         | ApplyNodeBondLifecycle { .. }
         | ApplyNodeServiceBatch { .. }
         | ApplyNodeFraudReport { .. } => NODE,
+        // A producer removal rewrites the not-yet-effective tail of the history.
+        ApplyEquivocationEvidence { .. } => &["producer_set_history", "producer_discipline"],
         // Writes the record; the deposit refund is a balance (COMMON).
         FinalizeAdvisoryProposal { .. } => &["advisory_proposals"],
         // Scores and bucket closes write only the lane's own state; the
@@ -479,6 +483,7 @@ fn transition_name(t: &StateTransition) -> &'static str {
         StateTransition::SetOracleConfig { .. } => "SetOracleConfig",
         StateTransition::ApplyProducerSetChange { .. } => "ApplyProducerSetChange",
         StateTransition::ApplyProducerSetChangeTx { .. } => "ApplyProducerSetChangeTx",
+        StateTransition::ApplyEquivocationEvidence { .. } => "ApplyEquivocationEvidence",
         StateTransition::ApplyOracleRegistration { .. } => "ApplyOracleRegistration",
         StateTransition::ApplyStationRegistration { .. } => "ApplyStationRegistration",
         StateTransition::RegisterSigningKeyEpoch { .. } => "RegisterSigningKeyEpoch",

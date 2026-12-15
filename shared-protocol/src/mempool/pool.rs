@@ -423,6 +423,8 @@ impl Mempool {
             // `producer_set_tx::verify_stateless` (admission) checks the
             // governance signature, so the bucket is the authority's.
             TransactionType::ProducerSetChange => Signed("producer-set-authority".to_string()),
+            // Anyone may relay evidence; the proof is not tied to the sender.
+            TransactionType::EquivocationEvidence => Unauthenticated,
             TransactionType::NftAction => crate::nft::mutation::NftActionPayload::parse(tx)
                 .and_then(|a| crate::nft::mutation::admission_identity(&a))
                 .map_or(Unauthenticated, Signed),
@@ -934,6 +936,13 @@ impl Mempool {
             let (identity, keys) = governance_context().ok_or_else(|| anyhow!("SP_PRODUCER_SET_NO_AUTHORITY"))?;
             // Admitted for the block it would be mined in (tip + 1).
             verify_stateless(&payload, height.saturating_add(1), &identity, &keys).map_err(|e| anyhow!("{e}"))?;
+        }
+        if tx.tx_type == TransactionType::EquivocationEvidence {
+            use crate::consensus::equivocation::{EquivocationEvidence, verify_stateless};
+            let height = current_height.ok_or_else(|| anyhow!("SP_EQUIVOCATION_HEIGHT_REQUIRED"))?;
+            let evidence = EquivocationEvidence::parse(&tx).ok_or_else(|| anyhow!("SP_EQUIVOCATION_PAYLOAD"))?;
+            // Admitted for the block it would be mined in (tip + 1).
+            verify_stateless(&evidence, height.saturating_add(1)).map_err(|e| anyhow!("{e}"))?;
         }
         if tx.tx_type == TransactionType::SlashEvidenceReport {
             return Err(anyhow!("SP_SLASH_EVIDENCE_NOT_SUPPORTED"));

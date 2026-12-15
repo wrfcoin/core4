@@ -111,6 +111,7 @@ pub static MIGRATIONS: &[&dyn CheckpointMigration] = &[
     &MigrationV18ToV19,
     &MigrationV19ToV20,
     &MigrationV20ToV21,
+    &MigrationV21ToV22,
 ];
 
 /// The registered migration that reads `version`, if any.
@@ -251,7 +252,7 @@ fn decode_exact<'de, T: serde::Deserialize<'de>>(body: &'de [u8]) -> Result<T, b
 }
 
 /// [`decode_exact`] for a body in a given layout: `nft_properties_as_text`
-/// only for a format-21 body (one holding a weather NFT id).
+/// for formats 21 and later.
 pub(super) fn decode_exact_with<'de, T: serde::Deserialize<'de>>(
     body: &'de [u8],
     nft_properties_as_text: bool,
@@ -754,13 +755,32 @@ impl CheckpointMigration for MigrationV20ToV21 {
         let _: legacy::state_v20::State = decode_exact(body).map_err(|e| MigrationError::Decode { version: 20, error: e.to_string() })?;
         let mut migrated = body.to_vec();
         migrated.extend_from_slice(&[0u8; EMPTY_WEATHER_NFT_IDS_BYTES]);
-        let current: State = decode_exact(&migrated).map_err(|e| MigrationError::Encode { version: 21, error: e.to_string() })?;
+        let current: legacy::state_v21::State = decode_exact_with(&migrated, true).map_err(|e| MigrationError::Encode { version: 21, error: e.to_string() })?;
         debug_assert!(current.weather_nft_ids.is_empty());
         Ok(migrated)
     }
 }
 
-/// Keep the deployed writer while the only new gated store is empty.
+/// Format 22 appends three zero u64 lengths (queued authorizations,
+/// consumed offences and pending removals). All pre-feature layouts retain their old writers.
+pub(super) const EMPTY_PRODUCER_DISCIPLINE_BYTES: usize = 24;
+
+pub struct MigrationV21ToV22;
+impl CheckpointMigration for MigrationV21ToV22 {
+    fn from_version(&self) -> u32 { 21 }
+    fn to_version(&self) -> u32 { 22 }
+    fn migrate(&self, body: &[u8]) -> Result<Vec<u8>, MigrationError> {
+        let _: legacy::state_v21::State = decode_exact_with(body, true)
+            .map_err(|e| MigrationError::Decode { version: 21, error: e.to_string() })?;
+        let mut migrated = body.to_vec();
+        migrated.extend_from_slice(&[0; EMPTY_PRODUCER_DISCIPLINE_BYTES]);
+        let _: State = decode_exact_with(&migrated, true)
+            .map_err(|e| MigrationError::Encode { version: 22, error: e.to_string() })?;
+        Ok(migrated)
+    }
+}
+
+/// Keep the deployed writer while the new gated store is empty.
 /// This is a checkpoint codec, never a signing preimage. Frozen format10
 /// validation prevents an accidental field reorder from silently truncating.
 pub(super) fn encode_compatible(state: &State) -> Result<Vec<u8>, bincode::Error> {
@@ -770,17 +790,22 @@ pub(super) fn encode_compatible(state: &State) -> Result<Vec<u8>, bincode::Error
     use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::{
         with_nft_properties_as_value, with_positional_codec,
     };
-    // Format 21: any weather NFT id needs the full current layout, with NFT
-    // properties as JSON text so the checkpoint reads back.
-    if !state.weather_nft_ids.is_empty() {
+    if !state.producer_discipline.is_empty() {
         let payload = with_positional_codec(|| bincode::serialize(state))?;
         return Ok(envelope(CHECKPOINT_FORMAT_VERSION, &payload));
     }
-    // No weather NFT: NFT properties keep the layout every older writer
-    // emits (the JSON value itself), so a format-20 or older checkpoint
-    // holding legacy NFTs is byte-identical to the older writer's.
-    let mut payload =
-        with_positional_codec(|| with_nft_properties_as_value(|| bincode::serialize(state)))?;
+    // Use the original NFT property codec for each previous format.
+    let mut payload = if state.weather_nft_ids.is_empty() {
+        with_positional_codec(|| with_nft_properties_as_value(|| bincode::serialize(state)))?
+    } else {
+        with_positional_codec(|| bincode::serialize(state))?
+    };
+    let suffix = [0; EMPTY_PRODUCER_DISCIPLINE_BYTES];
+    assert!(payload.ends_with(&suffix), "empty producer discipline must be the final field");
+    payload.truncate(payload.len() - suffix.len());
+    if !state.weather_nft_ids.is_empty() {
+        return Ok(envelope(21, &payload));
+    }
     // Empty (always, until `nft_mutation_v1`): drop the set's u64 zero length
     // and continue with the format-20 writer.
     // These are exactly the bytes and checks of the format-20 writer: it
@@ -917,6 +942,7 @@ mod tests {
             vec![0; EMPTY_STATION_SUBMITTERS_BYTES],
             vec![0; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES],
             vec![0; EMPTY_WEATHER_NFT_IDS_BYTES],
+            vec![0; EMPTY_PRODUCER_DISCIPLINE_BYTES],
         ]
         .concat()
     }
@@ -1101,6 +1127,7 @@ mod tests {
                 &[0; EMPTY_STATION_SUBMITTERS_BYTES], // empty station submitter state (format 19)
                 &[0; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES], // empty attester payout bond map (format 20)
                 &[0; EMPTY_WEATHER_NFT_IDS_BYTES], // empty weather NFT id set (format 21)
+                &[0; EMPTY_PRODUCER_DISCIPLINE_BYTES],
             ].concat()
         );
     }
@@ -1143,6 +1170,7 @@ mod tests {
                 &[0; EMPTY_STATION_SUBMITTERS_BYTES], // empty station submitter state (format 19)
                 &[0; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES], // empty attester payout bond map (format 20)
                 &[0; EMPTY_WEATHER_NFT_IDS_BYTES], // empty weather NFT id set (format 21)
+                &[0; EMPTY_PRODUCER_DISCIPLINE_BYTES],
             ]
             .concat()
         );
@@ -1222,7 +1250,7 @@ mod tests {
         assert_eq!(&body(&migrated)[..body(&v9).len()], body(&v9));
         assert_eq!(
             &body(&migrated)[body(&v9).len()..],
-            [appended_station_block_time(), appended_owner_ledger(), vec![0, 0, 0, 0], vec![0; 8], vec![0; 8], vec![0; EMPTY_FORECAST_LATE_SCORE_BYTES], vec![0; EMPTY_STATION_SUBMITTERS_BYTES], vec![0; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES], vec![0; EMPTY_WEATHER_NFT_IDS_BYTES]]
+            [appended_station_block_time(), appended_owner_ledger(), vec![0, 0, 0, 0], vec![0; 8], vec![0; 8], vec![0; EMPTY_FORECAST_LATE_SCORE_BYTES], vec![0; EMPTY_STATION_SUBMITTERS_BYTES], vec![0; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES], vec![0; EMPTY_WEATHER_NFT_IDS_BYTES], vec![0; EMPTY_PRODUCER_DISCIPLINE_BYTES]]
                 .concat()
                 .as_slice()
         );
@@ -1249,7 +1277,7 @@ mod tests {
         assert_eq!(frozen.station_weather_accepted_block_unix, weather);
         let migrated = migrate_to_current(10, &v10_body).unwrap();
         assert_eq!(&body(&migrated)[..v10_body.len()], &v10_body);
-        assert_eq!(&body(&migrated)[v10_body.len()..], &[0; 28 + EMPTY_FORECAST_LATE_SCORE_BYTES + EMPTY_STATION_SUBMITTERS_BYTES + EMPTY_ATTESTER_PAYOUT_BONDS_BYTES + EMPTY_WEATHER_NFT_IDS_BYTES]);
+        assert_eq!(&body(&migrated)[v10_body.len()..], &[0; 28 + EMPTY_FORECAST_LATE_SCORE_BYTES + EMPTY_STATION_SUBMITTERS_BYTES + EMPTY_ATTESTER_PAYOUT_BONDS_BYTES + EMPTY_WEATHER_NFT_IDS_BYTES + EMPTY_PRODUCER_DISCIPLINE_BYTES]);
         let current: State = decode_exact(body(&migrated)).unwrap();
         assert_eq!(current.station_weather_accepted_block_unix, weather);
         assert!(current.station_owner_ledger.is_empty());
@@ -1279,14 +1307,14 @@ mod tests {
         assert_eq!(&body(&v11)[..body(&v10).len()], body(&v10));
         assert_eq!(&body(&v11)[body(&v10).len()..], 0u64.to_le_bytes());
         assert_eq!(MigrationV10ToV11.migrate(body(&v10)).unwrap(), body(&v11));
-        assert_eq!(migrate_to_current(11, body(&v11)).unwrap(), golden(21));
-        assert_eq!(&body(&golden(21))[body(&v11).len()..], &[0; 20 + EMPTY_FORECAST_LATE_SCORE_BYTES + EMPTY_STATION_SUBMITTERS_BYTES + EMPTY_ATTESTER_PAYOUT_BONDS_BYTES + EMPTY_WEATHER_NFT_IDS_BYTES]);
+        assert_eq!(migrate_to_current(11, body(&v11)).unwrap(), golden(22));
+        assert_eq!(&body(&golden(22))[body(&v11).len()..], &[0; 20 + EMPTY_FORECAST_LATE_SCORE_BYTES + EMPTY_STATION_SUBMITTERS_BYTES + EMPTY_ATTESTER_PAYOUT_BONDS_BYTES + EMPTY_WEATHER_NFT_IDS_BYTES + EMPTY_PRODUCER_DISCIPLINE_BYTES]);
     }
 
     #[test]
     fn v13_off_migrates_exactly_and_prior_node_activation_is_refused() {
         let v13=golden(13);
-        assert_eq!(migrate_to_current(13,body(&v13)).unwrap(),golden(21));
+        assert_eq!(migrate_to_current(13,body(&v13)).unwrap(),golden(22));
         for receipt_marker in [false,true] {
             // Independent frozen suffix: bond Option tag/body, then the S3
             // receipt Option tag and its original three-field empty body.
@@ -1318,7 +1346,7 @@ mod tests {
         assert_eq!(&body(&v16)[..body(&v15).len()], body(&v15));
         assert_eq!(&body(&v16)[body(&v15).len()..], &[0; 8]);
         let migrated = migrate_to_current(15, body(&v15)).unwrap();
-        assert_eq!(migrated, golden(21));
+        assert_eq!(migrated, golden(22));
         let state: State = decode_exact(body(&migrated)).unwrap();
         assert!(state.send_allowlists.is_empty());
         // Empty maps: the writer never emits format 16 or 17 (byte-identical
@@ -1349,7 +1377,7 @@ mod tests {
         assert_eq!(&body(&v17)[..body(&v16).len()], body(&v16));
         assert_eq!(&body(&v17)[body(&v16).len()..], &[0; 8]);
         let migrated = migrate_to_current(16, body(&v16)).unwrap();
-        assert_eq!(migrated, golden(21));
+        assert_eq!(migrated, golden(22));
         let state: State = decode_exact(body(&migrated)).unwrap();
         assert!(state.advisory_proposals.is_empty());
         let mut with_proposal = state.clone();
@@ -1390,11 +1418,11 @@ mod tests {
         let v17 = golden(17);
         let _: legacy::state_v17::State = decode_exact(body(&v17)).unwrap();
         let migrated = migrate_to_current(17, body(&v17)).unwrap();
-        assert_eq!(migrated, golden(21));
+        assert_eq!(migrated, golden(22));
         assert_eq!(&body(&migrated)[..body(&v17).len()], body(&v17));
         assert_eq!(
             &body(&migrated)[body(&v17).len()..],
-            &[0; EMPTY_FORECAST_LATE_SCORE_BYTES + EMPTY_STATION_SUBMITTERS_BYTES + EMPTY_ATTESTER_PAYOUT_BONDS_BYTES + EMPTY_WEATHER_NFT_IDS_BYTES]
+            &[0; EMPTY_FORECAST_LATE_SCORE_BYTES + EMPTY_STATION_SUBMITTERS_BYTES + EMPTY_ATTESTER_PAYOUT_BONDS_BYTES + EMPTY_WEATHER_NFT_IDS_BYTES + EMPTY_PRODUCER_DISCIPLINE_BYTES]
         );
         assert_eq!(
             bincode::serialize(&ForecastLateScoreState::default()).unwrap(),
@@ -1442,9 +1470,9 @@ mod tests {
         let _: legacy::state_v18::State = decode_exact(body(&v18)).unwrap();
         assert_eq!(MigrationV18ToV19.migrate(body(&v18)).unwrap(), body(&golden(19)));
         let migrated = migrate_to_current(18, body(&v18)).unwrap();
-        assert_eq!(migrated, golden(21));
+        assert_eq!(migrated, golden(22));
         assert_eq!(&body(&migrated)[..body(&v18).len()], body(&v18));
-        assert_eq!(&body(&migrated)[body(&v18).len()..], &[0; EMPTY_STATION_SUBMITTERS_BYTES + EMPTY_ATTESTER_PAYOUT_BONDS_BYTES + EMPTY_WEATHER_NFT_IDS_BYTES]);
+        assert_eq!(&body(&migrated)[body(&v18).len()..], &[0; EMPTY_STATION_SUBMITTERS_BYTES + EMPTY_ATTESTER_PAYOUT_BONDS_BYTES + EMPTY_WEATHER_NFT_IDS_BYTES + EMPTY_PRODUCER_DISCIPLINE_BYTES]);
         assert_eq!(
             bincode::serialize(&StationSubmitterState::default()).unwrap(),
             vec![0u8; EMPTY_STATION_SUBMITTERS_BYTES],
@@ -1485,9 +1513,9 @@ mod tests {
         let _: legacy::state_v19::State = decode_exact(body(&v19)).unwrap();
         assert_eq!(MigrationV19ToV20.migrate(body(&v19)).unwrap(), body(&golden(20)));
         let migrated = migrate_to_current(19, body(&v19)).unwrap();
-        assert_eq!(migrated, golden(21));
+        assert_eq!(migrated, golden(22));
         assert_eq!(&body(&migrated)[..body(&v19).len()], body(&v19));
-        assert_eq!(&body(&migrated)[body(&v19).len()..], &[0; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES + EMPTY_WEATHER_NFT_IDS_BYTES]);
+        assert_eq!(&body(&migrated)[body(&v19).len()..], &[0; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES + EMPTY_WEATHER_NFT_IDS_BYTES + EMPTY_PRODUCER_DISCIPLINE_BYTES]);
         assert_eq!(
             bincode::serialize(&BTreeMap::<String, [u8; 32]>::new()).unwrap(),
             vec![0u8; EMPTY_ATTESTER_PAYOUT_BONDS_BYTES],
@@ -1520,9 +1548,9 @@ mod tests {
         let _: legacy::state_v20::State = decode_exact(body(&v20)).unwrap();
         assert_eq!(MigrationV20ToV21.migrate(body(&v20)).unwrap(), body(&golden(21)));
         let migrated = migrate_to_current(20, body(&v20)).unwrap();
-        assert_eq!(migrated, golden(21));
+        assert_eq!(migrated, golden(22));
         assert_eq!(&body(&migrated)[..body(&v20).len()], body(&v20));
-        assert_eq!(&body(&migrated)[body(&v20).len()..], &[0; EMPTY_WEATHER_NFT_IDS_BYTES]);
+        assert_eq!(&body(&migrated)[body(&v20).len()..], &[0; EMPTY_WEATHER_NFT_IDS_BYTES + EMPTY_PRODUCER_DISCIPLINE_BYTES]);
         assert_eq!(
             bincode::serialize(&std::collections::BTreeSet::<String>::new()).unwrap(),
             vec![0u8; EMPTY_WEATHER_NFT_IDS_BYTES],
@@ -1538,13 +1566,39 @@ mod tests {
         minted.weather_nft_ids.insert("wx1-0123456789abcdef0123456789abcdef01234567".into());
         minted.weather_nft_ids.insert("wx1-fedcba9876543210fedcba9876543210fedcba98".into());
         let written = encode_compatible(&minted).unwrap();
-        assert_eq!(u32::from_le_bytes(written[8..12].try_into().unwrap()), CHECKPOINT_FORMAT_VERSION);
-        let back: State = decode_exact(body(&written)).unwrap();
+        assert_eq!(u32::from_le_bytes(written[8..12].try_into().unwrap()), 21);
+        let back: State = super::super::decode_checkpoint_archive_bytes(&written, 47474).unwrap();
         assert_eq!(back.weather_nft_ids, minted.weather_nft_ids);
         assert_eq!(encode_compatible(&back).unwrap(), written, "the format-21 writer round-trips");
         // A format-20 body cannot be mislabelled as 21 or vice versa.
         assert!(migrate_to_current(20, body(&migrated)).is_err());
         assert!(decode_exact::<State>(body(&v20)).is_err());
+    }
+
+    #[test]
+    fn v21_migration_and_conditional_producer_checkpoint() {
+        let old = golden(21);
+        let migrated = migrate_to_current(21, body(&old)).unwrap();
+        assert_eq!(migrated, golden(22));
+        let mut state = super::super::decode_checkpoint_archive_bytes(&old, 47474).unwrap();
+        assert!(state.producer_discipline.is_empty());
+        let previous = encode_compatible(&state).unwrap();
+        state.producer_discipline.authorized_at.insert(9, 47_470);
+        let queued = encode_compatible(&state).unwrap();
+        assert_eq!(u32::from_le_bytes(queued[8..12].try_into().unwrap()), 22);
+        state.producer_discipline.consumed.insert((47_471, [3; 32]));
+        state.producer_discipline.pending_removals.insert(10, vec!["house-a".into(), "house-b".into()]);
+        let populated = encode_compatible(&state).unwrap();
+        let restored = super::super::decode_checkpoint_archive_bytes(&populated, 47474).unwrap();
+        assert_eq!(restored.producer_discipline, state.producer_discipline);
+        assert_eq!(restored.state_root_material(), state.state_root_material());
+        state.producer_discipline.authorized_at.clear();
+        let spent = encode_compatible(&state).unwrap();
+        assert_eq!(u32::from_le_bytes(spent[8..12].try_into().unwrap()), 22);
+        state.producer_discipline.consumed.clear();
+        assert_ne!(encode_compatible(&state).unwrap(), previous);
+        state.producer_discipline.pending_removals.clear();
+        assert_eq!(encode_compatible(&state).unwrap(), previous);
     }
 
     #[test]
