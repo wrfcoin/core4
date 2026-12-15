@@ -1772,10 +1772,13 @@ where
                     // Unchecked by design: this reconstructs persisted fork-point
                     // state without a candidate Block or commitment to compare.
                     state.apply_block_finalization(ph); // state-root-unchecked-ok: fork-point-wal-group
-                if let Err(e) = state.validate_node_finalized(ph) {
-                    log::error!("Reorg aborted: Node settlement replay failed at height {ph}: {e}");
-                    return ReorgOutcome::Transient;
-                }
+                    if let Err(e) = state.validate_node_finalized(ph) {
+                        log::error!("Reorg aborted: Node settlement replay failed at height {ph}: {e}");
+                        return ReorgOutcome::Transient;
+                    }
+                    // Only the temporary fork state has changed. Let the
+                    // shared runtime service the swarm between WAL heights.
+                    tokio::task::yield_now().await;
                 }
                 pending_height = Some(h);
                 block_transitions.push(t);
@@ -1873,6 +1876,9 @@ where
             );
             return ReorgOutcome::InvalidChain;
         }
+        // Yield with a complete disposable height and the write guard
+        // still held. No cancellation point is added to live replacement.
+        tokio::task::yield_now().await;
     }
 
     let old_tip = chain.tip;
@@ -5130,6 +5136,54 @@ mod tests {
                 .is_empty(),
             "a rejected P2P block must not be persisted"
         );
+    }
+
+    /// Interrupt the actual reorg future at each cooperative suspension.
+    /// Two common WAL heights and two fork heights give one boundary each.
+    #[tokio::test]
+    #[serial_test::serial(upgrade_deadline)]
+    async fn cancelling_reorg_at_replay_yields_preserves_live_and_durable_state() {
+        use std::future::Future;
+        let storage = test_storage();
+        storage.read().await.persist_genesis_state(&Blockchain::default().state).await.unwrap();
+        let (common, shared) = committed_fixture_blocks(Blockchain::default(), 2, 0x41).await;
+        let (_, local) = committed_fixture_blocks(common.clone(), 1, 0x41).await;
+        let (_, fork) = committed_fixture_blocks(common, 2, 0x42).await;
+        let chain = Arc::new(RwLock::new(Blockchain::default()));
+        for block in shared.into_iter().chain(local) {
+            feed_committed_block_at_v2(block, &chain, &storage).await;
+        }
+        let before = chain_mark(&chain).await;
+        assert_eq!(before.height, 3);
+        let consensus = test_consensus();
+        for boundary in 1..=2 {
+            let control = super::ForkPersistTestControl {
+                omit_checkpoint_height: None,
+                // Ensure even a missing yield cannot start a background write.
+                barrier: Some((Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()))),
+            };
+            let mut attempt = Box::pin(tokio::task::unconstrained(
+                super::try_reorg_with_persist_control_at(
+                    SigningProtocolVersion::V2, fork.clone(), &chain, &storage,
+                    &consensus, None, std::convert::identity, Some(&control),
+                ),
+            ));
+            for _ in 0..boundary {
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(attempt.as_mut().poll(&mut cx).is_pending());
+            }
+            assert!(chain.try_read().is_err(), "write guard must still be held");
+            drop(attempt);
+            assert_eq!(chain_mark(&chain).await, before, "boundary {boundary}");
+            let durable = storage.read().await.load_state().unwrap().unwrap();
+            assert_eq!((durable.height, durable.tip), (before.height, before.tip));
+            assert_eq!(durable.state.state_root.to_string(), before.state_root);
+        }
+        let result = super::try_reorg_inner(
+            SigningProtocolVersion::V2, fork, &chain, &storage, &consensus, None, std::convert::identity,
+        ).await;
+        assert_eq!(result, super::ReorgOutcome::Reorged);
+        assert_eq!(chain.read().await.height, 4);
     }
 
     #[tokio::test]

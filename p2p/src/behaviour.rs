@@ -6,7 +6,7 @@
 //! into a single swarm-compatible type.
 
 use libp2p::{
-    autonat, connection_limits, dcutr, gossipsub, identify, identity::Keypair, kad, relay,
+    autonat, connection_limits, dcutr, gossipsub, identify, identity::Keypair, kad, ping, relay,
     swarm::NetworkBehaviour, upnp, PeerId, StreamProtocol,
 };
 
@@ -39,6 +39,8 @@ pub struct WrfcoinBehaviour {
     /// before the Noise handshake and any other behaviour does work — making a
     /// connection-flood DoS cheap to shed (#2037).
     pub connection_limits: connection_limits::Behaviour,
+    /// Per-connection keepalive, independent of chain and gossip traffic.
+    pub ping: ping::Behaviour,
     /// Pub/sub overlay for blocks, transactions, and weather data.
     pub gossipsub: gossipsub::Behaviour,
     /// Distributed hash table for peer discovery.
@@ -71,6 +73,7 @@ pub struct WrfcoinBehaviour {
 /// convert each sub-behaviour's event into this enum automatically.
 #[derive(Debug)]
 pub enum WrfcoinBehaviourEvent {
+    Ping(ping::Event),
     /// A gossipsub event (message received, subscription change, etc.).
     Gossipsub(gossipsub::Event),
     /// A kademlia event (routing table update, query result, etc.).
@@ -94,6 +97,12 @@ pub enum WrfcoinBehaviourEvent {
     Autonat(autonat::Event),
     /// A UPnP event (port mapping result).
     Upnp(upnp::Event),
+}
+
+impl From<ping::Event> for WrfcoinBehaviourEvent {
+    fn from(event: ping::Event) -> Self {
+        Self::Ping(event)
+    }
 }
 
 impl From<gossipsub::Event> for WrfcoinBehaviourEvent {
@@ -302,6 +311,14 @@ pub fn build_behaviour(
     Ok(WrfcoinBehaviour {
         connection_quota,
         connection_limits,
+        // Keep NAT mappings active independently of chain traffic. Leave
+        // room for normal inline replay stalls on the current-thread runtime.
+        // A rare deep reorg can still outlast this timeout and cause redial.
+        ping: ping::Behaviour::new(
+            ping::Config::new()
+                .with_interval(std::time::Duration::from_secs(30))
+                .with_timeout(std::time::Duration::from_secs(60)),
+        ),
         gossipsub: gossipsub_behaviour,
         kademlia,
         identify,
@@ -388,6 +405,7 @@ pub fn test_swarm_with_config(
         .map_err(|e| crate::error::P2pError::Transport(format!("test transport: {e}")))?
         .with_behaviour(|_| behaviour)
         .map_err(|e| crate::error::P2pError::Swarm(format!("{e:?}")))?
+        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(config.idle_connection_timeout))
         .build();
 
     Ok(swarm)

@@ -25,6 +25,7 @@ libp2p = { version = "0.56", default-features = false, features = [
     "gossipsub",
     "kad",
     "identify",
+    "ping",
     "request-response",
     "tokio",
     "macros",
