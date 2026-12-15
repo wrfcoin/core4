@@ -693,7 +693,7 @@ fn import_state_entries_inner(
         .map_err(|e| malformed("<state>", e))?
         .deserialized()
         .map_err(|e| malformed("<state>", e.to_string()))?;
-    if !installed.producer_discipline.consumed.is_empty()
+    if (!installed.producer_discipline.consumed.is_empty() || !installed.producer_discipline.pending_removals.is_empty())
         && !height.is_some_and(crate::consensus::equivocation::producer_equivocation_v1_active)
     {
         return Err(malformed("producer_discipline", "inactive producer evidence".into()));

@@ -602,3 +602,68 @@ fn deferred_removals_compose_without_reinstating_the_first_offender() {
     assert_eq!(s.producer_set_history[1], signed);
     assert_eq!(ids(s.producer_set_history.last().unwrap()), vec!["house-c"]);
 }
+
+#[test]
+fn newer_offence_cancels_owner_row_but_not_the_pending_removal() {
+    let _guard = install();
+    let mut s = seated();
+    authorize(&mut s, 1001, 1, 1513, house3());
+    apply(&mut s, evidence(1, 1000), 1005).unwrap();
+    assert_eq!(s.producer_set_history.last().unwrap().effective_height, 1514);
+    assert_eq!(s.producer_discipline.pending_removals[&2], ["house-a"]);
+    let mut expired = s.clone();
+    expired.apply_block_finalization(1257);
+    assert!(expired.producer_discipline.consumed.is_empty());
+    // Pending removal is independent of the shorter evidence window.
+    expired.apply_block_finalization(1513);
+    assert_eq!(expired.producer_discipline.pending_removals[&2], ["house-a"]);
+    let mut stripped = expired.clone();
+    stripped.producer_discipline.pending_removals.clear();
+    assert_ne!(stripped.state_root_material(), expired.state_root_material());
+    expired.apply_block_finalization(1514);
+    assert!(expired.producer_discipline.is_empty());
+    let mut s: State = bincode::deserialize(&bincode::serialize(&s).unwrap()).unwrap();
+    apply(&mut s, evidence(2, 1002), 1006).unwrap();
+    let last = s.producer_set_history.last().unwrap();
+    assert_eq!((last.epoch, last.effective_height), (3, 1007));
+    assert!(s.producer_discipline.pending_removals.is_empty());
+    assert_eq!(ids(last), vec!["house-c"]);
+    assert_spent(&mut s, 1007);
+}
+
+#[test]
+fn cancelling_two_deferred_removals_applies_all_three_offences() {
+    let _guard = install();
+    let mut s = State::new();
+    let mut four = house3();
+    four.push(member(4, "house-d"));
+    s.seed_genesis_producer_set(four.clone()).unwrap();
+    authorize(&mut s, 1003, 1, 1515, four);
+    apply(&mut s, evidence(1, 1000), 1005).unwrap();
+    apply(&mut s, evidence(2, 1001), 1006).unwrap();
+    assert_eq!(ids(s.producer_set_history.last().unwrap()), vec!["house-c", "house-d"]);
+    let entries = wrfcoin_shared_protocol::blockchain::state_snapshot::export_state_entries(&s).unwrap();
+    let mut s = wrfcoin_shared_protocol::blockchain::state_snapshot::import_state_entries_at_height(
+        &State::new(), &entries, 1006,
+    ).unwrap();
+    apply(&mut s, evidence(3, 1004), 1007).unwrap();
+    let last = s.producer_set_history.last().unwrap();
+    assert_eq!((last.epoch, last.effective_height), (4, 1008));
+    assert_eq!(ids(last), vec!["house-d"]);
+    assert_eq!(s.producer_discipline.consumed.len(), 3);
+}
+
+#[test]
+fn tracked_legacy_change_obeys_the_owner_lead() {
+    let _guard = install();
+    let mut s = seated();
+    let change = |effective| StateTransition::ApplyProducerSetChange {
+        block_height: 500, change: ProducerSetChange::new(1, effective, house3()),
+    };
+    let before = s.state_root;
+    assert!(s.apply_transition(change(1011)).is_err());
+    assert_eq!(s.state_root, before);
+    assert!(s.producer_discipline.is_empty());
+    s.apply_transition(change(1012)).unwrap();
+    assert_eq!(s.producer_discipline.authorized_at.get(&1), Some(&500));
+}

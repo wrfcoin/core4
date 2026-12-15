@@ -158,8 +158,8 @@ pub const CHECKPOINT_ENVELOPE_MAGIC: [u8; 8] = *b"WRFCKPT\0";
 /// only when non-empty; while empty the format-19 or older writer is kept).
 /// Version21 appends the weather NFT id set (`nft_mutation_v1`; written only
 /// when non-empty; while empty the format-20 or older writer is kept).
-/// Version 22 appends queued producer authorization heights and consumed
-/// offences. Empty metadata retains the previous writer and envelope.
+/// Version 22 appends queued producer authorization heights, consumed
+/// offences and pending seat removals. Empty metadata retains the previous writer and envelope.
 /// Version-3 through version-11 checkpoints
 /// migrate through registered, frozen layouts before decoding.
 pub const CHECKPOINT_FORMAT_VERSION: u32 = 22;

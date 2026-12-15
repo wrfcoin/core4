@@ -761,9 +761,9 @@ impl CheckpointMigration for MigrationV20ToV21 {
     }
 }
 
-/// Format 22 appends two zero u64 lengths (queued authorization map and
-/// consumed offence set). All pre-feature layouts retain their old writers.
-pub(super) const EMPTY_PRODUCER_DISCIPLINE_BYTES: usize = 16;
+/// Format 22 appends three zero u64 lengths (queued authorizations,
+/// consumed offences and pending removals). All pre-feature layouts retain their old writers.
+pub(super) const EMPTY_PRODUCER_DISCIPLINE_BYTES: usize = 24;
 
 pub struct MigrationV21ToV22;
 impl CheckpointMigration for MigrationV21ToV22 {
@@ -1587,6 +1587,7 @@ mod tests {
         let queued = encode_compatible(&state).unwrap();
         assert_eq!(u32::from_le_bytes(queued[8..12].try_into().unwrap()), 22);
         state.producer_discipline.consumed.insert((47_471, [3; 32]));
+        state.producer_discipline.pending_removals.insert(10, vec!["house-a".into(), "house-b".into()]);
         let populated = encode_compatible(&state).unwrap();
         let restored = super::super::decode_checkpoint_archive_bytes(&populated, 47474).unwrap();
         assert_eq!(restored.producer_discipline, state.producer_discipline);
@@ -1595,6 +1596,8 @@ mod tests {
         let spent = encode_compatible(&state).unwrap();
         assert_eq!(u32::from_le_bytes(spent[8..12].try_into().unwrap()), 22);
         state.producer_discipline.consumed.clear();
+        assert_ne!(encode_compatible(&state).unwrap(), previous);
+        state.producer_discipline.pending_removals.clear();
         assert_eq!(encode_compatible(&state).unwrap(), previous);
     }
 

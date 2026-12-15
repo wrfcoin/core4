@@ -1700,7 +1700,7 @@ pub struct State {
     /// `#[serde(default)]` so older JSON snapshots deserialize.
     #[serde(default)]
     pub weather_nft_ids: BTreeSet<String>,
-    /// Format 22 only while an owner authorization is pending or an
+    /// Format 22 only while an authorization or removal is pending or an
     /// equivocation remains inside its evidence window.
     #[serde(default)]
     pub producer_discipline: crate::consensus::equivocation::ProducerDiscipline,
@@ -4242,6 +4242,14 @@ impl State {
                 push_u64(&mut material, *height);
                 push_bytes(&mut material, key);
             }
+            push_u64(&mut material, self.producer_discipline.pending_removals.len() as u64);
+            for (epoch, offenders) in &self.producer_discipline.pending_removals {
+                push_u64(&mut material, *epoch);
+                push_u64(&mut material, offenders.len() as u64);
+                for id in offenders {
+                    push_str(&mut material, id);
+                }
+            }
         }
         material
     }
@@ -5691,7 +5699,7 @@ impl State {
                 .map_err(|e| {
                     StateError::Governance(format!("producer set change rejected (#2290): {e:?}"))
                 })?;
-                self.producer_discipline.track(change.epoch, block_height);
+                self.producer_discipline.track(&change, block_height)?;
                 self.producer_set_history.push(change);
             },
             StateTransition::ApplyProducerSetChangeTx { payload, block_height, block_timestamp } => {
@@ -5701,7 +5709,7 @@ impl State {
                 })?;
                 let change = validate_against_state(self, &payload, block_height, block_timestamp, &identity, &keys)
                     .map_err(|e| StateError::Governance(e.to_string()))?;
-                self.producer_discipline.track(change.epoch, block_height);
+                self.producer_discipline.track(&change, block_height)?;
                 self.producer_set_history.push(change);
             },
             StateTransition::ApplyOracleRegistration {
