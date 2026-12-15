@@ -308,7 +308,7 @@ mod tests {
                 &app,
                 test::TestRequest::post()
                     .uri("/blocks/mine")
-                    .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}")))
+                    .insert_header(("Authorization", ["Bearer ", TEST_OPERATOR_TOKEN].concat()))
                     .set_json(json!({ "miner_address": MINER }))
                     .to_request(),
             )
