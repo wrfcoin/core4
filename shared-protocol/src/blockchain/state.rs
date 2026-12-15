@@ -2095,6 +2095,9 @@ impl State {
         self.node_settlement.as_ref().map_or(0, |s| s.outstanding)
     }
     pub fn issuance_committed_supply(&self) -> u128 {
+        if self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+            return self.mainnet_supply().map_or(u128::MAX, |s| s.in_existence.saturating_add(self.outstanding_node_reserves()));
+        }
         self.emission_ledger.cached_supply().unwrap_or_else(|| self.checked_total_minted_supply().unwrap_or(u128::MAX))
             .saturating_add(self.outstanding_node_reserves())
     }
@@ -3732,7 +3735,16 @@ impl State {
                 None => material.push(0),
             }
             if let Some(policy) = &config.policy {
-                material.extend_from_slice(b"wrfcoin_testnet_genesis_policy_v1");
+                if let Some(book) = policy.recycling {
+                    material.extend_from_slice(b"wrfcoin_mainnet_supply_v1");
+                    for n in [self.supply_genesis, self.supply_authorized_minting, self.supply_authorized_burning,
+                        book.reissued, book.held_tail, book.tail_left] {
+                        material.extend_from_slice(&n.to_le_bytes());
+                    }
+                    material.push(u8::from(self.supply_baseline_initialized));
+                } else {
+                    material.extend_from_slice(b"wrfcoin_testnet_genesis_policy_v1");
+                }
                 push_str(&mut material, &policy.network_id);
                 push_u64(&mut material, policy.flat_reward_seconds.unwrap_or(0));
                 material.extend_from_slice(&policy.faucet_allocation.to_le_bytes());
@@ -4448,6 +4460,14 @@ impl State {
                     account.balance = account.balance.checked_add(amount).ok_or(StateError::ArithmeticOverflow)?;
                     account.spendable_balance = account.spendable_balance.checked_add(amount).ok_or(StateError::ArithmeticOverflow)?;
                     self.supply_authorized_minting = self.supply_authorized_minting.checked_add(allocation).ok_or(StateError::ArithmeticOverflow)?;
+                }
+                if let Some(recycling) = config.policy.as_ref().and_then(|p| p.recycling) {
+                    if !config.uses_headroom() || recycling != Default::default()
+                        || self.supply_authorized_minting != 0 || self.supply_authorized_burning != 0
+                        || self.supply_genesis != 0 || self.issuance_committed_supply() != 0 {
+                        return Err(StateError::InvalidTransition);
+                    }
+                    self.supply_baseline_initialized = true;
                 }
                 self.genesis_emission_config = Some(config);
                 self.emission_ledger = EmissionPartitionLedger::open_with_partition(1,
@@ -6828,7 +6848,7 @@ impl State {
 
     fn parent_partition(&self, height: u64) -> crate::consensus::proof_of_publishing::EmissionPartition {
         crate::consensus::proof_of_publishing::partition_for_parent(
-            height, self.genesis_emission_config.as_ref(), || self.mint_headroom(),
+            height, self.genesis_emission_config.as_ref(), || self.funding(),
         )
     }
 
@@ -6856,6 +6876,10 @@ impl State {
     pub fn open_emission_block(&mut self, height: u64) {
         if self.emission_ledger.height() == height {
             return;
+        }
+        if let Some(supply) = self.mainnet_supply() {
+            let (_, tail) = crate::consensus::mainnet_supply::budgets(height, supply.never_issued, supply.reissuable);
+            if let Some(book) = self.recycling_mut() { book.tail_left = tail; }
         }
         self.emission_ledger = EmissionPartitionLedger::open_with_partition(height,
             self.parent_partition(height));
@@ -6919,6 +6943,13 @@ impl State {
     /// identical on producer, applier and replay and never aborts a block.
     fn charge_emission_slice(&mut self, role: EmissionRole, amount: u128) -> bool {
         if self.node_settlement.is_some() && amount > self.mint_headroom() { return false; }
+        if let Some(mut book) = self.genesis_emission_config.as_ref().and_then(|c| c.policy.as_ref()).and_then(|p| p.recycling) {
+            if amount > self.mint_headroom() || book.pay(amount).is_none() || !self.emission_ledger.charge(role, amount) {
+                return false;
+            }
+            if let Some(dst) = self.recycling_mut() { *dst = book; }
+            return true;
+        }
         self.emission_ledger.charge(role, amount)
     }
 

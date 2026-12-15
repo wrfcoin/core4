@@ -91,7 +91,7 @@ impl<'de> serde::Deserialize<'de> for GenesisEmissionConfig {
         let (chain_id, policy) = if let Some(payload) = wire.chain_id.strip_prefix(GENESIS_POLICY_ENVELOPE) {
             let (chain, policy): (String, GenesisTestnetPolicy) = serde_json::from_str(payload)
                 .map_err(serde::de::Error::custom)?;
-            if chain.starts_with('\0') || chain == "777" || (policy.network_id != "testnet"
+            if (policy.network_id == "testnet" && policy.recycling.is_some()) || chain.starts_with('\0') || chain == "777" || (policy.network_id != "testnet"
                 && !(policy.is_mainnet_tail(&chain) && wire.faucet_address.is_none()))
                 || policy.flat_reward_seconds.is_some_and(|v| v != 600)
                 || policy.flat_reward_seconds.is_some() != policy.flat_reward_base_units.is_some()
@@ -113,11 +113,15 @@ pub struct GenesisTestnetPolicy {
     #[serde(default)]
     pub flat_reward_base_units: Option<u64>,
     pub faucet_allocation: u128,
+    /// Mutable accounting alongside immutable parameters in the tagged
+    /// checkpoint envelope. Omitted entirely on historical networks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recycling: Option<crate::consensus::mainnet_supply::Recycling>,
 }
 
 impl GenesisTestnetPolicy {
     pub(crate) fn is_mainnet_tail(&self, chain: &str) -> bool {
-        chain == "001" && self.network_id == "mainnet" && self.flat_reward_seconds.is_none()
+        chain == "001" && self.network_id == "mainnet" && self.recycling.is_some() && self.flat_reward_seconds.is_none()
             && self.flat_reward_base_units.is_none() && self.faucet_allocation == 0
     }
 }
@@ -144,6 +148,7 @@ impl GenesisEmissionConfig {
         {
             Some(GenesisTestnetPolicy {
                 network_id: "mainnet".into(),
+                recycling: Some(Default::default()),
                 flat_reward_seconds: None,
                 flat_reward_base_units: None,
                 faucet_allocation: 0,
@@ -153,6 +158,7 @@ impl GenesisEmissionConfig {
         {
             Some(GenesisTestnetPolicy {
                 network_id: "testnet".into(),
+                recycling: None,
                 flat_reward_seconds: block.metadata.get(GENESIS_FLAT_REWARD_KEY)
                     .and_then(|v| v.parse().ok()),
                 flat_reward_base_units: block.metadata.get(GENESIS_FLAT_REWARD_UNITS_KEY)

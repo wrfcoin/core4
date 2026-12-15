@@ -985,14 +985,14 @@ pub fn genesis_emission_partition(height: u64, config: Option<&crate::crypto::ch
 /// Bounded product <= 2.1e15 * 1,753,200 * 14,400 < 2^86.
 pub fn partition_for_parent(
     height: u64, config: Option<&crate::crypto::chain_binding::GenesisEmissionConfig>,
-    headroom: impl FnOnce() -> u128,
+    headroom: impl FnOnce() -> (u128, u128),
 ) -> EmissionPartition {
     if !config.is_some_and(|c| c.uses_headroom()) {
         return genesis_emission_partition(height, config);
     }
-    let seconds = u128::from(compute_target_block_time(height));
-    let units = headroom().min(MAX_SUPPLY) * 1_753_200 * seconds / (21_000_000 * 31_557_600u128);
-    EmissionPartition::from_emission(units, None)
+    let (first, reserve) = headroom();
+    let (base, tail) = super::mainnet_supply::budgets(height, first, reserve);
+    EmissionPartition::from_emission(base + tail, None)
 }
 
 pub fn genesis_coinbase_allowance(height: u64, config: Option<&crate::crypto::chain_binding::GenesisEmissionConfig>) -> u128 {
@@ -2914,7 +2914,7 @@ pub struct ProofOfPublishing {
     /// Cut input written into block 1 only. Replay reads the recorded value.
     genesis_faucet_address: Option<Address>,
     genesis_policy_metadata: std::collections::BTreeMap<String, String>,
-    verification_headroom: Option<u128>,
+    verification_headroom: Option<(u128, u128)>,
     verification_genesis: Option<crate::crypto::chain_binding::GenesisEmissionConfig>,
 
     /// Forecast manifest verifier (trait object to keep execution-engine deps out of shared-protocol).
@@ -3454,7 +3454,7 @@ impl ProofOfPublishing {
     pub fn set_verification_parent(&mut self, state: &State) {
         self.verification_genesis = state.genesis_emission_config.clone();
         self.verification_headroom = self.verification_genesis.as_ref()
-            .filter(|c| c.uses_headroom()).map(|_| state.mint_headroom());
+            .filter(|c| c.uses_headroom()).map(|_| state.funding());
     }
 
     pub fn set_genesis_faucet_address(&mut self, address: Address) {
@@ -3814,7 +3814,7 @@ impl ProofOfPublishing {
         //
         // Verification uses the same recorded genesis budget as an upper bound;
         // the ledger enforces the tighter role slice.
-        let block_reward = partition_coinbase(partition_for_parent(next_height, genesis_emission_config.as_ref(), || remaining_supply)).min(remaining_supply) as u64;
+        let block_reward = partition_coinbase(partition_for_parent(next_height, genesis_emission_config.as_ref(), || if next_height == 1 { (MAX_SUPPLY, 0) } else { chain.state.funding() })).min(remaining_supply) as u64;
         let coinbase = Transaction::new_coinbase(miner_address, block_reward, next_height);
 
         // Get transactions from mempool with preference for commit/reveal protocol flow.
@@ -8738,7 +8738,7 @@ impl ProofOfPublishing {
         } else { self.verification_genesis.clone() };
         // Genesis starts with zero balances. Later heights require the parent snapshot.
         let recorded_reward = partition_for_parent(block.height, verification_config.as_ref(), || {
-            if block.height == 1 { MAX_SUPPLY } else { self.verification_headroom.unwrap_or(0) }
+            if block.height == 1 { (MAX_SUPPLY, 0) } else { self.verification_headroom.unwrap_or_default() }
         }).emission() as u64;
 
         // Block version validation (#1029): reject blocks with a version higher than

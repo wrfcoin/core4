@@ -207,6 +207,8 @@ impl TransitionUndo {
 }
 
 const COMMON: &[&str] = &[
+    "genesis_emission_config",
+    "supply_baseline_initialized",
     "accounts",
     "state_root",
     "emission_ledger",

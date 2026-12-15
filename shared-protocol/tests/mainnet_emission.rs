@@ -16,6 +16,7 @@ fn ledger(supply: u128, height: u64) -> State {
         config: bincode::deserialize(&bytes).unwrap(),
     }]).unwrap();
     if height > 1 {
+        state.supply_authorized_minting = supply;
         state.create_account(Address([7; 20]), Balance::new(supply));
         state.open_emission_block(height);
     }
@@ -27,6 +28,7 @@ fn tail_starts_at_genesis_and_reprices_next_block_only() {
     let mut state = ledger(0, 1);
     assert_eq!(state.emission_ledger.partition().emission(), 80_000_000_000);
     assert_eq!(state.emission_ledger.partition().slice(EmissionRole::Faucet), 0);
+    state.supply_authorized_minting = MAX_SUPPLY / 2;
     state.create_account(Address([7; 20]), Balance::new(MAX_SUPPLY / 2));
     state.open_emission_block(1);
     assert_eq!(state.emission_ledger.partition().emission(), 80_000_000_000);
@@ -45,4 +47,23 @@ fn cap_dust_and_extreme_heights_floor_without_overflow() {
     ] {
         assert_eq!(ledger(supply, height).emission_ledger.partition().emission(), expected);
     }
+}
+
+#[test]
+fn independent_floors_do_not_combine_two_dust_balances() {
+    let mut state = ledger(0, 1);
+    state.supply_authorized_minting = MAX_SUPPLY - 20_000;
+    state.supply_authorized_burning = 20_000;
+    state.create_account(Address([7; 20]), Balance::new(MAX_SUPPLY - 40_000));
+    state.open_emission_block(2);
+    assert_eq!(state.emission_ledger.partition().emission(), 0);
+}
+
+#[test]
+fn burn_journal_changes_the_mainnet_commitment() {
+    let mut state = ledger(0, 1);
+    let before = state.state_root_material();
+    state.supply_authorized_minting += 5_000;
+    state.supply_authorized_burning += 5_000;
+    assert_ne!(state.state_root_material(), before);
 }
