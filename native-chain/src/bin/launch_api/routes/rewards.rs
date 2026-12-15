@@ -189,6 +189,17 @@ pub async fn payout(
         return resp;
     }
 
+    // Before block one only the declared domain exists. Once recorded, the
+    // genesis policy also closes this route independently of local settings.
+    let identity = wrfcoin_shared_protocol::crypto::chain_binding::ChainIdentity::active();
+    if (identity.chain_id == wrfcoin_shared_protocol::crypto::mainnet::CHAIN_ID && identity.network_id == "mainnet")
+        || state.blockchain.read().await.state.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom())
+    {
+        return envelope_error(
+            &req, StatusCode::GONE, "PAYOUT_DISABLED", "Achievement payouts are disabled on mainnet.",
+        );
+    }
+
     // --- Validate address (format only; the string form is used to build the
     // tx output so the extractor re-parses it identically on every peer) ---
     let _address = match body.address.parse::<Address>() {

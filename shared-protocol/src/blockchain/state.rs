@@ -4503,8 +4503,11 @@ impl State {
             StateTransition::ApplyReward {
                 address,
                 amount,
-                reason: _,
+                reason,
             } => {
+                if reason != "coinbase" && self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+                    return Err(StateError::InvalidTransition);
+                }
                 // ADR-003 partition ledger (#2846). The coinbase reaches this
                 // arm, and before Phase A it was the one emission path bounded
                 // by nothing the contribution budget could see: `verify_block`
@@ -4813,6 +4816,9 @@ impl State {
                 claim_id,
                 current_block: _,
             } => {
+                if self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+                    return Err(StateError::InvalidTransition);
+                }
                 // (1) Idempotency: a claim id already recorded is a no-op. This
                 // is the anti-double-mint guarantee — the backend's claim_id is
                 // the single dedup source of truth, and this set is hashed into

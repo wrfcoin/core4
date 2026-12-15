@@ -3984,6 +3984,11 @@ impl ProofOfPublishing {
             next_height,
         );
 
+        // Mainnet issues the producer coinbase and ledger-derived settlements only.
+        if genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+            transactions.retain(|tx| tx.tx_type != TransactionType::Reward);
+        }
+
         // Build the recent-timestamp window the SAME way the sync verifier sees
         // it (most-recent first, last 11 blocks, per pop_adapter::validate_block)
         // so the producer timestamp can be made to satisfy the identical
@@ -8744,6 +8749,11 @@ impl ProofOfPublishing {
         let verification_config = if block.height == 1 {
             crate::crypto::chain_binding::GenesisEmissionConfig::from_block(block)
         } else { self.verification_genesis.clone() };
+        if verification_config.as_ref().is_some_and(|c| c.uses_headroom())
+            && block.transactions.iter().any(|tx| tx.tx_type == TransactionType::Reward)
+        {
+            return Ok(false);
+        }
         // Genesis starts with zero balances. Later heights require the parent snapshot.
         let recorded_reward = partition_for_parent(block.height, verification_config.as_ref(), || {
             if block.height == 1 { (MAX_SUPPLY, 0) } else { funding.unwrap_or_default() }

@@ -311,3 +311,26 @@ async fn payout_signer_file_signature_binding_3499() {
     std::env::set_var(ALLOWLIST, &fixture.public);
     assert!(tx.verify_gamification_authorization());
 }
+
+#[actix_web::test]
+async fn mainnet_achievement_route_closed_before_genesis() {
+    if crate::helpers::test_env::isolated_chain_domain(
+        "tests::payout_signer_3499::mainnet_achievement_route_closed_before_genesis",
+        "111", "mainnet", "", "",
+    ) {
+        return;
+    }
+    let state = test_state(None);
+    let app = test::init_service(test_app(state.clone())).await;
+    let response = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/rewards/payout")
+            .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}"))) // secret-leak-ok: synthetic test operator.
+            .set_json(json!({"address": "0x1111111111111111111111111111111111111111",
+                "amount_base_units": 500, "claim_id": "achievement"}))
+            .to_request(),
+    ).await;
+    assert_eq!(response.status(), StatusCode::GONE);
+    assert!(state.mempool.read().await.get_all_transactions().is_empty());
+}
