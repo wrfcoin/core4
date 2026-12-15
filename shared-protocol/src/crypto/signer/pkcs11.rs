@@ -297,14 +297,46 @@ fn shared_context(module_path: &str) -> Result<Arc<Pkcs11>> {
         return Ok(Arc::clone(existing));
     }
 
-    let ctx = Pkcs11::new(module_path)
-        .with_context(|| format!("failed to load PKCS#11 module at {module_path}"))?;
+    let ctx = load_pkcs11(Path::new(module_path))?;
     ctx.initialize(CInitializeArgs::OsThreads)
         .context("PKCS#11 C_Initialize failed")?;
 
     let ctx = Arc::new(ctx);
     guard.insert(module_path.to_owned(), Arc::clone(&ctx));
     Ok(ctx)
+}
+
+/// Load a PKCS#11 module exactly once and build the `cryptoki` context from
+/// that one load.
+///
+/// `cryptoki` 0.7's own `Pkcs11::new` calls `C_GetFunctionList` through an
+/// `expect`, so a library without that export (a mistyped path naming some
+/// other `.so` or `.dll`) panicked the node or CLI at startup; the release
+/// profile aborts on panic, so nothing could catch it. Here the library is
+/// opened once, the export is checked on that same loaded object, and the
+/// context is built from it (`Pkcs11::new_from_loaded`, the one addition in
+/// vendor/cryptoki). A library that does not load keeps the loader's error.
+fn load_pkcs11(module_path: &Path) -> Result<Pkcs11> {
+    // SAFETY: loading a library runs its initialisers, exactly as `Pkcs11::new` did; this is
+    // SAFETY: the only load of the module on this path, and no symbol is called until the
+    // SAFETY: context below is built from this same object.
+    let lib = unsafe { cryptoki_sys::Pkcs11::new(module_path) }.with_context(|| {
+        format!("failed to load PKCS#11 module at {}", module_path.display())
+    })?;
+    if let Err(e) = &lib.C_GetFunctionList {
+        bail!(
+            "{} is not a PKCS#11 module: it does not export C_GetFunctionList ({e}). Check {} \
+             (for a YubiKey it is Yubico's libykcs11).",
+            module_path.display(),
+            env_vars::HSM_MODULE_PATH
+        );
+    }
+    Pkcs11::new_from_loaded(lib).with_context(|| {
+        format!(
+            "{}: C_GetFunctionList failed; this is not a usable PKCS#11 module",
+            module_path.display()
+        )
+    })
 }
 
 /// PKCS#11-backed signer. The `Session` is kept alive inside a `Mutex` so
@@ -890,6 +922,59 @@ mod tests {
                 "CKA_ID {id:?} renders differently in the two copies of the PIV slot table"
             );
         }
+    }
+
+    /// A real shared library that is not a PKCS#11 module (the C math library)
+    /// is refused with an error by both entry points, where `cryptoki` 0.7 would
+    /// panic on the missing `C_GetFunctionList`.
+    #[test]
+    fn a_library_without_c_get_function_list_is_an_error_not_a_panic() {
+        let lib = non_pkcs11_library();
+        let path = lib.to_str().unwrap();
+
+        let err = std::panic::catch_unwind(|| shared_context(path).err().map(|e| format!("{e:#}")))
+            .expect("shared_context panicked on a non-PKCS#11 library")
+            .expect("a non-PKCS#11 library was accepted");
+        assert!(err.contains("is not a PKCS#11 module"), "{err}");
+        assert!(err.contains("C_GetFunctionList"), "{err}");
+        assert!(err.contains(env_vars::HSM_MODULE_PATH), "{err}");
+
+        let err = std::panic::catch_unwind(|| {
+            enumerate_public_keys(&lib).err().map(|e| format!("{e:#}"))
+        })
+        .expect("enumerate_public_keys panicked on a non-PKCS#11 library")
+        .expect("a non-PKCS#11 library was accepted");
+        assert!(err.contains("is not a PKCS#11 module"), "{err}");
+    }
+
+    /// A shared library present on every CI runner that exports no PKCS#11
+    /// symbols. Fails (never skips) when none is found, so the test above
+    /// cannot pass without running.
+    fn non_pkcs11_library() -> std::path::PathBuf {
+        #[cfg(windows)]
+        let candidates: Vec<std::path::PathBuf> = vec![
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+                .join(r"System32\version.dll"),
+        ];
+        #[cfg(target_os = "macos")]
+        let candidates: Vec<std::path::PathBuf> = vec!["/usr/lib/libSystem.B.dylib".into()];
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let candidates: Vec<std::path::PathBuf> = [
+            "/lib/x86_64-linux-gnu/libm.so.6",
+            "/usr/lib/x86_64-linux-gnu/libm.so.6",
+            "/lib/aarch64-linux-gnu/libm.so.6",
+            "/usr/lib/aarch64-linux-gnu/libm.so.6",
+            "/lib64/libm.so.6",
+            "/usr/lib64/libm.so.6",
+        ]
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect();
+        candidates
+            .iter()
+            .find(|p| p.exists())
+            .cloned()
+            .unwrap_or_else(|| panic!("no non-PKCS#11 shared library found among {candidates:?}"))
     }
 
     #[test]
@@ -1595,8 +1680,7 @@ pub struct TokenPublicKey {
 /// a read-only session is an error so a wedged device is loud rather than
 /// silently absent.
 pub fn enumerate_public_keys(module_path: &Path) -> Result<Vec<TokenPublicKey>> {
-    let ctx = Pkcs11::new(module_path)
-        .with_context(|| format!("failed to load PKCS#11 module {}", module_path.display()))?;
+    let ctx = load_pkcs11(module_path)?;
     ctx.initialize(CInitializeArgs::OsThreads)
         .context("C_Initialize failed")?;
     let slots = ctx
