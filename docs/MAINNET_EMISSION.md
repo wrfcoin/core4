@@ -89,8 +89,9 @@ same pool. Epoch, block and per-forecaster limits use 500, 5,000 and 1,000
 basis points respectively, with denominator 10,000 (see
 `consensus/forecast_late_score.rs` for the respective bases).
 
-The legacy achievement transition also spends contribution capacity.
-Removing that authorization is a separate launch prerequisite. Transfers,
+Mainnet rejects standalone reward transactions and achievement credits.
+Only the producer coinbase uses the generic reward transition. Historical
+testnet achievement credits retain their original contribution debit. Transfers,
 bond movements and fee burns do not create rewards. The 21M cap and the
 per-height ceiling are separate checks. This specification does not
 activate a network or change the producer roster.

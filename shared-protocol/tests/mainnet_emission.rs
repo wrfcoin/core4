@@ -50,6 +50,33 @@ fn cap_dust_and_extreme_heights_floor_without_overflow() {
 }
 
 #[test]
+fn mainnet_achievement_mint_is_rejected_without_mutation() {
+    let mut state = ledger(0, 1);
+    let before = state.state_root_material();
+    let payout = StateTransition::ApplyGamificationReward {
+        address: Address([9; 20]),
+        amount: Balance::new(500),
+        claim_id: "achievement".into(),
+        current_block: 1,
+    };
+    assert!(state.apply_transition(payout).is_err());
+    assert_eq!(state.state_root_material(), before);
+    assert_eq!(state.issuance_committed_supply(), 0);
+}
+
+#[test]
+fn mainnet_achievement_cannot_fall_back_to_a_plain_reward() {
+    let mut state = ledger(0, 1);
+    let reward = StateTransition::ApplyReward {
+        address: Address([9; 20]),
+        amount: Balance::new(500),
+        reason: "reward".into(),
+    };
+    assert!(state.apply_transition(reward).is_err());
+    assert_eq!(state.issuance_committed_supply(), 0);
+}
+
+#[test]
 fn independent_floors_do_not_combine_two_dust_balances() {
     let mut state = ledger(0, 1);
     state.supply_authorized_minting = MAX_SUPPLY - 20_000;
