@@ -2732,6 +2732,7 @@ mod tests {
     mod privacy_admission_tests;
     mod inbound_budget_verdict_tests;
     mod raw_peer_net;
+    mod keepalive;
     mod weather_forwarding_tests;
 
     // --- Branches newly reachable via the harness ------------------------
@@ -5333,6 +5334,22 @@ async fn handle_behaviour_event(
     announce_policy: &crate::announce::AnnouncePolicy,
 ) {
     match event {
+        WrfcoinBehaviourEvent::Ping(event) => match event.result {
+            // Older nodes do not negotiate ping. Neither this nor a pong
+            // counts as chain proof or gossip activity.
+            Ok(_) | Err(libp2p::ping::Failure::Unsupported) => {},
+            Err(error) => {
+                // libp2p tolerates the first transient failure. Close only
+                // the reported link, preserving any parallel TCP/QUIC path.
+                // ConnectionClosed handles cleanup and bootstrap redial.
+                if swarm.close_connection(event.connection) {
+                    warn!(
+                        "Closing connection {} to {} after ping failure: {error}",
+                        event.connection, event.peer
+                    );
+                }
+            },
+        },
         WrfcoinBehaviourEvent::Gossipsub(gossipsub::Event::Message {
             propagation_source,
             message_id,
