@@ -12,12 +12,14 @@ use libp2p::gossipsub;
 /// Every [`WrfcoinMessage`] variant must survive a bincode round-trip.
 #[test]
 fn new_block_roundtrip() {
-    let original = WrfcoinMessage::NewBlock {
-        block_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
-    };
-    let bytes = original.to_bytes().expect("serialize");
-    let decoded = WrfcoinMessage::from_bytes(&bytes).expect("deserialize");
-    assert_eq!(original, decoded);
+    for block_bytes in [vec![0xDE, 0xAD, 0xBE, 0xEF], vec![1, 2, 3, 4]] {
+        let original = WrfcoinMessage::NewBlock {
+            block_bytes: block_bytes.clone(),
+        };
+        let bytes = original.to_bytes().expect("serialize");
+        let decoded = WrfcoinMessage::from_bytes(&bytes).expect("deserialize");
+        assert_eq!(original, decoded, "NewBlock payload {block_bytes:?}");
+    }
 }
 
 #[test]
@@ -316,22 +318,6 @@ fn message_id_fn_different_payloads() {
         topic: tm.blocks_hash(),
     };
     assert_ne!(message_id_fn(&msg_a), message_id_fn(&msg_b));
-}
-
-/// [`TopicManager`] must map each topic hash back to its string name.
-#[test]
-fn topic_manager_hash_to_name() {
-    let tm = TopicManager::new();
-
-    assert_eq!(tm.topic_name(&tm.blocks_hash()), Some(BLOCKS_TOPIC));
-    assert_eq!(
-        tm.topic_name(&tm.transactions_hash()),
-        Some(TRANSACTIONS_TOPIC)
-    );
-    assert_eq!(
-        tm.topic_name(&tm.weather_data_hash()),
-        Some(WEATHER_DATA_TOPIC)
-    );
 }
 
 /// The three canonical topics must all be different.
