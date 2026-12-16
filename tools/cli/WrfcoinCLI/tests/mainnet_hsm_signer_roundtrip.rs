@@ -899,7 +899,10 @@ fn softhsm2_mainnet_111_registrar_and_bond_admission_round_trip() {
 // Governance signing commands: key file or PKCS#11 token
 // ---------------------------------------------------------------------------
 
-const GOV_GENESIS: &str = "ab54a98ceb1f0ad2ab54a98ceb1f0ad2ab54a98ceb1f0ad2ab54a98ceb1f0ad2";
+// Synthetic genesis hash shared by the signing and verification fixtures.
+fn governance_genesis() -> String {
+    hex::encode([0x42_u8; 32])
+}
 
 /// The four governance signing commands with valid mainnet (`111`) inputs,
 /// without signer options and `--out`.
@@ -912,7 +915,7 @@ fn governance_commands(dir: &Path) -> Vec<(&'static str, Vec<String>)> {
     let public = |seed: u8| PublicKey::from_private_key(&key(seed));
     let oracles: Vec<String> = (0x71..0x74).map(|seed| public(seed).to_hex()).collect();
     let extension = write("extension.json", json!({
-        "chain_id": "111", "network_id": "mainnet", "genesis_hash": GOV_GENESIS, "sequence": 0,
+        "chain_id": "111", "network_id": "mainnet", "genesis_hash": governance_genesis(), "sequence": 0,
         "entries": [{"feature": "verify_unit_pricing", "activation_height": 25_000}],
         "version_steps": [], "min_protocol_version": 3, "release_commit": "ab".repeat(20),
     }));
@@ -1249,7 +1252,7 @@ fn softhsm2_governance_signatures_equal_the_key_files() {
     for (chain, want) in [("111", true), ("0111", false), ("888", false)] {
         assert_eq!(want, verify(&[
             "governance", "schedule-extension", "verify", "--signed", &extension, "--genesis-hash",
-            GOV_GENESIS, "--chain-id", chain, "--network-id", "mainnet", "--allowlist", &public,
+            &governance_genesis(), "--chain-id", chain, "--network-id", "mainnet", "--allowlist", &public,
         ]), "schedule-extension on {chain}");
         assert_eq!(want, verify(&[
             "governance", "producer-set", "verify", "--signed", &change, "--chain-id", chain,
