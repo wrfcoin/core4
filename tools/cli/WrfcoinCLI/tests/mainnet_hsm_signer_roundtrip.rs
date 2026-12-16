@@ -65,6 +65,14 @@ fn wrfcoin_bin() -> &'static str {
     env!("CARGO_BIN_EXE_wrfcoin")
 }
 
+// Each test already owns a unique temporary directory. Do not let
+// concurrent CLI runs read a partially written default configuration.
+fn test_cli(dir: &Path) -> Command {
+    let mut cmd = Command::new(wrfcoin_bin());
+    cmd.arg("--config").arg(dir.join("cli-config.json"));
+    cmd
+}
+
 fn key(seed: u8) -> PrivateKey {
     PrivateKey::from_bytes(&[seed; 32]).unwrap()
 }
@@ -230,7 +238,7 @@ fn cli_without_hsm_feature_returns_clear_error_and_enforces_mainnet_guards() {
     let bond_out = dir.0.join("admitted.json");
 
     // 1. station registrar-sign with HSM flags on non-HSM build -> clear error.
-    let output = Command::new(wrfcoin_bin())
+    let output = test_cli(&dir.0)
         .args([
             "station",
             "registrar-sign",
@@ -269,7 +277,7 @@ fn cli_without_hsm_feature_returns_clear_error_and_enforces_mainnet_guards() {
     assert!(!reg_out.exists());
 
     // 2. node bond admit with HSM flags on non-HSM build -> clear error.
-    let output = Command::new(wrfcoin_bin())
+    let output = test_cli(&dir.0)
         .args([
             "node",
             "bond",
@@ -305,7 +313,7 @@ fn cli_without_hsm_feature_returns_clear_error_and_enforces_mainnet_guards() {
     assert!(!bond_out.exists());
 
     // 3. Mainnet with --key-file -> refused for both commands.
-    let output = Command::new(wrfcoin_bin())
+    let output = test_cli(&dir.0)
         .args([
             "station",
             "registrar-sign",
@@ -560,7 +568,7 @@ fn softhsm2_mainnet_111_registrar_and_bond_admission_round_trip() {
     write_secret_file(&soft_key_file, key(2).to_hex().as_bytes());
 
     let run_cli = |args: &[&str], pin_env_name: &str| {
-        Command::new(wrfcoin_bin())
+        test_cli(&dir.0)
             .args(args)
             .env("SOFTHSM2_CONF", &conf)
             .env(pin_env_name, TEST_USER_PIN)
@@ -955,7 +963,7 @@ fn governance_commands(dir: &Path) -> Vec<(&'static str, Vec<String>)> {
 }
 
 fn run_wrfcoin(args: &[String], extra: &[&str], out: &Path, env: &[(&str, &str)]) -> (bool, String) {
-    let output = Command::new(wrfcoin_bin())
+    let output = test_cli(out.parent().expect("fixture output directory"))
         .args(args)
         .args(extra)
         .arg("--out")
@@ -1240,7 +1248,7 @@ fn softhsm2_governance_signatures_equal_the_key_files() {
     // The artifacts verify for chain "111", and the id is text: "0111" is
     // another chain.
     let verify = |args: &[&str]| {
-        Command::new(wrfcoin_bin()).args(args).output().expect("run wrfcoin").status.success()
+        test_cli(&dir.0).args(args).output().expect("run wrfcoin").status.success()
     };
     let path = |name: &str| dir.0.join(name).to_str().unwrap().to_string();
     let (extension, change, notice, registrations) = (
