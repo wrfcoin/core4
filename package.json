@@ -316,7 +316,7 @@
     "uuid": "11.1.0",
     "winston": "^3.17.0",
     "winston-daily-rotate-file": "5.0.0",
-    "ws": "8.21.0"
+    "ws": "8.23.0"
   },
   "resolutions": {
     "react": "^18.2.0",
