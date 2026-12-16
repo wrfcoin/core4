@@ -219,3 +219,104 @@ fn signing_is_exactly_configured_or_default_in_every_case() {
         });
     }
 }
+
+// ---------------------------------------------------------------------------
+// PROCESS — the shipped `launch_api` binary makes the same decision
+// ---------------------------------------------------------------------------
+//
+// Everything above calls the resolver. These start the real binary, so they also
+// fail if `main` stops calling it, or swallows its error and boots anyway.
+
+const REFUSED: &str = "REFUSING TO START: chain identity is not declared";
+const DECLARED: &str = "Chain identity DECLARED (not defaulted)";
+
+/// Starts the node with ONLY the given identity (no inherited environment), and
+/// returns `(exit success, or None if it was still running, output, data-dir entries)`.
+/// Stops early once the binary has logged a declared identity.
+fn boot(name: &str, chain: Option<&str>, network: Option<&str>) -> (Option<bool>, String, usize) {
+    use std::time::{Duration, Instant};
+    let root = std::env::temp_dir().join(format!("wrfcoin-identity-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).expect("data dir");
+    let log = root.join("node.log");
+    let out = std::fs::File::create(&log).expect("log file");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_launch_api"));
+    cmd.env_clear()
+        .current_dir(&root)
+        .env("WRFCOIN_DATA_DIR", &data)
+        .env("WRFCOIN_API_HOST", "127.0.0.1")
+        .env("WRFCOIN_API_PORT", "0")
+        .env("WRFCOIN_P2P_ENABLED", "false")
+        .env("ALLOW_UNENCRYPTED_STORAGE", "true")
+        .env("WRFCOIN_ALLOW_NO_AUTH", "1")
+        .env("RUST_LOG", "info")
+        .stdin(std::process::Stdio::null())
+        .stdout(out.try_clone().expect("dup log file"))
+        .stderr(out);
+    for (key, value) in [(CHAIN_ID_ENV, chain), (NETWORK_ID_ENV, network)] {
+        if let Some(value) = value {
+            cmd.env(key, value);
+        }
+    }
+    let mut child = cmd.spawn().expect("spawn launch_api");
+    let read = || String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let exited = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break Some(status.success());
+        }
+        if read().contains(DECLARED) || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let text = read();
+    let written = std::fs::read_dir(&data).map(|d| d.count()).unwrap_or(0);
+    let _ = std::fs::remove_dir_all(&root);
+    (exited, text, written)
+}
+
+#[test]
+fn the_node_process_refuses_an_absent_empty_or_blank_identity() {
+    let cases: [(&str, Option<&str>, Option<&str>, &[&str]); 7] = [
+        ("both-absent", None, None, &[CHAIN_ID_ENV, NETWORK_ID_ENV]),
+        ("chain-absent", None, Some("mainnet"), &[CHAIN_ID_ENV]),
+        ("network-absent", Some("111"), None, &[NETWORK_ID_ENV]),
+        ("chain-empty", Some(""), Some("mainnet"), &[CHAIN_ID_ENV]),
+        ("network-empty", Some("111"), Some(""), &[NETWORK_ID_ENV]),
+        ("chain-blank", Some(" \t "), Some("mainnet"), &[CHAIN_ID_ENV]),
+        ("network-blank", Some("111"), Some("  "), &[NETWORK_ID_ENV]),
+    ];
+    for (name, chain, network, missing) in cases {
+        let (exited, text, written) = boot(name, chain, network);
+        assert_eq!(exited, Some(false), "{name}: the node must exit with an error\n{text}");
+        assert!(text.contains(REFUSED), "{name}: no refusal in the log\n{text}");
+        assert!(!text.contains(DECLARED), "{name}: an identity was accepted\n{text}");
+        let named = text.split(REFUSED).nth(1).and_then(|t| t.split(" unset or empty").next()).unwrap_or("");
+        for key in [CHAIN_ID_ENV, NETWORK_ID_ENV] {
+            assert_eq!(
+                named.contains(key),
+                missing.contains(&key),
+                "{name}: the refusal must name exactly the missing variables, got {named:?}"
+            );
+        }
+        assert_eq!(written, 0, "{name}: a refused start must not write to the data directory");
+    }
+}
+
+/// CONTROL: the same harness gets past the gate with a declared identity, and the
+/// node repeats it exactly. Without this, a binary that always fails would pass above.
+#[test]
+fn the_node_process_accepts_and_repeats_a_declared_identity() {
+    for (name, chain, network) in [("mainnet", "111", "mainnet"), ("testnet", "888", "testnet")] {
+        let (_, text, _) = boot(name, Some(chain), Some(network));
+        assert!(!text.contains(REFUSED), "{name}: a declared identity was refused\n{text}");
+        assert!(
+            text.contains(&format!("{DECLARED}: chain_id={chain} network_id={network}")),
+            "{name}: the declared identity was not repeated\n{text}"
+        );
+    }
+}
