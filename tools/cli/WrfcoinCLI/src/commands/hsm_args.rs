@@ -1,5 +1,6 @@
 //! Shared PKCS#11 HSM CLI flags for offline mainnet service signers
-//! (`station registrar-sign` and `node bond admit`).
+//! (`station registrar-sign`, `node bond admit`) and, through
+//! `governance_signer`, the offline governance signing commands.
 //!
 //! Reuses `shared-protocol`'s production PKCS#11 signer (`Pkcs11Signer::new`)
 //! behind `--features hsm`. Without `--features hsm`, supplying any HSM flag
@@ -29,6 +30,13 @@ pub struct Pkcs11SignerArgs {
     #[clap(long)]
     pub key_label: Option<String>,
 
+    /// PKCS#11 object label of the public key, when the token gives it a
+    /// different label from the private key (a YubiKey's libykcs11 does:
+    /// "Private key for ..." and "Public key for ..."). Defaults to
+    /// `--key-label`.
+    #[clap(long)]
+    pub pubkey_label: Option<String>,
+
     /// Environment variable name holding the PKCS#11 user PIN (never the PIN
     /// itself). Defaults to `WRFCOIN_HSM_PIN`.
     #[clap(long)]
@@ -41,6 +49,7 @@ impl Pkcs11SignerArgs {
         self.pkcs11_module.is_some()
             || self.token_label.is_some()
             || self.key_label.is_some()
+            || self.pubkey_label.is_some()
             || self.pin_env.is_some()
     }
 
@@ -75,6 +84,15 @@ impl Pkcs11SignerArgs {
             // secret-leak-ok: fixed error text naming only the CLI flag
             "--pin-env must name a non-empty environment variable"
         );
+        // A PIN typed here by mistake must not be echoed back by a later
+        // "variable is not set" error, so refuse it without repeating it.
+        ensure!(
+            !pin_env.starts_with(|c: char| c.is_ascii_digit())
+                && pin_env.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            // secret-leak-ok: fixed error text; the rejected value is not repeated
+            "--pin-env takes the NAME of an environment variable (letters, digits and _, not \
+             starting with a digit), never the PIN itself"
+        );
         Ok((
             module,
             token.to_string(),
@@ -102,7 +120,12 @@ impl Pkcs11SignerArgs {
                 module_path,
                 token_label,
                 key_label,
-                pubkey_label: None,
+                pubkey_label: self
+                    .pubkey_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 pin_env,
                 key_label_var: None,
                 pubkey_label_var: None,

@@ -12,6 +12,7 @@ pub mod dev;
 pub mod emit;
 pub mod forecast;
 pub mod governance;
+pub mod governance_signer;
 pub mod hsm_args;
 pub mod infra;
 pub mod iot;

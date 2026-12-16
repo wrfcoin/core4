@@ -320,43 +320,93 @@ impl GenesisOracleCeremony {
         self.oracle_set
             .iter()
             .map(|identity| {
-                let signing_key = self
-                    .signing_pubkeys
-                    .get(identity)
-                    .map(String::as_str)
-                    // `new` proved the map covers the set, and both are private,
-                    // so this branch is unreachable for any constructed value.
-                    .unwrap_or(identity.as_str());
-                let mut tx = Transaction::new_oracle_registration_with_domain(
+                self.pin_timestamp(Transaction::new_oracle_registration_with_domain(
                     &self.chain_id,
                     &self.network_id,
                     self.oracle_set.clone(),
                     self.oracle_quorum,
                     identity,
-                    signing_key,
+                    self.signing_key_of(identity),
                     self.epoch,
                     self.activated_at,
                     governance_key,
-                );
-                // `Transaction::new` stamps `timestamp` from the wall clock, and
-                // `calculate_hash` folds it into the txid. Left alone, two hosts
-                // running the identical ceremony emit transactions with
-                // different ids — so block 1 differs, and the two nodes reach
-                // different state roots. This is the same wall-clock-forks-
-                // genesis hazard as the #1775 route's `activated_at` default,
-                // one layer down and invisible in the payload bytes.
-                tx.timestamp = DateTime::from_timestamp(self.submitted_at, 0)
-                    .unwrap_or_else(|| DateTime::<Utc>::from_timestamp_nanos(0));
-                tx.set_id();
-                tx
+                ))
             })
             .collect()
+    }
+
+    /// [`Self::build`] with any [`BlockSigner`] (for example a PKCS#11 token)
+    /// as the governance signer. The same key gives the same transactions,
+    /// byte for byte.
+    pub fn build_with_signer(&self, signer: &dyn BlockSigner) -> anyhow::Result<Vec<Transaction>> {
+        self.oracle_set
+            .iter()
+            .map(|identity| {
+                Transaction::new_oracle_registration_with_payout_bond_and_signer(
+                    &self.chain_id,
+                    &self.network_id,
+                    self.oracle_set.clone(),
+                    self.oracle_quorum,
+                    identity,
+                    self.signing_key_of(identity),
+                    self.epoch,
+                    self.activated_at,
+                    None,
+                    signer,
+                )
+                .map(|tx| self.pin_timestamp(tx))
+            })
+            .collect()
+    }
+
+    fn signing_key_of<'a>(&'a self, identity: &'a str) -> &'a str {
+        self.signing_pubkeys
+            .get(identity)
+            .map(String::as_str)
+            // `new` proved the map covers the set, and both are private,
+            // so this branch is unreachable for any constructed value.
+            .unwrap_or(identity)
+    }
+
+    fn pin_timestamp(&self, mut tx: Transaction) -> Transaction {
+        // `Transaction::new` stamps `timestamp` from the wall clock, and
+        // `calculate_hash` folds it into the txid. Left alone, two hosts
+        // running the identical ceremony emit transactions with
+        // different ids — so block 1 differs, and the two nodes reach
+        // different state roots. This is the same wall-clock-forks-
+        // genesis hazard as the #1775 route's `activated_at` default,
+        // one layer down and invisible in the payload bytes.
+        tx.timestamp = DateTime::from_timestamp(self.submitted_at, 0)
+            .unwrap_or_else(|| DateTime::<Utc>::from_timestamp_nanos(0));
+        tx.set_id();
+        tx
     }
 
     /// Build the transactions and wrap them with the inputs they were signed
     /// under, so a reviewer can check the domain and timing without re-deriving
     /// them from the transaction bytes.
     pub fn build_artifact(&self, governance_key: &PrivateKey) -> GenesisOracleCeremonyArtifact {
+        self.artifact(
+            PublicKey::from_private_key(governance_key).to_hex(),
+            self.build(governance_key),
+        )
+    }
+
+    /// [`Self::build_artifact`] with any [`BlockSigner`] as the governance
+    /// signer.
+    pub fn build_artifact_with_signer(
+        &self,
+        signer: &dyn BlockSigner,
+    ) -> anyhow::Result<GenesisOracleCeremonyArtifact> {
+        let transactions = self.build_with_signer(signer)?;
+        Ok(self.artifact(signer.public_key().to_hex(), transactions))
+    }
+
+    fn artifact(
+        &self,
+        governance_pubkey: String,
+        transactions: Vec<Transaction>,
+    ) -> GenesisOracleCeremonyArtifact {
         GenesisOracleCeremonyArtifact {
             version: CEREMONY_ARTIFACT_VERSION.to_string(),
             chain_id: self.chain_id.clone(),
@@ -366,8 +416,8 @@ impl GenesisOracleCeremony {
             epoch: self.epoch,
             activated_at: self.activated_at,
             submitted_at: self.submitted_at,
-            governance_pubkey: PublicKey::from_private_key(governance_key).to_hex(),
-            transactions: self.build(governance_key),
+            governance_pubkey,
+            transactions,
         }
     }
 }
