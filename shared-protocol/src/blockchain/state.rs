@@ -4661,6 +4661,17 @@ impl State {
                         "station_id is required".to_string(),
                     ));
                 }
+                // Reject even zero or non-quorate decisions before writing
+                // a durable record. Producer, peer and WAL share this sink.
+                if self.station_scaled_settlement()
+                    && record.reason.starts_with(
+                        crate::consensus::proof_of_publishing::FORECAST_REWARD_REASON_PREFIX,
+                    )
+                {
+                    return Err(StateError::ContributionReward(
+                        "mainnet forecasts cannot receive reward decisions".to_string(),
+                    ));
+                }
                 // `forecast_late_score`: once it is in force a forecast reveal
                 // earns nothing through this path; forecasts are paid at
                 // bucket close only. The producer emits no such record, so a
@@ -5347,8 +5358,12 @@ impl State {
                     }
                 }
 
+                // Validate practice forecasts as usual, but never use them
+                // as the station's observations in spatial or temporal checks.
+                let practice_forecast =
+                    self.station_scaled_settlement() && payload.contribution_type == "forecast";
                 // Spatial consistency check + collusion detection — issue #808
-                if block_height
+                if !practice_forecast && block_height
                     >= crate::consensus::proof_of_publishing::SPATIAL_CONSISTENCY_ACTIVATION_HEIGHT
                 {
                     if let Some(obs) = parsed_obs {
@@ -5455,7 +5470,9 @@ impl State {
                 };
                 let applied = self
                     .commit_reveal_state
-                    .apply_reveal_with_block_time(&payload, block_height, elevation_m, block_time)
+                    .apply_reveal_with_weather_history(
+                        &payload, block_height, elevation_m, block_time, !practice_forecast,
+                    )
                     .map_err(|e| StateError::CommitReveal(e.to_string()))?;
                 if halt_aware_skew && applied.weather_point_recorded {
                     self.station_weather_accepted_block_unix
@@ -7026,6 +7043,25 @@ impl State {
             .unwrap_or(0).min(ledger.remaining(role))
     }
 
+    /// Votes do not carry a work type. A station decision survives the
+    /// reveal and may receive late votes. Before a reveal, the canonical
+    /// commit is the evidence: the producer can mine threshold rejections
+    /// while holding a real observation below its approval quorum.
+    fn station_attestation_eligible(&self, id: &str, height: u64) -> bool {
+        if let Some(record) = self.contribution_reward_records.get(id) {
+            return record.reason.strip_prefix("contribution:") == Some(id);
+        }
+        // Match the inclusive opening window from apply_reveal. Expired
+        // commitments are not swept until after settlement.
+        self.pending_commits.get(id).is_some_and(|commit| {
+            commit.contribution_type != "forecast"
+                && commit.provenance_class.is_reward_eligible()
+                && commit.committed_at <= height
+                && height <= commit.commit_expires_at
+                && height <= commit.reveal_expires_at
+        })
+    }
+
     /// Mainnet eligibility expires in the crossing block. Legacy chains
     /// continue settling every outstanding decision in canonical order.
     pub fn derive_due_attester_settlements(&self, height: u64)
@@ -7036,8 +7072,12 @@ impl State {
         if current_only && budget == 0 {
             return Ok(Vec::new());
         }
+        // Forecast and unmatched crossings close unpaid at finalization.
         let ids: Vec<_> = self.attester_settlement_due.iter()
-            .filter(|(_, vote)| !current_only || vote.crossing_height == height)
+            .filter(|(id, vote)| {
+                !current_only || (vote.crossing_height == height
+                    && self.station_attestation_eligible(id, height))
+            })
             .map(|(id, _)| id.clone()).collect();
         self.derive_attester_settlements(&ids, height, budget)
     }
@@ -9214,7 +9254,9 @@ impl State {
                 .get(station_id)
                 .and_then(|station| station.owner_address.parse::<Address>().ok())
         });
-        if awards.is_empty() {
+        // Closing a scored bucket still retires its entries. A score is
+        // never a mainnet issuance authorization or a pending pool claim.
+        if awards.is_empty() || self.station_scaled_settlement() {
             return Ok(());
         }
         // From here on a limit that cannot be computed is a limit of zero:

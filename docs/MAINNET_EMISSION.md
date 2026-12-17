@@ -73,21 +73,23 @@ charges each payment against its own slice and supply headroom.
 
 | Role | Basis points | Authorization and divisor |
 |---|---:|---|
-| Contribution | 7,000 | Station and forecast work can use the full slice. The authenticated coinbase output carries zero. |
-| Attester | 1,500 | Scale by paid station work and divide across eligible votes on decisions crossing in this block. Assign residual units in decision and attester ID order. |
+| Contribution | 7,000 | Station observations alone can use the full slice. The authenticated coinbase output carries zero. |
+| Attester | 1,500 | Scale by paid station work and divide across eligible votes on station decisions crossing in this block. Assign residual units in decision and attester ID order. |
 | Producer | 1,000 | Scale by paid station work and pay the height-effective producer payout address. |
 | Node | 500 | Reserve within headroom, then divide epoch reserves by eligible node count with rotating remainder order. Redeeming a reserve converts it to balance without counting it twice. Unawarded reserves are released. |
 | Faucet | 0 | No genesis allocation or periodic faucet payment. |
 
-For station and forecast work, the decision base is the contribution slice
-multiplied by 10,000 and divided by the maximum
-combined multiplier of 20,000. The per-user window limits this to two
-decision bases. If nominal awards exceed the remaining budget, allocation
-uses the remaining nominal sum at each step as the pro rata denominator. There is no fixed split between
-stations and forecasts. When enabled, delayed forecast awards consume the
-same pool. Epoch, block and per-forecaster limits use 500, 5,000 and 1,000
-basis points respectively, with denominator 10,000 (see
-`consensus/forecast_late_score.rs` for the respective bases).
+For station observations, the decision base is the contribution slice
+multiplied by 10,000 and divided by the maximum combined multiplier of
+20,000. The per-user window limits this to two decision bases. If nominal
+awards exceed the remaining budget, allocation uses the remaining nominal
+sum at each step as the pro rata denominator.
+
+Forecasts are practice only. A reveal may be validated, scored and attested
+with or without a verification receipt. It cannot advance a station's
+observation history. Forecast decisions are excluded before allocation and
+retry. State application rejects even a zero-valued forecast reward record.
+A delayed score cannot authorize a pool payment or deferred claim.
 
 Mainnet rejects standalone reward transactions and achievement credits.
 The zero-valued coinbase transition leaves state unchanged. Historical
@@ -137,19 +139,23 @@ height after eligibility, rounding and supply limits. A deferred station
 credit counts only when paid. Fees, node payments and nominal awards do
 not enter S.
 
-Forecast rewards are excluded from producer and attester scaling. They
-use the same contribution pool as station rewards but do not increase S.
-
 If C or S is zero, both roles earn zero. Otherwise the producer receives
 floor(P × S / C) and the attester pool is floor(A × S / C). The product
 uses checked u128 arithmetic. Full station utilization preserves the
 apportioned ceilings exactly. The authenticated coinbase stays zero.
 An empty block can advance the chain without any payment or nonce search.
 
-Only decisions crossing their approval or rejection threshold in this
-block participate. An empty eligible set pays nothing. Any unpaid crossing
-closes at finalization with an empty allocation record so a repeated vote
-cannot claim it later. There is no debt, catch-up or carry of unused funds.
+Only station decisions crossing their approval or rejection threshold in
+this block participate. A recorded `contribution:<commit_id>` qualifies
+even when its award is zero or deferred. Before reveal, the vote must
+match a nonforecast commitment with Real station provenance, from its
+commit height through both the commit and reveal deadlines, inclusive.
+This covers rejection votes when the producer holds the observation
+for lack of approval. Forecast and unmatched votes receive no allocation.
+
+An empty eligible set pays nothing. Any unpaid crossing closes at
+finalization with an empty allocation record so a repeated vote cannot
+claim it later. There is no debt, catch-up or carry of unused funds.
 Legacy chains retain their original order and settlement rules.
 
 For an 800 WRF budget with eligible votes and an authorized producer,

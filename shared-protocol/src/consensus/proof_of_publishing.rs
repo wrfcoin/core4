@@ -4057,7 +4057,8 @@ impl ProofOfPublishing {
 
         // Mainnet issues the producer coinbase and ledger-derived settlements only.
         if genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
-            transactions.retain(|tx| tx.tx_type != TransactionType::Reward);
+            transactions.retain(|tx| tx.tx_type != TransactionType::Reward
+                && !Self::forecast_type_mismatch(tx));
         }
 
         // Build the recent-timestamp window the SAME way the sync verifier sees
@@ -5452,11 +5453,14 @@ impl ProofOfPublishing {
             Self::stage_attester_settlements(state, block)
         };
 
+        // Mainnet forecasts are practice only. Exclude both new work and
+        // retries before any reward, accuracy entry or pro rata allocation.
         let has_ready_deferred_reward = state
             .contribution_reward_records
             .iter()
             .any(|(commit_id, record)| {
                 !state.finalized_contribution_rewards.contains(commit_id)
+                    && !(proportional && record.reason.starts_with(FORECAST_REWARD_REASON_PREFIX))
                     && record.provenance_class.is_reward_eligible()
                     && record.amount.0 > 0
                     && state
@@ -5635,6 +5639,11 @@ impl ProofOfPublishing {
             let Some(reveal_payload) = tx.parse_reveal_payload() else {
                 continue;
             };
+            // A forecast opening cannot enter the station lane, including
+            // on block one before the scheduled device checks take effect.
+            if proportional && reveal_payload.contribution_type == "forecast" {
+                return Err(anyhow!(SP_DEVICE_CONTRIBUTION_TYPE_MISMATCH));
+            }
             let commit_id = reveal_payload.commit_id.clone();
             if commit_id.is_empty() {
                 continue;
@@ -5992,13 +6001,11 @@ impl ProofOfPublishing {
             );
         }
 
-        // `forecast_late_score`: once it is in force a forecast reveal earns
-        // nothing here (no baseline credit, no receipt credit); forecasts are
-        // paid for skill at bucket close only.
-        let forecast_late_score =
-            crate::crypto::chain_binding::forecast_late_score_active(block.height);
+        // On legacy chains delayed scoring also replaces reveal-time pay.
+        let forecast_rewards_off = proportional
+            || crate::crypto::chain_binding::forecast_late_score_active(block.height);
         for tx in &block.transactions {
-            if block.height < FORECAST_MANIFEST_ACTIVATION_HEIGHT || forecast_late_score {
+            if block.height < FORECAST_MANIFEST_ACTIVATION_HEIGHT || forecast_rewards_off {
                 break;
             }
             if tx.tx_type != TransactionType::ForecastReveal {
@@ -6217,9 +6224,7 @@ impl ProofOfPublishing {
                 || !record.provenance_class.is_reward_eligible()
                 || record.amount.0 == 0
                 || revealed_commit_ids.contains(commit_id)
-                // `forecast_late_score`: a forecast credit deferred from
-                // before the feature took effect is not settled after it.
-                || (forecast_late_score && record.reason.starts_with(FORECAST_REWARD_REASON_PREFIX))
+                || (forecast_rewards_off && record.reason.starts_with(FORECAST_REWARD_REASON_PREFIX))
                 // #3347: a deferred reward of a station that has since been
                 // deactivated (or reported stolen) is not settled while it
                 // stays inactive.
@@ -8921,6 +8926,7 @@ impl ProofOfPublishing {
         } else { self.verification_genesis.clone() };
         if verification_config.as_ref().is_some_and(|c| c.uses_headroom())
             && block.transactions.iter().any(|tx| tx.tx_type == TransactionType::Reward
+                || Self::forecast_type_mismatch(tx)
                 || (tx.is_coinbase() && (tx.amount != 0 || tx.outputs.len() != 1 || tx.outputs[0].amount != 0)))
         {
             return Ok(false);
@@ -9775,6 +9781,25 @@ impl ProofOfPublishing {
         Ok(())
     }
 
+    // Shared by the scheduled device checks and the mainnet producer
+    // and verifier. The latter must agree on work type from genesis.
+    fn forecast_type_mismatch(tx: &Transaction) -> bool {
+        let declared_forecast = match tx.tx_type {
+            TransactionType::ContributionCommit | TransactionType::ForecastCommit => tx
+                .parse_commit_payload()
+                .map(|payload| payload.contribution_type == "forecast"),
+            TransactionType::ContributionReveal | TransactionType::ForecastReveal => tx
+                .parse_reveal_payload()
+                .map(|payload| payload.contribution_type == "forecast"),
+            _ => None,
+        };
+        let forecast_tx = matches!(
+            tx.tx_type,
+            TransactionType::ForecastCommit | TransactionType::ForecastReveal
+        );
+        declared_forecast.is_some_and(|declared| declared != forecast_tx)
+    }
+
     fn classify_block_transaction(
         &self,
         ctx: &BlockTxValidationCtx<'_>,
@@ -10475,25 +10500,10 @@ impl ProofOfPublishing {
         // `"forecast"` bypassed the owner binding, and its reveal took the
         // station's slot. From activation the declared type must match the tx
         // type: contribution txs may not say `"forecast"`, forecast txs must.
-        if crate::crypto::chain_binding::device_submission_limit_active(ctx.height) {
-            let declared_forecast = match tx.tx_type {
-                TransactionType::ContributionCommit | TransactionType::ForecastCommit => tx
-                    .parse_commit_payload()
-                    .map(|payload| payload.contribution_type == "forecast"),
-                TransactionType::ContributionReveal | TransactionType::ForecastReveal => tx
-                    .parse_reveal_payload()
-                    .map(|payload| payload.contribution_type == "forecast"),
-                _ => None,
-            };
-            if let Some(declared_forecast) = declared_forecast {
-                let forecast_tx = matches!(
-                    tx.tx_type,
-                    TransactionType::ForecastCommit | TransactionType::ForecastReveal
-                );
-                if declared_forecast != forecast_tx {
-                    return Some(SP_DEVICE_CONTRIBUTION_TYPE_MISMATCH.into());
-                }
-            }
+        if crate::crypto::chain_binding::device_submission_limit_active(ctx.height)
+            && Self::forecast_type_mismatch(tx)
+        {
+            return Some(SP_DEVICE_CONTRIBUTION_TYPE_MISMATCH.into());
         }
 
         // #3565: one accepted observation per registered device per block. The
@@ -16675,6 +16685,189 @@ mod tests {
             &format!("{tag}-att"),
         );
         (commit_tx, reveal_tx, attestation, commit_id)
+    }
+
+    fn reward_policy_fixture(state: &mut State, id: &str, network: &str) {
+        use crate::crypto::chain_binding::GenesisEmissionConfig;
+        let mut genesis = Block::new(3, Hash::default(), vec![], 1, 1);
+        genesis.metadata.insert("chain_id".into(), id.into());
+        genesis.metadata.insert("network_id".into(), network.into());
+        let config = GenesisEmissionConfig::from_block(&genesis).unwrap();
+        state.apply_transitions_batch_at_height(1, vec![
+            StateTransition::RecordGenesisEmissionConfig { config },
+        ]).unwrap();
+    }
+
+    #[test]
+    fn mainnet_practice_forecast_payload_cannot_claim_a_station_decision_at_genesis() {
+        // Block one precedes the scheduled device submission checks.
+        let (pop, mut chain, sk, oracle) = setup_oracle_chain(9096);
+        register_real_test_station(&mut chain, "model", addr(93));
+        let (commit, mut reveal, vote, key) = attested_forecast_bundle(
+            &sk, &oracle, "model", addr(93), &test_manifest(), 1_700_000_000,
+            "type-check", None, false,
+        );
+        reveal.tx_type = TransactionType::ContributionReveal;
+        reveal.set_id();
+        let mut block = Block::new(3, chain.tip, vec![commit, reveal, vote], 1, 1);
+        block.metadata.insert("chain_id".into(), "111".into());
+        block.metadata.insert("network_id".into(), "mainnet".into());
+        let err = pop.apply_contribution_rewards(&mut chain, &mut block).unwrap_err();
+        assert!(err.to_string().contains(SP_DEVICE_CONTRIBUTION_TYPE_MISMATCH));
+        assert!(!chain.state.contribution_reward_records.contains_key(&key));
+        assert_eq!(chain.state.issuance_committed_supply(), 0);
+    }
+
+    #[test]
+    fn mainnet_practice_forecast_cannot_displace_a_station_reading() {
+        let weather = serde_json::json!({
+            "quality": 1.0, "volume": 1.0, "uniqueness": 1.0,
+            "temperature_c": 21.5, "humidity_percent": 60.0, "pressure_hpa": 1014.0,
+            "wind_speed_ms": 2.8, "precipitation_mm": 0.0, "dewpoint_c": 13.5,
+        });
+        for (id, network) in [("888", "testnet"), ("111", "mainnet")] {
+            let (pop, mut chain, sk, oracle) = setup_oracle_chain(9095);
+            reward_policy_fixture(&mut chain.state, id, network);
+            let owner = addr(95);
+            register_real_test_station(&mut chain, "station", owner);
+            let mut control = chain.clone();
+
+            // A valid forecast contains numeric weather data and arrives
+            // before a slightly older, genuine observation for this station.
+            let (commit, reveal, forecast) = build_forecast_commit_reveal_with_manifest(
+                "station", 1_700_000_010, weather.clone(), Some(test_manifest()), None, "cache",
+            );
+            let mut model = Block::new(3, chain.tip, vec![commit, reveal], 1, 2);
+            pop.apply_contribution_rewards(&mut chain, &mut model).unwrap();
+            assert!(chain.state.pending_reveals[&forecast].quality_score.is_some());
+
+            let (commit, mut reveal, station) = build_commit_and_reveal(
+                TransactionType::ContributionReveal, "station", "contribution",
+                1_700_000_000, weather.clone(), "observation",
+            );
+            reveal.sender_address = owner;
+            reveal.set_id();
+            let vote = signed_attestation_tx(&station, &sk, &oracle, true, 1_700_000_011, "reading");
+            let mut reading = Block::new(3, chain.tip, vec![commit, reveal, vote], 1, 3);
+            pop.apply_contribution_rewards(&mut control, &mut reading.clone()).unwrap();
+            let expected = control.state.get_account(&owner).unwrap().earned_balance_total;
+            assert!(expected.0 > 0);
+            let result = pop.apply_contribution_rewards(&mut chain, &mut reading);
+            if id == "888" {
+                assert!(format!("{:?}", result.unwrap_err()).contains("stale weather timestamp"));
+            } else {
+                result.unwrap();
+                assert_eq!(chain.state.get_account(&owner).unwrap().earned_balance_total, expected);
+                assert_eq!(chain.state.recent_weather_observations["station"].1, 3);
+            }
+        }
+    }
+
+    #[test]
+    fn mainnet_practice_forecast_preserves_quorum_without_reward_entries() {
+        for (id, network) in [("888", "testnet"), ("111", "mainnet")] {
+            // Exercise both sides of the recipient switch as well as genesis-era work.
+            for (height, skill) in [2, 2_999, 3_000].into_iter()
+                .flat_map(|h| [(h, None), (h, Some(0.95))])
+            {
+                let (pop, mut chain, sk, oracle) = setup_oracle_chain(9092);
+                reward_policy_fixture(&mut chain.state, id, network);
+                let owner = addr(93);
+                let author = addr(94);
+                register_real_test_station(&mut chain, "model", owner);
+                let (commit, reveal, vote, key) = attested_forecast_bundle(
+                    &sk, &oracle, "model", author, &test_manifest(), 1_700_000_000,
+                    "practice", skill, false,
+                );
+                let mut block = Block::new(3, chain.tip, vec![commit, reveal, vote], 1, height);
+                pop.apply_contribution_rewards(&mut chain, &mut block).unwrap();
+                assert!(chain.state.attestations[&key].has_quorum(1));
+                if id == "888" {
+                    assert!(decided_reward_for_commit(&block, &key).0 > 0);
+                    let (recipient, other) = if height < 3_000 { (author, owner) } else { (owner, author) };
+                    assert!(chain.state.get_account(&recipient).unwrap().earned_balance_total.0 > 0);
+                    assert!(chain.state.get_account(&other).is_none_or(|a| a.earned_balance_total.0 == 0));
+                    assert!(chain.state.attester_settlements[&key].total_amount() > 0);
+                } else {
+                    assert!(!block.metadata.contains_key("reward_entries"));
+                    assert!(!chain.state.contribution_reward_records.contains_key(&key));
+                    assert_eq!(block.metadata["forecast_rewards_decided_count"], "0");
+                    assert_eq!(block.metadata["forecast_rewards_minted_total"], "0");
+                    assert_eq!(chain.state.emission_ledger.total_spent(), 0);
+                    assert_eq!(chain.state.issuance_committed_supply(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mainnet_practice_forecast_retry_cannot_displace_station_credit() {
+        use crate::oracle::attestation::{AttestationRecord, AttestationSet};
+        let (pop, mut chain, _, oracle) = setup_oracle_chain(9093);
+        let state = &mut chain.state;
+        reward_policy_fixture(state, "111", "mainnet");
+        state.open_emission_block(2);
+        let room = state.emission_ledger.remaining(EmissionRole::Contribution);
+        assert!(room > 700_000);
+        assert!(state.emission_ledger.charge(EmissionRole::Contribution, room - 700_000));
+        // Seed an otherwise unreachable forecast retry alongside a real
+        // station retry. Including both in the denominator halves station pay.
+        for (id, kind, owner) in [("model", "forecast", addr(93)), ("station", "contribution", addr(94))] {
+            let mut votes = AttestationSet::default();
+            votes.add(AttestationRecord {
+                oracle_id: oracle.clone(), approved: true, confidence: 1., timestamp: 7,
+            });
+            state.attestations.insert(id.into(), votes);
+            state.contribution_reward_records.insert(id.into(), ContributionRewardRecord {
+                address: owner, amount: Balance::new(700_000), reason: format!("{kind}:{id}"),
+                station_id: id.into(), provenance_class: ContributionProvenanceClass::Real,
+            });
+        }
+        let mut block = Block::new(3, Hash::default(), vec![], 1, 2);
+        pop.process_contribution_rewards(state, &mut block, &Default::default(), &Default::default()).unwrap();
+        assert_eq!(decided_reward_for_commit(&block, "station").0, 700_000);
+        assert_eq!(state.get_account(&addr(94)).unwrap().earned_balance_total.0, 700_000);
+        assert_eq!(state.issuance_committed_supply(), 700_000);
+        assert!(!state.finalized_contribution_rewards.contains("model"));
+        assert_eq!(block.metadata["forecast_rewards_decided_count"], "0");
+        assert_eq!(block.metadata["forecast_rewards_minted_total"], "0");
+    }
+
+    #[test]
+    fn mainnet_practice_forecast_votes_cannot_dilute_station_attesters() {
+        let (pop, mut chain, sk, oracle) = setup_oracle_chain(9094);
+        reward_policy_fixture(&mut chain.state, "111", "mainnet");
+        register_real_test_station(&mut chain, "model", addr(93));
+        let (commit, reveal, vote, key) = attested_forecast_bundle(
+            &sk, &oracle, "model", addr(93), &test_manifest(), 1_700_000_000,
+            "practice-votes", None, false,
+        );
+        let station_vote = signed_attestation_tx("station", &sk, &oracle, true, 1_700_000_001, "station-vote");
+        let block = Block::new(3, chain.tip, vec![commit, reveal, vote, station_vote], 1, 2);
+        pop.apply_launch_state_transitions_strict(&mut chain, &block).unwrap();
+        let state = &mut chain.state;
+        assert!(state.attestations[&key].has_quorum(1));
+        state.apply_transition(StateTransition::ApplyContributionRewardDecision {
+            current_block: 2,
+            record: ContributionRewardRecord {
+                address: addr(94), amount: Balance::new(700_000), reason: "contribution:station".into(),
+                station_id: "station".into(), provenance_class: ContributionProvenanceClass::Real,
+            },
+        }).unwrap();
+        let mut ids = vec![key.clone(), "station".into()];
+        ids.sort();
+        let mixed = state.derive_attester_settlements(&ids, 2, 150_000).unwrap();
+        let before = state.state_root_material();
+        assert!(state.apply_transition(StateTransition::ApplyAttesterSettlements { records: mixed }).is_err());
+        assert_eq!(state.state_root_material(), before);
+        let records = state.derive_due_attester_settlements(2).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].decision_id, "station");
+        assert_eq!(records[0].total_amount(), 150_000);
+        state.apply_transition(StateTransition::ApplyAttesterSettlements { records }).unwrap();
+        state.apply_block_finalization(2);
+        assert!(state.attester_settlement_due.is_empty());
+        assert!(state.attester_settlements[&key].allocations.is_empty());
     }
 
     /// (a) A quorum-attested `ForecastReveal` carrying a receipt signed by a

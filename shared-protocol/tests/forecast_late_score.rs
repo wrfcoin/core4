@@ -1388,6 +1388,32 @@ fn forecast_late_score_end_to_end() {
         Err(StateError::InvalidTransition)
     ));
 
+    // Use an independent mainnet ledger with the same already-scored
+    // buckets. Even a payable score cannot grant issuance on this network.
+    {
+        use wrfcoin_shared_protocol::{
+            blockchain::block::Block,
+            crypto::{chain_binding::GenesisEmissionConfig, hash::Hash},
+        };
+        let mut genesis = Block::new(3, Hash::default(), vec![], 1, 1);
+        genesis.metadata.insert("chain_id".into(), "111".into());
+        genesis.metadata.insert("network_id".into(), "mainnet".into());
+        let config = GenesisEmissionConfig::from_block(&genesis).unwrap();
+        let mut practice = State::new();
+        practice.apply_transitions_batch_at_height(1, [
+            StateTransition::RecordGenesisEmissionConfig { config },
+        ]).unwrap();
+        practice.forecast_late_score = state.forecast_late_score.clone();
+        close_at(&mut practice, close_height, closes_at).unwrap();
+        assert!(!practice.forecast_late_score.buckets.contains_key(&bucket));
+        assert!(practice.forecast_late_score.pool.is_empty());
+        assert_eq!(practice.supply_authorized_minting, 0);
+        assert_eq!(practice.emission_ledger.spent(EmissionRole::Contribution), 0);
+        for who in [&alice, &bob, &carol, &dave, &erin] {
+            assert!(practice.get_account(&address_of(who)).is_none());
+        }
+    }
+
     // A credit that cannot be made never stops the block: with Bob's
     // earned total at the ceiling the close still applies, the others are
     // paid, and Bob's amount goes back to unissued, unminted.

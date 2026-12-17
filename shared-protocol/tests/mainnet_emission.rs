@@ -115,10 +115,12 @@ fn mainnet_journal_tracks_held_value_through_deposit_burn_and_return() {
     }]).unwrap();
     assert!(s.derive_producer_settlement(1, &producer_pubkey).is_none());
     // Shared contribution capacity is not itself evidence of station pay.
-    let mut forecast = s.clone();
-    work_credit(&mut forecast, "forecast", "model", paymaster, 700_000);
-    assert_eq!(forecast.emission_ledger.spent(EmissionRole::Contribution), 700_000);
-    assert!(forecast.derive_producer_settlement(1, &producer_pubkey).is_none());
+    // Exercise the ledger directly so this check is independent of which
+    // decisions the state machine admits.
+    let mut capacity = s.clone();
+    assert!(capacity.emission_ledger.charge(EmissionRole::Contribution, 700_000));
+    assert_eq!(capacity.emission_ledger.spent(EmissionRole::Contribution), 700_000);
+    assert!(capacity.derive_producer_settlement(1, &producer_pubkey).is_none());
     work_credit(&mut s, "contribution", "funding", paymaster, 700_000);
     work_credit(&mut s, "contribution", "funding", paymaster, 700_000);
     let record = s.derive_producer_settlement(1, &producer_pubkey).unwrap();
@@ -235,6 +237,11 @@ fn leading_zero_literal_is_confined_to_opaque_id_controls() {
 }
 
 fn work_credit(state: &mut State, kind: &str, id: &str, address: Address, amount: u128) {
+    let decision = work_decision(state, kind, id, address, amount);
+    state.apply_transition(decision).unwrap();
+}
+
+fn work_decision(state: &mut State, kind: &str, id: &str, address: Address, amount: u128) -> StateTransition {
     use wrfcoin_shared_protocol::{
         blockchain::state::ContributionRewardRecord,
         oracle::attestation::{AttestationRecord, AttestationSet},
@@ -247,11 +254,31 @@ fn work_credit(state: &mut State, kind: &str, id: &str, address: Address, amount
         });
     }
     state.attestations.insert(id.into(), votes);
-    state.apply_transition(StateTransition::ApplyContributionRewardDecision {
+    StateTransition::ApplyContributionRewardDecision {
         current_block: state.emission_ledger.height(),
         record: ContributionRewardRecord {
             address, amount: Balance::new(amount), reason: format!("{kind}:{id}"),
             station_id: id.into(), provenance_class: ContributionProvenanceClass::Real,
         },
-    }).unwrap();
+    }
+}
+
+#[test]
+fn mainnet_practice_forecast_decisions_refused_before_payment_or_deferral() {
+    for (amount, quorum) in [(700_000, true), (700_000, false), (0, true)] {
+        let mut state = ledger(0, 1);
+        let address = Address([9; 20]);
+        let decision = work_decision(&mut state, "forecast", "model", address, amount);
+        if !quorum {
+            state.attestations.clear();
+        }
+        let before = state.state_root_material();
+        assert!(state.apply_transition(decision).is_err(), "{amount}, quorum={quorum}");
+        assert_eq!(state.state_root_material(), before);
+        assert!(state.get_account(&address).is_none());
+        assert!(state.contribution_reward_records.is_empty());
+        assert!(state.finalized_contribution_rewards.is_empty());
+        assert_eq!(state.emission_ledger.total_spent(), 0);
+        assert_eq!(state.issuance_committed_supply(), 0);
+    }
 }

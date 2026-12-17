@@ -30,6 +30,10 @@ use wrfcoin_shared_protocol::{
     },
     station_registry::DataQualityTier,
 };
+#[path = "practice_forecast.rs"]
+mod practice_forecast;
+use practice_forecast::Work;
+
 const CHAIN_ID: &str = "111";
 const NETWORK_ID: &str = "mainnet";
 fn key(n: u8) -> PrivateKey {
@@ -74,18 +78,19 @@ fn build_tx(tx_type: TransactionType, tag: &str) -> Transaction {
 #[cfg(test)]
 mod observations {
     use super::*;
-    /// Commit + reveal for one reading. `quality` < 0.5 puts it in the Low band,
+    /// Commit + reveal for one reading or forecast. `quality` < 0.5 puts it in the Low band,
     /// which the dynamic (BFT) override quorum governs; 1.0 passes the quality
     /// gate on its own, so only the static reward quorum decides its payment.
     pub(super) fn commit_and_reveal(
         timestamp: i64,
         quality: f64,
         station: &str,
-        owner: u8,
+        signer: u8,
         sender: Address,
         tag: &str,
+        work: Work,
     ) -> (Transaction, Transaction, String) {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "quality": quality,
             "volume": 1.0,
             "uniqueness": 1.0,
@@ -96,16 +101,23 @@ mod observations {
             "precipitation_mm": 0.0,
             "dewpoint_c": 13.5
         });
+        let kind = if work == Work::Reading {
+            "contribution"
+        } else {
+            payload["accuracy"] = 1.into();
+            payload["complexity"] = 1.into();
+            payload["usefulness"] = 1.into();
+            "forecast"
+        };
         let nonce = format!("nonce-{tag}");
-        let commit_id =
-            Transaction::compute_commit_id(&payload, &nonce, station, timestamp, "contribution");
+        let commit_id = Transaction::compute_commit_id(&payload, &nonce, station, timestamp, kind);
 
-        let commit_key = key(owner);
+        let commit_key = key(signer);
         let mut commit_payload = CommitPayload {
             commit_id: commit_id.clone(),
             station_id: station.to_string(),
             timestamp,
-            contribution_type: "contribution".to_string(),
+            contribution_type: kind.to_string(),
             auth_pubkey: None,
             auth_signature: None,
         };
@@ -114,7 +126,7 @@ mod observations {
         // declaring a fee. This exercises admission, not a field deployment.
         let mut receipt = wrfcoin_shared_protocol::blockchain::transaction::ComputeReceipt {
             task_id: commit_id.clone(),
-            worker_id: test_public(owner),
+            worker_id: test_public(signer),
             work_hash: hash_string(tag).to_hex(),
             work_factor: 1_000,
             completed_at: timestamp,
@@ -126,37 +138,42 @@ mod observations {
                 .sign(receipt.signing_message().as_bytes())
                 .to_hex(),
         );
+        let (manifest, verification_receipt) =
+            work.evidence(timestamp, &commit_id, &receipt.work_hash);
         let reveal_payload = RevealPayload {
             commit_id: commit_id.clone(),
             station_id: station.to_string(),
             timestamp,
-            contribution_type: "contribution".to_string(),
+            contribution_type: kind.to_string(),
             data: payload,
             nonce,
             data_cid: None,
             data_hash: None,
             storage_provider: None,
             provenance: None,
-            manifest: None,
-            verification_receipt: None,
+            manifest,
+            verification_receipt,
             compute_receipt: Some(receipt),
             quality_tier: None,
         };
 
-        let mut commit = build_tx(
-            TransactionType::ContributionCommit,
-            &format!("commit-{tag}"),
-        );
+        let (commit_type, reveal_type) = match work {
+            Work::Reading => (TransactionType::ContributionCommit, TransactionType::ContributionReveal),
+            _ => (TransactionType::ForecastCommit, TransactionType::ForecastReveal),
+        };
+        let mut commit = build_tx(commit_type, &format!("commit-{tag}"));
         commit.data = Some(serde_json::to_string(&commit_payload).expect("commit payload"));
-        commit.set_id();
 
-        let mut reveal = build_tx(
-            TransactionType::ContributionReveal,
-            &format!("reveal-{tag}"),
-        );
+        let mut reveal = build_tx(reveal_type, &format!("reveal-{tag}"));
         reveal.data = Some(serde_json::to_string(&reveal_payload).expect("reveal payload"));
         reveal.sender_address = sender;
         reveal.fee = 0;
+        if work != Work::Reading {
+            commit.sender_address = sender;
+            commit.outputs[0].address = sender.to_hex();
+            reveal.outputs[0].address = sender.to_hex();
+        }
+        commit.set_id();
         reveal.set_id();
 
         (commit, reveal, commit_id)
@@ -226,22 +243,6 @@ fn registration_batch(
 
 #[tokio::test]
 async fn station_earnings_drive_both_settlements() {
-    use std::sync::Arc;
-    use tokio::sync::RwLock;
-    use wrfcoin_shared_protocol::{
-        blockchain::chain::Blockchain,
-        config::settings::Config,
-        consensus::{
-            producer_set::ProducerMember,
-            proof_of_publishing::{EmissionRole, ProofOfPublishing},
-        },
-        crypto::{
-            signature::Signature,
-            signer::{BlockSigner, SignerProvenance},
-        },
-        mempool::pool::Mempool,
-        station_registry::ContributionProvenanceClass,
-    };
     const NAME: &str = "tests::mainnet_station_settlement::station_earnings_drive_both_settlements";
     if std::env::var_os("WRFCOIN_STATION_TEST_CHILD").is_none() {
         for fees in ["off", "on"] {
@@ -262,8 +263,35 @@ async fn station_earnings_drive_both_settlements() {
         }
         return;
     }
+    run_chain(None, std::env::var("WRFCOIN_STATION_TEST_CHILD").unwrap() == "on").await;
+}
+
+#[tokio::test]
+async fn practice_forecast_issuance() {
+    practice_forecast::compare().await;
+}
+
+#[cfg(test)]
+async fn run_chain(practice: Option<Work>, fees: bool) {
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+    use wrfcoin_shared_protocol::{
+        blockchain::chain::Blockchain,
+        config::settings::Config,
+        consensus::{
+            producer_set::ProducerMember,
+            proof_of_publishing::{EmissionRole, ProofOfPublishing},
+        },
+        crypto::{
+            signature::Signature,
+            signer::{BlockSigner, SignerProvenance},
+        },
+        mempool::pool::Mempool,
+        station_registry::ContributionProvenanceClass,
+    };
+
     let mut b = genesis();
-    if std::env::var("WRFCOIN_STATION_TEST_CHILD").unwrap() == "on" {
+    if fees {
         b.metadata
             .get_mut(GENESIS_ACTIVATION_SCHEDULE_KEY)
             .unwrap()
@@ -325,6 +353,13 @@ async fn station_earnings_drive_both_settlements() {
     pop.set_clock(clock.clone());
     let mut verify = ProofOfPublishing::new(1, 10, 600_000, 1000);
     verify.set_clock(clock.clone());
+    // Use the same manifest verifier as the launch adapter in execution builds.
+    #[cfg(feature = "execution")]
+    if practice.is_some() {
+        use wrfcoin_execution_engine::verify::ExecutionEngineForecastVerifier;
+        pop.set_forecast_verifier(Arc::new(ExecutionEngineForecastVerifier::new()));
+        verify.set_forecast_verifier(Arc::new(ExecutionEngineForecastVerifier::new()));
+    }
     let mut ids = vec![test_public(30), test_public(31), test_public(32)];
     ids.sort();
     pop.set_genesis_oracle_declaration(ids.join(","), "2".into());
@@ -332,8 +367,11 @@ async fn station_earnings_drive_both_settlements() {
     let directory = tempfile::tempdir().unwrap();
     let db = directory.path().join("station.redb");
     // Exercise a real checkpoint in the short CI run too.
-    let long = std::env::var_os("WRFCOIN_LONG_STATION_TEST").is_some();
-    let interval = if long {
+    let long = practice.is_none() && std::env::var_os("WRFCOIN_LONG_STATION_TEST").is_some();
+    let interval = if practice.is_some() {
+        // Reload the reveal from the persisted WAL before the next checkpoint.
+        21
+    } else if long {
         DEFAULT_CHECKPOINT_INTERVAL
     } else {
         20
@@ -343,7 +381,14 @@ async fn station_earnings_drive_both_settlements() {
     let mut queue = vec![];
     let mut accounts = vec![Address([4; 20]), sponsor, Address([6; 20])];
     accounts.extend((12..=26).chain([30, 31, 32]).map(addr));
-    let last_height = if long { 360u64 } else { 22u64 };
+    let last_height = match practice {
+        Some(_) => {
+            accounts.push(addr(practice_forecast::AUTHOR));
+            27 // include the next emission window
+        }
+        None if long => 360,
+        None => 22,
+    };
     for h in 1..=last_height {
         let now = 1800000000 + ((h - 1) * 14400) as i64;
         clock.seconds.store(now, Ordering::SeqCst);
@@ -378,9 +423,10 @@ async fn station_earnings_drive_both_settlements() {
                 t.data = Some(serde_json::to_string(&reg).unwrap());
                 txs.push(t);
             }
-            if h >= 19 && h % 2 == 1 && (h % 4 == 3 || owner < 15) {
+            if practice.is_none() && h >= 19 && h % 2 == 1 && (h % 4 == 3 || owner < 15) {
                 let tag = format!("{h}-{owner}");
-                let (c, r, cid) = commit_and_reveal(now, 1., &id, owner, addr(owner), &tag);
+                let (c, r, cid) =
+                    commit_and_reveal(now, 1., &id, owner, addr(owner), &tag, Work::Reading);
                 txs.push(c);
                 queue.push(r);
                 for j in [30, 31, 32]
@@ -394,6 +440,11 @@ async fn station_earnings_drive_both_settlements() {
                         &format!("{tag}-{j}"),
                     ));
                 }
+            }
+        }
+        if let Some(work) = practice {
+            if h == 19 {
+                work.enqueue(now, &mut txs, &mut queue);
             }
         }
         let keys = blockchain.read().await.state.signing_keys.clone();
@@ -426,7 +477,9 @@ async fn station_earnings_drive_both_settlements() {
         let ceiling = l.partition().slice(EmissionRole::Contribution);
         assert_eq!(s.in_existence, bal.iter().sum::<u128>());
         assert_eq!(s.burned, 0);
-        if h < 20 || h % 2 == 1 {
+        if let Some(work) = practice {
+            work.check_block(&pop, state, &block, &follower, &accounts);
+        } else if h < 20 || h % 2 == 1 {
             assert_eq!(station, 0);
         } else if h % 4 == 0 {
             assert_eq!(station, ceiling);
@@ -443,7 +496,7 @@ async fn station_earnings_drive_both_settlements() {
         if h < 20 {
             assert_eq!(s.minted, 0);
         }
-        if h == 20 {
+        if h == 20 && practice.is_none() {
             assert!(bal[3..18].iter().all(|b| *b > 0));
         }
         println!(
@@ -509,6 +562,9 @@ async fn station_earnings_drive_both_settlements() {
         }
         assert_eq!(wal.state_root, state.state_root);
         assert_eq!(wal.mainnet_supply(), state.mainnet_supply());
+        if practice.is_some() && h >= 19 {
+            assert!(verify.producer_metadata_mismatches(&follower.state, &block).is_empty());
+        }
         verify.set_verification_parent(&follower.state);
         verify.set_oracle_signing_keys(follower.state.signing_keys.clone());
         let recent = follower
@@ -541,5 +597,8 @@ async fn station_earnings_drive_both_settlements() {
             .unwrap();
         }
         assert_eq!(state.state_root, follower.state.state_root);
+        if practice.is_some() && h >= 19 {
+            practice_forecast::check_replay(state, &follower.state, &wal, &accounts);
+        }
     }
 }
