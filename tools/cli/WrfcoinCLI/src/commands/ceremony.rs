@@ -44,7 +44,12 @@ use wrfcoin_shared_protocol::security::key_custody::{
 };
 
 /// Default Yubico PKCS#11 module on the ceremony hosts.
+#[cfg(not(windows))]
 const YUBICO_MODULE_PATH: &str = "/usr/lib/x86_64-linux-gnu/libykcs11.so";
+/// Default Yubico PKCS#11 module on Windows: where the Yubico PIV Tool installer
+/// puts it. Its folder must also be on PATH (see docs/operator/windows-node.md).
+#[cfg(windows)]
+const YUBICO_MODULE_PATH: &str = r"C:\Program Files\Yubico\Yubico PIV Tool\bin\libykcs11.dll";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum CeremonyRole {

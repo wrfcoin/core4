@@ -323,6 +323,46 @@ impl Mempool {
     /// free and admission checks no balance or registration, so a per-identity
     /// cap bounds one key, not one person. Only registry- or authority-backed
     /// identities (see [`Self::is_registered_signer`]) cost anything.
+    /// The bucket of a transfer / stake / unstake debiting `account`.
+    ///
+    /// A `tagged_key_auth` proof is checked here statelessly: admission
+    /// proves its key signed the debit, not that the key speaks for `account`
+    /// (that is account state; see
+    /// [`super::tagged_spend_admission::tagged_spend_admissible`]). So such a
+    /// transaction counts against its proof's key, `tagged-key:<key id>`,
+    /// unless the key IS the account (a native `addr_v2` address). Anyone can
+    /// make a key, but no one can fill the account's own bucket with
+    /// transactions signed by a key the account never authorized. Without a
+    /// parseable proof the classical check decides and binds to `account`.
+    fn account_or_tagged_key_bucket(tx: &Transaction, account: &str) -> AdmissionBucket {
+        if let Some((pk, _)) = tx.tagged_key_spend_proof().and_then(|wire| wire.parse().ok()) {
+            let bound = account
+                .trim()
+                .parse::<crate::common::types::Address>()
+                .is_ok_and(|account| pk.derive_address_v2() == account);
+            if !bound {
+                return AdmissionBucket::Signed(format!("tagged-key:{}", pk.key_id().to_hex()));
+            }
+        }
+        AdmissionBucket::Signed(format!("account:{account}"))
+    }
+
+    /// The pool's dedup key for a transparent transfer from `from`:
+    /// `transfer:{from}:{nonce}`, so copies of one signed debit are admitted
+    /// once (#2023). A debit authorized only by a tagged proof whose key is
+    /// not bound to `from` statelessly (see [`Self::account_or_tagged_key_bucket`])
+    /// is keyed under that key as well, so such a debit cannot take the
+    /// account's own next-nonce key from the account. Admission and every
+    /// removal path call this one function, so they stay symmetric.
+    fn transfer_replay_key(tx: &Transaction, from: &str) -> String {
+        match Self::account_or_tagged_key_bucket(tx, from) {
+            AdmissionBucket::Signed(key) if key.starts_with("tagged-key:") => {
+                format!("transfer:{key}:{from}:{}", tx.nonce)
+            },
+            _ => format!("transfer:{from}:{}", tx.nonce),
+        }
+    }
+
     fn admission_bucket(tx: &Transaction) -> AdmissionBucket {
         use AdmissionBucket::{Reveal, Signed, Unauthenticated};
         match tx.tx_type {
@@ -349,7 +389,7 @@ impl Mempool {
             // signed by its `public_key`.
             TransactionType::Transfer if !tx.is_coinbase() => {
                 if let Some(p) = tx.parse_transparent_transfer_payload() {
-                    Signed(format!("account:{}", p.from))
+                    Self::account_or_tagged_key_bucket(tx, &p.from)
                 } else {
                     tx.inputs
                         .first()
@@ -360,7 +400,7 @@ impl Mempool {
             // `verify_stake_authorization`: bound to `account`.
             TransactionType::Stake | TransactionType::Unstake => tx
                 .parse_stake_auth_payload()
-                .map_or(Unauthenticated, |p| Signed(format!("account:{}", p.account))),
+                .map_or(Unauthenticated, |p| Self::account_or_tagged_key_bucket(tx, &p.account)),
             // `owner_signature_valid`: the owner key's address is `account`.
             TransactionType::SecurityKeyAction => tx
                 .parse_security_key_action_payload()
@@ -376,6 +416,18 @@ impl Mempool {
                     _ => Unauthenticated,
                 }
             },
+            // `nft::mutation::verify_stateless`: a mint or transfer is signed by
+            // the key whose address is the bucket. A verify is checked against
+            // the oracle's registered key only at apply, so it is not proof
+            // here and goes to the unauthenticated lane.
+            // `producer_set_tx::verify_stateless` (admission) checks the
+            // governance signature, so the bucket is the authority's.
+            TransactionType::ProducerSetChange => Signed("producer-set-authority".to_string()),
+            // Anyone may relay evidence; the proof is not tied to the sender.
+            TransactionType::EquivocationEvidence => Unauthenticated,
+            TransactionType::NftAction => crate::nft::mutation::NftActionPayload::parse(tx)
+                .and_then(|a| crate::nft::mutation::admission_identity(&a))
+                .map_or(Unauthenticated, Signed),
             // `SignedSendAllowlistAction::verify` / `SignedAdvisoryAction::verify`:
             // the signing key's (or passkey's) address is `account`, and
             // `parse` requires `account == sender_address`.
@@ -865,6 +917,32 @@ impl Mempool {
             let chain_id = &crate::crypto::chain_binding::ChainIdentity::active().chain_id;
             verify_stateless(&action, chain_id)
                 .map_err(|e| anyhow!("SP_SESSION_KEYS_AUTHORIZATION: {e}"))?;
+        }
+        if tx.tx_type == TransactionType::NftAction {
+            use crate::nft::mutation::{NftActionPayload, nft_mutation_v1_active, verify_stateless};
+            let height = current_height.ok_or_else(|| anyhow!("SP_NFT_ACTION_HEIGHT_REQUIRED"))?;
+            // Admitted for the block it would be mined in (tip + 1).
+            if !nft_mutation_v1_active(height.saturating_add(1)) {
+                return Err(anyhow!("SP_NFT_MUTATION_INACTIVE"));
+            }
+            let action = NftActionPayload::parse(&tx).ok_or_else(|| anyhow!("SP_NFT_ACTION_PAYLOAD"))?;
+            let chain_id = &crate::crypto::chain_binding::ChainIdentity::active().chain_id;
+            verify_stateless(&action, chain_id).map_err(|e| anyhow!("SP_NFT_ACTION_AUTHORIZATION: {e}"))?;
+        }
+        if tx.tx_type == TransactionType::ProducerSetChange {
+            use crate::consensus::producer_set_tx::{ProducerSetChangePayload, governance_context, verify_stateless};
+            let height = current_height.ok_or_else(|| anyhow!("SP_PRODUCER_SET_HEIGHT_REQUIRED"))?;
+            let payload = ProducerSetChangePayload::parse(&tx).ok_or_else(|| anyhow!("SP_PRODUCER_SET_PAYLOAD"))?;
+            let (identity, keys) = governance_context().ok_or_else(|| anyhow!("SP_PRODUCER_SET_NO_AUTHORITY"))?;
+            // Admitted for the block it would be mined in (tip + 1).
+            verify_stateless(&payload, height.saturating_add(1), &identity, &keys).map_err(|e| anyhow!("{e}"))?;
+        }
+        if tx.tx_type == TransactionType::EquivocationEvidence {
+            use crate::consensus::equivocation::{EquivocationEvidence, verify_stateless};
+            let height = current_height.ok_or_else(|| anyhow!("SP_EQUIVOCATION_HEIGHT_REQUIRED"))?;
+            let evidence = EquivocationEvidence::parse(&tx).ok_or_else(|| anyhow!("SP_EQUIVOCATION_PAYLOAD"))?;
+            // Admitted for the block it would be mined in (tip + 1).
+            verify_stateless(&evidence, height.saturating_add(1)).map_err(|e| anyhow!("{e}"))?;
         }
         if tx.tx_type == TransactionType::SlashEvidenceReport {
             return Err(anyhow!("SP_SLASH_EVIDENCE_NOT_SUPPORTED"));
@@ -2030,7 +2108,7 @@ impl Mempool {
             // transparent payload gets no key (unchanged behavior).
             TransactionType::Transfer => Ok(tx
                 .parse_transparent_transfer_payload()
-                .map(|payload| format!("transfer:{}:{}", payload.from, tx.nonce))),
+                .map(|payload| Self::transfer_replay_key(tx, &payload.from))),
             _ => Ok(None),
         }
     }
@@ -2070,7 +2148,7 @@ impl Mempool {
             // same key that admission inserted.
             TransactionType::Transfer => Ok(tx
                 .parse_transparent_transfer_payload()
-                .map(|payload| format!("transfer:{}:{}", payload.from, tx.nonce))),
+                .map(|payload| Self::transfer_replay_key(tx, &payload.from))),
             _ => Ok(None),
         }
     }

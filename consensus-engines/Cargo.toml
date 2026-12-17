@@ -24,7 +24,7 @@ rustc-hash = { workspace = true }
 bincode = "1.3"
 
 [dev-dependencies]
-wrfcoin-shared-protocol = { path = "../shared-protocol", features = ["integration-guard"] }
+wrfcoin-shared-protocol = { path = "../shared-protocol", features = ["integration-guard", "consensus-test-hooks"] }
 tokio = { workspace = true, features = ["test-util"] }
 serial_test = "3"
 

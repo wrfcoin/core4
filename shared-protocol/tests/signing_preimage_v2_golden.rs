@@ -1832,3 +1832,38 @@ fn every_2226_registry_row_has_exactly_one_golden_case() {
         );
     }
 }
+
+#[test]
+fn native_recovery_authorizations_exclude_historical_signatures() {
+    use wrfcoin_shared_protocol::crypto::signature::Signature;
+    const NAME: &str = "native_recovery_authorizations_exclude_historical_signatures";
+    if std::env::var_os("RECOVERY_DOMAIN_CHILD").is_none() {
+        for (id, network) in [("111", "mainnet"), ("888", "testnet"), ("wrfcoin-main", "mainnet")] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env("RECOVERY_DOMAIN_CHILD", id)
+                .env("WRFCOIN_CHAIN_ID", id).env("WRFCOIN_NETWORK_ID", network)
+                .output().unwrap();
+            assert!(status.status.success() && String::from_utf8_lossy(&status.stdout).contains("1 passed"),
+                "{}", String::from_utf8_lossy(&status.stderr));
+        }
+        return;
+    }
+    let native = std::env::var("RECOVERY_DOMAIN_CHILD").unwrap() == "111";
+    let fixture = load_fixture();
+    let mut checked = 0;
+    for case in fixture["cases"].as_array().unwrap() {
+        let kind = case["kind"].as_str().unwrap();
+        if !kind.starts_with("account_recovery_") { continue; }
+        let (sk, pk) = keypair(case["signer_seed"].as_u64().unwrap());
+        let old = hex::decode(case["preimage_hex"].as_str().unwrap()).unwrap();
+        let historical = Signature::from_hex(case["signature_hex"].as_str().unwrap()).unwrap();
+        let current = common::money_path_preimage(case, "input");
+        let signed = sk.sign(&current);
+        assert!(pk.verify(&current, &signed) && pk.verify(&old, &historical));
+        assert_eq!(pk.verify(&current, &historical), !native, "{kind}");
+        assert_eq!(pk.verify(&old, &signed), !native, "{kind}");
+        checked += 1;
+    }
+    assert_eq!(checked, 4);
+}

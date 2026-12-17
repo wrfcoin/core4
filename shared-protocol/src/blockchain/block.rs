@@ -167,6 +167,16 @@ impl Block {
     }
 }
 
+/// Whether a block at `height` must carry, and have checked, a post-state-root
+/// commitment: from signing protocol V2 (#2219), or from
+/// `state_root_check_v1` at any signing version. Below both, a block carries
+/// no commitment and none is read, exactly as before the feature existed.
+pub fn state_root_commitment_required(height: u64) -> bool {
+    use crate::crypto::chain_binding::{ConsensusFeature, feature_active};
+    feature_active(ConsensusFeature::SigningV2, height)
+        || feature_active(ConsensusFeature::StateRootCheckV1, height)
+}
+
 #[cfg(test)]
 mod tests {
     use super::Block;

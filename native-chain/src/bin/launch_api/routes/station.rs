@@ -36,6 +36,8 @@ use serde::{Deserialize, Serialize};
 use wrfcoin_native_chain::blockchain::chain::MAX_REORG_DEPTH;
 use wrfcoin_native_chain::blockchain::transaction::{Transaction, TransactionType};
 use wrfcoin_native_chain::crypto::domain_signing::{signing_chain_id, signing_network_id};
+use wrfcoin_native_chain::weather::public_location::tenth_degree;
+use wrfcoin_shared_protocol::consensus::station_registrar::{holds_ceiling_slot, holds_web_slot};
 use wrfcoin_shared_protocol::station_registry::validate_station_id;
 
 use crate::helpers::{envelope_error, require_role};
@@ -91,6 +93,9 @@ pub struct CanonicalStationRegistrationResponse {
     /// station was registered without one. Collectors read it to compute
     /// `pressure_sea_level_hpa` from the same elevation the oracle attester
     /// recomputes against; a station with none submits no sea-level key.
+    /// Only the node operator's token gets it: exact elevation plus the public
+    /// 0.1 degree cell narrows a station to one contour line, so every other
+    /// role (Reader, Registrar, ...) gets `None`, as on the station list.
     #[serde(default)]
     // determinism-ok: read-only API echo of the registry's Option<f64> elevation; nothing here is consensus arithmetic
     pub elevation_meters: Option<f64>,
@@ -412,9 +417,11 @@ pub async fn get_station_registration(
     state: web::Data<AppState>,
     station_id: web::Path<String>,
 ) -> impl Responder {
-    if let Err(resp) = require_role(&req, &state, ApiRole::Reader) {
-        return resp;
-    }
+    let caller = match require_role(&req, &state, ApiRole::Reader) {
+        Ok(role) => role,
+        Err(resp) => return resp,
+    };
+    let exact_elevation = caller == ApiRole::Operator;
 
     let station_id = station_id.into_inner();
     if let Err(error) = validate_station_id(&station_id) {
@@ -447,7 +454,7 @@ pub async fn get_station_registration(
         owner_address: station.owner_address.clone(),
         provenance_class: station.provenance_class.as_str().to_string(),
         is_active: station.is_active,
-        elevation_meters: station.location.elevation_meters,
+        elevation_meters: if exact_elevation { station.location.elevation_meters } else { None },
         observed_at_height: blockchain.height,
         settled_height,
         state_root_hex: hex::encode(blockchain.state.state_root.0),
@@ -1123,6 +1130,19 @@ pub struct CanonicalStationListEntry {
     #[serde(default)]
     // determinism-ok: read-only API echo of the registry's Option<f64> elevation; nothing here is consensus arithmetic
     pub elevation_meters: Option<f64>,
+    /// The registered hardware model.
+    #[serde(default)]
+    pub hardware_model: String,
+    /// Frozen or owner-deactivated in the station owner ledger. Such a station
+    /// holds no registrar ceiling slot even while registry-active.
+    #[serde(default)]
+    pub owner_suspended: bool,
+    /// The registrar ceiling slot this station holds right now, by the chain's
+    /// own rule (`holds_ceiling_slot` / `holds_web_slot`): `"phone"`, `"web"`,
+    /// or `null`. Always present, so a client can tell this node from an older
+    /// one. The station registrar service counts its soft ceilings from it.
+    #[serde(default)]
+    pub ceiling_slot: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1156,9 +1176,14 @@ pub async fn list_station_registrations(
     state: web::Data<AppState>,
     query: web::Query<StationListQuery>,
 ) -> impl Responder {
-    if let Err(resp) = require_role(&req, &state, ApiRole::Operator) {
-        return resp;
-    }
+    let caller = match require_role(&req, &state, ApiRole::Operator) {
+        Ok(role) => role,
+        Err(resp) => return resp,
+    };
+    // The registrar's scoped token reads this list only to count active
+    // stations by owner; it gets the public 0.1 degree grid and no elevation,
+    // never the exact locations the operator's own services see.
+    let exact_location = caller != ApiRole::Registrar;
 
     let limit = match query.limit {
         None => STATION_LIST_DEFAULT_LIMIT,
@@ -1211,9 +1236,32 @@ pub async fn list_station_registrations(
             owner_address: station.owner_address.clone(),
             provenance_class: station.provenance_class.as_str().to_string(),
             is_active: station.is_active,
-            latitude: station.location.latitude,
-            longitude: station.location.longitude,
-            elevation_meters: station.location.elevation_meters,
+            latitude: if exact_location {
+                station.location.latitude
+            } else {
+                // determinism-ok: read-only API echo on the public 0.1 degree grid; never consensus arithmetic
+                tenth_degree(station.location.latitude).unwrap_or(f64::NAN)
+            },
+            longitude: if exact_location {
+                station.location.longitude
+            } else {
+                // determinism-ok: read-only API echo on the public 0.1 degree grid; never consensus arithmetic
+                tenth_degree(station.location.longitude).unwrap_or(f64::NAN)
+            },
+            elevation_meters: if exact_location { station.location.elevation_meters } else { None },
+            hardware_model: station.hardware_model.clone(),
+            owner_suspended: blockchain
+                .state
+                .station_owner_ledger
+                .get(&station.station_id)
+                .is_some_and(|entry| entry.suspends_rewards()),
+            ceiling_slot: if holds_ceiling_slot(&blockchain.state, station) {
+                Some("phone".to_string())
+            } else if holds_web_slot(&blockchain.state, station) {
+                Some("web".to_string())
+            } else {
+                None
+            },
         })
         .collect();
     let next_cursor = if has_more {

@@ -496,14 +496,17 @@ fn chain_block_detail(block: &Block) -> serde_json::Value {
     })
 }
 
-/// GET /chain/blocks?limit=N — return the most recent N block summaries.
-pub async fn get_chain_blocks(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-    query: web::Query<BlockListQuery>,
-) -> impl Responder {
-    let limit = query
-        .limit
+/// The newest `limit` blocks (clamped to 1..=MAX_BLOCK_LIST_LIMIT), oldest first, each mapped by `project`:
+/// the persisted range below the in-memory window, then the in-memory tail. Shared by `/chain/blocks` and
+/// `/chain/producers` so both read exactly the same blocks.
+async fn recent_block_projection(
+    req: &HttpRequest,
+    state: &web::Data<AppState>,
+    requested: Option<usize>,
+    project: fn(&Block) -> serde_json::Value,
+    route: &str,
+) -> HttpResponse {
+    let limit = requested
         .unwrap_or(DEFAULT_BLOCK_LIST_LIMIT)
         .clamp(1, MAX_BLOCK_LIST_LIMIT);
 
@@ -519,7 +522,7 @@ pub async fn get_chain_blocks(
 
     if chain_height == 0 {
         return envelope_success(
-            &req,
+            req,
             StatusCode::OK,
             json!({
                 "blocks": [],
@@ -542,17 +545,18 @@ pub async fn get_chain_blocks(
                 match storage.load_blocks_range(start_height, storage_end) {
                     Ok(blocks) => blocks
                         .into_iter()
-                        .map(|block| (block.height, chain_block_summary(&block)))
+                        .map(|block| (block.height, project(&block)))
                         .collect(),
                     Err(err) => {
                         log::error!(
-                            "Failed to load persisted blocks {}..={} for /chain/blocks: {}",
+                            "Failed to load persisted blocks {}..={} for {}: {}",
                             start_height,
                             storage_end,
+                            route,
                             err
                         );
                         return envelope_error(
-                            &req,
+                            req,
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "INTERNAL_ERROR",
                             "failed to load persisted blocks",
@@ -573,7 +577,7 @@ pub async fn get_chain_blocks(
         blockchain
             .blocks()
             .range(in_memory_start..=chain_height)
-            .map(|(h, block)| (*h, chain_block_summary(block)))
+            .map(|(h, block)| (*h, project(block)))
             .collect()
     };
 
@@ -586,7 +590,7 @@ pub async fn get_chain_blocks(
         .collect();
 
     envelope_success(
-        &req,
+        req,
         StatusCode::OK,
         json!({
             "blocks": blocks,
@@ -594,6 +598,42 @@ pub async fn get_chain_blocks(
             "returned": blocks.len(),
         }),
     )
+}
+
+/// GET /chain/blocks?limit=N — return the most recent N block summaries.
+pub async fn get_chain_blocks(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    query: web::Query<BlockListQuery>,
+) -> impl Responder {
+    recent_block_projection(&req, &state, query.limit, chain_block_summary, "/chain/blocks").await
+}
+
+/// One block's producer, bound to that block's hash and parent: a fixed-size entry whatever the block's
+/// size (no transactions, metadata or DA work). `producer_pubkey` is 64 hex; all zeros for an unsigned block.
+fn chain_block_producer(block: &Block) -> serde_json::Value {
+    json!({
+        "height": block.height,
+        "hash": block.hash.as_ref().map(|h| h.to_string()).unwrap_or_else(|| block.calculate_hash().to_string()),
+        "prev_block_hash": block.prev_block_hash.to_string(),
+        "producer_pubkey": hex::encode(block.producer_pubkey),
+    })
+}
+
+/// GET /chain/producers?limit=N — who produced each of the newest N blocks, as hash-bound fixed-size entries
+/// (same blocks and limits as `/chain/blocks`). For producers that must not extend a run of their own blocks.
+///
+/// What is bounded is the RESPONSE (at most `MAX_BLOCK_LIST_LIMIT` fixed-size entries), not the node's work: the
+/// persisted part of the range is still loaded as full blocks from the archive. The chain height, the persisted
+/// range and the in-memory tail are separate reads, so across a reorg the entries need not be one chain. A caller
+/// must follow `prev_block_hash` links from a hash it trusts and treat a break as unknown (the block-heartbeat's
+/// self-streak walk withholds the mine).
+pub async fn get_chain_producers(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    query: web::Query<BlockListQuery>,
+) -> impl Responder {
+    recent_block_projection(&req, &state, query.limit, chain_block_producer, "/chain/producers").await
 }
 
 /// GET /chain/block/{height} — return a single block by height.

@@ -300,6 +300,8 @@ pub struct CoreMetrics {
     /// version-skew signature; sporadic single counts are line noise or a
     /// hostile peer. Alert on `rate(...[5m]) > 0` sustained.
     pub p2p_payload_decode_failed_total: IntCounterVec,
+    /// Local close requests accepted by the swarm after ping failure.
+    pub p2p_ping_closes_total: IntCounter,
     /// Transaction-gossip commands that could not be queued, labelled by the
     /// bounded failure set `serialize`, `full`, or `closed` (#3225).
     pub tx_gossip_enqueue_failures_total: IntCounterVec,
@@ -601,6 +603,11 @@ impl CoreMetrics {
             &["reason"],
         )
         .expect("metric creation failed");
+        let p2p_ping_closes_total = IntCounter::new(
+            "wrfcoin_p2p_ping_closes_total",
+            "Connection closes initiated locally after a libp2p ping failure.",
+        )
+        .expect("metric creation failed");
         let p2p_payload_decode_failed_total = IntCounterVec::new(
             prometheus::Opts::new(
                 "wrfcoin_p2p_payload_decode_failed_total",
@@ -677,6 +684,7 @@ impl CoreMetrics {
         registry.register(Box::new(peers_graylisted_total.clone())).unwrap();
         registry.register(Box::new(sync_serve_rejected_total.clone())).unwrap();
         registry.register(Box::new(p2p_payload_decode_failed_total.clone())).unwrap();
+        registry.register(Box::new(p2p_ping_closes_total.clone())).unwrap();
         registry.register(Box::new(tx_gossip_enqueue_failures_total.clone())).unwrap();
         registry.register(Box::new(tx_gossip_backpressure_streak.clone())).unwrap();
         registry.register(Box::new(slashing_applied_total.clone())).unwrap();
@@ -793,6 +801,7 @@ impl CoreMetrics {
             peers_graylisted_total,
             sync_serve_rejected_total,
             p2p_payload_decode_failed_total,
+            p2p_ping_closes_total,
             tx_gossip_enqueue_failures_total,
             tx_gossip_backpressure_streak,
             slashing_applied_total,

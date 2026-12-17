@@ -91,7 +91,8 @@ impl<'de> serde::Deserialize<'de> for GenesisEmissionConfig {
         let (chain_id, policy) = if let Some(payload) = wire.chain_id.strip_prefix(GENESIS_POLICY_ENVELOPE) {
             let (chain, policy): (String, GenesisTestnetPolicy) = serde_json::from_str(payload)
                 .map_err(serde::de::Error::custom)?;
-            if chain.starts_with('\0') || chain == "777" || policy.network_id != "testnet"
+            if (policy.network_id == "testnet" && policy.recycling.is_some()) || chain.starts_with('\0') || chain == "777" || (policy.network_id != "testnet"
+                && !(policy.is_mainnet_tail(&chain) && wire.faucet_address.is_none()))
                 || policy.flat_reward_seconds.is_some_and(|v| v != 600)
                 || policy.flat_reward_seconds.is_some() != policy.flat_reward_base_units.is_some()
                 || policy.flat_reward_base_units.is_some_and(|v| v == 0 || v > 3_333_333_333 || policy.flat_reward_seconds != Some(600))
@@ -104,7 +105,7 @@ impl<'de> serde::Deserialize<'de> for GenesisEmissionConfig {
     }
 }
 
-/// Optional, immutable emission declaration for a fresh testnet genesis.
+/// Immutable genesis policy. Retain the original type name and checkpoint layout.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GenesisTestnetPolicy {
     pub network_id: String,
@@ -112,6 +113,17 @@ pub struct GenesisTestnetPolicy {
     #[serde(default)]
     pub flat_reward_base_units: Option<u64>,
     pub faucet_allocation: u128,
+    /// Mutable accounting alongside immutable parameters in the tagged
+    /// checkpoint envelope. Omitted entirely on historical networks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recycling: Option<crate::consensus::mainnet_supply::Recycling>,
+}
+
+impl GenesisTestnetPolicy {
+    pub(crate) fn is_mainnet_tail(&self, chain: &str) -> bool {
+        super::mainnet::matches(chain, &self.network_id) && self.recycling.is_some() && self.flat_reward_seconds.is_none()
+            && self.flat_reward_base_units.is_none() && self.faucet_allocation == 0
+    }
 }
 
 pub const GENESIS_FLAT_REWARD_KEY: &str = "testnet_flat_reward_seconds";
@@ -130,12 +142,23 @@ impl GenesisEmissionConfig {
             return None;
         }
         let chain_id = block.metadata.get(GENESIS_CHAIN_ID_KEY)?.clone();
+        let network = block.metadata.get(GENESIS_NETWORK_ID_KEY).map_or("", String::as_str);
+        super::mainnet::validate_identity(&chain_id, network).ok()?;
         // Preserve the historical 777 config and root encoding exactly.
-        let policy = if chain_id != "777"
+        let policy = if super::mainnet::matches(&chain_id, network) {
+            Some(GenesisTestnetPolicy {
+                network_id: "mainnet".into(),
+                recycling: Some(Default::default()),
+                flat_reward_seconds: None,
+                flat_reward_base_units: None,
+                faucet_allocation: 0,
+            })
+        } else if chain_id != "777"
             && block.metadata.get(GENESIS_NETWORK_ID_KEY).map(String::as_str) == Some("testnet")
         {
             Some(GenesisTestnetPolicy {
                 network_id: "testnet".into(),
+                recycling: None,
                 flat_reward_seconds: block.metadata.get(GENESIS_FLAT_REWARD_KEY)
                     .and_then(|v| v.parse().ok()),
                 flat_reward_base_units: block.metadata.get(GENESIS_FLAT_REWARD_UNITS_KEY)
@@ -154,6 +177,15 @@ impl GenesisEmissionConfig {
 }
 /// New-chain rules apply to recorded content, never verifier configuration.
 pub fn validate_testnet_genesis(block: &crate::blockchain::block::Block) -> Result<(), String> {
+    if block.height == 1 {
+        super::mainnet::validate_identity(
+            block.metadata.get(GENESIS_CHAIN_ID_KEY).map_or("", String::as_str),
+            block.metadata.get(GENESIS_NETWORK_ID_KEY).map_or("", String::as_str),
+        )?;
+        if block.metadata.get(GENESIS_CHAIN_ID_KEY).is_some_and(|id| id == super::mainnet::CHAIN_ID) {
+            return super::mainnet::validate_genesis(block);
+        }
+    }
     if block.height != 1
         || block.metadata.get(GENESIS_NETWORK_ID_KEY).map(String::as_str) != Some("testnet")
         || block.metadata.get(GENESIS_CHAIN_ID_KEY).map(String::as_str) == Some("777")
@@ -179,6 +211,10 @@ pub fn validate_testnet_genesis(block: &crate::blockchain::block::Block) -> Resu
     if parsed.features.iter().any(|(name, _)| name == ConsensusFeature::StationRegistrarKey.name())
         && !ConsensusFeature::StationRegistrarKey.schedulable(Some(&block.calculate_hash().to_hex())) {
         return Err("station_registrar_key needs a pinned key for this genesis".into());
+    }
+    if parsed.features.iter().any(|(name, _)| name == ConsensusFeature::StationRegistrarWebV1.name())
+        && !ConsensusFeature::StationRegistrarWebV1.schedulable(Some(&block.calculate_hash().to_hex())) {
+        return Err("station_registrar_web_v1 needs a pinned registrar key for this genesis".into());
     }
     // The late score pays the key-bound forecaster: a genesis naming it must
     // name `forecaster_key_binding` at least the lead earlier, the same rule
@@ -250,8 +286,15 @@ pub fn genesis_schedule_governance_keys(block: &crate::blockchain::block::Block)
 }
 
 impl GenesisEmissionConfig {
+    pub fn uses_headroom(&self) -> bool {
+        self.policy.as_ref().is_some_and(|p| p.is_mainnet_tail(&self.chain_id))
+    }
+
+    /// Height-only compatibility view. A headroom budget needs state, so no
+    /// issuance can be authorized here for that policy.
     pub fn emission_partition(&self, height: u64) -> crate::consensus::proof_of_publishing::EmissionPartition {
         use crate::consensus::proof_of_publishing as pop;
+        if self.uses_headroom() { return pop::EmissionPartition::from_emission(0, None); }
         let testnet = self.policy.as_ref().is_some_and(|p| p.network_id == "testnet");
         let reward = if self.policy.as_ref().and_then(|p| p.flat_reward_seconds) == Some(600) {
             // The owner-selected 10-minute tier, held flat from the cut.
@@ -1437,6 +1480,100 @@ pub enum ConsensusFeature {
     /// (`schedulable = false`) until Stage 2B account-upgrade / block-apply
     /// wiring and determinism crossing tests land.
     PqHybridSigV1,
+    /// The station registrar key may also register a NEW website-class
+    /// station (`station_registrar_web_v1`,
+    /// [`crate::consensus::station_registrar`]): `hardware_model`
+    /// `personal-weather-station`, a neutral `pws-` + 16 hex id, owner proof
+    /// bound to the address, the 0.1 degree grid, its own compiled ceiling and
+    /// per-owner limit, and its own one-per-block slot, separate from phones.
+    ///
+    /// Read only where `station_registrar_key` is also in force (the
+    /// registrar keys are empty before it). Below this feature's activation a
+    /// registrar-signed website registration is unauthorized exactly as
+    /// before, and blocks, WAL and `state_root` are byte-identical.
+    ///
+    /// Appended LAST at wire ordinal 46 so every earlier ordinal (0..=45) is
+    /// unchanged. Ships UNSCHEDULED: in no genesis, default schedule or pin.
+    /// Schedulable only on a chain instance with a pinned registrar key, like
+    /// `station_registrar_key`. Scheduling is the owner's signature only.
+    StationRegistrarWebV1,
+    /// A passkey (WebAuthn P-256) wallet can own a weather station.
+    ///
+    /// From activation:
+    /// - a station registration may carry `owner_passkey` in place of the
+    ///   ed25519 `owner_pubkey`/`owner_signature`: the credential must derive
+    ///   `owner_address`, its rp_id must be the pinned station-owner rp_id
+    ///   (owner ruling 2026-11-09), and the assertion must verify over the
+    ///   ownership message under its own tag (`wrfcoin_passkey_station_owner_v1`).
+    ///   The governance preimage binds the passkey key, as it binds
+    ///   `owner_pubkey`. The registrar paths (phone and website) stay ed25519-only.
+    /// - the `set_submitter_key` owner action may be signed by the owner's
+    ///   passkey (`wrfcoin_passkey_station_action_v1`), so a passkey owner can
+    ///   approve the relay or device key that signs its readings.
+    ///
+    /// Payout routing is unchanged (rewards pay the registered owner address).
+    /// Below activation the new members are ignored, so every payload, preimage,
+    /// block and state root is byte-identical to a binary without it.
+    ///
+    /// Appended LAST at wire ordinal 47. Unscheduled, and not live-schedulable
+    /// until the website/backend side can produce passkey proofs.
+    PasskeyStationOwner,
+    /// Native parametric weather contracts (`weather_contract_v1`), proof of
+    /// concept: escrowed policies that pay on an oracle-quorum-signed station
+    /// reading (`consensus::weather_contract`).
+    ///
+    /// Appended LAST at wire ordinal 48 so every earlier enum ordinal (0..=47)
+    /// is unchanged. Registration only: `has_behaviour` and `schedulable` are
+    /// both `false`, so a genesis or a live schedule extension naming it is
+    /// refused and no block, transaction, `State` or `state_root` byte changes.
+    /// No transaction type, state field or apply arm reads it yet.
+    WeatherContractV1,
+    /// Weather NFTs through blocks (`nft::mutation`): `TransactionType::NftAction`
+    /// mint / transfer / oracle verify, applied by `StateTransition::ApplyNftAction`.
+    /// Appended LAST at wire ordinal 49. Ships UNSCHEDULED and held
+    /// (`schedulable = false`) until the owner flips it. Inactive, every stage
+    /// refuses an `NftAction`, so blocks are exactly what earlier binaries
+    /// produce; an earlier binary does not know the name and stops at the
+    /// activation height.
+    NftMutationV1,
+    /// Post-state commitment at block version 1 (`state_root_check_v1`).
+    /// Before this, only a V2 block carries and has its `state_root` checked.
+    /// From its activation every block, whatever its signing version, must
+    /// carry a well-formed `state_root` in its signed metadata, the producer
+    /// writes it, and every applier compares it with the root it reached and
+    /// rejects the block on a difference. The block hash and the signing
+    /// preimage are unchanged (the key already rides the signed metadata).
+    ///
+    /// Appended LAST at wire ordinal 50. Ships UNSCHEDULED. Inactive, no
+    /// V1 block gains the key and no V1 block is compared, byte for byte as
+    /// before; an earlier binary does not know the name and stops at the
+    /// activation height.
+    StateRootCheckV1,
+    /// On-chain producer-set changes (`producer_set_change_v1`): a
+    /// `ProducerSetChange` transaction carrying the owner-signed
+    /// `ProducerSetChangeEnvelope`, verified against the chain's
+    /// genesis-recorded governance keys, applied through the existing
+    /// `ApplyProducerSetChange` validation. Wire ordinal 51. Ships UNSCHEDULED;
+    /// inactive, every stage refuses the transaction.
+    ProducerSetChangeV1,
+    /// Producer turn order (`producer_turn_order_v1`): from its activation a
+    /// block is valid only when its producer's turn has come (round-robin
+    /// over the producer set in `producer_id` order, a minimum spacing after
+    /// the parent, then ranked fallback steps). Wire ordinal 52. Ships
+    /// UNSCHEDULED; inactive, any seated producer may sign any height.
+    ProducerTurnOrderV1,
+    /// Producer equivocation evidence (`producer_equivocation_v1`): from its
+    /// activation producers sign a compact header commitment behind a durable
+    /// signing watermark, and two signed headers at one height from one key
+    /// remove that seat. Wire ordinal 53. Ships UNSCHEDULED; inactive, every
+    /// stage refuses the evidence and signing is byte-identical to before.
+    ProducerEquivocationV1,
+    /// Attester equivocation evidence (`attester_equivocation_v1`): an
+    /// approve and a reject vote signed by one attester for one decision
+    /// forfeit that attester's bond. Wire ordinal 54. REGISTRATION ONLY in this
+    /// release (`has_behaviour` and `schedulable` false): the evidence kind is
+    /// refused everywhere until bonds can be bound to an offence's height.
+    AttesterEquivocationV1,
 }
 
 /// The retirement feature for each slot of a `BOND_ADMISSION_KEY_PINS` row,
@@ -1614,6 +1751,61 @@ pub fn pq_hybrid_sig_v1_active(height: u64) -> bool {
     feature_active(ConsensusFeature::PqHybridSigV1, height)
 }
 
+/// Whether `passkey_station_owner` (a passkey wallet owns a station) is in
+/// force at `height`.
+pub fn passkey_station_owner_active(height: u64) -> bool {
+    feature_active(ConsensusFeature::PasskeyStationOwner, height)
+}
+
+/// Whether `weather_contract_v1` (native parametric weather contracts) is in
+/// force at `height`. **Always `false` in this proof of concept, by
+/// construction:** it does not consult [`feature_active`], so it stays false
+/// whatever schedule data names the feature. The wiring slice replaces this
+/// body with
+/// `feature_active(ConsensusFeature::WeatherContractV1, height)` together with
+/// `has_behaviour` and its crossing test.
+pub const fn weather_contract_v1_active(_height: u64) -> bool {
+    false
+}
+
+#[cfg(any(test, feature = "consensus-test-hooks"))]
+thread_local! {
+    static PRIVACY_GATE_BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Restores the privacy refusal on this thread when dropped.
+#[cfg(any(test, feature = "consensus-test-hooks"))]
+pub struct PrivacyGateBypass(());
+
+#[cfg(any(test, feature = "consensus-test-hooks"))]
+impl Drop for PrivacyGateBypass {
+    fn drop(&mut self) {
+        PRIVACY_GATE_BYPASS.with(|c| c.set(false));
+    }
+}
+
+/// Tests only: while the returned guard lives, THIS thread lets
+/// `ConfidentialTransfer` / `RewardClaim` past the refusal (block classifier
+/// and protocol sink), so pre-existing tests keep covering the legacy rules.
+/// Compiled only under `cfg(test)` or `consensus-test-hooks`, which only
+/// [dev-dependencies] enable; a shipped binary always refuses.
+#[cfg(any(test, feature = "consensus-test-hooks"))]
+pub fn privacy_gate_bypass_for_tests() -> PrivacyGateBypass {
+    PRIVACY_GATE_BYPASS.with(|c| c.set(true));
+    PrivacyGateBypass(())
+}
+
+/// Whether `ConfidentialTransfer` / `RewardClaim` may enter a block or the
+/// protocol sink. Never in a shipped binary: no feature schedules privacy
+/// transactions yet, so every node refuses both types at every height.
+pub fn privacy_transfers_allowed() -> bool {
+    #[cfg(any(test, feature = "consensus-test-hooks"))]
+    if PRIVACY_GATE_BYPASS.with(|c| c.get()) {
+        return true;
+    }
+    false
+}
+
 impl ConsensusFeature {
     /// Every feature this binary implements, in declaration order.
     pub const ALL: &'static [ConsensusFeature] = &[
@@ -1663,6 +1855,15 @@ impl ConsensusFeature {
         Self::CryptoAgilityV1,
         Self::BftFinalityV1,
         Self::PqHybridSigV1,
+        Self::StationRegistrarWebV1,
+        Self::PasskeyStationOwner,
+        Self::WeatherContractV1,
+        Self::NftMutationV1,
+        Self::StateRootCheckV1,
+        Self::ProducerSetChangeV1,
+        Self::ProducerTurnOrderV1,
+        Self::ProducerEquivocationV1,
+        Self::AttesterEquivocationV1,
     ];
 
     /// The stable name the genesis schedule carries.
@@ -1714,6 +1915,15 @@ impl ConsensusFeature {
             Self::CryptoAgilityV1 => "crypto_agility_v1",
             Self::BftFinalityV1 => "bft_finality_v1",
             Self::PqHybridSigV1 => "pq_hybrid_sig_v1",
+            Self::StationRegistrarWebV1 => "station_registrar_web_v1",
+            Self::PasskeyStationOwner => "passkey_station_owner",
+            Self::WeatherContractV1 => "weather_contract_v1",
+            Self::NftMutationV1 => "nft_mutation_v1",
+            Self::StateRootCheckV1 => "state_root_check_v1",
+            Self::ProducerSetChangeV1 => "producer_set_change_v1",
+            Self::ProducerTurnOrderV1 => "producer_turn_order_v1",
+            Self::ProducerEquivocationV1 => "producer_equivocation_v1",
+            Self::AttesterEquivocationV1 => "attester_equivocation_v1",
         }
     }
 
@@ -1730,7 +1940,7 @@ impl ConsensusFeature {
     /// `false` today:
     /// - `signing_v2`: a signing version is scheduled as a version step,
     ///   never as a feature name (V5 refuses the name outright).
-    /// - `paymaster`: waits on #3169/#3170 plus its wiring (design §3, D4).
+    /// - Paymaster and fee burn require a joint schedule entry at one height.
     /// - `social_recovery`: nothing emits its transitions and its known
     ///   blockers are open (design §3A items 8–9); flipped by the release
     ///   that wires it.
@@ -1768,9 +1978,14 @@ impl ConsensusFeature {
             Self::BondAdmissionKeyRetire1 => has_slot(bond_admission_keys, 1),
             Self::StationRegistrarKeyRetire0 => has_slot(station_registrar_keys, 0),
             Self::StationRegistrarKeyRetire1 => has_slot(station_registrar_keys, 1),
-            Self::StationRegistrarKey => node_genesis_hash.is_some_and(|genesis| {
-                !crate::governance::schedule_extension::station_registrar_keys(genesis).is_empty()
-            }),
+            // `station_registrar_web_v1` widens the same pinned key, so it is
+            // schedulable exactly where `station_registrar_key` is.
+            Self::StationRegistrarKey | Self::StationRegistrarWebV1 => {
+                node_genesis_hash.is_some_and(|genesis| {
+                    !crate::governance::schedule_extension::station_registrar_keys(genesis)
+                        .is_empty()
+                })
+            },
             Self::BondAdmissionKey => node_genesis_hash.is_some_and(|genesis| {
                 !crate::governance::schedule_extension::bond_admission_keys(genesis).is_empty()
             }),
@@ -1778,7 +1993,6 @@ impl ConsensusFeature {
                 faucet_binding_row_for(self.name(), node_genesis_hash).is_ok()
             },
             Self::SigningV2
-            | Self::Paymaster
             | Self::SocialRecovery
             // Wired (register/revoke tx type + session-key transfers) and
             // tested; making it schedulable is a separate owner-approved
@@ -1798,12 +2012,32 @@ impl ConsensusFeature {
             | Self::StreakReplayNodeService
             // #3336: wired and tested; scheduling is a separate owner step.
             | Self::StationCoordinatesFixedPoint
-            // Transfer fee burn: wired and tested; scheduled together with
-            // `paymaster` in one owner-signed release, never alone.
-            | Self::TransferFeeBurn
             // Retired: superseded by `forecast_late_score_v2`, which every
             // earlier binary halts on; never scheduled under this name.
-            | Self::ForecastLateScore => false,
+            | Self::ForecastLateScore
+            // Wired and tested; made schedulable in the release that ships it,
+            // once the website/backend can produce passkey owner proofs and
+            // the determinism differential has passed. The owner signs it.
+            | Self::PasskeyStationOwner
+            // Execution-layer proof of concept: pure contract engine only, no
+            // transaction type, state field or apply arm. Never schedulable
+            // until a reviewed wiring slice and the owner's decision.
+            | Self::WeatherContractV1 => false,
+            // Weather NFTs through blocks: wired and gated end to end; held
+            // until the owner flips it (frontend mint/transfer first).
+            | Self::NftMutationV1 => false,
+            // Joint admission and activation enforced in schedule_extension.
+            Self::Paymaster | Self::TransferFeeBurn => true,
+            // Opening block production: the five consensus pieces ship in ONE
+            // flagged release (owner ruling 2026-11-09), all wired end to end;
+            // the binary accepts a schedule, the owner signs it (recommended:
+            // all five at one height).
+            Self::StateRootCheckV1
+            | Self::ProducerSetChangeV1
+            | Self::ProducerTurnOrderV1
+            | Self::ProducerEquivocationV1 => true,
+            // Registration only in this release (no behaviour).
+            Self::AttesterEquivocationV1 => false,
             Self::NodeShareSettlement => node_share_activation_ready(node_genesis_hash),
             Self::DomainSeparatedPreimages
             | Self::AccountAuthorizationDispatch
@@ -1939,6 +2173,30 @@ impl ConsensusFeature {
             Self::BftFinalityV1 => true,
             // Stage 2A hybrid Ed25519 + ML-DSA-65/87 consensus verification reads it.
             Self::PqHybridSigV1 => true,
+            // The registrar shape rule, the registrar apply arm, the per-block
+            // slot and producer selection read it.
+            Self::StationRegistrarWebV1 => true,
+            // The registration step (owner proof + preimage) and the
+            // set_submitter_key owner-action check read it.
+            Self::PasskeyStationOwner => true,
+            // Proof of concept: nothing in admission, classification or apply
+            // reads it yet, so a genesis naming it is refused.
+            Self::WeatherContractV1 => false,
+            // NFT action admission, block validation and apply read it.
+            Self::NftMutationV1 => true,
+            // The producer's commitment write, verify_block's presence check and
+            // the checked finalization comparison read it.
+            Self::StateRootCheckV1 => true,
+            // Admission, the block classifier and the apply arm read it.
+            Self::ProducerSetChangeV1 => true,
+            // The acceptance boundary and the producer's append gate read it.
+            Self::ProducerTurnOrderV1 => true,
+            // Evidence admission, relay, the block classifier, the apply arm and
+            // the producer signing commitment and watermark read it.
+            Self::ProducerEquivocationV1 => true,
+            // Registered only: attester evidence is refused until bonds can be
+            // bound to an offence's height (a later release).
+            Self::AttesterEquivocationV1 => false,
             // The contribution reward reads it (late-data reduction).
             Self::LateDataPay => true,
             // The owner-action extractor, admission, apply and the commit check read it.
@@ -2060,11 +2318,25 @@ mod forecast_skill_baseline_tests {
             (44, ConsensusFeature::BftFinalityV1),
             // Hybrid PQ signatures v1 (Stage 2A), appended at 45.
             (45, ConsensusFeature::PqHybridSigV1),
+            // Website-class station registrar, appended at 46.
+            (46, ConsensusFeature::StationRegistrarWebV1),
+            // Passkey station owner, appended at 47.
+            (47, ConsensusFeature::PasskeyStationOwner),
+            // Native parametric weather contracts (PoC), appended at 48.
+            (48, ConsensusFeature::WeatherContractV1),
+            // Weather NFTs through blocks, appended at 49.
+            (49, ConsensusFeature::NftMutationV1),
+            // Opening block production, appended at 50..=54.
+            (50, ConsensusFeature::StateRootCheckV1),
+            (51, ConsensusFeature::ProducerSetChangeV1),
+            (52, ConsensusFeature::ProducerTurnOrderV1),
+            (53, ConsensusFeature::ProducerEquivocationV1),
+            (54, ConsensusFeature::AttesterEquivocationV1),
         ] {
             assert_eq!(ConsensusFeature::ALL[ordinal as usize], feature);
             assert_eq!(bincode::serialize(&feature).unwrap(), ordinal.to_le_bytes());
         }
-        assert_eq!(ConsensusFeature::ALL.len(), 46);
+        assert_eq!(ConsensusFeature::ALL.len(), 55);
         assert_eq!(
             ConsensusFeature::ALL[13],
             ConsensusFeature::ScheduleExtension
@@ -2978,6 +3250,13 @@ pub fn resolve_uncut_chain_protocol_with_schedule(
     identity: &ChainIdentity,
     schedule_raw: Option<&str>,
 ) -> Result<UncutChainProtocol, Box<dyn std::error::Error + Send + Sync>> {
+    super::mainnet::validate_identity(&identity.chain_id, &identity.network_id)?;
+    if identity.chain_id == super::mainnet::CHAIN_ID {
+        if configured != Some(SigningProtocolVersion::V2) {
+            return Err("mainnet requires explicit V2 signing".into());
+        }
+        super::mainnet::validate_schedule(schedule_raw.unwrap_or_default())?;
+    }
     if identity.network_id == "testnet" && identity.chain_id != "777"
         && schedule_raw.is_none_or(|raw| raw.trim().is_empty()) {
         return Err("new testnet cut requires WRFCOIN_GENESIS_ACTIVATION_SCHEDULE".into());
@@ -3532,7 +3811,10 @@ mod tests {
                 feature.has_behaviour(),
                 !matches!(
                     feature,
-                    ConsensusFeature::StakeSubmissionNonce | ConsensusFeature::ForecastLateScore
+                    ConsensusFeature::StakeSubmissionNonce
+                        | ConsensusFeature::ForecastLateScore
+                        | ConsensusFeature::WeatherContractV1
+                        | ConsensusFeature::AttesterEquivocationV1
                 ),
                 "{feature}"
             );
@@ -3550,6 +3832,7 @@ mod tests {
         expected.push("forecaster_key_binding");
         // #3565: follows it in `ALL`; schedulable under its submitter-key lead rule.
         expected.push("device_submission_limit");
+        expected.push("transfer_fee_burn");
         // Security-key wallets: the binary accepts a schedule; the owner signs it.
         expected.push("security_key_spend");
         // Appended after it in `ALL`: the binary accepts scheduling it.
@@ -3580,6 +3863,14 @@ mod tests {
         // Ordinal 45: hybrid post-quantum signatures (Stage 2A/2B/2C-1);
         // unscheduled by default, owner signs it.
         expected.push("pq_hybrid_sig_v1");
+        // Ordinals 50..=54: opening block production (one flagged release);
+        // the binary accepts a schedule, the owner signs it.
+        expected.extend([
+            "state_root_check_v1",
+            "producer_set_change_v1",
+            "producer_turn_order_v1",
+            "producer_equivocation_v1",
+        ]);
         for node in [None, Some(other.as_str())] {
             let schedulable: Vec<&str> = ConsensusFeature::ALL
                 .iter()
@@ -3590,7 +3881,6 @@ mod tests {
         }
         for held in [
             ConsensusFeature::SigningV2,
-            ConsensusFeature::Paymaster,
             ConsensusFeature::SocialRecovery,
             ConsensusFeature::SessionKeys,
             ConsensusFeature::FaucetSinkBinding,
@@ -3598,8 +3888,10 @@ mod tests {
             ConsensusFeature::StakeSubmissionNonce,
             ConsensusFeature::StreakReplayNodeService,
             ConsensusFeature::StationCoordinatesFixedPoint,
-            ConsensusFeature::TransferFeeBurn,
             ConsensusFeature::ForecastLateScore,
+            ConsensusFeature::WeatherContractV1,
+            ConsensusFeature::NftMutationV1,
+            ConsensusFeature::AttesterEquivocationV1,
         ] {
             assert!(!held.schedulable(None), "{held} must not be schedulable yet");
         }
@@ -3613,10 +3905,11 @@ mod tests {
             .collect();
         let mut expected = S4_SCHEDULABLE.to_vec();
         // In `ALL` order: the faucet binding precedes #3270's feature.
-        expected.insert(7, "faucet_sink_binding");
+        expected.insert(8, "faucet_sink_binding");
         expected.push("node_share_settlement");
         expected.push("forecaster_key_binding");
         expected.push("device_submission_limit");
+        expected.push("transfer_fee_burn");
         expected.push("security_key_spend");
         // Appended after it in `ALL`: the binary accepts scheduling it.
         expected.push("send_allowlist");
@@ -3646,14 +3939,22 @@ mod tests {
         // Ordinal 45: hybrid post-quantum signatures (Stage 2A/2B/2C-1);
         // unscheduled by default, owner signs it.
         expected.push("pq_hybrid_sig_v1");
+        // Ordinals 50..=54: opening block production.
+        expected.extend([
+            "state_root_check_v1",
+            "producer_set_change_v1",
+            "producer_turn_order_v1",
+            "producer_equivocation_v1",
+        ]);
         assert_eq!(schedulable, expected);
     }
 
-    const S4_SCHEDULABLE: [&str; 12] = [
+    const S4_SCHEDULABLE: [&str; 13] = [
         "domain_separated_preimages",
         "account_authorization_dispatch",
         "verify_unit_pricing",
         "passkey_p256_auth",
+        "paymaster",
         "reward_gross_outlier_guard",
         "reference_sea_level_pressure",
         "station_owner_slash_identity",

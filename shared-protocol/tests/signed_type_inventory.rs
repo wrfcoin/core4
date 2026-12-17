@@ -142,6 +142,12 @@ const UNREGISTERED: &[(&str, &str)] = &[
          (both pinned and exercised in shared-protocol/tests/pq_hybrid_sig_v1_stage2b.rs)",
     ),
     (
+        "NftAction",
+        "signature container (nft_mutation_v1, TransactionType::NftAction): mint, transfer and \
+         oracle verify each sign nft::mutation::signing_message under wrfcoin.nft_action.v1 || \
+         chain_id || kind byte; preimages pinned in shared-protocol/tests/nft_mutation_v1_preimage.rs",
+    ),
+    (
         "NodeBondLifecycle",
         "transport signature container (Node S2): owner, governance and payout keys sign \
          the registered NodeBondAuthorization; dedicated online keys sign the registered \
@@ -240,6 +246,15 @@ const UNREGISTERED: &[(&str, &str)] = &[
          tagged_signing_preimage_v3 under FINALITY_VOTE_V3_DOMAIN_TAG (wrfcoin.finality_vote.v3) \
          binding chain_id, network_id, genesis_hash, CryptoSuiteId, epoch, validator_set_hash, \
          block_height, block_hash, and voter_key_id; verified via TaggedPublicKey::verify_consensus",
+    ),
+    (
+        "WeatherContractAction",
+        "weather_contract_v1 proof of concept: its `settle` arm carries oracle signatures over \
+         trigger_attestation_message (TRIGGER_ATTESTATION_DOMAIN_TAG, \
+         wrfcoin.weather_contract.trigger_attestation.v1, chain_id and network_id bound, pinned by \
+         the module's golden vector). Not a transaction type or gossiped object yet and the feature \
+         is unschedulable; the wiring slice must move it to SIGNED_OBJECT_REGISTRY with a golden \
+         fixture and a DOMAIN_TAGS.md row",
     ),
     (
         "WebAuthnAssertion",

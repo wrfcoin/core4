@@ -82,6 +82,9 @@ impl State {
             RecordGenesisEmissionConfig { config } => {
                 config.faucet_address.as_ref().is_some_and(protected)
             },
+            ApplyProducerSetChangeTx { payload, .. } => {
+                payload.envelope.change.members.iter().any(|m| identity(&m.payout_address) || PublicKey::from_bytes(&m.public_key).ok().is_some_and(|k| protected(&Address::from_public_key(&k))))
+            },
             ApplyProducerSetChange { change, .. } => {
                 change.members.iter().any(|m| identity(&m.payout_address) || PublicKey::from_bytes(&m.public_key).ok().is_some_and(|k| protected(&Address::from_public_key(&k))))
             },
@@ -194,6 +197,8 @@ impl State {
             | LeaveMiningPool { .. }
             | SetLowQualityStreak { .. }
             | ApplySessionKeyAction { .. }
+            // Writes only `nfts`; never an account.
+            | ApplyNftAction { .. }
             // A score writes no account. A bucket close mints to forecasters
             // it reads from state; it refuses a protected account itself
             // (`State::close_forecast_buckets`).
@@ -206,7 +211,9 @@ impl State {
             | BeginNodeServiceBlock { .. }
             | ApplyNodeBondLifecycle { .. }
             | ApplyNodeServiceBatch { .. }
-            | ApplyNodeFraudReport { .. } => false,
+            | ApplyNodeFraudReport { .. }
+            // Rewrites the producer-set history only; never an account.
+            | ApplyEquivocationEvidence { .. } => false,
         };
         if forbidden {
             return Err(StateError::Governance("SP_NODE_ESCROW_PROTECTED".into()));

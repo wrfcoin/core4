@@ -117,6 +117,7 @@ pub fn check_case<T: DomainSeparated + Serialize + DeserializeOwned>(case: &Valu
         case["preimage_v1_hex"].as_str().expect("v1"),
         "{kind}: V1 preimage drifted — pre-cut signers are broken"
     );
+    assert_native_domains(&golden, kind);
     let preimage_v2 = golden.signing_preimage_for(&identity, SigningProtocolVersion::V2);
     assert_eq!(
         hex::encode(&preimage_v2),
@@ -150,7 +151,7 @@ pub fn check_case<T: DomainSeparated + Serialize + DeserializeOwned>(case: &Valu
     );
 }
 
-fn money_path_preimage(case: &Value, input_key: &str) -> Vec<u8> {
+pub fn money_path_preimage(case: &Value, input_key: &str) -> Vec<u8> {
     let input = &case[input_key];
     let s = |k: &str| input[k].as_str().unwrap_or_else(|| panic!("{input_key}.{k}"));
     match case["kind"].as_str().expect("kind") {
@@ -608,6 +609,26 @@ pub fn check_money_path_case(case: &Value) {
     );
     assert_eq!(pk.to_hex(), case["signer_public_key_hex"].as_str().expect("pk"));
 
+    // Recovery uses process identity and has its own isolated test.
+    if !kind.starts_with("account_recovery_") {
+        let bytes = |id: &str, network: &str| {
+            let mut row = case.clone();
+            assert!(row["input"]["chain_id"].is_string(), "{kind}");
+            row["input"]["chain_id"] = Value::from(id);
+            if row["input"]["network_id"].is_string() {
+                row["input"]["network_id"] = Value::from(network);
+            }
+            money_path_preimage(&row, "input")
+        };
+        let target = bytes("111", "mainnet");
+        for other in [bytes("888", "testnet"), bytes("wrfcoin-main", "mainnet")] {
+            for (source, destination) in [(&target, &other), (&other, &target)] {
+                let signed = sk.sign(source);
+                assert!(pk.verify(source, &signed), "{kind}");
+                assert!(!pk.verify(destination, &signed), "{kind}");
+            }
+        }
+    }
     let preimage = money_path_preimage(case, "input");
     assert_eq!(
         hex::encode(&preimage),
@@ -642,7 +663,11 @@ pub fn check_case_by_kind(case: &Value) {
     if case["frame"].as_str() == Some("money_path_v2") {
         return check_money_path_case(case);
     }
-    match case["kind"].as_str().expect("kind") {
+    let kind = case["kind"].as_str().expect("kind");
+    if matches!(kind, "ForecastVerificationReceipt" | "NodeServiceReceipt" | "OracleAttestation") {
+        assert_receipt_domains(case, kind);
+    }
+    match kind {
         "Transaction" => check_case::<Transaction>(case),
         "BlockHeader" => check_case::<Block>(case),
         "SlashingEvidence" => check_case::<SlashingReportPayload>(case),
@@ -654,5 +679,61 @@ pub fn check_case_by_kind(case: &Value) {
         "ComputeReceipt" => check_case::<ComputeReceipt>(case),
         "ForecastVerificationReceipt" => check_case::<ForecastVerificationReceipt>(case),
         other => panic!("fixture carries unknown kind {other:?} — no harness drives it"),
+    }
+}
+
+
+/// Hold the production object fixed across both networks. Include the
+/// historical V1 verifier without claiming V1 binds two different networks.
+pub fn assert_native_domains<T: DomainSeparated>(golden: &T, kind: &str) {
+    let (sk, pk) = keypair(12_012);
+    let native = ChainIdentity::new("111", "mainnet");
+    for other in [ChainIdentity::new("888", "testnet"), ChainIdentity::new("wrfcoin-main", "mainnet")] {
+        for version in [SigningProtocolVersion::V1, SigningProtocolVersion::V2] {
+            let local = sk.sign(&golden.signing_preimage_for(&native, SigningProtocolVersion::V2));
+            let foreign = sk.sign(&golden.signing_preimage_for(&other, version));
+            assert!(verify_domain_for(&pk, golden, &local, &native, SigningProtocolVersion::V2));
+            assert!(verify_domain_for(&pk, golden, &foreign, &other, version));
+            assert!(!verify_domain_for(&pk, golden, &local, &other, version), "{kind}");
+            assert!(!verify_domain_for(&pk, golden, &foreign, &native, SigningProtocolVersion::V2), "{kind}");
+        }
+    }
+}
+
+fn assert_receipt_domains(case: &Value, kind: &str) {
+    use wrfcoin_forecast_score::blockchain::ChainBinding;
+    use wrfcoin_shared_protocol::consensus::node_service_receipt::{NodeServiceReceipt, SignedNodeServiceReceipt};
+    let (sk, pk) = keypair(357);
+    let native = ChainIdentity::new("111", "mainnet");
+    for other in [ChainIdentity::new("888", "testnet"), ChainIdentity::new("wrfcoin-main", "mainnet")] {
+        for (src, dst) in [(&native, &other), (&other, &native)] {
+            match kind {
+                "ForecastVerificationReceipt" => {
+                    let mut r: ForecastVerificationReceipt = serde_json::from_value(case["input"].clone()).unwrap();
+                    r.oracle_id = pk.to_hex();
+                    let expected = ChainBinding::new(src.chain_id.clone(), src.network_id.clone()).unwrap();
+                    let wrong = ChainBinding::new(dst.chain_id.clone(), dst.network_id.clone()).unwrap();
+                    r.signature = Some(sk.sign(r.signing_message_with(&expected).as_bytes()).to_hex());
+                    assert!(r.has_valid_signature_with(&expected));
+                    assert!(!r.has_valid_signature_with(&wrong));
+                }
+                "NodeServiceReceipt" => {
+                    let mut r: NodeServiceReceipt = serde_json::from_value(case["input"].clone()).unwrap();
+                    r.consumer_pubkey = pk.as_bytes().try_into().unwrap();
+                    let signed = SignedNodeServiceReceipt::sign(r, &sk, src, SigningProtocolVersion::V2);
+                    assert!(signed.verify_signature(src, SigningProtocolVersion::V2).is_ok());
+                    assert!(signed.verify_signature(dst, SigningProtocolVersion::V2).is_err());
+                }
+                "OracleAttestation" => {
+                    let r: OracleAttestationPayload = serde_json::from_value(case["input"].clone()).unwrap();
+                    let original = r.canonical_signing_message_with_domain(&src.chain_id, &src.network_id);
+                    let wrong = r.canonical_signing_message_with_domain(&dst.chain_id, &dst.network_id);
+                    let signed = sk.sign(original.as_bytes());
+                    assert!(pk.verify(original.as_bytes(), &signed));
+                    assert!(!pk.verify(wrong.as_bytes(), &signed));
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 }

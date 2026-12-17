@@ -4,6 +4,8 @@ pub mod authorization;
 /// Canonical subjects only; native transaction routing is not yet enabled.
 pub mod native_smart_accounts;
 pub mod passkey;
+/// A passkey wallet owns a station (unscheduled `passkey_station_owner`).
+pub mod passkey_station;
 pub mod paymaster;
 pub mod recovery;
 pub mod security_key;

@@ -26,7 +26,7 @@ mod tests {
         crate::helpers::test_env::isolated_chain_domain(
             name,
             "wrfcoin-main",
-            "mainnet",
+            "dev",
             "0x2727272727272727272727272727272727272727",
             "none",
         )
@@ -115,6 +115,8 @@ mod tests {
             state.clone(),
             web::Json(MineBlockRequest {
                 miner_address: MINER.into(),
+                expected_parent: None,
+                expected_parent_height: None,
             }),
             Some(&fault),
         )
@@ -231,6 +233,8 @@ mod tests {
             state.clone(),
             web::Json(MineBlockRequest {
                 miner_address: MINER.into(),
+                expected_parent: None,
+                expected_parent_height: None,
             }),
             Some(&ctrl),
         );
@@ -299,6 +303,8 @@ mod tests {
             state.clone(),
             web::Json(MineBlockRequest {
                 miner_address: MINER.into(),
+                expected_parent: None,
+                expected_parent_height: None,
             }),
             Some(&ctrl),
         )

@@ -31,3 +31,12 @@ groups:
         annotations:
           summary: 'A proposer omitted locally visible sufficient-fee transactions'
           description: 'This is a local, probabilistic censorship signal: compare independent nodes before attributing intent.'
+
+      - alert: WrfcoinP2pPingClose
+        expr: increase(wrfcoin_p2p_ping_closes_total[5m]) > 0
+        labels:
+          severity: warning
+          category: network
+        annotations:
+          summary: 'P2P ping failure triggered a connection close on {{ $labels.instance }}'
+          description: 'Check peer recovery and runtime stalls. A close request does not confirm a redial.'

@@ -14,6 +14,14 @@
 //! these public keys in an operator tool: a proof against a copy would not
 //! prove possession of the keys genesis actually seeds.
 //!
+//! # Chain 888 does not use these values
+//!
+//! These are the compiled **pre-888** defaults. A chain-888 node takes its producer set from
+//! `WRFCOIN_GENESIS_PRODUCER_SET`: infra `testnet/cut-pins.env`, and `packaging/windows/chain-888.conf` here. Consensus
+//! checks each coinbase against that set. On 888, `n5-node-a` is paid at
+//! `0x19147ee4e2057669db0d9ff98559266ebbff8cf9`, not the address below; the keys and the other two seats are the same.
+//! Copy producer pins for a running chain from that chain's genesis producer set, never from this file.
+//!
 //! # The roster is three hosts (core4#2971, ratified on #2976 A1)
 //!
 //! node host + this workstation + mango mac mini. The set is pinned from genesis at

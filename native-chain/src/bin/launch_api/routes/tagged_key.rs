@@ -141,6 +141,16 @@ pub async fn submit_tagged_key_upgrade(
                 ),
             );
         }
+        // Same refusal as state apply: a node bond owner signs bond and
+        // receipt steps with the classical key the upgrade would retire.
+        if chain.state.owns_node_bond(&account) {
+            return envelope_error(
+                &req,
+                StatusCode::CONFLICT,
+                "TAGGED_KEY_UPGRADE_NODE_BOND",
+                "this account owns a node bond; withdraw it before upgrading the account key",
+            );
+        }
         let mut scratch = BTreeMap::new();
         if let Some(existing) = chain.state.authorization_declarations.get(&account) {
             scratch.insert(account, existing.clone());

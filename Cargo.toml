@@ -30,6 +30,7 @@ exclude = [
     "src-tauri",
     "fuzz",
     "shared-protocol/fuzz",
+    "vendor/cryptoki",
 ]
 
 [workspace.package]
@@ -114,3 +115,11 @@ debug = true
 [profile.release-checked]
 inherits = "release"
 overflow-checks = true
+
+# cryptoki 0.7.0 as published, plus one constructor (`Pkcs11::new_from_loaded`,
+# marked WRFCOIN-PATCH) so the PKCS#11 signer opens its module exactly once and a
+# library that is not a PKCS#11 module is an error instead of a panic. See
+# vendor/cryptoki/Cargo.toml. No released cryptoki (through 0.12) has such a
+# constructor.
+[patch.crates-io]
+cryptoki = { path = "vendor/cryptoki" }

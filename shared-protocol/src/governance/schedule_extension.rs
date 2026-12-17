@@ -246,6 +246,26 @@ impl FeatureScheduleExtension {
                 feature: pair[0].to_string(),
             });
         }
+        // Preserve historical 777 artifacts. Both current native networks
+        // require the pair even when admission is bypassed during replay.
+        if matches!((self.chain_id.as_str(), self.network_id.as_str()),
+            (crate::crypto::mainnet::CHAIN_ID, "mainnet") | ("888", "testnet"))
+        {
+            self.check_fee_pair()?;
+        }
+        Ok(())
+    }
+
+    fn check_fee_pair(&self) -> Result<(), ScheduleExtensionError> {
+        let height = |name: &str| self.entries.iter()
+            .find(|entry| entry.feature == name).map(|entry| entry.activation_height);
+        let sponsor = height("paymaster");
+        let burn = height("transfer_fee_burn");
+        if sponsor != burn {
+            return Err(ScheduleExtensionError::FeatureNotSchedulable {
+                feature: if sponsor.is_some() { "paymaster" } else { "transfer_fee_burn" }.into(),
+            });
+        }
         Ok(())
     }
 
@@ -1090,6 +1110,7 @@ pub fn check_admission_policy(
     extension: &FeatureScheduleExtension,
     node_genesis_hash: Option<&str>,
 ) -> Result<(), ScheduleExtensionError> {
+    extension.check_fee_pair()?;
     // The faucet-binding family first: known to the binary or not, a name
     // with the prefix is admitted only under a row for THIS chain instance.
     for entry in &extension.entries {
@@ -1323,6 +1344,7 @@ pub struct ScheduleExtensionAuthority {
     genesis_hash: String,
     allowlist: Vec<String>,
     node_timing: Option<(u64, u64)>,
+    service_keys: Option<[String; 2]>,
 }
 
 impl ScheduleExtensionAuthority {
@@ -1450,6 +1472,11 @@ pub fn install_bond_admission_pin_for_tests(genesis_hash: &str, keys: Vec<String
 /// `genesis_hash`; empty when none is. Answers whether or not the feature is
 /// active: consensus callers gate it on the carrying height.
 pub fn bond_admission_keys(genesis_hash: &str) -> Vec<String> {
+    if let Some(keys) = schedule_extension_authority()
+        .filter(|a| a.genesis_hash() == genesis_hash).and_then(|a| a.service_keys.as_ref())
+    {
+        return vec![keys[0].clone()];
+    }
     #[cfg(any(test, feature = "consensus-test-hooks"))]
     if let Some((genesis, keys)) = TEST_BOND_ADMISSION_PIN.get() {
         if genesis == genesis_hash {
@@ -1527,6 +1554,11 @@ pub fn install_station_registrar_pin_for_tests(genesis_hash: &str, keys: Vec<Str
 /// hash is `genesis_hash`; empty when none is. Answers whether or not the
 /// feature is active: consensus callers gate it on the carrying height.
 pub fn station_registrar_keys(genesis_hash: &str) -> Vec<String> {
+    if let Some(keys) = schedule_extension_authority()
+        .filter(|a| a.genesis_hash() == genesis_hash).and_then(|a| a.service_keys.as_ref())
+    {
+        return vec![keys[1].clone()];
+    }
     #[cfg(any(test, feature = "consensus-test-hooks"))]
     if let Some((genesis, keys)) = TEST_STATION_REGISTRAR_PIN.get() {
         if genesis == genesis_hash {
@@ -1576,18 +1608,26 @@ pub fn authority_from_genesis(
             genesis_hash: row.genesis_hash.into(),
             allowlist: pin.keys.iter().map(|k| k.to_string()).collect(),
             node_timing: None,
+            service_keys: None,
         });
     }
     let block = block1?;
+    use crate::crypto::mainnet;
+    let network = block.metadata.get(cb::GENESIS_NETWORK_ID_KEY)?;
+    let main = mainnet::matches(block.metadata.get(cb::GENESIS_CHAIN_ID_KEY)?, network);
     if block.height != 1 || block.calculate_hash().to_hex() != block1_hash
-        || block.metadata.get(cb::GENESIS_NETWORK_ID_KEY)?.as_str() != "testnet"
+        || (!main && network != "testnet")
         || block.metadata.get(cb::GENESIS_CHAIN_ID_KEY)?.as_str() == "777" {
         return None;
     }
     cb::validate_testnet_genesis(block).ok()?;
     Some(ScheduleExtensionAuthority {
         chain_id: block.metadata.get(cb::GENESIS_CHAIN_ID_KEY)?.clone(),
-        network_id: "testnet".into(), genesis_hash: block1_hash.into(),
+        network_id: network.clone(), genesis_hash: block1_hash.into(),
+        service_keys: if main {
+            Some([block.metadata.get(mainnet::ADMISSION_KEYS)?.clone(),
+                  block.metadata.get(mainnet::REGISTRAR_KEYS)?.clone()])
+        } else { None },
         allowlist: cb::genesis_schedule_governance_keys(block).ok()?,
         node_timing: if block.metadata.contains_key(cb::GENESIS_NODE_EPOCH_KEY) { Some((512, 512)) } else { None },
     })
@@ -1611,6 +1651,7 @@ pub fn install_schedule_extension_authority_for_tests(
         genesis_hash: genesis_hash.to_string(),
         allowlist,
         node_timing: None,
+        service_keys: None,
     })
 }
 

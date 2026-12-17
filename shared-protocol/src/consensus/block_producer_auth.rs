@@ -213,8 +213,149 @@ pub fn block_producer_signing_digest(
     identity: &ChainIdentity,
     version: SigningProtocolVersion,
 ) -> [u8; 32] {
-    let preimage = block_producer_preimage(block, producer_pubkey, identity, version);
+    // `producer_equivocation_v1`: from its activation the producer signs the
+    // compact header commitment, so two signed headers fit in an evidence
+    // transaction whatever the block size. Below it, the full body as before.
+    let preimage = if header_commitment_signing_active(block.height) {
+        header_commitment_preimage(
+            &header_commitment_body(&HeaderCommitment::of(block, producer_pubkey)),
+            identity,
+            version,
+        )
+    } else {
+        block_producer_preimage(block, producer_pubkey, identity, version)
+    };
     *crate::crypto::hash::hash_bytes(&preimage).as_bytes()
+}
+
+/// Whether producers sign the compact header commitment at `height`
+/// (`producer_equivocation_v1`). Below it they sign the full block body.
+pub fn header_commitment_signing_active(height: u64) -> bool {
+    crate::crypto::chain_binding::feature_active(
+        crate::crypto::chain_binding::ConsensusFeature::ProducerEquivocationV1,
+        height,
+    )
+}
+
+/// Marker that opens a [`header_commitment_body`]. As a length-prefixed field
+/// its 8-byte length is 34, so byte 4 of the body is 0; byte 4 of a full
+/// `Block::canonical_body` is always 0x20 (the length of the 32-byte parent
+/// hash after the 4-byte version), so the two bodies can never be equal.
+pub const HEADER_COMMITMENT_MARKER: &[u8] = b"wrfcoin.block_header_commitment.v1";
+
+/// What a producer signs from `producer_equivocation_v1`: the header fields,
+/// the producer key, and fixed-size commitments to the transaction-hash list
+/// and the metadata (each SHA3-256 of exactly the bytes the full body carries
+/// for them).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderCommitment {
+    pub version: u32,
+    pub prev_block_hash: [u8; 32],
+    pub height: u64,
+    pub difficulty: u32,
+    pub nonce: u64,
+    pub timestamp_millis: i64,
+    pub producer_pubkey: [u8; 32],
+    pub tx_list_hash: [u8; 32],
+    pub metadata_hash: [u8; 32],
+}
+
+impl HeaderCommitment {
+    /// The commitment of `block` under `producer_pubkey`.
+    pub fn of(block: &Block, producer_pubkey: &[u8; 32]) -> Self {
+        use crate::crypto::domain_impls::BodyBuilder;
+        let tx_list = BodyBuilder::new()
+            .seq_field(block.transactions.iter().map(|tx| tx.calculate_hash().as_bytes().to_vec()))
+            .finish();
+        let metadata = BodyBuilder::new()
+            .sorted_map_field(block.metadata.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .finish();
+        Self {
+            version: block.version,
+            prev_block_hash: *block.prev_block_hash.as_bytes(),
+            height: block.height,
+            difficulty: block.difficulty,
+            nonce: block.nonce,
+            timestamp_millis: block.timestamp.timestamp_millis(),
+            producer_pubkey: *producer_pubkey,
+            tx_list_hash: *crate::crypto::hash::hash_bytes(&tx_list).as_bytes(),
+            metadata_hash: *crate::crypto::hash::hash_bytes(&metadata).as_bytes(),
+        }
+    }
+}
+
+/// The canonical body of a [`HeaderCommitment`].
+pub fn header_commitment_body(c: &HeaderCommitment) -> Vec<u8> {
+    crate::crypto::domain_impls::BodyBuilder::new()
+        .bytes_field(HEADER_COMMITMENT_MARKER)
+        .u32_field(c.version)
+        .bytes_field(&c.prev_block_hash)
+        .u64_field(c.height)
+        .u32_field(c.difficulty)
+        .u64_field(c.nonce)
+        .i64_field(c.timestamp_millis)
+        .bytes_field(&c.producer_pubkey)
+        .bytes_field(&c.tx_list_hash)
+        .bytes_field(&c.metadata_hash)
+        .finish()
+}
+
+/// The preimage a producer signs (hashed) from `producer_equivocation_v1`,
+/// under the block domain tag and the chain identity and version frame.
+pub fn header_commitment_preimage(
+    body: &[u8],
+    identity: &ChainIdentity,
+    version: SigningProtocolVersion,
+) -> Vec<u8> {
+    domain_preimage_bound(BLOCK_PRODUCER_DOMAIN_TAG, identity, version, body)
+}
+
+/// A producer's durable signing watermark (`producer_equivocation_v1`).
+///
+/// Two differently signed blocks at one height from one producer key are
+/// slashable evidence, so an honest producer must never sign twice at a height,
+/// including across a reorg or a restart. Before signing, the producer calls
+/// [`Self::reserve`] with the height and the 32-byte digest it is about to
+/// sign; the guard durably records the pair and refuses a lower height, or the
+/// same height with a different digest. Re-signing the identical digest is
+/// allowed (idempotent). The node's implementation persists in its database
+/// (the same pattern as the BFT vote watermark).
+pub trait ProducerSigningGuard: Send + Sync {
+    fn reserve(&self, height: u64, digest: [u8; 32]) -> anyhow::Result<()>;
+}
+
+/// The watermark rule every [`ProducerSigningGuard`] applies, given the last
+/// reserved `(height, digest)`.
+pub fn check_signing_watermark(last: Option<(u64, [u8; 32])>, height: u64, digest: [u8; 32]) -> anyhow::Result<()> {
+    match last {
+        Some((h, _)) if height < h => Err(anyhow::anyhow!(
+            "SP_CONS_PRODUCER_WATERMARK: refusing to sign at height {height} below the last signed height {h}"
+        )),
+        Some((h, d)) if height == h && digest != d => Err(anyhow::anyhow!(
+            "SP_CONS_PRODUCER_WATERMARK: refusing to sign a second, different block at height {height}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// An in-memory [`ProducerSigningGuard`] (tests and tools; not durable).
+#[derive(Default)]
+pub struct MemoryProducerSigningGuard(std::sync::Mutex<Option<(u64, [u8; 32])>>);
+
+impl std::fmt::Debug for MemoryProducerSigningGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MemoryProducerSigningGuard")
+    }
+}
+
+impl ProducerSigningGuard for MemoryProducerSigningGuard {
+    fn reserve(&self, height: u64, digest: [u8; 32]) -> anyhow::Result<()> {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        check_signing_watermark(*last, height, digest)?;
+        *last = Some((height, digest));
+        Ok(())
+    }
 }
 
 /// Produce a producer attestation over `block` using `signer` as the producer

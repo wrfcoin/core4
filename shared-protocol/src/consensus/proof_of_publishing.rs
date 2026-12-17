@@ -182,6 +182,19 @@ enum ConsensusInvariantError {
 }
 
 const MULTIDOMAIN_DOMAIN_KEY: &str = "domain";
+
+/// Producer selection only (no block-validity change): the most transaction
+/// bytes (`Transaction::size`, JSON) this node packs into one block.
+///
+/// A block reaches the other producers through block sync, whose frames are
+/// capped at 16 MiB (bincode, `p2p::sync::MAX_SYNC_MESSAGE_BYTES`). A
+/// governance-routed transaction is carried twice, once in the body and once
+/// inside the `governance_transitions` metadata, so the pack loop counts its
+/// bytes twice; 14 MiB of counted bytes leaves 2 MiB of the frame for the
+/// header and the other metadata. `MAX_BLOCK_SIZE` (32 MiB) stays the declared
+/// ceiling; blocks from peers are not checked against this.
+pub const PRODUCER_MAX_PACK_BYTES: usize = 14 * 1024 * 1024;
+const _: () = assert!(PRODUCER_MAX_PACK_BYTES <= MAX_BLOCK_SIZE);
 const MULTIDOMAIN_SCHEMA_VERSION_KEY: &str = "schema_version";
 const MULTIDOMAIN_BACKEND_READY_KEY: &str = "pipeline.backend39_ready";
 const MULTIDOMAIN_STORAGE_READY_KEY: &str = "pipeline.storage_providers6_ready";
@@ -980,15 +993,39 @@ pub fn genesis_emission_partition(height: u64, config: Option<&crate::crypto::ch
     config.map_or_else(|| EmissionPartition::at_height(height, None), |c| c.emission_partition(height))
 }
 
+/// Mainnet uses the parent state, never producer timestamps. 365.25 days
+/// gives exactly 800 WRF at full headroom and the initial 14,400 s target.
+/// Bounded product <= 2.1e15 * 1,753,200 * 14,400 < 2^86.
+pub fn partition_for_parent(
+    height: u64, config: Option<&crate::crypto::chain_binding::GenesisEmissionConfig>,
+    headroom: impl FnOnce() -> (u128, u128),
+) -> EmissionPartition {
+    if !config.is_some_and(|c| c.uses_headroom()) {
+        return genesis_emission_partition(height, config);
+    }
+    let (first, reserve) = headroom();
+    let (base, tail) = super::mainnet_supply::budgets(height, first, reserve);
+    EmissionPartition::from_emission(base + tail, None)
+}
+
 pub fn genesis_coinbase_allowance(height: u64, config: Option<&crate::crypto::chain_binding::GenesisEmissionConfig>) -> u128 {
-    let partition = genesis_emission_partition(height, config);
+    partition_coinbase(genesis_emission_partition(height, config), config)
+}
+
+fn partition_coinbase(partition: EmissionPartition, config: Option<&crate::crypto::chain_binding::GenesisEmissionConfig>) -> u128 {
+    // Keep the authenticated output for producer identity. Settlement is
+    // the sole producer credit, including on empty-liveness blocks.
+    if config.is_some_and(|c| c.uses_headroom()) { return 0; }
     partition.emission().min(partition.slice(EmissionRole::Contribution)
         * COINBASE_CONTRIBUTION_SHARE_BPS / EMISSION_SHARE_BPS_DENOMINATOR)
 }
 
 pub fn genesis_contribution_decision_base(height: u64, config: Option<&crate::crypto::chain_binding::GenesisEmissionConfig>) -> u128 {
-    let partition = genesis_emission_partition(height, config);
-    partition.slice(EmissionRole::Contribution).saturating_sub(genesis_coinbase_allowance(height, config))
+    partition_decision_base(genesis_emission_partition(height, config), config)
+}
+
+pub(crate) fn partition_decision_base(partition: EmissionPartition, config: Option<&crate::crypto::chain_binding::GenesisEmissionConfig>) -> u128 {
+    partition.slice(EmissionRole::Contribution).saturating_sub(partition_coinbase(partition, config))
         * EMISSION_SHARE_BPS_DENOMINATOR / MAX_COMBINED_MULTIPLIER_BPS
 }
 
@@ -1147,6 +1184,10 @@ pub struct EmissionPartitionLedger {
     reserved: [u128; EMISSION_ROLE_COUNT],
     #[serde(skip)]
     cached_supply: Option<u128>,
+    /// Block-local credit counter. Only paid station decisions count, even
+    /// if forecast credits share the partition. Rebuilt during block replay.
+    #[serde(skip)]
+    pub(crate) station_minted: u128,
 }
 
 impl EmissionPartitionLedger {
@@ -1158,6 +1199,7 @@ impl EmissionPartitionLedger {
             spent: [0u128; EMISSION_ROLE_COUNT],
             reserved: [0u128; EMISSION_ROLE_COUNT],
             cached_supply: None,
+            station_minted: 0,
         }
     }
 
@@ -1171,6 +1213,7 @@ impl EmissionPartitionLedger {
             spent: [0u128; EMISSION_ROLE_COUNT],
             reserved: [0u128; EMISSION_ROLE_COUNT],
             cached_supply: None,
+            station_minted: 0,
         }
     }
 
@@ -1370,16 +1413,16 @@ pub struct EmissionForTests<'a>(&'a crate::blockchain::state::State);
 #[cfg(any(test, feature = "test-support"))]
 impl EmissionForTests<'_> {
     pub fn per_user_emission_cap(&self, height: u64) -> u128 {
-        genesis_contribution_decision_base(height, self.0.genesis_emission_config.as_ref()) * PER_USER_WINDOW_MAX_DECISIONS
+        partition_decision_base(self.0.partition_at(height), self.0.genesis_emission_config.as_ref()) * PER_USER_WINDOW_MAX_DECISIONS
     }
     pub fn coinbase_allowance(&self, height: u64) -> u128 {
-        genesis_coinbase_allowance(height, self.0.genesis_emission_config.as_ref())
+        partition_coinbase(self.0.partition_at(height), self.0.genesis_emission_config.as_ref())
     }
     pub fn contribution_reward_allowance(&self, height: u64) -> u128 {
-        genesis_emission_partition(height, self.0.genesis_emission_config.as_ref()).slice(EmissionRole::Contribution) - genesis_coinbase_allowance(height, self.0.genesis_emission_config.as_ref())
+        self.0.partition_at(height).slice(EmissionRole::Contribution) - partition_coinbase(self.0.partition_at(height), self.0.genesis_emission_config.as_ref())
     }
     pub fn contribution_decision_base(&self, height: u64) -> u128 {
-        genesis_contribution_decision_base(height, self.0.genesis_emission_config.as_ref())
+        partition_decision_base(self.0.partition_at(height), self.0.genesis_emission_config.as_ref())
     }
 }
 
@@ -2319,6 +2362,12 @@ struct BlockTxValidationAccumulators {
     feeless_tx_count: usize,
     node_bond_lifecycle_count: usize,
     session_key_action_count: usize,
+    /// `ProducerSetChange` transactions seen so far (`producer_set_change_v1`).
+    producer_set_change_count: usize,
+    /// `EquivocationEvidence` transactions seen so far.
+    equivocation_evidence_count: usize,
+    /// `NftAction` transactions seen so far (`nft_mutation_v1`).
+    nft_action_count: usize,
     /// Advisory-governance proposals seen so far (`advisory_governance`).
     advisory_proposal_count: usize,
     /// Forecast score transactions seen so far (`forecast_late_score`).
@@ -2865,6 +2914,9 @@ pub struct ProofOfPublishing {
     /// (`producer_sig` empty), which the verifier admits only below the
     /// activation height. Mirrors `zk_verifier`'s inject-at-startup pattern.
     producer_signer: Option<Arc<dyn crate::crypto::signer::BlockSigner>>,
+    /// Durable signing watermark (`producer_equivocation_v1`): consulted
+    /// before every block signature while the feature is in force.
+    producer_signing_guard: Option<Arc<dyn crate::consensus::block_producer_auth::ProducerSigningGuard>>,
 
     /// The oracle posture to declare in block 1 (#2523), as the canonical
     /// `(oracle_set, oracle_quorum)` metadata encoding.
@@ -2891,6 +2943,8 @@ pub struct ProofOfPublishing {
     /// Cut input written into block 1 only. Replay reads the recorded value.
     genesis_faucet_address: Option<Address>,
     genesis_policy_metadata: std::collections::BTreeMap<String, String>,
+    verification_producer_keys: Option<String>,
+    verification_headroom: Option<(u128, u128)>,
     verification_genesis: Option<crate::crypto::chain_binding::GenesisEmissionConfig>,
 
     /// Forecast manifest verifier (trait object to keep execution-engine deps out of shared-protocol).
@@ -2920,6 +2974,48 @@ pub fn hold_after_first_prune_for_tests(ids: Vec<Hash>) {
 #[cfg(any(test, feature = "consensus-test-hooks"))]
 fn held_after_first_prune_for_tests() -> Vec<Hash> {
     HELD_AFTER_FIRST_PRUNE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Whether a PoP staging step recomputes the full state root after its batch
+/// (r4.8 replay speed).
+///
+/// One `recalculate_state_root` is `O(state)` (about 0.1 s at h53k on chain
+/// 888) and the follower used to run 6–8 per block, of which only the one in
+/// `apply_block_finalization` is ever read. `Deferred` skips the recompute and
+/// leaves `state_root` stale; it is only for states that are dropped, read
+/// for non-root views, or finalized next. The mutations are identical in both
+/// modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootRecompute {
+    Now,
+    Deferred,
+}
+
+impl RootRecompute {
+    fn apply_batch<I>(self, state: &mut State, transitions: I) -> std::result::Result<(), crate::blockchain::state::StateError>
+    where
+        I: IntoIterator<Item = StateTransition>,
+    {
+        match self {
+            Self::Now => state.apply_transitions_batch(transitions),
+            Self::Deferred => state.apply_transitions_batch_deferring_root(transitions),
+        }
+    }
+
+    fn apply_batch_at_height<I>(
+        self,
+        state: &mut State,
+        height: u64,
+        transitions: I,
+    ) -> std::result::Result<(), crate::blockchain::state::StateError>
+    where
+        I: IntoIterator<Item = StateTransition>,
+    {
+        match self {
+            Self::Now => state.apply_transitions_batch_at_height(height, transitions),
+            Self::Deferred => state.apply_transitions_batch_at_height_deferring_root(height, transitions),
+        }
+    }
 }
 
 impl ProofOfPublishing {
@@ -3167,10 +3263,13 @@ impl ProofOfPublishing {
             clock: Arc::new(SystemClock),
             zk_verifier: Arc::new(crate::consensus::zk_verification::RejectAllZkVerifier),
             producer_signer: None,
+            producer_signing_guard: None,
             genesis_oracle_declaration: None,
             producer_payout_address: None,
             genesis_faucet_address: None,
             genesis_policy_metadata: Default::default(),
+            verification_producer_keys: None,
+            verification_headroom: None,
             verification_genesis: None,
             forecast_verifier: Arc::new(
                 crate::consensus::forecast_verification::BaselineForecastVerifier,
@@ -3303,6 +3402,15 @@ impl ProofOfPublishing {
 
     /// Inject the producer signer (#2290) at startup, so `create_next_block`
     /// authenticates the blocks it produces. Mirrors [`Self::set_zk_verifier`].
+    /// Install the durable producer signing watermark
+    /// ([`crate::consensus::block_producer_auth::ProducerSigningGuard`]).
+    pub fn set_producer_signing_guard(
+        &mut self,
+        guard: Arc<dyn crate::consensus::block_producer_auth::ProducerSigningGuard>,
+    ) {
+        self.producer_signing_guard = Some(guard);
+    }
+
     pub fn set_producer_signer(
         &mut self,
         signer: Arc<dyn crate::crypto::signer::BlockSigner>,
@@ -3384,8 +3492,12 @@ impl ProofOfPublishing {
         self.genesis_policy_metadata = metadata;
     }
 
-    pub fn set_verification_genesis(&mut self, config: Option<crate::crypto::chain_binding::GenesisEmissionConfig>) {
-        self.verification_genesis = config;
+    pub fn set_verification_parent(&mut self, state: &State) {
+        self.verification_producer_keys = if state.genesis_emission_config.is_none() {
+            crate::crypto::mainnet::producer_keys(state)
+        } else { None };
+        self.verification_genesis = state.genesis_emission_config.clone();
+        self.verification_headroom = state.mainnet_supply().map(|s| (s.never_issued, s.reissuable));
     }
 
     pub fn set_genesis_faucet_address(&mut self, address: Address) {
@@ -3540,6 +3652,23 @@ impl ProofOfPublishing {
     /// production fails loudly rather than emitting an unsigned block peers reject.
     pub fn attach_producer_signature(&self, block: &mut Block) -> Result<()> {
         if let Some(signer) = self.producer_signer.as_ref() {
+            // `producer_equivocation_v1`: reserve (height, digest) in the
+            // durable watermark BEFORE signing, so this node never signs two
+            // different blocks at one height (restart and reorg included).
+            // A node with no watermark configured refuses to sign while the
+            // feature is in force. Inactive, nothing is read or written.
+            if feature_active(ConsensusFeature::ProducerEquivocationV1, block.height) {
+                let digest = crate::consensus::block_producer_auth::block_producer_signing_digest(
+                    block,
+                    &block.producer_pubkey,
+                    crate::crypto::chain_binding::ChainIdentity::active(),
+                    protocol_version_at(block.height),
+                );
+                let guard = self.producer_signing_guard.as_ref().ok_or_else(|| {
+                    anyhow!("SP_CONS_PRODUCER_WATERMARK: no producer signing watermark is configured")
+                })?;
+                guard.reserve(block.height, digest)?;
+            }
             let attestation = crate::consensus::block_producer_auth::attest_block_producer(
                 block,
                 signer.as_ref(),
@@ -3699,6 +3828,11 @@ impl ProofOfPublishing {
         // blocks), never the producer's ambient identity.
         let mut genesis_header = Block::new(3, chain.tip, Vec::new(), self.difficulty, next_height);
         self.stamp_genesis_chain_metadata(&mut genesis_header);
+        if next_height == 1 && genesis_header.metadata.get("chain_id").is_some_and(|id| id == crate::crypto::mainnet::CHAIN_ID) {
+            let keys = crate::crypto::mainnet::producer_keys(&chain.state)
+                .ok_or_else(|| anyhow!("mainnet requires all three producer seats"))?;
+            genesis_header.metadata.insert(crate::crypto::mainnet::PRODUCER_KEYS.into(), keys);
+        }
         if let Err(reason) = crate::crypto::chain_binding::validate_testnet_genesis(&genesis_header) {
             return Err(Self::refuse("SP_CONS_BLOCK_ONE_POLICY", next_height,
                 anyhow!("SP_CONS_BLOCK_ONE_POLICY: {reason}")));
@@ -3745,7 +3879,12 @@ impl ProofOfPublishing {
         //
         // Verification uses the same recorded genesis budget as an upper bound;
         // the ledger enforces the tighter role slice.
-        let block_reward = genesis_coinbase_allowance(next_height, genesis_emission_config.as_ref()).min(remaining_supply) as u64;
+        let block_reward = partition_coinbase(
+            partition_for_parent(next_height, genesis_emission_config.as_ref(), || {
+                if next_height == 1 { (MAX_SUPPLY, 0) } else { chain.state.funding() }
+            }),
+            genesis_emission_config.as_ref(),
+        ).min(remaining_supply) as u64;
         let coinbase = Transaction::new_coinbase(miner_address, block_reward, next_height);
 
         // Get transactions from mempool with preference for commit/reveal protocol flow.
@@ -3915,6 +4054,11 @@ impl ProofOfPublishing {
                 .then_some(&VerifyPricing::CALIBRATED),
             next_height,
         );
+
+        // Mainnet issues the producer coinbase and ledger-derived settlements only.
+        if genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+            transactions.retain(|tx| tx.tx_type != TransactionType::Reward);
+        }
 
         // Build the recent-timestamp window the SAME way the sync verifier sees
         // it (most-recent first, last 11 blocks, per pop_adapter::validate_block)
@@ -4144,6 +4288,21 @@ impl ProofOfPublishing {
         if guard != NodeServiceRevealGuard::NotMixed {
             debug!("node-service/reveal separation guard at height {next_height}: {guard:?}");
         }
+
+        // Producer selection (no block-validity change): leave out every
+        // governance-routed transaction (transfer, stake, allowlist, ...) the
+        // block's own governance batch would drop, and evict it. Block apply
+        // keeps such a transaction in the body but applies nothing for it and
+        // charges no fee, so packing it only spends block space for free.
+        // Peers' blocks that still carry one stay valid. Removing one changes
+        // the candidate, so the re-prune below then runs.
+        skipped_mempool_tx_ids.extend(Self::drop_unapplied_governance_transactions(
+            &chain.state,
+            next_height,
+            block_creation_time.timestamp(),
+            *chain.tip.as_bytes(),
+            &mut transactions,
+        ));
 
         // General guard: anything a selection removal since the first prune
         // stranded (self-screen, the #2777 fence, #3565 deferral, registrar
@@ -4394,7 +4553,8 @@ impl ProofOfPublishing {
         // an earlier write would commit a pre-finalization root and every
         // honest applier would reject the block via
         // apply_block_finalization_checked.
-        if feature_active(ConsensusFeature::SigningV2, block.height) {
+        // `state_root_check_v1` makes the same commitment at V1.
+        if crate::blockchain::block::state_root_commitment_required(block.height) {
             block.metadata.insert(
                 STATE_ROOT_METADATA_KEY.to_string(),
                 staged.state_root.to_string(),
@@ -4461,6 +4621,23 @@ impl ProofOfPublishing {
         // #2290: stamp the producer pubkey BEFORE hashing (it is in the hash).
         // Idempotent: the early stamp is required before Phase B reward staging.
         self.stamp_producer_pubkey(&mut block);
+
+        // `producer_turn_order_v1`: the SAME turn rule the acceptance boundary
+        // applies, against the same pre-block history and the tip's header
+        // timestamp, checked BEFORE signing so this node never signs a block
+        // out of turn. Refusing here costs nothing (nothing is committed); the
+        // caller retries once its turn has come.
+        let parent_timestamp = chain.blocks().get(&chain.height).map(|parent| parent.timestamp.timestamp_millis());
+        if let Err(reason) = crate::consensus::producer_turns::check_producer_turn(
+            &block,
+            &chain.state.producer_set_history,
+            parent_timestamp,
+        ) {
+            return Err(Self::refuse("SP_CONS_NOT_YOUR_TURN", block.height, anyhow!(
+                "SP_CONS_NOT_YOUR_TURN: refusing to sign a block out of turn: {reason}. \
+                 Nothing was signed or committed; retry when this producer's turn has come."
+            )));
+        }
 
         // Hash after all block metadata mutations so the advertised/stored hash
         // stays consistent across block gossip, sync replay, and persistence.
@@ -4583,7 +4760,8 @@ impl ProofOfPublishing {
         verify_pricing: Option<&VerifyPricing>,
         block_height: u64,
     ) -> Vec<Transaction> {
-        // #2700: bound what this node PACKS by `MAX_BLOCK_SIZE`.
+        // #2700: bound what this node PACKS by `MAX_BLOCK_SIZE`, and since
+        // now by the tighter `PRODUCER_MAX_PACK_BYTES` (see there).
         //
         // Until now assembly concatenated every category with no byte limit, so
         // producer-side block size was bounded by nothing at all — the declared
@@ -4615,8 +4793,14 @@ impl ProofOfPublishing {
             .chain(oracle_attestations)
             .chain(regular_transactions)
         {
-            let tx_bytes = tx.size();
-            if packed_bytes.saturating_add(tx_bytes) > MAX_BLOCK_SIZE {
+            // A governance-routed transaction is carried twice: in the body
+            // and inside the `governance_transitions` metadata.
+            let tx_bytes = if State::is_governance_routed(tx.tx_type) {
+                tx.size().saturating_mul(2)
+            } else {
+                tx.size()
+            };
+            if packed_bytes.saturating_add(tx_bytes) > PRODUCER_MAX_PACK_BYTES {
                 // Stop at the first transaction that would cross the ceiling
                 // rather than skipping it and continuing: continuing would make
                 // inclusion depend on size in a way a submitter could game.
@@ -4975,7 +5159,7 @@ impl ProofOfPublishing {
         chain.state.validate_node_finalized(block.height)?;
         // #2219: mirror the producer's post-state-root commitment so blocks
         // built through this path stay production-shaped at V2.
-        if feature_active(ConsensusFeature::SigningV2, block.height) {
+        if crate::blockchain::block::state_root_commitment_required(block.height) {
             block.metadata.insert(
                 STATE_ROOT_METADATA_KEY.to_string(),
                 chain.state.state_root.to_string(),
@@ -5131,31 +5315,8 @@ impl ProofOfPublishing {
     /// learns which decisions the producer says crossed here; it is not how the
     /// follower learns who to pay.
     fn stage_attester_settlements(state: &State, block: &mut Block) -> Vec<StateTransition> {
-        // The outstanding debt, not a per-block crossing scan (#2846 review 2).
-        //
-        // `commits_crossing_quorum_in_block` selected only decisions that
-        // crossed in THIS block, which made the crossing block the sole block
-        // that could ever pay: a producer that omitted the settlement metadata
-        // stranded the payment permanently, because every later honest producer
-        // would find the decision in `had_quorum_before_block` and skip it.
-        //
-        // `attester_settlement_due` is written by the apply path when quorum is
-        // crossed and cleared only by settlement, so it carries forward. A
-        // producer that declines to settle now leaves the debt for the next
-        // block instead of destroying it.
-        let crossing: Vec<String> = state.attester_settlement_due.keys().cloned().collect();
-        let attester_slice = state.emission_ledger.remaining(EmissionRole::Attester);
-        // The SAME derivation the applier runs. An honest producer cannot emit a
-        // record its own peers would reject, because there is one implementation
-        // and both sides call it.
-        //
-        // `crossing` is the outstanding debt (decisions that crossed their
-        // threshold on the apply path and carry no terminal marker), so this
-        // cannot error on an honest block; a failure means the producer's own
-        // state disagrees with itself, and emitting nothing is the right answer.
-        let records = state
-            .derive_attester_settlements(&crossing, block.height, attester_slice)
-            .unwrap_or_default();
+        // The applier derives the identical mandatory batch from frozen votes.
+        let records = state.derive_due_attester_settlements(block.height).unwrap_or_default();
 
         block.metadata.insert(
             ATTESTER_SETTLEMENT_DECISION_COUNT_METADATA_KEY.to_string(),
@@ -5215,6 +5376,28 @@ impl ProofOfPublishing {
         // from it. See `commits_with_quorum_before_block`.
         had_quorum_before_block: &FxHashSet<String>,
     ) -> Result<()> {
+        self.process_contribution_rewards_inner(
+            state,
+            block,
+            revealed_commit_ids,
+            had_quorum_before_block,
+            RootRecompute::Now,
+        )
+    }
+
+    /// [`Self::process_contribution_rewards`] with the trailing state-root
+    /// recompute chosen by the caller. [`RootRecompute::Deferred`] is only for
+    /// [`Self::stage_block_on`], whose callers either finalize next (the
+    /// producer: `apply_block_finalization` recomputes the root) or drop the
+    /// staged state (the follower's metadata recompute).
+    fn process_contribution_rewards_inner(
+        &self,
+        state: &mut State,
+        block: &mut Block,
+        revealed_commit_ids: &FxHashSet<String>,
+        had_quorum_before_block: &FxHashSet<String>,
+        root: RootRecompute,
+    ) -> Result<()> {
         let attested_commit_ids: FxHashSet<String> = revealed_commit_ids
             .iter()
             .filter_map(|commit_id| {
@@ -5256,24 +5439,18 @@ impl ProofOfPublishing {
         }
         let late_quorum_commit_ids_csv = late_quorum_commit_ids.join(",");
 
-        // ADR-003 Phase A attester settlement (#2846). Staged BEFORE the
-        // empty-batch early return below, because the late-quorum case lands in
-        // exactly that branch: an attestation-only block reveals nothing and
-        // mints no contribution reward, but it is still the block that carries a
-        // decision across its quorum threshold — and rule 1 says the crossing
-        // block owns and pays the settlement. Staging after the early return
-        // would leave every straggler quorum unpaid, which is the same shape of
-        // gap #2464 found on the contribution side.
-        // Producer settlement follows the coinbase and faucet, before attester
-        // and contribution payouts. Derivation sees the exact supply headroom
-        // that the applier sees at this point in its batch.
-        let producer_settlement_transitions = Self::stage_producer_settlement(state, block);
-        for transition in producer_settlement_transitions {
-            // Both exits below already recompute the final reward root. Keep
-            // this staged-state mutation in that same finalization pass.
-            state.apply_transition_without_root_recompute(transition)?;
-        }
-        let attester_settlement_transitions = Self::stage_attester_settlements(state, block);
+        // Historical chains settle before station decisions, including late
+        // quorum on an attestation-only block. Mainnet must see actual
+        // credits first. Unpaid crossings expire at finalization.
+        let proportional = state.station_scaled_settlement();
+        let attester_settlement_transitions = if proportional {
+            Vec::new()
+        } else {
+            for transition in Self::stage_producer_settlement(state, block) {
+                state.apply_transition_without_root_recompute(transition)?;
+            }
+            Self::stage_attester_settlements(state, block)
+        };
 
         let has_ready_deferred_reward = state
             .contribution_reward_records
@@ -5391,14 +5568,18 @@ impl ProofOfPublishing {
             // mints no contribution reward can still settle attesters. It is
             // still the SAME shared sink, so the root is recomputed once here
             // exactly as the applier does.
-            state
-                .apply_transitions_batch(attester_settlement_transitions)
+            let settlements = if proportional {
+                Self::stage_attester_settlements(state, block)
+            } else {
+                attester_settlement_transitions
+            };
+            root.apply_batch(state, settlements)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
             return Ok(());
         }
 
         let mut reward_state = state.clone();
-        // Attester settlements lead the batch (#2846). They draw the attester
+        // On legacy chains attester settlements lead the batch (#2846). They draw the attester
         // slice and contribution rewards draw the contribution slice, so no
         // slice borrows from another and the order cannot change what either
         // gets — but a fixed order keeps the serialized transition list, and
@@ -5416,7 +5597,7 @@ impl ProofOfPublishing {
         // max-quality decision budget-limited by construction. The base is a
         // strict fraction of `E(t)`, so it fits the `u64` the emission manager
         // takes.
-        let contribution_budget = genesis_contribution_decision_base(block.height, reward_state.genesis_emission_config.as_ref()) as u64;
+        let contribution_budget = partition_decision_base(reward_state.partition_at(block.height), reward_state.genesis_emission_config.as_ref()) as u64;
         let mut emission = TokenEmissionManager::default();
         emission.reward_config = (*self.reward_config).clone();
         emission.set_max_emission_per_block(contribution_budget);
@@ -5664,8 +5845,10 @@ impl ProofOfPublishing {
                             quality_policy.low_quality_slash_streak
                         ),
                     };
+                    // `reward_state` is a scratch copy read only for views; its
+                    // root is never read, so skip the O(state) recompute.
                     match reward_state
-                        .apply_transitions_batch(std::iter::once(slash_transition.clone()))
+                        .apply_transitions_batch_deferring_root(std::iter::once(slash_transition.clone()))
                     {
                         Ok(_) => {
                             reward_transitions.push(slash_transition);
@@ -5979,8 +6162,9 @@ impl ProofOfPublishing {
                         score_bps,
                         window: self.reward_config.hyper_local_policy.window_size,
                     };
+                    // Scratch copy, root never read (see the slash above).
                     let _ = reward_state
-                        .apply_transitions_batch(std::iter::once(transition.clone()));
+                        .apply_transitions_batch_deferring_root(std::iter::once(transition.clone()));
                     reward_transitions.push(transition);
                     oracle_local_accuracy_entries.push((
                         oracle_id.clone(),
@@ -6433,9 +6617,17 @@ impl ProofOfPublishing {
             .filter(|(id, _)| !state.finalized_contribution_rewards.contains(id))
             .collect();
 
-        state
-            .apply_transitions_batch(reward_transitions)
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if proportional {
+            // Defer the root until both settlement roles have been applied.
+            state.apply_transitions_batch_deferring_root(reward_transitions)?;
+            for transition in Self::stage_producer_settlement(state, block) {
+                state.apply_transition_without_root_recompute(transition)?;
+            }
+            let votes = Self::stage_attester_settlements(state, block);
+            root.apply_batch(state, votes)?;
+        } else {
+            root.apply_batch(state, reward_transitions)?;
+        }
 
         // MINTED = what the state actually credited (#3021), read back from
         // the state machine's own bookkeeping rather than recomputed here: a
@@ -6684,6 +6876,32 @@ impl ProofOfPublishing {
             // `forecast_late_score_active` and fails closed, so the producer
             // prunes an inapplicable score and a peer rejects a block
             // carrying one.
+            // Weather NFT action. The SAME parse the P2P/WAL extractor uses,
+            // with the block's own height and timestamp, so producer ==
+            // applier == WAL replay. The apply arm is gated on
+            // `nft_mutation_v1` and fails closed.
+            TransactionType::NftAction => {
+                let action = crate::nft::mutation::NftActionPayload::parse(tx)
+                    .ok_or(ConsensusInvariantError::MissingPopPayload { height: block_height, tx_index, tx_type: tx.tx_type })?;
+                Ok(Some(StateTransition::ApplyNftAction { action, block_height, block_timestamp }))
+            },
+            // Producer-set change: the SAME parse the P2P/WAL extractor uses.
+            // The apply arm re-checks every rule against the parent state and
+            // fails closed, so the producer prunes an inapplicable change and
+            // a peer rejects a block carrying one.
+            TransactionType::ProducerSetChange => {
+                let payload = crate::consensus::producer_set_tx::ProducerSetChangePayload::parse(tx)
+                    .ok_or(ConsensusInvariantError::MissingPopPayload { height: block_height, tx_index, tx_type: tx.tx_type })?;
+                Ok(Some(StateTransition::ApplyProducerSetChangeTx { payload, block_height, block_timestamp }))
+            },
+            // Equivocation evidence: the SAME parse the P2P/WAL extractor uses.
+            // The apply arm re-verifies and fails closed (including evidence
+            // that would change nothing), so the producer prunes it.
+            TransactionType::EquivocationEvidence => {
+                let evidence = crate::consensus::equivocation::EquivocationEvidence::parse(tx)
+                    .ok_or(ConsensusInvariantError::MissingPopPayload { height: block_height, tx_index, tx_type: tx.tx_type })?;
+                Ok(Some(StateTransition::ApplyEquivocationEvidence { evidence, block_height }))
+            },
             TransactionType::ForecastScore => {
                 let payload = crate::consensus::forecast_late_score::ForecastScorePayload::parse(tx)
                     .ok_or(ConsensusInvariantError::MissingPopPayload { height: block_height, tx_index, tx_type: tx.tx_type })?;
@@ -6884,6 +7102,16 @@ impl ProofOfPublishing {
         state: &mut State,
         block: &Block,
     ) -> std::result::Result<FxHashSet<String>, ConsensusInvariantError> {
+        Self::apply_launch_state_transitions_with_root(state, block, RootRecompute::Now)
+    }
+
+    /// [`Self::apply_launch_state_transitions_on_state`] with the state-root
+    /// recompute chosen by the caller ([`RootRecompute`]).
+    fn apply_launch_state_transitions_with_root(
+        state: &mut State,
+        block: &Block,
+        root: RootRecompute,
+    ) -> std::result::Result<FxHashSet<String>, ConsensusInvariantError> {
         state.begin_node_service_block(block.height, *block.prev_block_hash.as_bytes())
             .map_err(|e| ConsensusInvariantError::PopStateTransitionFailed { height: block.height, tx_index: 0, tx_type: TransactionType::NodeBondLifecycle, reason: e.to_string() })?;
         let mut revealed_commit_ids = FxHashSet::default();
@@ -6933,8 +7161,8 @@ impl ProofOfPublishing {
         // The coinbase and any gamification payout are in THIS batch, so both
         // are charged before `process_contribution_rewards` sizes the
         // contribution budget from what is left of the contribution slice.
-        state
-            .apply_transitions_batch_at_height(
+        root.apply_batch_at_height(
+                state,
                 block.height,
                 transitions.iter().map(|(_, _, transition)| transition.clone()),
             )
@@ -6964,11 +7192,15 @@ impl ProofOfPublishing {
     ) -> Result<(State, FxHashSet<String>)> {
         let mut replay = state.clone();
         replay.begin_node_service_block(block.height, *block.prev_block_hash.as_bytes())?;
+        // The returned state is a view: its `state_root` is stale (never
+        // recomputed here) and must not be read. Callers read only streak,
+        // attestation and policy state from it.
         replay
-            .apply_transitions_batch(governance_transitions.iter().cloned())
+            .apply_transitions_batch_deferring_root(governance_transitions.iter().cloned())
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        let revealed = Self::apply_launch_state_transitions_on_state(&mut replay, block)
-            .map_err(anyhow::Error::from)?;
+        let revealed =
+            Self::apply_launch_state_transitions_with_root(&mut replay, block, RootRecompute::Deferred)
+                .map_err(anyhow::Error::from)?;
         if let Some(record) = replay.derive_producer_settlement(block.height, &block.producer_pubkey) {
             replay.apply_transition_without_root_recompute(StateTransition::ApplyProducerSettlement {
                 producer_pubkey: block.producer_pubkey,
@@ -7047,16 +7279,23 @@ impl ProofOfPublishing {
         block: &mut Block,
     ) -> std::result::Result<(), (&'static str, anyhow::Error)> {
         self.sync_engine_from_state(staged)?;
+        // No step recomputes the state root: `staged.state_root` is stale on
+        // return. Both callers are sound with that: `create_next_block` runs
+        // `apply_block_finalization` next (which recomputes it before the
+        // root is committed), and `producer_metadata_mismatches` drops the
+        // staged state. Nothing written to `block` here reads the root.
         let had_quorum_before_block = Self::commits_with_quorum_before_block(staged, block);
-        self.apply_governance_transitions(staged, block)
+        self.apply_governance_transitions_with_root(staged, block, RootRecompute::Deferred)
             .map_err(|err| ("SP_CONS_GOVERNANCE_TRANSITIONS", err))?;
-        let revealed_commit_ids = Self::apply_launch_state_transitions_on_state(staged, block)
-            .map_err(|err| ("SP_CONS_LAUNCH_STATE_TRANSITIONS", err.into()))?;
-        self.process_contribution_rewards(
+        let revealed_commit_ids =
+            Self::apply_launch_state_transitions_with_root(staged, block, RootRecompute::Deferred)
+                .map_err(|err| ("SP_CONS_LAUNCH_STATE_TRANSITIONS", err.into()))?;
+        self.process_contribution_rewards_inner(
             staged,
             block,
             &revealed_commit_ids,
             &had_quorum_before_block,
+            RootRecompute::Deferred,
         )
         .map_err(|err| ("SP_CONS_CONTRIBUTION_REWARDS", err))
     }
@@ -7175,10 +7414,11 @@ impl ProofOfPublishing {
                 block.timestamp.timestamp(),
             );
             replay_state
-                .apply_transitions_batch(governance)
+                .apply_transitions_batch_deferring_root(governance)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         }
-        Self::apply_launch_state_transitions_on_state(&mut replay_state, block)
+        // `replay_state` is dropped below and its root is never read.
+        Self::apply_launch_state_transitions_with_root(&mut replay_state, block, RootRecompute::Deferred)
             .map_err(anyhow::Error::from)?;
         Self::verify_real_reveal_quorum_after_replay(&replay_state, block)
             .map_err(anyhow::Error::from)
@@ -7250,6 +7490,17 @@ impl ProofOfPublishing {
     /// discarded when a later step (notably the fallible producer signature)
     /// fails.
     fn apply_governance_transitions(&self, state: &mut State, block: &mut Block) -> Result<()> {
+        self.apply_governance_transitions_with_root(state, block, RootRecompute::Now)
+    }
+
+    /// [`Self::apply_governance_transitions`] with the state-root recompute
+    /// chosen by the caller ([`RootRecompute`]).
+    fn apply_governance_transitions_with_root(
+        &self,
+        state: &mut State,
+        block: &mut Block,
+        root: RootRecompute,
+    ) -> Result<()> {
         state.begin_node_service_block(block.height, *block.prev_block_hash.as_bytes())?;
         let transitions = state.governance_transitions_for_block(
             &block.transactions,
@@ -7268,8 +7519,7 @@ impl ProofOfPublishing {
             }
         }
 
-        state
-            .apply_transitions_batch(transitions)
+        root.apply_batch(state, transitions)
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
         Ok(())
@@ -8218,7 +8468,7 @@ impl ProofOfPublishing {
             let mut governed = replay_state.clone();
             // A governance batch that does not apply fails the block on its
             // own account; the screen then keeps the pre-governance view.
-            if governed.apply_transitions_batch(governance).is_ok() {
+            if governed.apply_transitions_batch_deferring_root(governance).is_ok() {
                 replay_state = governed;
             }
         }
@@ -8253,6 +8503,58 @@ impl ProofOfPublishing {
 
         *transactions = retained;
         skipped
+    }
+
+    /// Producer selection only: remove from the candidate every
+    /// governance-routed transaction that the block's governance batch
+    /// (`stage_block_on` step 3: the pre-block state after
+    /// `begin_node_service_block`, then
+    /// `State::governance_transitions_for_block`) would drop, and return their
+    /// ids for eviction. Removing a dropped transaction can in principle change
+    /// how a later one fares (a failed apply is not always fully rolled back
+    /// on the scratch copy), so the screen repeats on the reduced candidate,
+    /// at most `MAX_PASSES` times. Anything left after that is still a valid
+    /// block, only a less tidy one. Deterministic: index order only.
+    fn drop_unapplied_governance_transactions(
+        state: &State,
+        block_height: u64,
+        block_timestamp: i64,
+        parent_hash: [u8; 32],
+        transactions: &mut Vec<Transaction>,
+    ) -> Vec<Hash> {
+        const MAX_PASSES: usize = 4;
+        let mut evicted = Vec::new();
+        let mut base = state.clone();
+        if base.begin_node_service_block(block_height, parent_hash).is_err() {
+            // The block itself will fail on this; not this screen's call.
+            return evicted;
+        }
+        for _ in 0..MAX_PASSES {
+            let dropped =
+                base.governance_dropped_indices_for_block(transactions, block_height, block_timestamp);
+            if dropped.is_empty() {
+                break;
+            }
+            let mut index = 0usize;
+            transactions.retain(|tx| {
+                // `dropped` is ascending, so a binary search is exact.
+                let drop = dropped.binary_search(&index).is_ok();
+                index += 1;
+                if drop {
+                    if let Some(id) = tx.id {
+                        evicted.push(id);
+                    }
+                }
+                !drop
+            });
+        }
+        if !evicted.is_empty() {
+            info!(
+                "producer selection: left out {} governance-routed transaction(s) that would apply nothing at height {block_height}",
+                evicted.len()
+            );
+        }
+        evicted
     }
 
     /// Defer reward-eligible real contribution reveals until their effective
@@ -8475,8 +8777,10 @@ impl ProofOfPublishing {
         if let Some(transition) =
             Self::launch_transition_for_transaction(tx, block_height, block_timestamp, tx_index)?
         {
+            // Both callers run this on a scratch copy for screening and never
+            // read its root; recomputing it per transaction was pure cost.
             state
-                .apply_transitions_batch(std::iter::once(transition))
+                .apply_transitions_batch_deferring_root(std::iter::once(transition))
                 .map_err(|e| Self::map_launch_transition_error(tx, tx_index, block_height, e))?;
         }
 
@@ -8568,6 +8872,7 @@ impl ProofOfPublishing {
         recent_timestamps: &[i64],
     ) -> Result<bool> {
         if block.prev_block_hash != *expected_prev_hash {
+            self.verification_headroom.take();
             warn!(
                 "verify_block_chained: block at height {} rejected — \
                  prev_block_hash {} does not match expected chain tip {}",
@@ -8593,15 +8898,37 @@ impl ProofOfPublishing {
         oracle_quorum: usize,
         recent_timestamps: &[i64],
     ) -> Result<bool> {
+        // Every attempt, including an early rejection, consumes the parent's
+        // single-use snapshot. Retain identity so a missing budget fails closed.
+        let funding = self.verification_headroom.take();
+        if block.height > 1 && self.verification_genesis.as_ref().is_some_and(|c| c.uses_headroom())
+            && funding.is_none()
+        {
+            return Ok(false);
+        }
         if let Err(reason) = crate::crypto::chain_binding::validate_testnet_genesis(block) {
             warn!("Block rejected: {}", reason);
+            return Ok(false);
+        }
+        if block.height == 1 && block.metadata.get("chain_id").is_some_and(|id| id == crate::crypto::mainnet::CHAIN_ID)
+            && block.metadata.get(crate::crypto::mainnet::PRODUCER_KEYS) != self.verification_producer_keys.as_ref()
+        {
             return Ok(false);
         }
         self.set_authorized_oracles(oracle_set.clone());
         let verification_config = if block.height == 1 {
             crate::crypto::chain_binding::GenesisEmissionConfig::from_block(block)
         } else { self.verification_genesis.clone() };
-        let recorded_reward = genesis_emission_partition(block.height, verification_config.as_ref()).emission() as u64;
+        if verification_config.as_ref().is_some_and(|c| c.uses_headroom())
+            && block.transactions.iter().any(|tx| tx.tx_type == TransactionType::Reward
+                || (tx.is_coinbase() && (tx.amount != 0 || tx.outputs.len() != 1 || tx.outputs[0].amount != 0)))
+        {
+            return Ok(false);
+        }
+        // Genesis starts with zero balances. Later heights require the parent snapshot.
+        let recorded_reward = partition_for_parent(block.height, verification_config.as_ref(), || {
+            if block.height == 1 { (MAX_SUPPLY, 0) } else { funding.unwrap_or_default() }
+        }).emission() as u64;
 
         // Block version validation (#1029): reject blocks with a version higher than
         // the current node understands.  This prevents silent acceptance of future-
@@ -8641,12 +8968,14 @@ impl ProofOfPublishing {
         // State::apply_block_finalization_checked, the shared finalization
         // sink. Deterministic over the block bytes, so producer, applier and
         // WAL replay agree.
-        if feature_active(ConsensusFeature::SigningV2, block.height)
+        // `state_root_check_v1` requires the same commitment at V1.
+        if crate::blockchain::block::state_root_commitment_required(block.height)
             && !block.has_well_formed_state_root_commitment()
         {
             warn!(
                 "Block at height {} is missing a well-formed post-state-root \
-                 commitment in metadata[\"{}\"], required at signing protocol V2 (#2219)",
+                 commitment in metadata[\"{}\"], required at signing protocol V2 \
+                 and by state_root_check_v1 (#2219)",
                 block.height, STATE_ROOT_METADATA_KEY
             );
             return Ok(false);
@@ -9006,7 +9335,11 @@ impl ProofOfPublishing {
 
         // ── MLSAG ring-signature budget pre-pass ─────────────────────────
         let mut mlsag_deferred_count: u64 = 0;
-        if block.height >= MLSAG_BUDGET_ACTIVATION_HEIGHT {
+        // A RewardClaim makes the block invalid in the classifier: spend no
+        // ring-signature work on it.
+        if block.height >= MLSAG_BUDGET_ACTIVATION_HEIGHT
+            && crate::crypto::chain_binding::privacy_transfers_allowed()
+        {
             let mut mlsag_items: Vec<wrfcoin_privacy::MlsagVerifyItem> = Vec::new();
             for tx in &block.transactions {
                 if tx.tx_type != TransactionType::RewardClaim {
@@ -9311,6 +9644,13 @@ impl ProofOfPublishing {
             .metadata
             .entry(GENESIS_CHAIN_ID_KEY.to_string())
             .or_insert_with(crate::crypto::domain_signing::signing_chain_id);
+        // Synthetic producers without a declared network use a dev chain.
+        // Never label these legacy test cuts as mainnet. Explicit declarations
+        // and the block-one validator are identical to production.
+        #[cfg(any(test, feature = "consensus-test-hooks"))]
+        if crate::crypto::domain_signing::configured_network_id().is_none() {
+            block.metadata.entry(GENESIS_NETWORK_ID_KEY.to_string()).or_insert_with(|| "dev".into());
+        }
         block
             .metadata
             .entry(GENESIS_NETWORK_ID_KEY.to_string())
@@ -9461,6 +9801,18 @@ impl ProofOfPublishing {
                 "disabled shielded tx type {} (rejected pending value-backing proof, #1762)",
                 tx.tx_type
             ));
+        }
+
+        // ── 0a-bis. Privacy transaction types ────────────────────────────
+        // A block carrying either type is invalid on every node (producer
+        // self-screen, P2P applier and WAL replay share this classifier);
+        // mempool admission already refuses them. No feature schedules them.
+        if matches!(
+            tx.tx_type,
+            TransactionType::ConfidentialTransfer | TransactionType::RewardClaim
+        ) && !crate::crypto::chain_binding::privacy_transfers_allowed()
+        {
+            return Some("SP_PRIVACY_TRANSFERS_INACTIVE".into());
         }
 
         // ── 0a-ter. Unauthenticated GovernanceProposal surface (#2024) ───
@@ -9638,6 +9990,73 @@ impl ProofOfPublishing {
                 .is_some_and(|action| verify_stateless(&action, chain_id).is_ok());
             if !valid {
                 return Some("SP_SESSION_KEYS_AUTHORIZATION".into());
+            }
+        }
+        // Weather NFT action: refused outright below `nft_mutation_v1` (so no
+        // valid pre-activation block can carry one), capped per block, and the
+        // state-free half (shape, bounds, mint/transfer signature) must
+        // verify. The stateful half runs in the apply arm.
+        if tx.tx_type == TransactionType::NftAction {
+            use crate::nft::mutation::{
+                MAX_NFT_ACTIONS_PER_BLOCK, NftActionPayload, nft_mutation_v1_active, verify_stateless,
+            };
+            if !nft_mutation_v1_active(ctx.height) {
+                return Some("SP_NFT_MUTATION_INACTIVE".into());
+            }
+            acc.nft_action_count += 1;
+            if acc.nft_action_count > MAX_NFT_ACTIONS_PER_BLOCK {
+                return Some("SP_NFT_ACTION_BLOCK_CAP".into());
+            }
+            let chain_id = &crate::crypto::chain_binding::ChainIdentity::active().chain_id;
+            let valid = NftActionPayload::parse(tx).is_some_and(|action| verify_stateless(&action, chain_id).is_ok());
+            if !valid {
+                return Some("SP_NFT_ACTION_AUTHORIZATION".into());
+            }
+        }
+        // Producer-set change: refused outright below `producer_set_change_v1`,
+        // one per block, and the state-free half (governance signature, run-up)
+        // must verify. The stateful half runs in the apply arm.
+        if tx.tx_type == TransactionType::ProducerSetChange {
+            use crate::consensus::producer_set_tx::{
+                MAX_PRODUCER_SET_CHANGES_PER_BLOCK, ProducerSetChangePayload, governance_context,
+                producer_set_change_v1_active, verify_stateless,
+            };
+            if !producer_set_change_v1_active(ctx.height) {
+                return Some("SP_PRODUCER_SET_CHANGE_INACTIVE".into());
+            }
+            acc.producer_set_change_count += 1;
+            if acc.producer_set_change_count > MAX_PRODUCER_SET_CHANGES_PER_BLOCK {
+                return Some("SP_PRODUCER_SET_CHANGE_BLOCK_CAP".into());
+            }
+            let verified = match (ProducerSetChangePayload::parse(tx), governance_context()) {
+                (Some(payload), Some((identity, keys))) => verify_stateless(&payload, ctx.height, &identity, &keys)
+                    .map_err(|e| e.code().to_string()),
+                (None, _) => Err("SP_PRODUCER_SET_PAYLOAD".to_string()),
+                (_, None) => Err("SP_PRODUCER_SET_NO_AUTHORITY".to_string()),
+            };
+            if let Err(code) = verified {
+                return Some(code);
+            }
+        }
+        // Equivocation evidence: refused outright below the feature for its
+        // kind, capped per block, and the state-free proof must verify. The
+        // stateful half (seat, bond, attester key) runs in the apply arm.
+        if tx.tx_type == TransactionType::EquivocationEvidence {
+            use crate::consensus::equivocation::{
+                EquivocationEvidence, MAX_EQUIVOCATION_EVIDENCE_PER_BLOCK, verify_stateless,
+            };
+            let Some(evidence) = EquivocationEvidence::parse(tx) else {
+                return Some("SP_EQUIVOCATION_PAYLOAD".into());
+            };
+            if !evidence.active_at(ctx.height) {
+                return Some("SP_EQUIVOCATION_INACTIVE".into());
+            }
+            acc.equivocation_evidence_count += 1;
+            if acc.equivocation_evidence_count > MAX_EQUIVOCATION_EVIDENCE_PER_BLOCK {
+                return Some("SP_EQUIVOCATION_BLOCK_CAP".into());
+            }
+            if let Err(e) = verify_stateless(&evidence, ctx.height) {
+                return Some(e.to_string());
             }
         }
         if tx.tx_type == TransactionType::SlashEvidenceReport {
@@ -10165,6 +10584,23 @@ mod tests {
         ContributionProvenanceClass, DataQualityTier, StationLocation, WeatherStation,
     };
     use rand::{SeedableRng, rngs::StdRng};
+
+    #[tokio::test]
+    async fn mainnet_verification_budget_is_single_use_even_after_rejection() {
+        let mut pop = ProofOfPublishing::new(1, 60, 0, 10);
+        let mut genesis = Block::new(3, Hash::default(), vec![], 1, 1);
+        genesis.metadata.insert("chain_id".into(), "111".into());
+        genesis.metadata.insert("network_id".into(), "mainnet".into());
+        let mut state = State::new();
+        state.genesis_emission_config = crate::crypto::chain_binding::GenesisEmissionConfig::from_block(&genesis);
+        state.supply_baseline_initialized = true;
+        pop.set_verification_parent(&state);
+        assert!(pop.verification_headroom.is_some());
+        let bad = Block::new(u32::MAX, Hash::default(), vec![], 1, 2);
+        let _ = pop.verify_block(&bad, &Default::default(), 0, &[]).await;
+        assert!(pop.verification_headroom.is_none());
+        assert!(!pop.verify_block(&bad, &Default::default(), 0, &[]).await.unwrap());
+    }
 
     async fn assert_create_next_block_refusal(
         mut pop: ProofOfPublishing,
@@ -11678,6 +12114,91 @@ mod tests {
                 assert_eq!(streak, None);
             } else {
                 assert_eq!((r, streak), (RevealRecipient::Payee(first_output), Some(first_output)));
+            }
+        }
+    }
+
+    /// r4.8: the follower's validation and extraction replays run on scratch
+    /// states whose root nobody reads, so they must not pay an O(state) root
+    /// recompute. Before the fix each replay paid one per batch (and one per
+    /// receipt-carrying reveal in the reward pass).
+    #[test]
+    fn scratch_replays_recompute_no_state_root_r48() {
+        use crate::blockchain::state::take_state_root_recomputes;
+        for height in [10, STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT] {
+            for quality in [0.20, 0.95] {
+                let (chain, block) = streak_recipient_fixture(height, quality);
+                let mut pop = ProofOfPublishing::new(1, 60, 0, 40);
+                take_state_root_recomputes();
+
+                ProofOfPublishing::verify_launch_state_invariants(&chain, &block)
+                    .expect("fixture block passes the launch replay");
+                assert_eq!(take_state_root_recomputes(), 0, "h{height} q{quality} launch invariants");
+
+                let _ = pop.producer_metadata_mismatches(&chain.state, &block);
+                assert_eq!(take_state_root_recomputes(), 0, "h{height} q{quality} metadata recompute");
+
+                let governance = chain.state.governance_transitions_for_block(
+                    &block.transactions,
+                    block.height,
+                    block.timestamp.timestamp(),
+                );
+                ProofOfPublishing::pre_reward_state_for_replay(&chain.state, &block, &governance)
+                    .expect("fixture block replays to the pre-reward state");
+                assert_eq!(take_state_root_recomputes(), 0, "h{height} q{quality} pre-reward replay");
+            }
+        }
+    }
+
+    /// r4.8: staging with the root deferred and finalizing gives the producer
+    /// exactly what staging with a root after every step did: the same block
+    /// metadata, the same finalized root and the same root pre-image. Also
+    /// pins the cost: one root (finalization's) instead of one per step.
+    #[test]
+    fn deferred_root_staging_matches_per_step_roots_r48() {
+        use crate::blockchain::state::take_state_root_recomputes;
+        for height in [10, STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT] {
+            for quality in [0.20, 0.95] {
+                let (chain, block) = streak_recipient_fixture(height, quality);
+
+                // Per-step roots: the pre-r4.8 sequence, step by step.
+                let pop = ProofOfPublishing::new(1, 60, 0, 40);
+                let mut per_step = chain.state.clone();
+                let mut per_step_block = block.clone();
+                let had_quorum = ProofOfPublishing::commits_with_quorum_before_block(&per_step, &per_step_block);
+                pop.apply_governance_transitions(&mut per_step, &mut per_step_block).unwrap();
+                let revealed =
+                    ProofOfPublishing::apply_launch_state_transitions_on_state(&mut per_step, &per_step_block).unwrap();
+                pop.process_contribution_rewards(&mut per_step, &mut per_step_block, &revealed, &had_quorum)
+                    .unwrap();
+                let per_step_pre_final_root = per_step.state_root;
+                per_step.apply_block_finalization(height);
+
+                // Deferred: the producer's shared staging function.
+                let mut pop = ProofOfPublishing::new(1, 60, 0, 40);
+                let mut deferred = chain.state.clone();
+                let mut deferred_block = block.clone();
+                take_state_root_recomputes();
+                pop.stage_block_on(&mut deferred, &mut deferred_block)
+                    .map_err(|(code, err)| format!("{code}: {err}"))
+                    .unwrap();
+                assert_eq!(take_state_root_recomputes(), 0, "h{height} q{quality} staging pays no root");
+                assert_eq!(
+                    deferred.state_root, chain.state.state_root,
+                    "h{height} q{quality} the deferred root is the untouched pre-block root"
+                );
+                assert_ne!(per_step_pre_final_root, chain.state.state_root, "h{height} q{quality} the fixture changes state");
+                deferred.apply_block_finalization(height);
+                assert_eq!(take_state_root_recomputes(), 1, "h{height} q{quality} finalization pays one root");
+
+                assert_eq!(deferred.state_root, per_step.state_root, "h{height} q{quality} finalized root");
+                assert_eq!(
+                    deferred.state_root_material(),
+                    per_step.state_root_material(),
+                    "h{height} q{quality} root pre-image"
+                );
+                assert_eq!(deferred_block.metadata, per_step_block.metadata, "h{height} q{quality} block metadata");
+                assert_eq!(deferred_block.calculate_hash(), per_step_block.calculate_hash(), "h{height} q{quality} block hash");
             }
         }
     }
@@ -13259,6 +13780,36 @@ mod tests {
         assert!(
             packed <= MAX_BLOCK_SIZE,
             "assembled block must fit the ceiling, got {packed} > {MAX_BLOCK_SIZE}"
+        );
+        // The producer packs to its own, tighter limit, so a block always
+        // fits one block-sync frame.
+        assert!(
+            packed <= PRODUCER_MAX_PACK_BYTES,
+            "assembled block must fit the producer pack limit, got {packed} > {PRODUCER_MAX_PACK_BYTES}"
+        );
+        // A governance-routed transaction is carried again in the block's
+        // `governance_transitions` metadata, so it counts twice.
+        let transfers: Vec<Transaction> = (0..20)
+            .map(|i| build_tx(TransactionType::Transfer, Some(&payload), &format!("gov-{i}")))
+            .collect();
+        let assembled_transfers = pop.assemble_block_transactions(
+            Transaction::new_coinbase("miner1", 50, 1),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            transfers,
+            None,
+            0,
+        );
+        let carried: usize = assembled_transfers
+            .iter()
+            .map(|t| if t.tx_type == TransactionType::Transfer { 2 * t.size() } else { t.size() })
+            .sum();
+        assert!(
+            carried <= PRODUCER_MAX_PACK_BYTES,
+            "governance-routed bytes must count twice, carried {carried} > {PRODUCER_MAX_PACK_BYTES}"
         );
         assert!(
             assembled.len() < oversized.len() + 1,
@@ -18100,6 +18651,8 @@ mod tests {
 
     #[tokio::test]
     async fn privacy_enforcement_accepts_basic_privacy_tx() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let mut pop = ProofOfPublishing::new(1, 60, 0, 10);
         // #1728: default floor is now Standard; set Basic explicitly to test the
         // accept path against a raised floor.
@@ -18134,6 +18687,8 @@ mod tests {
 
     #[tokio::test]
     async fn privacy_enforcement_accepts_high_privacy_tx() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let mut pop = ProofOfPublishing::new(1, 60, 0, 10);
         // #1728: default floor is now Standard; set Basic explicitly so a High tx
         // is comfortably above the floor.
@@ -19687,6 +20242,8 @@ mod tests {
 
     #[tokio::test]
     async fn selective_disclosure_valid_proof_accepted() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let mut pop = pop_for_sd_tests();
         let (verifier_sk, oracle_set) = selective_disclosure_verifier_oracle_set(8_401);
         let disclosure = make_signed_disclosure(1000, &verifier_sk);
@@ -27620,6 +28177,10 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "privacy_tx_refusal_tests.rs"]
+mod privacy_tx_refusal_tests;
 
 #[cfg(test)]
 mod node_bond_block_guards_3527 {

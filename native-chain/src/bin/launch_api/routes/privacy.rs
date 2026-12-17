@@ -170,6 +170,7 @@ pub mod privacy_handlers {
 
     /// Resolve a `key_id` from the privacy key registry.
     /// Expired entries are pruned on registration and by the background sweep task.
+    #[cfg_attr(not(feature = "privacy-server-keys"), allow(dead_code))]
     async fn resolve_private_key(state: &AppState, key_id: &str) -> Result<[u8; 32], HttpResponse> {
         let now = chrono::Utc::now().timestamp();
         let guard = state.privacy_key_registry.read().await;
@@ -185,6 +186,7 @@ pub mod privacy_handlers {
     }
 
     /// POST /privacy/keys/register — store a private key server-side and return a key_id.
+    #[cfg_attr(not(feature = "privacy-server-keys"), allow(dead_code))]
     pub async fn register_key(
         req: HttpRequest,
         state: web::Data<AppState>,
@@ -218,6 +220,7 @@ pub mod privacy_handlers {
         }))
     }
 
+    #[cfg_attr(not(feature = "privacy-server-keys"), allow(dead_code))]
     pub async fn generate_stealth_keys(
         req: HttpRequest,
         state: web::Data<AppState>,
@@ -235,6 +238,7 @@ pub mod privacy_handlers {
         }))
     }
 
+    #[cfg_attr(not(feature = "privacy-server-keys"), allow(dead_code))]
     pub async fn create_stealth_address(
         req: HttpRequest,
         state: web::Data<AppState>,
@@ -476,6 +480,7 @@ pub mod privacy_handlers {
         }
     }
 
+    #[cfg_attr(not(feature = "privacy-server-keys"), allow(dead_code))]
     pub async fn create_ring_signature(
         req: HttpRequest,
         state: web::Data<AppState>,
@@ -596,6 +601,7 @@ pub mod privacy_handlers {
         }
     }
 
+    #[cfg_attr(not(feature = "privacy-server-keys"), allow(dead_code))]
     pub async fn decrypt_payload(
         req: HttpRequest,
         state: web::Data<AppState>,

@@ -22,7 +22,8 @@ control for the post-reduction budget; the owner subsequently selected this exac
 
 - Common block hash: `732297f8b398ce06a77f5bea2f5ad38340432ae81d5231de8e2551b6f7e56879`.
 - Common state root: `3e345048833835dc868267aaeeda9ad6c53a4af28135244a3e317fe927d7fe02`.
-- Block 1 contains the eight-gate schedule in GENESIS_888.md, v1 signing,
+- Block 1 contains the synthetic staggered eight-gate schedule (heights 2–9, as in
+  `scripts/genesis_888_scratch.py`; the live 888 cut has all eight at 2), v1 signing,
   recorded faucet and 100,000 WRF allocation, governance key, and 512/512 timing.
 - Node pay active at 9; epoch 0 OPEN with `15777777762` scheduled base units.
   This demonstrates accounting activation; no bonded-node payout is claimed.

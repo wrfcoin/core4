@@ -180,7 +180,45 @@ pub struct NFTMetadata {
     pub creation_time: Timestamp,
     pub creator: Address,
     pub metadata_uri: Option<String>,
+    /// Free-form JSON. Written as the JSON value itself in every codec (JSON
+    /// for the API and the WAL, CBOR for join snapshots), exactly as before.
+    /// Only inside the positional checkpoint codec scope
+    /// (`audit_details_codec::with_positional_codec`), and only in a format-21
+    /// checkpoint (one holding a weather NFT id), is it written as its JSON
+    /// text, because bincode cannot decode a `serde_json::Value`. Older
+    /// checkpoint layouts keep the bytes they always had. See
+    /// [`json_value_text_in_checkpoint`].
+    #[serde(with = "json_value_text_in_checkpoint")]
     pub properties: serde_json::Value,
+}
+
+/// Serde adapter for `NFTMetadata::properties`: the JSON value itself
+/// everywhere, its compact JSON text inside the positional checkpoint scope.
+///
+/// It keys on the scope, never on `is_human_readable`: the snapshot CBOR codec
+/// is not human-readable either, and keying on that hint would change snapshot
+/// bytes for any state holding an NFT.
+pub mod json_value_text_in_checkpoint {
+    use crate::blockchain::state::audit_details_codec::nft_properties_as_text;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &serde_json::Value, serializer: S) -> Result<S::Ok, S::Error> {
+        if nft_properties_as_text() {
+            let text = serde_json::to_string(value).map_err(serde::ser::Error::custom)?;
+            serializer.serialize_str(&text)
+        } else {
+            value.serialize(serializer)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<serde_json::Value, D::Error> {
+        if nft_properties_as_text() {
+            let text = String::deserialize(deserializer)?;
+            serde_json::from_str(&text).map_err(serde::de::Error::custom)
+        } else {
+            serde_json::Value::deserialize(deserializer)
+        }
+    }
 }
 
 #[cfg(test)]

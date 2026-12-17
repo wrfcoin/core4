@@ -192,6 +192,24 @@ pub enum TransactionType {
     /// governance sink (`ProcessGovernanceTransaction`) and refused everywhere
     /// below `crypto_agility_v1 && pq_hybrid_sig_v1 && account_authorization_dispatch`.
     TaggedKeyUpgrade,
+    /// Weather NFT mint / transfer / oracle verify (`nft::mutation::NftActionPayload`
+    /// in `data`), append-only index 46. Refused at admission, producer
+    /// self-screen, block validation and apply unless
+    /// `ConsensusFeature::NftMutationV1` is active.
+    NftAction,
+    /// An owner-signed producer-set change
+    /// (`consensus::producer_set_tx::ProducerSetChangePayload` in `data`),
+    /// append-only index 47. Refused at admission, producer self-screen, block
+    /// validation and apply unless `ConsensusFeature::ProducerSetChangeV1` is
+    /// active.
+    ProducerSetChange,
+    /// Self-proving equivocation evidence
+    /// (`consensus::equivocation::EquivocationEvidence` in `data`), append-only
+    /// index 48. Refused at admission, producer self-screen, block validation
+    /// and apply unless the feature for its kind
+    /// (`ConsensusFeature::ProducerEquivocationV1` /
+    /// `ConsensusFeature::AttesterEquivocationV1`) is active.
+    EquivocationEvidence,
 }
 
 impl fmt::Display for TransactionType {
@@ -241,6 +259,9 @@ impl fmt::Display for TransactionType {
             TransactionType::AdvisoryGovernance => write!(f, "AdvisoryGovernance"),
             TransactionType::ForecastScore => write!(f, "ForecastScore"),
             TransactionType::TaggedKeyUpgrade => write!(f, "TaggedKeyUpgrade"),
+            TransactionType::NftAction => write!(f, "NftAction"),
+            TransactionType::ProducerSetChange => write!(f, "ProducerSetChange"),
+            TransactionType::EquivocationEvidence => write!(f, "EquivocationEvidence"),
             TransactionType::SlashEvidenceReport => write!(f, "SlashEvidenceReport"),
             TransactionType::SessionKeyAction => write!(f, "SessionKeyAction"),
         }
@@ -901,6 +922,26 @@ impl StationRegistrationPayload {
         self.auth_pubkey = Some(PublicKey::from_private_key(governance_key).to_hex());
     }
 
+    /// Sign the station registration authorization with any [`BlockSigner`]
+    /// (e.g. a PKCS#11 HSM signer) over the exact same domain-separated V2
+    /// preimage that [`Self::sign_with_domain`] signs.
+    pub fn sign_with_signer(
+        &mut self,
+        chain_id: &str,
+        network_id: &str,
+        signer: &dyn crate::crypto::signer::BlockSigner,
+    ) -> anyhow::Result<()> {
+        // Clear any prior signature so it is never folded into its own preimage.
+        self.auth_pubkey = None;
+        self.auth_signature = None;
+        let message =
+            station_registration_authorization_message_with_domain(chain_id, network_id, self);
+        let signature = signer.sign(&message)?;
+        self.auth_signature = Some(signature.to_hex());
+        self.auth_pubkey = Some(signer.public_key().to_hex());
+        Ok(())
+    }
+
     /// #3336: sign the governance authorisation over the FIXED-POINT preimage
     /// (the form required from `StationCoordinatesFixedPoint`'s activation).
     /// Returns `false`, leaving the payload unsigned, unless it carries a
@@ -949,6 +990,63 @@ impl StationRegistrationPayload {
     /// Sign the owner possession proof using process chain identity.
     pub fn sign_ownership(&mut self, owner_key: &PrivateKey) {
         self.sign_ownership_with_domain(&signing_chain_id(), &signing_network_id(), owner_key);
+    }
+
+    /// `passkey_station_owner`: the 32-byte WebAuthn challenge the owner's
+    /// passkey signs to prove it owns this station:
+    /// `sha3(wrfcoin_passkey_station_owner_v1 || ownership message)`.
+    pub fn passkey_ownership_challenge_with_domain(&self, chain_id: &str, network_id: &str) -> [u8; 32] {
+        crate::accounts::passkey_station::passkey_station_challenge(
+            crate::accounts::passkey_station::PASSKEY_STATION_OWNER_DOMAIN,
+            &station_ownership_message_with_domain(
+                chain_id,
+                network_id,
+                &self.station_id,
+                &self.owner_address,
+            ),
+        )
+    }
+
+    /// `passkey_station_owner`: governance signs a passkey-owned registration.
+    /// Clears the ed25519 owner fields (a passkey registration carries none)
+    /// and signs [`station_registration_passkey_authorization_message_with_domain`].
+    /// `false`, leaving the payload unsigned, if that preimage does not exist
+    /// (malformed passkey key, or `fixed` without fixed-point coordinates).
+    /// Put the passkey in the transaction with [`Self::to_json_with_owner_passkey`].
+    pub fn sign_passkey_owned_with_domain(
+        &mut self,
+        chain_id: &str,
+        network_id: &str,
+        passkey: &crate::accounts::passkey::PasskeyAuthorization,
+        governance_key: &PrivateKey,
+        fixed: bool,
+    ) -> bool {
+        self.owner_pubkey = None;
+        self.owner_signature = None;
+        self.auth_pubkey = None;
+        self.auth_signature = None;
+        let Some(message) = station_registration_passkey_authorization_message_with_domain(
+            chain_id, network_id, self, passkey, fixed,
+        ) else {
+            return false;
+        };
+        self.auth_signature = Some(governance_key.sign(&message).to_hex());
+        self.auth_pubkey = Some(PublicKey::from_private_key(governance_key).to_hex());
+        true
+    }
+
+    /// The transaction `data` JSON of this payload with the `owner_passkey`
+    /// member added (the member is not a struct field, so every existing
+    /// payload serializes exactly as before).
+    pub fn to_json_with_owner_passkey(
+        &self,
+        passkey: &crate::accounts::passkey::PasskeyAuthorization,
+    ) -> serde_json::Result<String> {
+        let mut value = serde_json::to_value(self)?;
+        if let serde_json::Value::Object(map) = &mut value {
+            map.insert("owner_passkey".to_string(), serde_json::to_value(passkey)?);
+        }
+        serde_json::to_string(&value)
     }
 
     /// #2742: does `owner_pubkey` actually derive to `owner_address`?
@@ -1052,6 +1150,33 @@ pub fn station_registration_fixed_authorization_message_with_domain(
 ) -> Option<Vec<u8>> {
     let fixed = p.fixed_coordinates()?;
     Some(station_registration_preimage(chain_id, network_id, p, Some(fixed)))
+}
+
+/// `passkey_station_owner`: the governance preimage of a registration whose
+/// owner proves ownership with a passkey. It is the ed25519 preimage of the
+/// same payload (whose `owner_pubkey` slot is then empty), followed by
+/// [`crate::accounts::passkey_station::passkey_owner_preimage_tail`]: the
+/// passkey key is bound into what governance signs, as `owner_pubkey` is, so a
+/// governance signature cannot be re-paired with another passkey. `None` if
+/// the payload still carries an ed25519 owner key, if `fixed` is asked for
+/// without a complete fixed-point set, or if the passkey key is malformed.
+pub fn station_registration_passkey_authorization_message_with_domain(
+    chain_id: &str,
+    network_id: &str,
+    p: &StationRegistrationPayload,
+    passkey: &crate::accounts::passkey::PasskeyAuthorization,
+    fixed: bool,
+) -> Option<Vec<u8>> {
+    if p.owner_pubkey.is_some() {
+        return None;
+    }
+    let mut buf = if fixed {
+        station_registration_fixed_authorization_message_with_domain(chain_id, network_id, p)?
+    } else {
+        station_registration_authorization_message_with_domain(chain_id, network_id, p)
+    };
+    buf.extend_from_slice(&crate::accounts::passkey_station::passkey_owner_preimage_tail(passkey)?);
+    Some(buf)
 }
 
 /// Shared core. `fixed = None` is the f64-bit preimage, byte for byte as
@@ -4089,13 +4214,7 @@ impl Transaction {
     /// ([`StationRegistrationPayload::sign_ownership_with_domain`]); the owner
     /// key is folded into the governance preimage, so signing order matters and
     /// governance must sign last. This function performs the governance signing.
-    pub fn new_station_registration_with_domain(
-        chain_id: &str,
-        network_id: &str,
-        mut payload: StationRegistrationPayload,
-        governance_key: &PrivateKey,
-    ) -> Self {
-        payload.sign_with_domain(chain_id, network_id, governance_key);
+    fn build_signed_station_registration(payload: StationRegistrationPayload) -> Self {
         let fingerprint = hash_bytes(&payload.authorization_message());
         let input = TransactionInput {
             txid: hash_bytes(format!("station_registration:{}", fingerprint.to_hex()).as_bytes()),
@@ -4123,6 +4242,29 @@ impl Transaction {
         tx.data = serde_json::to_string(&payload).ok();
         tx.set_id();
         tx
+    }
+
+    pub fn new_station_registration_with_domain(
+        chain_id: &str,
+        network_id: &str,
+        mut payload: StationRegistrationPayload,
+        governance_key: &PrivateKey,
+    ) -> Self {
+        payload.sign_with_domain(chain_id, network_id, governance_key);
+        Self::build_signed_station_registration(payload)
+    }
+
+    /// Build a `StationRegistration` transaction signed by any [`BlockSigner`]
+    /// (for example a PKCS#11 HSM token) over the exact same domain-separated
+    /// preimage as [`Self::new_station_registration_with_domain`].
+    pub fn new_station_registration_with_signer(
+        chain_id: &str,
+        network_id: &str,
+        mut payload: StationRegistrationPayload,
+        signer: &dyn crate::crypto::signer::BlockSigner,
+    ) -> anyhow::Result<Self> {
+        payload.sign_with_signer(chain_id, network_id, signer)?;
+        Ok(Self::build_signed_station_registration(payload))
     }
 
     /// Build a `FeatureScheduleExtension` transaction carrying `signed`
@@ -4405,8 +4547,46 @@ impl Transaction {
         network_id: &str,
         genesis_hash: &str,
     ) -> bool {
+        self.verify_station_registrar_authorization_for_class(
+            chain_id,
+            network_id,
+            genesis_hash,
+            false,
+        )
+    }
+
+    /// [`Self::verify_station_registrar_authorization_with_domain`], with
+    /// `web` choosing the rule set: `true` checks the payload as consensus
+    /// does once `station_registrar_web_v1` is in force (a website station by
+    /// the website rule, a phone by the phone rule); `false` is the phone-only
+    /// rule. Offline (CLI) only; no node calls it.
+    pub fn verify_station_registrar_authorization_for_class(
+        &self,
+        chain_id: &str,
+        network_id: &str,
+        genesis_hash: &str,
+        web: bool,
+    ) -> bool {
         let registrar_keys =
             crate::governance::schedule_extension::station_registrar_keys(genesis_hash);
+        self.verify_station_registrar_authorization_with_keys(
+            chain_id,
+            network_id,
+            &registrar_keys,
+            web,
+        )
+    }
+
+    /// Offline (CLI) verifier against an explicit caller-verified registrar key
+    /// list (for example `station_registrar_keys` read from a verified mainnet
+    /// block-one file, never consulting compiled-in testnet pins).
+    pub fn verify_station_registrar_authorization_with_keys(
+        &self,
+        chain_id: &str,
+        network_id: &str,
+        registrar_keys: &[String],
+        web: bool,
+    ) -> bool {
         if registrar_keys.is_empty() {
             return false;
         }
@@ -4423,18 +4603,56 @@ impl Transaction {
             return false;
         }
         self.parse_station_registration().is_some_and(|payload| {
-            crate::consensus::station_registrar::registrar_shape_refusal(&payload, false).is_none()
+            crate::consensus::station_registrar::registrar_shape_refusal_at(&payload, false, web)
+                .is_none()
         })
     }
 
     /// `authorized` decides which `auth_pubkey`s may sign: the oracle-governance
     /// allowlist, or (`station_registrar_key`) the registrar keys in force.
+    /// ed25519 owner proofs only (the pre-`passkey_station_owner` rule).
     fn verify_station_registration_authorization_for(
         &self,
         chain_id: &str,
         network_id: &str,
         fixed: bool,
         authorized: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        self.verify_station_registration_authorization_for_owner_kinds(
+            chain_id, network_id, fixed, authorized, false,
+        )
+    }
+
+    /// The passkey owner proof a registration carries (`owner_passkey`), when
+    /// it uses one: no ed25519 `owner_pubkey`/`owner_signature` at all, and a
+    /// well-formed `owner_passkey` member. An ed25519 proof always wins, so a
+    /// payload carrying both is read exactly as a binary without
+    /// `passkey_station_owner` reads it.
+    pub fn station_registration_owner_passkey(
+        &self,
+    ) -> Option<crate::accounts::passkey::PasskeyAuthorization> {
+        let payload = self.parse_station_registration()?;
+        if payload.owner_pubkey.is_some() || payload.owner_signature.is_some() {
+            return None;
+        }
+        crate::accounts::passkey_station::owner_passkey_member(self.data.as_deref()?)
+    }
+
+    /// The shared verifier. With `passkey_owner_allowed` (only where
+    /// `passkey_station_owner` is active) a registration with no ed25519 owner
+    /// proof may prove ownership with its `owner_passkey` instead: pinned
+    /// rp_id, the credential derives `owner_address`, and a WebAuthn assertion
+    /// over the ownership message under `wrfcoin_passkey_station_owner_v1`.
+    /// The governance preimage then ends with the passkey key
+    /// ([`station_registration_passkey_authorization_message_with_domain`]).
+    /// Without it this is the ed25519-only rule, byte for byte.
+    fn verify_station_registration_authorization_for_owner_kinds(
+        &self,
+        chain_id: &str,
+        network_id: &str,
+        fixed: bool,
+        authorized: &dyn Fn(&str) -> bool,
+        passkey_owner_allowed: bool,
     ) -> bool {
         let Some(payload) = self.parse_station_registration() else {
             return false;
@@ -4445,6 +4663,13 @@ impl Transaction {
         ) else {
             return false;
         };
+        if passkey_owner_allowed {
+            if let Some(passkey) = self.station_registration_owner_passkey() {
+                return self.verify_passkey_owned_station_registration(
+                    &payload, &passkey, chain_id, network_id, fixed, authorized,
+                );
+            }
+        }
         let (Some(owner_pk_hex), Some(owner_sig_hex)) = (
             payload.owner_pubkey.as_deref(),
             payload.owner_signature.as_deref(),
@@ -4496,6 +4721,59 @@ impl Transaction {
         auth_pk.verify(&authorization_message, &auth_sig)
     }
 
+    /// `passkey_station_owner`: the passkey owner proof, then the governance
+    /// (or registrar) signature over the preimage that binds the passkey key.
+    fn verify_passkey_owned_station_registration(
+        &self,
+        payload: &StationRegistrationPayload,
+        passkey: &crate::accounts::passkey::PasskeyAuthorization,
+        chain_id: &str,
+        network_id: &str,
+        fixed: bool,
+        authorized: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        let (Some(auth_pk_hex), Some(auth_sig_hex)) = (
+            payload.auth_pubkey.as_deref(),
+            payload.auth_signature.as_deref(),
+        ) else {
+            return false;
+        };
+        if !authorized(auth_pk_hex) {
+            return false;
+        }
+        let (Ok(auth_pk), Ok(auth_sig)) = (
+            PublicKey::from_hex(auth_pk_hex),
+            Signature::from_hex(auth_sig_hex),
+        ) else {
+            return false;
+        };
+        let ownership_message = station_ownership_message_with_domain(
+            chain_id,
+            network_id,
+            &payload.station_id,
+            &payload.owner_address,
+        );
+        if crate::accounts::passkey_station::verify_station_owner_passkey(
+            passkey,
+            &payload.owner_address,
+            crate::accounts::passkey_station::PASSKEY_STATION_OWNER_DOMAIN,
+            &ownership_message,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut unsigned = payload.clone();
+        unsigned.auth_pubkey = None;
+        unsigned.auth_signature = None;
+        let Some(authorization_message) = station_registration_passkey_authorization_message_with_domain(
+            chain_id, network_id, &unsigned, passkey, fixed,
+        ) else {
+            return false;
+        };
+        auth_pk.verify(&authorization_message, &auth_sig)
+    }
+
     /// [`Self::verify_station_registration_authorization`] plus the #2742
     /// ownership **binding** rule, active from
     /// [`STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT`]: the possession proof
@@ -4538,21 +4816,32 @@ impl Transaction {
         );
         let chain_id = signing_chain_id();
         let network_id = signing_network_id();
-        if self.verify_station_registration_authorization_for(
+        // `passkey_station_owner`: from activation a registration with no
+        // ed25519 owner proof may carry a passkey one. Inactive, this is the
+        // ed25519-only check exactly as before.
+        let passkey_owner_allowed =
+            crate::crypto::chain_binding::passkey_station_owner_active(block_height);
+        if self.verify_station_registration_authorization_for_owner_kinds(
             &chain_id,
             &network_id,
             fixed,
             &is_authorized_oracle_governance,
+            passkey_owner_allowed,
         ) {
             if block_height
                 < crate::consensus::proof_of_publishing::STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT
             {
                 return Some(StationRegistrationAuthority::Governance);
             }
-            return self
-                .parse_station_registration()
-                .is_some_and(|payload| payload.owner_address_is_bound_to_owner_pubkey())
-                .then_some(StationRegistrationAuthority::Governance);
+            // A verified passkey proof is already bound: the credential had to
+            // derive `owner_address`.
+            let passkey_owned =
+                passkey_owner_allowed && self.station_registration_owner_passkey().is_some();
+            return (passkey_owned
+                || self
+                    .parse_station_registration()
+                    .is_some_and(|payload| payload.owner_address_is_bound_to_owner_pubkey()))
+            .then_some(StationRegistrationAuthority::Governance);
         }
         // `station_registrar_key`: empty below activation and on a chain with
         // no pinned key, so this returns `None` exactly as before.
@@ -4573,9 +4862,15 @@ impl Transaction {
             return None;
         }
         let payload = self.parse_station_registration()?;
-        crate::consensus::station_registrar::registrar_shape_refusal(&payload, fixed)
-            .is_none()
-            .then_some(StationRegistrationAuthority::Registrar)
+        // Below `station_registrar_web_v1` this is `registrar_shape_refusal`
+        // exactly as before (phones only).
+        crate::consensus::station_registrar::registrar_shape_refusal_at(
+            &payload,
+            fixed,
+            crate::consensus::station_registrar::station_registrar_web_active(block_height),
+        )
+        .is_none()
+        .then_some(StationRegistrationAuthority::Registrar)
     }
 
     /// The ONE entry point every extractor uses for a station-registration tx

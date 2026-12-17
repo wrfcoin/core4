@@ -38,6 +38,10 @@ const META_FINALIZED_HEIGHT: &str = "finalized_height";
 /// crash-restart self-equivocation across a competing fork. Additive META key
 /// with zero checkpoint-format impact.
 const META_BFT_LAST_VOTED: &str = "bft_last_voted";
+/// The producer signing watermark (`producer_equivocation_v1`): the last
+/// `(height, signing digest)` this node reserved before signing a block.
+/// 40 bytes, height u64 little-endian then the digest. Additive META key.
+const META_PRODUCER_LAST_SIGNED: &str = "producer_last_signed";
 /// Key for the permissionless-replay dedup map persisted in the meta table (#1845).
 const META_PERMISSIONLESS_REPLAY: &str = "permissionless_replay_seen";
 /// #3093: the consensus protocol version of the binary that last ran this
@@ -152,9 +156,13 @@ pub const CHECKPOINT_ENVELOPE_MAGIC: [u8; 8] = *b"WRFCKPT\0";
 /// written only when non-empty; while empty the format-18 or older writer is kept).
 /// Version20 appends the attester payout bond map (`attester_pay_v2`; written
 /// only when non-empty; while empty the format-19 or older writer is kept).
+/// Version21 appends the weather NFT id set (`nft_mutation_v1`; written only
+/// when non-empty; while empty the format-20 or older writer is kept).
+/// Version 22 appends queued producer authorization heights, consumed
+/// offences and pending seat removals. Empty metadata retains the previous writer and envelope.
 /// Version-3 through version-11 checkpoints
 /// migrate through registered, frozen layouts before decoding.
-pub const CHECKPOINT_FORMAT_VERSION: u32 = 20;
+pub const CHECKPOINT_FORMAT_VERSION: u32 = 22;
 
 /// Maximum number of decoded blocks [`Storage::scan_persisted_blocks`] holds in
 /// memory at once.
@@ -432,7 +440,13 @@ pub fn verify_tip_state_root_commitment_at(
     use wrfcoin_shared_protocol::blockchain::block::STATE_ROOT_METADATA_KEY;
     use wrfcoin_shared_protocol::crypto::chain_binding::SigningProtocolVersion;
 
-    if version < SigningProtocolVersion::V2 || blockchain.height == 0 {
+    // `state_root_check_v1`: a tip at or above its activation committed a
+    // root at V1 too, so it is checked like a V2 tip.
+    let v1_checked = wrfcoin_shared_protocol::crypto::chain_binding::feature_active(
+        wrfcoin_shared_protocol::crypto::chain_binding::ConsensusFeature::StateRootCheckV1,
+        blockchain.height,
+    );
+    if (version < SigningProtocolVersion::V2 && !v1_checked) || blockchain.height == 0 {
         return Ok(());
     }
     // FAIL CLOSED on a missing tip block (gpt review of PR #2357): the
@@ -699,6 +713,110 @@ fn encode_verified_checkpoint(state: &State, height: u64) -> Result<Vec<u8>, Str
     Ok(bytes)
 }
 
+/// redb storage over a file opened READ-ONLY (see [`Storage::open_read_only`]).
+/// Reads come from the file; every write and resize goes to an in-memory
+/// overlay that later reads see, so redb works normally while the file on
+/// disk cannot change.
+#[derive(Debug)]
+struct ReadOnlyOverlayBackend {
+    file: std::sync::Mutex<std::fs::File>,
+    file_len: u64,
+    /// (len, writes in order). Later writes win where they overlap.
+    overlay: std::sync::Mutex<(u64, Vec<(u64, Vec<u8>)>)>,
+}
+
+impl ReadOnlyOverlayBackend {
+    fn new(file: std::fs::File) -> Result<Self, StorageError> {
+        let file_len = file
+            .metadata()
+            .map_err(|e| StorageError::Serialization(format!("stat: {e}")))?
+            .len();
+        Ok(Self {
+            file: std::sync::Mutex::new(file),
+            file_len,
+            overlay: std::sync::Mutex::new((file_len, Vec::new())),
+        })
+    }
+}
+
+fn overlay_lock_error() -> std::io::Error {
+    std::io::Error::other("read-only overlay lock poisoned")
+}
+
+impl redb::StorageBackend for ReadOnlyOverlayBackend {
+    fn len(&self) -> Result<u64, std::io::Error> {
+        Ok(self.overlay.lock().map_err(|_| overlay_lock_error())?.0)
+    }
+
+    fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, std::io::Error> {
+        use std::io::{Read, Seek, SeekFrom};
+        let overlay = self.overlay.lock().map_err(|_| overlay_lock_error())?;
+        let end = offset
+            .checked_add(len as u64)
+            .filter(|&end| end <= overlay.0)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "read past end"))?;
+        let mut buf = vec![0u8; len];
+        // From the file: the part below both its real length and the
+        // overlay length (a shrink hides the tail; a grow reads zeros).
+        let file_end = end.min(self.file_len).min(overlay.0);
+        if offset < file_end {
+            let mut file = self.file.lock().map_err(|_| overlay_lock_error())?;
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut buf[..(file_end - offset) as usize])?;
+        }
+        for (w_off, data) in &overlay.1 {
+            let w_end = w_off + data.len() as u64;
+            let lo = offset.max(*w_off);
+            let hi = end.min(w_end);
+            if lo < hi {
+                buf[(lo - offset) as usize..(hi - offset) as usize]
+                    .copy_from_slice(&data[(lo - w_off) as usize..(hi - w_off) as usize]);
+            }
+        }
+        Ok(buf)
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), std::io::Error> {
+        let mut overlay = self.overlay.lock().map_err(|_| overlay_lock_error())?;
+        if len < overlay.0 {
+            // Bytes past the new end must read as zero if the length grows again.
+            let zeros = vec![0u8; (overlay.0 - len) as usize];
+            overlay.1.push((len, zeros));
+        }
+        overlay.0 = len;
+        Ok(())
+    }
+
+    fn sync_data(&self, _eventual: bool) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
+        let mut overlay = self.overlay.lock().map_err(|_| overlay_lock_error())?;
+        let end = offset + data.len() as u64;
+        if end > overlay.0 {
+            overlay.0 = end;
+        }
+        overlay.1.push((offset, data.to_vec()));
+        Ok(())
+    }
+}
+
+/// Encode `state` as checkpoint bytes for an off-node checkpoint archive
+/// (`replay_verify --range-*`, r4.8 parallel range replay). The bytes are the
+/// same envelope the node writes to its own `checkpoints` table, read back and
+/// checked before they are returned, so an archive file and a node checkpoint
+/// row are interchangeable. Not used by the node.
+pub fn encode_checkpoint_archive_bytes(state: &State, height: u64) -> Result<Vec<u8>, String> {
+    encode_verified_checkpoint(state, height)
+}
+
+/// Decode checkpoint bytes from an off-node archive with the node's own
+/// decoder (format-version check and supported migrations included).
+pub fn decode_checkpoint_archive_bytes(bytes: &[u8], height: u64) -> Result<State, StorageError> {
+    decode_state_checkpoint(bytes, height)
+}
+
 /// Test builds only: the subject id of an audit event that makes
 /// [`encode_verified_checkpoint`] refuse the state, so the safety-net tests can
 /// drive the "does not read back" path without a real codec defect. Per state,
@@ -885,6 +1003,45 @@ impl Storage {
             encryption,
             wal_sequence,
             checkpoint_interval,
+            pending_migrations: Arc::new(std::sync::Mutex::new(Vec::new())),
+            skipped_checkpoints: Arc::new(std::sync::Mutex::new(Default::default())),
+        })
+    }
+
+    /// Open an EXISTING database for reading only (offline tools such as
+    /// `replay_verify --range-export`). The file is opened read-only by the
+    /// OS, so nothing this handle does can change it: redb's own open-time
+    /// header writes (and any repair of an uncleanly closed file) land in an
+    /// in-memory overlay and are discarded on drop. A missing path is refused,
+    /// never created, and no table is created. Write methods on the returned
+    /// handle change only the overlay; tools must not rely on them.
+    pub fn open_read_only(path: &Path) -> Result<Self, StorageError> {
+        let file = std::fs::File::open(path).map_err(|e| {
+            StorageError::Serialization(format!("open {} read-only: {e}", path.display()))
+        })?;
+        if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            return Err(StorageError::Serialization(format!(
+                "{} is not a database file",
+                path.display()
+            )));
+        }
+        let db = Database::builder().create_with_backend(ReadOnlyOverlayBackend::new(file)?)?;
+        let wal_sequence = {
+            let read_txn = db.begin_read()?;
+            match read_txn.open_table(META_TABLE) {
+                Ok(meta) => match meta.get(META_WAL_SEQ).ok().flatten() {
+                    Some(v) => decode_u64_meta(&decrypt_value(None, v.value())?, META_WAL_SEQ)?,
+                    None => 0,
+                },
+                Err(redb::TableError::TableDoesNotExist(_)) => 0,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        Ok(Self {
+            db: Arc::new(db),
+            encryption: None,
+            wal_sequence,
+            checkpoint_interval: 0,
             pending_migrations: Arc::new(std::sync::Mutex::new(Vec::new())),
             skipped_checkpoints: Arc::new(std::sync::Mutex::new(Default::default())),
         })
@@ -1156,8 +1313,9 @@ impl Storage {
             if pending_height.is_some_and(|h| h != entry.block_height) {
                 let h = pending_height.expect("checked is_some_and above");
                 validate_node_inputs(&state, h, &block_transitions)?;
+                // Root deferred: `apply_block_finalization` next recomputes it (r4.8).
                 state
-                    .apply_transitions_batch_at_height(
+                    .apply_transitions_batch_at_height_deferring_root(
                         h,
                         std::mem::take(&mut block_transitions),
                     )
@@ -1175,8 +1333,9 @@ impl Storage {
 
         if let Some(h) = pending_height {
             validate_node_inputs(&state, h, &block_transitions)?;
+            // Root deferred: `apply_block_finalization` next recomputes it (r4.8).
             state
-                .apply_transitions_batch_at_height(h, block_transitions)
+                .apply_transitions_batch_at_height_deferring_root(h, block_transitions)
                 .map_err(|e| {
                     StorageError::Serialization(format!("WAL replay batch error: {e}"))
                 })?;
@@ -1416,6 +1575,11 @@ impl Storage {
         .map_err(|e| StorageError::SpawnBlocking(e.to_string()))?
     }
 
+    /// This database's durable producer signing watermark.
+    pub fn producer_signing_guard(&self) -> StorageProducerSigningGuard {
+        StorageProducerSigningGuard { db: Arc::clone(&self.db), encryption: self.encryption.clone() }
+    }
+
     pub fn needs_checkpoint(&self, height: u64) -> bool {
         height > 0 && height % self.checkpoint_interval == 0
     }
@@ -1644,6 +1808,32 @@ impl Storage {
             },
             None => Ok(None),
         }
+    }
+
+    /// Every height that has a row in the checkpoint table, ascending, the
+    /// genesis anchor (0) included. Reads keys only: a row that would not
+    /// decode is still listed, unlike [`Self::load_checkpoint_at_or_before`].
+    pub fn checkpoint_heights(&self) -> Result<Vec<u64>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let checkpoints = read_txn.open_table(CHECKPOINTS_TABLE)?;
+        let mut heights = Vec::new();
+        for entry in checkpoints.iter()? {
+            heights.push(entry.map_err(StorageError::RedbStorage)?.0.value());
+        }
+        Ok(heights)
+    }
+
+    /// The checkpoint stored at exactly `height`. `Ok(None)`: no row there.
+    /// A row that does not decrypt or decode is an `Err` naming why, never a
+    /// silent `None` (offline tools must be able to say which one is damaged).
+    pub fn load_checkpoint_at(&self, height: u64) -> Result<Option<State>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let checkpoints = read_txn.open_table(CHECKPOINTS_TABLE)?;
+        let Some(row) = checkpoints.get(height)? else {
+            return Ok(None);
+        };
+        let data = self.decrypt_value(row.value())?;
+        decode_state_checkpoint(&data, height).map(Some)
     }
 
     /// The base to rebuild the state at reorg fork point `fork_height` from:
@@ -2049,6 +2239,60 @@ fn persist_bft_last_voted_sync(
     Ok(())
 }
 
+/// Durable producer signing watermark backed by this node's database
+/// (`producer_equivocation_v1`). See
+/// `wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard`.
+#[derive(Clone)]
+pub struct StorageProducerSigningGuard {
+    db: Arc<Database>,
+    encryption: Option<StorageEncryption>,
+}
+
+impl std::fmt::Debug for StorageProducerSigningGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StorageProducerSigningGuard")
+    }
+}
+
+impl StorageProducerSigningGuard {
+    /// The last reserved `(height, digest)`, if any.
+    pub fn last(&self) -> Result<Option<(u64, [u8; 32])>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let meta = read_txn.open_table(META_TABLE)?;
+        let Some(raw) = meta.get(META_PRODUCER_LAST_SIGNED)? else {
+            return Ok(None);
+        };
+        let plaintext = decrypt_value(self.encryption.as_ref(), raw.value())?;
+        Ok(Some(decode_bft_last_voted(&plaintext)?))
+    }
+}
+
+impl wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard for StorageProducerSigningGuard {
+    /// One write transaction: read the watermark, apply the rule, write the
+    /// new pair and commit (durable) before the caller signs.
+    fn reserve(&self, height: u64, digest: [u8; 32]) -> anyhow::Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut meta = write_txn.open_table(META_TABLE)?;
+            let last = match meta.get(META_PRODUCER_LAST_SIGNED)?.map(|g| g.value().to_vec()) {
+                Some(raw) => Some(decode_bft_last_voted(&decrypt_value(self.encryption.as_ref(), &raw)?)?),
+                None => None,
+            };
+            wrfcoin_shared_protocol::consensus::block_producer_auth::check_signing_watermark(last, height, digest)?;
+            if last == Some((height, digest)) {
+                return Ok(());
+            }
+            let mut payload = [0u8; 40];
+            payload[..8].copy_from_slice(&height.to_le_bytes());
+            payload[8..40].copy_from_slice(&digest);
+            let encrypted = encrypt_value(self.encryption.as_ref(), &payload)?;
+            meta.insert(META_PRODUCER_LAST_SIGNED, encrypted.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+}
+
 /// Synchronous rollback: remove blocks and WAL entries above `target_height`.
 fn rollback_to_height_sync(
     db: &Database,
@@ -2362,19 +2606,53 @@ fn decode_state_checkpoint_migrating(
             }
             .into());
         }
+        // Format 20 is what the format-20 reader read as its CURRENT format:
+        // read it exactly that way (trailing bytes allowed, the older NFT
+        // codec, no migration and no rewrite), with the same anchor check and
+        // error mapping as the current-format branch below.
+        if found == 20 {
+            return decode_format20_lenient(&bytes[header_len..])
+                .and_then(|state| { state.validate_node_bond_anchor(height).map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?; Ok((state, None)) })
+                .map_err(|e| {
+                    StorageCorruptionError::SnapshotUnreadable {
+                        height,
+                        error: e.to_string(),
+                    }
+                    .into()
+                });
+        }
+        // Read an existing format 21 row without rewriting it. Do not
+        // interpret bytes beyond its frozen layout as producer metadata.
+        if found == 21 {
+            return decode_format21_lenient(&bytes[header_len..])
+                .and_then(|state| {
+                    state.validate_node_bond_anchor(height)
+                        .map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?;
+                    Ok((state, None))
+                })
+                .map_err(|e| StorageCorruptionError::SnapshotUnreadable {
+                    height, error: e.to_string(),
+                }.into());
+        }
         if found < CHECKPOINT_FORMAT_VERSION {
             // #3091: an OLDER supported format migrates in place — or refuses
             // by name when no path is registered. A body that does not decode
             // as a complete State of the version it claims is corruption of
             // the row, not a format gap, and says so.
-            let migrated = migrations::migrate_to_current(found, &bytes[header_len..])
+            //
+            // `nft_mutation_v1`: exactly as the format-20 reader did it. The
+            // body migrates to format 20 along that reader's chain, with its
+            // errors and its `supported` format (20), and is then decoded the
+            // way it decoded format 20 (`decode_format20_lenient`), so every
+            // refusal and diagnostic is the one that reader gave.
+            let migrated = migrations::migrate_to_format20(found, &bytes[header_len..])
                 .map_err(|e| -> StorageError {
                     match e {
                         migrations::MigrationError::NoPath { .. } => {
                             StorageCorruptionError::CheckpointMigrationUnavailable {
                                 height,
                                 found,
-                                supported: CHECKPOINT_FORMAT_VERSION,
+                                supported: migrations::PRE_NFT_CURRENT_FORMAT,
                             }
                             .into()
                         },
@@ -2390,10 +2668,11 @@ fn decode_state_checkpoint_migrating(
                         },
                     }
                 })?;
-            let state = bounded_state_decode(&migrated[header_len..]).map_err(|e| {
+            let state = decode_format20_lenient(&migrated[header_len..]).map_err(|e| {
                 StorageError::Serialization(format!(
-                    "migrated checkpoint (format {found} -> {CHECKPOINT_FORMAT_VERSION}) at \
-                     height {height} does not decode: {e}"
+                    "migrated checkpoint (format {found} -> {}) at \
+                     height {height} does not decode: {e}",
+                    migrations::PRE_NFT_CURRENT_FORMAT
                 ))
             })?;
             state.validate_node_bond_anchor(height).map_err(|e| StorageError::Serialization(format!("node bond checkpoint anchor: {e}")))?;
@@ -2409,6 +2688,8 @@ fn decode_state_checkpoint_migrating(
             // appends it empty (five empty maps, 40 zero bytes).
             // Likewise the station submitter state (format 19): two empty maps.
             // Likewise the attester payout bond map (format 20): one empty map.
+            // `migrated` is a format-20 envelope (the weather NFT id set is
+            // never part of a migrated checkpoint: it is always empty there).
             let v19_body = &migrated[header_len..migrated.len() - migrations::EMPTY_ATTESTER_PAYOUT_BONDS_BYTES];
             let v18_body = &v19_body[..v19_body.len() - migrations::EMPTY_STATION_SUBMITTERS_BYTES];
             let v17_body = &v18_body[..v18_body.len() - migrations::EMPTY_FORECAST_LATE_SCORE_BYTES];
@@ -2443,7 +2724,8 @@ fn decode_state_checkpoint_migrating(
             });
             return Ok((state, pending));
         }
-        return bounded_state_decode(&bytes[header_len..])
+        // Current format retains the format-21 NFT property codec.
+        return bounded_state_decode(&bytes[header_len..], true)
             .and_then(|state| { state.validate_node_bond_anchor(height).map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?; Ok((state, None)) })
             .map_err(|e| {
                 StorageCorruptionError::SnapshotUnreadable {
@@ -2471,12 +2753,16 @@ fn decode_state_checkpoint_migrating(
         }
         .into());
     }
-    bounded_state_decode(bytes)
+    // Raw (un-enveloped) bytes: read exactly as the format-20 reader did,
+    // as a format-20 `State` (trailing bytes allowed) with that writer's NFT
+    // codec, then the deployed format10 fallback below.
+    decode_format20_lenient(bytes)
         .or_else(|current_error| {
             // Same deployed format10 without the historical envelope remains
             // readable, using the strict frozen decoder before appending.
-            match migrations::migrate_to_current(10, bytes) {
-                Ok(migrated) => bounded_state_decode(&migrated[12..]),
+            // The format-20 reader's chain to 20, then its decode.
+            match migrations::migrate_to_format20(10, bytes) {
+                Ok(migrated) => decode_format20_lenient(&migrated[12..]),
                 Err(_) => Err(current_error),
             }
         })
@@ -2490,6 +2776,34 @@ fn decode_state_checkpoint_migrating(
         })
 }
 
+/// A format-20 body (enveloped, or raw un-enveloped bytes), read the way the
+/// format-20 reader read its current format: as the format-20 `State` layout
+/// with trailing bytes allowed and NFT properties read as the JSON value. The
+/// bytes that layout consumes are then taken as the body, the empty weather
+/// NFT id set is appended (format 21), and the result is decoded with the
+/// same codec. Anything the format-20 reader ignored after that layout stays
+/// ignored.
+fn decode_format20_lenient(bytes: &[u8]) -> Result<State, bincode::Error> {
+    let consumed = migrations::format20_layout_len(bytes)?;
+    let mut body = bytes[..consumed].to_vec();
+    body.extend_from_slice(&[0u8; migrations::EMPTY_WEATHER_NFT_IDS_BYTES]);
+    body.extend_from_slice(&[0; migrations::EMPTY_PRODUCER_DISCIPLINE_BYTES]);
+    bounded_state_decode(&body, false)
+}
+
+fn decode_format21_lenient(bytes: &[u8]) -> Result<State, bincode::Error> {
+    use bincode::Options;
+    use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::with_positional_codec;
+    let mut cursor = std::io::Cursor::new(bytes);
+    let _: legacy::state_v21::State = with_positional_codec(|| {
+        bincode::DefaultOptions::new().with_fixint_encoding().allow_trailing_bytes()
+            .with_limit(bytes.len() as u64).deserialize_from(&mut cursor)
+    })?;
+    let mut body = bytes[..cursor.position() as usize].to_vec();
+    body.extend_from_slice(&[0; migrations::EMPTY_PRODUCER_DISCIPLINE_BYTES]);
+    bounded_state_decode(&body, true)
+}
+
 /// Decode a `State` with bincode's size limit set to the input length (#2881
 /// review, blocker 1 defense-in-depth): the leading-prefix check above stops
 /// the demonstrated top-level wild allocation, and the limit bounds every
@@ -2497,20 +2811,27 @@ fn decode_state_checkpoint_migrating(
 /// error instead of attempting the allocation. Wire-compatible with
 /// `bincode::serialize`'s default config (fixint + trailing bytes allowed);
 /// valid data reads at most its own length, so the limit never binds on it.
-fn bounded_state_decode(bytes: &[u8]) -> Result<State, bincode::Error> {
+///
+/// `nft_properties_as_text` is true for formats 21 and later: `NFTMetadata::properties` is
+/// JSON text there. Every older body is read with the codec its writer used,
+/// the JSON value itself, exactly as before `nft_mutation_v1`.
+fn bounded_state_decode(bytes: &[u8], nft_properties_as_text: bool) -> Result<State, bincode::Error> {
     use bincode::Options;
+    use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::{
+        with_nft_properties_as_value, with_positional_codec,
+    };
     // Positional checkpoint bytes: audit details are JSON text inside them
     // (see `audit_details_codec`).
-    let mut state: State =
-        wrfcoin_shared_protocol::blockchain::state::audit_details_codec::with_positional_codec(
-            || {
-                bincode::DefaultOptions::new()
-                    .with_fixint_encoding()
-                    .allow_trailing_bytes()
-                    .with_limit(bytes.len() as u64)
-                    .deserialize(bytes)
-            },
-        )?;
+    let decode = || {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(bytes.len() as u64)
+            .deserialize(bytes)
+    };
+    let mut state: State = with_positional_codec(|| {
+        if nft_properties_as_text { decode() } else { with_nft_properties_as_value(decode) }
+    })?;
     state.restore_node_emission_runtime()
         .map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?;
     Ok(state)
@@ -2941,6 +3262,31 @@ fn is_legacy_json_incompatibility(error: &Box<bincode::ErrorKind>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// `producer_equivocation_v1`: the signing watermark is durable. After a
+    /// restart (reopen) the node still refuses a second, different block at the
+    /// last signed height and any lower height.
+    #[test]
+    fn producer_signing_watermark_survives_reopen() {
+        use wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.redb");
+        {
+            let storage = Storage::open(&path, 1).unwrap();
+            let guard = storage.producer_signing_guard();
+            assert_eq!(guard.last().unwrap(), None);
+            guard.reserve(7, [1; 32]).unwrap();
+            guard.reserve(7, [1; 32]).expect("the identical digest again");
+            assert!(guard.reserve(7, [2; 32]).is_err());
+        }
+        let storage = Storage::open(&path, 1).unwrap();
+        let guard = storage.producer_signing_guard();
+        assert_eq!(guard.last().unwrap(), Some((7, [1; 32])));
+        assert!(guard.reserve(7, [2; 32]).is_err(), "a different block at the signed height after restart");
+        assert!(guard.reserve(6, [3; 32]).is_err(), "a lower height after restart");
+        guard.reserve(8, [4; 32]).unwrap();
+        assert_eq!(guard.last().unwrap(), Some((8, [4; 32])));
+    }
+
     #[tokio::test]
     async fn produced_block_raw_bytes_match_legacy_encoding_3544() {
         let dir = tempfile::tempdir().unwrap();
@@ -4255,6 +4601,13 @@ mod tests {
                     assert!(none.is_none(), "a migrated checkpoint needs no second migration");
                     assert_eq!(again.state_root, state.state_root);
                 },
+                // Format 20 was the current format before `nft_mutation_v1`:
+                // it is read exactly as that reader read it, never rewritten.
+                Ok((state, None)) if version == 20 || version == 21 => {
+                    assert_eq!(state.oracle_quorum, 1);
+                    assert_eq!(state.pending_commits.len(), 1);
+                    assert!(state.weather_nft_ids.is_empty());
+                },
                 Ok((state, None)) => {
                     assert_eq!(
                         version, 10,
@@ -4275,7 +4628,7 @@ mod tests {
                         "v{version} has a registered path but refused"
                     );
                     assert_eq!(found, version);
-                    assert_eq!(supported, CHECKPOINT_FORMAT_VERSION);
+                    assert_eq!(supported, migrations::PRE_NFT_CURRENT_FORMAT);
                 },
                 other => panic!(
                     "v{version} fixture must migrate or refuse with the named migration gap \

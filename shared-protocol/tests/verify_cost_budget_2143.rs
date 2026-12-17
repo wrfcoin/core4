@@ -182,6 +182,9 @@ async fn producer_below_activation_packs_the_over_budget_set() {
 /// does not depend on the producer dormancy assertion above.
 #[tokio::test]
 async fn applier_below_activation_accepts_an_over_budget_block() {
+    // RewardClaims are only a heavy-verify fixture here: let them past the
+    // `confidential_transfer_v1` refusal (test hook, legacy rules).
+    let _bypass = wrfcoin_shared_protocol::crypto::chain_binding::privacy_gate_bypass_for_tests();
     let produced = produce_one_below_activation().await;
     let mut block = produced.clone();
     block.transactions.truncate(1);

@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Credential-free validation for the private Ambient station roster.
+ * Credential-free validation for the private station roster.
  *
  * This module deliberately accepts only an opaque provider binding reference. Provider keys are
  * resolved by the separately authorized runtime boundary and never belong in
@@ -35,13 +35,14 @@ function isApprovedCoarseMetadata(entry) {
         || entry.coarseMetadata?.status === 'approved';
 }
 
-function validateStationRosterEntry(entry, index = 0) {
+function validateStationRosterEntry(entry, index = 0, { ecowittEnabled = false } = {}) {
     const errors = [];
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
         return { ok: false, errors: [{ index, code: 'malformed_entry' }] };
     }
 
-    if (String(entry.provider || '').toLowerCase() !== 'ambient') errors.push('unsupported_provider');
+    const provider = String(entry.provider || '').toLowerCase();
+    if (provider !== 'ambient' && !(ecowittEnabled && provider === 'ecowitt')) errors.push('unsupported_provider');
     if (typeof entry.stationId !== 'string' || entry.stationId.trim() === '') errors.push('missing_station_id');
     if (typeof entry.ownerAddress !== 'string' || entry.ownerAddress.trim() === '') errors.push('missing_owner');
 
@@ -68,7 +69,7 @@ function validateStationRosterEntry(entry, index = 0) {
     return {
         ok: true,
         entry: {
-            provider: 'ambient',
+            provider,
             stationId: entry.stationId.trim(),
             ownerAddress: entry.ownerAddress.trim(),
             mac,
@@ -80,7 +81,7 @@ function validateStationRosterEntry(entry, index = 0) {
     };
 }
 
-function validateStationRoster(entries) {
+function validateStationRoster(entries, options) {
     if (!Array.isArray(entries)) {
         return { ok: false, entries: [], errors: [{ index: -1, code: 'malformed_roster' }] };
     }
@@ -88,7 +89,7 @@ function validateStationRoster(entries) {
     const normalized = [];
     const errors = [];
     entries.forEach((entry, index) => {
-        const result = validateStationRosterEntry(entry, index);
+        const result = validateStationRosterEntry(entry, index, options);
         if (!result.ok) errors.push(...result.errors);
         else normalized.push(result.entry);
     });

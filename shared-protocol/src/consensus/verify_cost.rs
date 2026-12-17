@@ -394,6 +394,12 @@ impl VerifyCost for Transaction {
             // Register: owner signature + session-key possession proof
             // (charged for the larger case; revoke verifies one).
             TransactionType::SessionKeyAction => 2,
+            // One ed25519 (mint / transfer) or one oracle-key signature (verify).
+            TransactionType::NftAction => 1,
+            // One governance ed25519 signature.
+            TransactionType::ProducerSetChange => 1,
+            // Two signatures (two headers or two votes).
+            TransactionType::EquivocationEvidence => 2,
             TransactionType::NodeBondLifecycle => crate::consensus::node_bond_registry::NodeBondLifecycle::parse(self)
                 .map(|p| if matches!(p.signed.authorization.action,
                     crate::consensus::node_share_contracts::NodeBondAction::Deposit | crate::consensus::node_share_contracts::NodeBondAction::Update) { 5 } else { 1 })
@@ -558,6 +564,22 @@ impl VerifyCost for Transaction {
             )
             && crate::governance::advisory::SignedAdvisoryAction::parse(self)
                 .is_some_and(|signed| signed.is_passkey())
+        {
+            work.ecdsa = work.ecdsa.saturating_add(1);
+        }
+        // `passkey_station_owner`: a station registration or owner action
+        // (both ride `StationRegistration`) carrying a well-formed
+        // `owner_passkey` member is charged one P-256 verification.
+        // Fail-expensive: charged whenever the member is present, even where an
+        // ed25519 proof wins or verification refuses it. Below activation this
+        // is exactly `verify_work`.
+        if self.tx_type == TransactionType::StationRegistration
+            && crate::crypto::chain_binding::passkey_station_owner_active(height)
+            && self
+                .data
+                .as_deref()
+                .and_then(crate::accounts::passkey_station::owner_passkey_member)
+                .is_some()
         {
             work.ecdsa = work.ecdsa.saturating_add(1);
         }

@@ -761,6 +761,15 @@ pub struct StationSubmitterKeyPayload {
     /// Present exactly when `submitter_pubkey` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submitter_class: Option<SubmitterClass>,
+    /// `passkey_station_owner`: the owner's passkey approval of this action,
+    /// in place of `owner_pubkey`/`owner_signature` (which are then empty /
+    /// absent). Never read by the derived deserializer: the struct parses
+    /// exactly as a binary without the feature parses it (an `owner_passkey`
+    /// member, even a repeated one, is an ignored unknown member). Only
+    /// [`Transaction::parse_station_submitter_key_payload`] fills it, in a
+    /// separate parse, and only at or after activation.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub owner_passkey: Option<crate::accounts::passkey::PasskeyAuthorization>,
 }
 
 /// Does this `station_owner_action_v1` JSON name the `set_submitter_key` action?
@@ -806,7 +815,29 @@ impl StationSubmitterKeyPayload {
             owner_signature: None,
             submitter_pubkey,
             submitter_class,
+            owner_passkey: None,
         }
+    }
+
+    /// `passkey_station_owner`: approve this (well-formed) action with the
+    /// owner's passkey. The caller builds `owner_passkey` from a WebAuthn
+    /// assertion over [`Self::passkey_challenge_with_domain`]; this clears the
+    /// ed25519 owner fields, which a passkey-signed action must not carry.
+    pub fn with_owner_passkey(mut self, approval: crate::accounts::passkey::PasskeyAuthorization) -> Self {
+        self.owner_pubkey = String::new();
+        self.owner_signature = None;
+        self.owner_passkey = Some(approval);
+        self
+    }
+
+    /// The 32-byte WebAuthn challenge a passkey owner signs for this action:
+    /// `sha3(wrfcoin_passkey_station_action_v1 || set_submitter message)`.
+    pub fn passkey_challenge_with_domain(&self, chain_id: &str, network_id: &str) -> Option<[u8; 32]> {
+        let message = self.message_with_domain(chain_id, network_id)?;
+        Some(crate::accounts::passkey_station::passkey_station_challenge(
+            crate::accounts::passkey_station::PASSKEY_STATION_ACTION_DOMAIN,
+            &message,
+        ))
     }
 
     /// The submitter a well-formed `set_submitter_key` names: `Ok(None)` clears,
@@ -857,6 +888,24 @@ impl StationSubmitterKeyPayload {
         let message = self
             .message_with_domain(chain_id, network_id)
             .ok_or(StationOwnerActionRefusal::Malformed)?;
+        // `passkey_station_owner`: a passkey-signed action carries no ed25519
+        // owner key at all. Inactive (or with an ed25519 key present) the
+        // member is ignored and this is the ed25519 check exactly as before.
+        if let Some(passkey) = self.owner_passkey.as_ref().filter(|_| {
+            self.owner_pubkey.is_empty()
+                && self.owner_signature.is_none()
+                && crate::crypto::chain_binding::passkey_station_owner_active(block_height)
+        }) {
+            return verify_passkey_owner_action_fields(
+                &self.tx_kind,
+                &self.station_id,
+                &self.owner_address,
+                passkey,
+                self.expires_at_height,
+                &message,
+                block_height,
+            );
+        }
         verify_owner_action_fields(
             &self.tx_kind,
             &self.station_id,
@@ -867,6 +916,46 @@ impl StationSubmitterKeyPayload {
             &message,
             block_height,
         )
+    }
+}
+
+/// [`verify_owner_action_fields`] for a passkey owner
+/// (`passkey_station_owner`): the same shape and validity-window checks, then
+/// the passkey must derive `owner_address` (pinned rp_id) and approve
+/// `message` under `wrfcoin_passkey_station_action_v1`.
+fn verify_passkey_owner_action_fields(
+    tx_kind: &str,
+    station_id: &str,
+    owner_address: &str,
+    passkey: &crate::accounts::passkey::PasskeyAuthorization,
+    expires_at_height: u64,
+    message: &[u8],
+    block_height: u64,
+) -> Result<(), StationOwnerActionRefusal> {
+    use crate::accounts::passkey_station::{
+        PASSKEY_STATION_ACTION_DOMAIN, PasskeyStationRefusal, verify_station_owner_passkey,
+    };
+    use StationOwnerActionRefusal as R;
+    if tx_kind != StationOwnerActionPayload::TX_KIND
+        || station_id.is_empty()
+        || station_id.chars().any(char::is_whitespace)
+    {
+        return Err(R::Malformed);
+    }
+    if block_height > expires_at_height {
+        return Err(R::Expired);
+    }
+    if expires_at_height > block_height.saturating_add(STATION_OWNER_ACTION_MAX_VALIDITY_BLOCKS) {
+        return Err(R::ValidityTooLong);
+    }
+    match verify_station_owner_passkey(passkey, owner_address, PASSKEY_STATION_ACTION_DOMAIN, message) {
+        Ok(()) => Ok(()),
+        Err(PasskeyStationRefusal::NotOwner | PasskeyStationRefusal::WrongRelyingParty) => {
+            Err(R::OwnerKeyNotBound)
+        },
+        Err(PasskeyStationRefusal::Malformed | PasskeyStationRefusal::BadAssertion) => {
+            Err(R::MissingOrBadOwnerSignature)
+        },
     }
 }
 
@@ -974,6 +1063,21 @@ pub enum StationOwnerLedgerRefusal {
     /// A `set_submitter_key` reached the plain owner-action step (it has its
     /// own transition, `ApplyStationSubmitterKey`).
     WrongTransition,
+    /// The owner account has upgraded to a post-quantum tagged key, so a
+    /// classical owner signature (ed25519 or passkey P-256) no longer
+    /// authorizes its station owner steps (from `pq_hybrid_sig_v1`).
+    ClassicalOwnerKeyDisabledByUpgrade,
+}
+
+/// The account an owner address names, decoded exactly as
+/// [`same_station_owner`] compares owners (`0x`, `wrf` or bare hex, 20 bytes).
+fn station_owner_account(owner_address: &str) -> Option<crate::common::types::Address> {
+    let hex_part = owner_address
+        .strip_prefix("0x")
+        .or_else(|| owner_address.strip_prefix("wrf"))
+        .unwrap_or(owner_address);
+    let bytes: [u8; 20] = hex::decode(hex_part).ok()?.try_into().ok()?;
+    Some(crate::common::types::Address(bytes))
 }
 
 impl State {
@@ -989,6 +1093,37 @@ impl State {
             Ok(())
         } else {
             Err(crate::blockchain::state::StateError::InvalidTransition)
+        }
+    }
+
+    /// Owner-signed station steps (transfer, owner actions, `set_submitter_key`,
+    /// recovery cancel) are signed only with a classical key: ed25519, or a
+    /// passkey P-256 from `passkey_station_owner`. Once the owner account has
+    /// upgraded to a tagged key that disables classical-only signing
+    /// (`crypto_agility_v1` downgrade lock), that signature no longer speaks
+    /// for the account, so the step is refused (an inert no-op).
+    ///
+    /// In force from `pq_hybrid_sig_v1`: no account can hold such a key before
+    /// it, so below it this is `Ok` at every height and nothing changes.
+    pub fn refuse_classical_owner_after_upgrade(
+        &self,
+        owner_address: &str,
+        block_height: u64,
+    ) -> Result<(), StationOwnerLedgerRefusal> {
+        if !feature_active(ConsensusFeature::PqHybridSigV1, block_height) {
+            return Ok(());
+        }
+        let upgraded = station_owner_account(owner_address).is_some_and(|account| {
+            self.authorization_declarations
+                .get(&account)
+                .and_then(|declaration| declaration.current.as_ref())
+                .and_then(|current| current.declared.as_ref())
+                .is_some_and(crate::accounts::authorization::AuthorizationRule::disables_classical_only)
+        });
+        if upgraded {
+            Err(StationOwnerLedgerRefusal::ClassicalOwnerKeyDisabledByUpgrade)
+        } else {
+            Ok(())
         }
     }
 
@@ -1465,6 +1600,26 @@ impl Transaction {
         serde_json::from_str(data).ok()
     }
 
+    /// The `set_submitter_key` payload: the legacy parse, byte for byte the
+    /// parse a binary without `passkey_station_owner` runs (it never reads
+    /// `owner_passkey`). Only at or after activation is the `owner_passkey`
+    /// member then read, in a separate lenient parse of the same JSON; a
+    /// member that does not parse (malformed, or repeated) leaves it `None`.
+    pub fn parse_station_submitter_key_payload(
+        &self,
+        block_height: u64,
+    ) -> Option<StationSubmitterKeyPayload> {
+        let mut p: StationSubmitterKeyPayload =
+            self.parse_station_owner_payload(StationOwnerActionPayload::TX_KIND)?;
+        if crate::crypto::chain_binding::passkey_station_owner_active(block_height) {
+            p.owner_passkey = self
+                .data
+                .as_deref()
+                .and_then(crate::accounts::passkey_station::owner_passkey_member);
+        }
+        Some(p)
+    }
+
     /// The ONE constructor every extractor uses for an owner-ledger step
     /// (#3345 / #3347): the PoP producer arm, the P2P / WAL
     /// `transition_extractor`, and therefore WAL replay. `None` — the tx is
@@ -1540,8 +1695,7 @@ impl Transaction {
                     if !feature_active(ConsensusFeature::StationSubmitterKey, block_height) {
                         return None;
                     }
-                    let p: StationSubmitterKeyPayload =
-                        self.parse_station_owner_payload(StationOwnerActionPayload::TX_KIND)?;
+                    let p = self.parse_station_submitter_key_payload(block_height)?;
                     p.verify_stateless_with_domain(chain_id, network_id, block_height)
                         .ok()?;
                     let submitter = p.submitter().ok()?.map(|(key, class)| (key.to_string(), class));
@@ -1642,6 +1796,7 @@ impl StationOwnerTxRejection {
             Self::Ledger(L::NoticeWindowElapsed) => "OWNER_TX_NOTICE_WINDOW_ELAPSED",
             Self::Ledger(L::NoticeWindowNotElapsed) => "OWNER_TX_NOTICE_WINDOW_NOT_ELAPSED",
             Self::Ledger(L::WrongTransition) => "OWNER_TX_MALFORMED",
+            Self::Ledger(L::ClassicalOwnerKeyDisabledByUpgrade) => "OWNER_TX_TAGGED_KEY_REQUIRED",
         }
     }
 }
@@ -1769,6 +1924,8 @@ impl State {
                     .ok_or(Rej::Malformed)?;
                 p.verify_stateless_with_domain(chain_id, network_id, block_height)
                     .map_err(Rej::Transfer)?;
+                self.refuse_classical_owner_after_upgrade(&p.from_owner_address, block_height)
+                    .map_err(Rej::Ledger)?;
                 let mut scratch = self.owner_scratch(&p.station_id);
                 scratch
                     .apply_station_owner_transfer(
@@ -1818,6 +1975,8 @@ impl State {
                     .ok_or(Rej::Malformed)?;
                 p.verify_stateless_with_domain(chain_id, network_id)
                     .map_err(Rej::Recovery)?;
+                self.refuse_classical_owner_after_upgrade(&p.owner_address, block_height)
+                    .map_err(Rej::Ledger)?;
                 let mut scratch = self.owner_scratch(&p.station_id);
                 scratch
                     .apply_station_owner_recovery_cancel(
@@ -1865,11 +2024,13 @@ impl State {
                     if !feature_active(ConsensusFeature::StationSubmitterKey, block_height) {
                         return Err(Rej::FeatureNotActive);
                     }
-                    let p: StationSubmitterKeyPayload = tx
-                        .parse_station_owner_payload(StationOwnerActionPayload::TX_KIND)
+                    let p = tx
+                        .parse_station_submitter_key_payload(block_height)
                         .ok_or(Rej::Malformed)?;
                     p.verify_stateless_with_domain(chain_id, network_id, block_height)
                         .map_err(Rej::Action)?;
+                    self.refuse_classical_owner_after_upgrade(&p.owner_address, block_height)
+                        .map_err(Rej::Ledger)?;
                     let mut scratch = self.owner_scratch(&p.station_id);
                     let submitter = p
                         .submitter()
@@ -1895,6 +2056,8 @@ impl State {
                     .ok_or(Rej::Malformed)?;
                 p.verify_stateless_with_domain(chain_id, network_id, block_height)
                     .map_err(Rej::Action)?;
+                self.refuse_classical_owner_after_upgrade(&p.owner_address, block_height)
+                    .map_err(Rej::Ledger)?;
                 let mut scratch = self.owner_scratch(&p.station_id);
                 scratch
                     .apply_station_owner_action(

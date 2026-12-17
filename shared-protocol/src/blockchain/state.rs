@@ -959,6 +959,7 @@ pub mod audit_details_codec {
 
     thread_local! {
         static POSITIONAL: Cell<bool> = const { Cell::new(false) };
+        static NFT_PROPERTIES_AS_VALUE: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Run `f` with audit details encoded as JSON text. For the positional
@@ -987,6 +988,35 @@ pub mod audit_details_codec {
         }
         let _restore = Restore(POSITIONAL.with(|mode| mode.replace(true)));
         f()
+    }
+
+    /// Whether the calling thread is inside [`with_positional_codec`].
+    pub fn positional_codec_active() -> bool {
+        POSITIONAL.with(Cell::get)
+    }
+
+    /// Run `f` with `NFTMetadata::properties` written as the JSON value
+    /// itself even inside [`with_positional_codec`]: the layout every
+    /// checkpoint writer before format 21 (`nft_mutation_v1`) emits. The
+    /// checkpoint encoder uses it for every state without a weather NFT id,
+    /// so those checkpoints stay byte-identical to the older writer's.
+    /// Restored on return and on unwind, like [`with_positional_codec`].
+    pub fn with_nft_properties_as_value<T>(f: impl FnOnce() -> T) -> T {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                NFT_PROPERTIES_AS_VALUE.with(|mode| mode.set(self.0));
+            }
+        }
+        let _restore = Restore(NFT_PROPERTIES_AS_VALUE.with(|mode| mode.replace(true)));
+        f()
+    }
+
+    /// Whether `NFTMetadata::properties` is written as JSON text: inside the
+    /// positional checkpoint scope, unless [`with_nft_properties_as_value`]
+    /// asked for the pre-format-21 layout.
+    pub fn nft_properties_as_text() -> bool {
+        POSITIONAL.with(Cell::get) && !NFT_PROPERTIES_AS_VALUE.with(Cell::get)
     }
 
     pub fn serialize<S: Serializer>(
@@ -1187,6 +1217,8 @@ pub const STATE_ROOT_MATERIAL_FIELD_NAMES: &[&str] = &[
     "forecast_late_score",
     "station_submitters",
     "attester_payout_bonds",
+    "weather_nft_ids",
+    "producer_discipline",
 ];
 
 /// Global state of the blockchain.
@@ -1354,12 +1386,9 @@ pub struct State {
     /// balances tells you what exists, not what was ever legitimately issued,
     /// so nothing can distinguish a reward from a mint out of nowhere.
     ///
-    /// **Not in the state-root preimage.** Adding fields to
-    /// `state_root_material` changes every root and forks the live testnet, so
-    /// committing the journal to consensus is a separate, deliberate hard-fork
-    /// decision. The counters are still deterministic — they are driven only by
-    /// applied transitions — so honest nodes agree on them; what they lack is
-    /// cryptographic commitment.
+    /// Mainnet commits the journal, its initialization flag and recycling
+    /// balances in the state root from block one. Historical chains retain
+    /// the uncommitted supervisor journal and their original root bytes.
     #[serde(default)]
     pub supply_genesis: u128,
     /// Cumulative value minted under an authorized rule since the baseline.
@@ -1485,7 +1514,8 @@ pub struct State {
     /// VALUE freezes the eligible attester set at the end of the crossing
     /// block (ADR-003 rule 3), so a later block discharging the debt pays
     /// exactly the voters who were eligible and never a straggler — see
-    /// [`AttesterSettlementDebt`].
+    /// [`AttesterSettlementDebt`]. For station-scaled mainnet this is
+    /// transient within a block. Every crossing is closed at finalization.
     #[serde(default)]
     pub attester_settlement_due: BTreeMap<String, AttesterSettlementDebt>,
     /// Settled attester decisions, keyed by decision (commit) id (#2846).
@@ -1523,7 +1553,7 @@ pub struct State {
     /// snapshots deserialize; the next `open_emission_block` replaces it.
     #[serde(default)]
     pub emission_ledger: EmissionPartitionLedger,
-    /// Immutable emission inputs copied from block 1, retained across pruning
+    /// Immutable block-one inputs and mainnet recycling counters, retained across pruning
     /// and checkpoint/WAL recovery. Never populated from follower environment.
     #[serde(default)]
     pub genesis_emission_config: Option<crate::crypto::chain_binding::GenesisEmissionConfig>,
@@ -1658,6 +1688,22 @@ pub struct State {
     /// `#[serde(default)]` so older JSON snapshots deserialize.
     #[serde(default)]
     pub attester_payout_bonds: BTreeMap<String, [u8; 32]>,
+    /// `nft_mutation_v1`: the ids of the weather NFTs minted by an applied
+    /// `NftAction` (`nft::mutation`). The only provenance a weather NFT has:
+    /// legacy NFT data can carry any id, data type or properties, so only an
+    /// id in this set is a weather NFT for transfer, verify, the mint cap and
+    /// the `wrfcoin_nft_mutation_v1` root section. Written only by a mint
+    /// applied while the feature is active; never removed. Empty on every
+    /// chain that has not scheduled the feature; while empty it is absent
+    /// from `state_root_material`, from checkpoints (written at format 20 or
+    /// older) and from snapshots. Appended at checkpoint format 21;
+    /// `#[serde(default)]` so older JSON snapshots deserialize.
+    #[serde(default)]
+    pub weather_nft_ids: BTreeSet<String>,
+    /// Format 22 only while an authorization or removal is pending or an
+    /// equivocation remains inside its evidence window.
+    #[serde(default)]
+    pub producer_discipline: crate::consensus::equivocation::ProducerDiscipline,
 }
 
 /// The debit seam's consensus view. A missing wrapper is deliberately
@@ -1673,6 +1719,19 @@ impl crate::accounts::authorization::AuthorizationView for State {
 
 fn default_zk_verifier() -> std::sync::Arc<dyn crate::consensus::zk_verification::ZkVerifier> {
     std::sync::Arc::new(crate::consensus::zk_verification::RejectAllZkVerifier)
+}
+
+// Test-only count of full `recalculate_state_root` runs on this thread, so
+// tests can pin how many O(state) roots a path pays (r4.8 replay speed).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static STATE_ROOT_RECOMPUTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Full state-root recomputes on this thread since the last call (test only).
+#[cfg(test)]
+pub(crate) fn take_state_root_recomputes() -> u64 {
+    STATE_ROOT_RECOMPUTES.with(|count| count.replace(0))
 }
 
 impl Default for State {
@@ -1774,6 +1833,8 @@ impl State {
             forecast_late_score: Default::default(),
             station_submitters: Default::default(),
             attester_payout_bonds: BTreeMap::new(),
+            weather_nft_ids: BTreeSet::new(),
+            producer_discipline: Default::default(),
         }
     }
 
@@ -1880,7 +1941,10 @@ impl State {
         };
         let authority = crate::governance::schedule_extension::schedule_extension_authority().ok_or(StateError::InvalidTransition)?;
         let context = authority.context();
-        if context.network_id != "testnet" || (context.chain_id != "777" && self.genesis_emission_chain_id() != Some(context.chain_id)) {
+        let main = crate::crypto::mainnet::matches(context.chain_id, context.network_id)
+            && self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom());
+        if !main && (context.network_id != "testnet"
+            || (context.chain_id != "777" && self.genesis_emission_chain_id() != Some(context.chain_id))) {
             return Err(StateError::InvalidTransition);
         }
         let genesis: [u8; 32] = hex::decode(context.genesis_hash).map_err(|_| StateError::InvalidTransition)?
@@ -2026,6 +2090,12 @@ impl State {
     /// With Node settlement ON, Node spending is exclusively unminted reserve;
     /// redemption uses prior authorization and never charges this slice.
     pub fn restore_node_emission_runtime(&mut self) -> Result<(), StateError> {
+        if self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+            let held = self.supply_ledger()?.held().map_err(|e| StateError::SupplyConservation(e.to_string()))?;
+            if self.mainnet_supply().is_none_or(|s| s.in_existence != held) {
+                return Err(StateError::SupplyConservation("mainnet checkpoint journal mismatch".into()));
+            }
+        }
         if self.node_settlement.is_some() {
             let supply = self.checked_total_minted_supply()?;
             self.emission_ledger.set_cached_supply(supply);
@@ -2038,6 +2108,9 @@ impl State {
         self.node_settlement.as_ref().map_or(0, |s| s.outstanding)
     }
     pub fn issuance_committed_supply(&self) -> u128 {
+        if self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+            return self.mainnet_supply().map_or(u128::MAX, |s| s.in_existence.saturating_add(self.outstanding_node_reserves()));
+        }
         self.emission_ledger.cached_supply().unwrap_or_else(|| self.checked_total_minted_supply().unwrap_or(u128::MAX))
             .saturating_add(self.outstanding_node_reserves())
     }
@@ -2708,32 +2781,73 @@ impl State {
             .collect()
     }
 
+    /// The transaction types the block's governance batch applies
+    /// ([`Self::governance_transitions_for_block`]), each as a
+    /// `ProcessGovernanceTransaction` that carries a copy of the transaction
+    /// (and so is written again into the block's `governance_transitions`
+    /// metadata). The sink matches on this, so the two cannot drift.
+    pub const fn is_governance_routed(kind: TransactionType) -> bool {
+        matches!(
+            kind,
+            TransactionType::Transfer
+            | TransactionType::GovernanceProposal
+            | TransactionType::GovernanceVote
+            | TransactionType::ConfidentialTransfer
+            | TransactionType::ShieldedDeposit
+            | TransactionType::ShieldedWithdrawal
+            | TransactionType::RewardClaim
+            | TransactionType::SecurityKeyAction
+            // Stage 2B account PQ upgrades apply through the same shared sink.
+            | TransactionType::TaggedKeyUpgrade
+            // Applied through the same shared sink as Transfer, so producer
+            // == applier == WAL replay. Its arm refuses it pre-activation.
+            | TransactionType::SendAllowlist
+            // Advisory governance: same shared sink; refused pre-activation.
+            | TransactionType::AdvisoryGovernance
+        )
+    }
+
     pub fn governance_transitions_for_block(
         &self,
         transactions: &[Transaction],
         current_block: u64,
         current_timestamp: i64,
     ) -> Vec<StateTransition> {
+        self.governance_transitions_and_drops_for_block(transactions, current_block, current_timestamp)
+            .0
+    }
+
+    /// Producer selection only: the indices (into `transactions`, ascending)
+    /// of the governance-routed transactions that
+    /// [`Self::governance_transitions_for_block`] drops because they fail to
+    /// apply. Such a transaction stays in a block body but applies nothing,
+    /// so the producer leaves it out. Never used by validation or apply.
+    pub fn governance_dropped_indices_for_block(
+        &self,
+        transactions: &[Transaction],
+        current_block: u64,
+        current_timestamp: i64,
+    ) -> Vec<usize> {
+        self.governance_transitions_and_drops_for_block(transactions, current_block, current_timestamp)
+            .1
+    }
+
+    /// The one loop behind [`Self::governance_transitions_for_block`] and
+    /// [`Self::governance_dropped_indices_for_block`], so the two cannot
+    /// disagree about which transaction applies.
+    fn governance_transitions_and_drops_for_block(
+        &self,
+        transactions: &[Transaction],
+        current_block: u64,
+        current_timestamp: i64,
+    ) -> (Vec<StateTransition>, Vec<usize>) {
         let mut transitions = Vec::new();
+        let mut dropped = Vec::new();
         let mut simulated = self.clone();
 
-        for tx in transactions {
+        for (index, tx) in transactions.iter().enumerate() {
             match tx.tx_type {
-                TransactionType::Transfer
-                | TransactionType::GovernanceProposal
-                | TransactionType::GovernanceVote
-                | TransactionType::ConfidentialTransfer
-                | TransactionType::ShieldedDeposit
-                | TransactionType::ShieldedWithdrawal
-                | TransactionType::RewardClaim
-                | TransactionType::SecurityKeyAction
-                // Stage 2B account PQ upgrades apply through the same shared sink.
-                | TransactionType::TaggedKeyUpgrade
-                // Applied through the same shared sink as Transfer, so producer
-                // == applier == WAL replay. Its arm refuses it pre-activation.
-                | TransactionType::SendAllowlist
-                // Advisory governance: same shared sink; refused pre-activation.
-                | TransactionType::AdvisoryGovernance => {
+                kind if Self::is_governance_routed(kind) => {
                     let transition = StateTransition::ProcessGovernanceTransaction {
                         tx: tx.clone(),
                         current_block,
@@ -2761,6 +2875,7 @@ impl State {
                                 tx_id, tx.tx_type, reason, err, current_block
                             );
                             CORE_METRICS.inc_tx_dropped(reason);
+                            dropped.push(index);
                         },
                     }
                 },
@@ -2785,7 +2900,7 @@ impl State {
             transitions.push(StateTransition::FinalizeAdvisoryProposal { proposal_id, current_block });
         }
 
-        transitions
+        (transitions, dropped)
     }
 
     fn governance_electorate_snapshot(&self) -> Result<(u64, FxHashMap<String, u64>), StateError> {
@@ -2857,6 +2972,8 @@ impl State {
     }
 
     pub fn recalculate_state_root(&mut self) {
+        #[cfg(test)]
+        STATE_ROOT_RECOMPUTES.with(|count| count.set(count.get() + 1));
         let material = self.state_root_material();
         let mut hasher = Sha3_256::new();
         hasher.update(&material);
@@ -3673,7 +3790,16 @@ impl State {
                 None => material.push(0),
             }
             if let Some(policy) = &config.policy {
-                material.extend_from_slice(b"wrfcoin_testnet_genesis_policy_v1");
+                if let Some(book) = policy.recycling {
+                    material.extend_from_slice(b"wrfcoin_mainnet_supply_v1");
+                    for n in [self.supply_genesis, self.supply_authorized_minting, self.supply_authorized_burning,
+                        book.reissued, book.held_tail, book.tail_left] {
+                        material.extend_from_slice(&n.to_le_bytes());
+                    }
+                    material.push(u8::from(self.supply_baseline_initialized));
+                } else {
+                    material.extend_from_slice(b"wrfcoin_testnet_genesis_policy_v1");
+                }
                 push_str(&mut material, &policy.network_id);
                 push_u64(&mut material, policy.flat_reward_seconds.unwrap_or(0));
                 material.extend_from_slice(&policy.faucet_allocation.to_le_bytes());
@@ -4094,6 +4220,37 @@ impl State {
                 push_bytes(&mut material, deployment_id);
             }
         }
+        // --- weather_nft_ids (ConsensusFeature::NftMutationV1) ---
+        //
+        // CONDITIONAL: absent from the pre-image (not even a tag) while
+        // `weather_nft_ids` is empty. Only `ApplyNftAction` mint adds an id,
+        // and it is refused below the activation, so every root before it is
+        // byte-identical to a binary without this field, whatever legacy NFTs
+        // the state holds. Covers what the legacy `nfts` section leaves out.
+        if let Some(section) = crate::nft::mutation::state_root_section(self) {
+            material.extend_from_slice(&section);
+        }
+        if !self.producer_discipline.is_empty() {
+            material.extend_from_slice(b"wrfcoin_producer_discipline_v1");
+            push_u64(&mut material, self.producer_discipline.authorized_at.len() as u64);
+            for (epoch, at) in &self.producer_discipline.authorized_at {
+                push_u64(&mut material, *epoch);
+                push_u64(&mut material, *at);
+            }
+            push_u64(&mut material, self.producer_discipline.consumed.len() as u64);
+            for (height, key) in &self.producer_discipline.consumed {
+                push_u64(&mut material, *height);
+                push_bytes(&mut material, key);
+            }
+            push_u64(&mut material, self.producer_discipline.pending_removals.len() as u64);
+            for (epoch, offenders) in &self.producer_discipline.pending_removals {
+                push_u64(&mut material, *epoch);
+                push_u64(&mut material, offenders.len() as u64);
+                for id in offenders {
+                    push_str(&mut material, id);
+                }
+            }
+        }
         material
     }
 
@@ -4121,6 +4278,19 @@ impl State {
         entries: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<(), ApplySnapshotError> {
         let installed = crate::blockchain::state_snapshot::import_state_entries(self, entries)?;
+        *self = installed;
+        Ok(())
+    }
+
+    /// [`Self::apply_snapshot_entries`] for a snapshot of the state after
+    /// block `height` (see `state_snapshot::import_state_entries_at_height`).
+    pub fn apply_snapshot_entries_at_height(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        height: u64,
+    ) -> Result<(), ApplySnapshotError> {
+        let installed =
+            crate::blockchain::state_snapshot::import_state_entries_at_height(self, entries, height)?;
         *self = installed;
         Ok(())
     }
@@ -4218,6 +4388,9 @@ impl State {
             },
             StateTransition::ApplyNodeFraudReport { payload, block_height } => {
                 crate::consensus::node_fraud::apply(self, &payload, block_height)?;
+            },
+            StateTransition::ApplyEquivocationEvidence { evidence, block_height } => {
+                crate::consensus::equivocation::apply(self, &evidence, block_height)?;
             },
             StateTransition::ApplyNodeServiceBatch { payload, block_height } => {
                 crate::consensus::node_receipt_registry::apply_submission(self, &payload, block_height)?;
@@ -4349,7 +4522,8 @@ impl State {
                 }
                 let allocation = config.policy.as_ref().map_or(0, |p| p.faucet_allocation);
                 if let Some(policy) = &config.policy {
-                    if config.chain_id == "777" || policy.network_id != "testnet"
+                    if config.chain_id == "777" || (policy.network_id != "testnet"
+                        && !(policy.is_mainnet_tail(&config.chain_id) && config.faucet_address.is_none()))
                         || policy.flat_reward_seconds.is_some_and(|s| s != 600)
                         || policy.flat_reward_seconds.is_some() != policy.flat_reward_base_units.is_some()
                         || policy.flat_reward_base_units.is_some_and(|v| v == 0 || v > 3_333_333_333 || policy.flat_reward_seconds != Some(600))
@@ -4366,9 +4540,17 @@ impl State {
                     account.spendable_balance = account.spendable_balance.checked_add(amount).ok_or(StateError::ArithmeticOverflow)?;
                     self.supply_authorized_minting = self.supply_authorized_minting.checked_add(allocation).ok_or(StateError::ArithmeticOverflow)?;
                 }
+                if let Some(recycling) = config.policy.as_ref().and_then(|p| p.recycling) {
+                    if !config.uses_headroom() || recycling != Default::default()
+                        || self.supply_authorized_minting != 0 || self.supply_authorized_burning != 0
+                        || self.supply_genesis != 0 || self.issuance_committed_supply() != 0 {
+                        return Err(StateError::InvalidTransition);
+                    }
+                    self.supply_baseline_initialized = true;
+                }
                 self.genesis_emission_config = Some(config);
                 self.emission_ledger = EmissionPartitionLedger::open_with_partition(1,
-                    crate::consensus::proof_of_publishing::genesis_emission_partition(1, self.genesis_emission_config.as_ref()));
+                    self.parent_partition(1));
             },
             StateTransition::ApplyFaucetReward => {
                 let Some(address) = self.effective_faucet_address() else {
@@ -4397,8 +4579,12 @@ impl State {
             StateTransition::ApplyReward {
                 address,
                 amount,
-                reason: _,
+                reason,
             } => {
+                if self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+                    if reason == "coinbase" && amount.0 == 0 { return Ok(()); }
+                    return Err(StateError::InvalidTransition);
+                }
                 // ADR-003 partition ledger (#2846). The coinbase reaches this
                 // arm, and before Phase A it was the one emission path bounded
                 // by nothing the contribution budget could see: `verify_block`
@@ -4659,6 +4845,10 @@ impl State {
                     // The durable record is stored at the PAID amount, so
                     // `contribution_reward_aggregate().real_paid` and the
                     // account's `earned_balance_total` cannot disagree.
+                    if self.station_scaled_settlement() && record.reason.starts_with("contribution:") {
+                        self.emission_ledger.station_minted = self.emission_ledger.station_minted
+                            .checked_add(paid).ok_or(StateError::ArithmeticOverflow)?;
+                    }
                     let paid = Balance::new(paid);
                     let mut paid_record = record.clone();
                     paid_record.amount = paid;
@@ -4707,6 +4897,9 @@ impl State {
                 claim_id,
                 current_block: _,
             } => {
+                if self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+                    return Err(StateError::InvalidTransition);
+                }
                 // (1) Idempotency: a claim id already recorded is a no-op. This
                 // is the anti-double-mint guarantee — the backend's claim_id is
                 // the single dedup source of truth, and this set is hashed into
@@ -4844,27 +5037,9 @@ impl State {
                     )));
                 }
 
-                // WHICH decisions settle is no longer the producer's to choose
-                // either (#2846 review 2). It is the whole outstanding debt:
-                // every decision whose quorum threshold has been crossed and
-                // which carries no terminal marker, in decision-id order.
-                //
-                // That closes the strand. A producer can still decline to settle
-                // — it simply emits no transition — but it can no longer settle a
-                // SUBSET, so it cannot pick which attesters get paid, and
-                // anything it declines stays owed for the next block.
-                let decision_ids: Vec<String> =
-                    self.attester_settlement_due.keys().cloned().collect();
-
-                // The whole block's settlement is derived in one call because
-                // rule 5 divides the slice ACROSS decisions — a per-record
-                // derivation could not know `total_eligible_commits` and so
-                // could not check the division at all.
-                let derived = self.derive_attester_settlements(
-                    &decision_ids,
-                    height,
-                    self.emission_ledger.remaining(EmissionRole::Attester),
-                )?;
+                // Rebuild the mandatory batch, using actual station credits
+                // on mainnet. A producer cannot choose the voters to pay.
+                let derived = self.derive_due_attester_settlements(height)?;
 
                 // Byte-for-byte: decision ids, heights, payees and every exact
                 // allocation. A mismatch is a producer asserting a payment the
@@ -5524,6 +5699,17 @@ impl State {
                 .map_err(|e| {
                     StateError::Governance(format!("producer set change rejected (#2290): {e:?}"))
                 })?;
+                self.producer_discipline.track(&change, block_height)?;
+                self.producer_set_history.push(change);
+            },
+            StateTransition::ApplyProducerSetChangeTx { payload, block_height, block_timestamp } => {
+                use crate::consensus::producer_set_tx::{governance_context, validate_against_state};
+                let (identity, keys) = governance_context().ok_or_else(|| {
+                    StateError::Governance("SP_PRODUCER_SET_NO_AUTHORITY".into())
+                })?;
+                let change = validate_against_state(self, &payload, block_height, block_timestamp, &identity, &keys)
+                    .map_err(|e| StateError::Governance(e.to_string()))?;
+                self.producer_discipline.track(&change, block_height)?;
                 self.producer_set_history.push(change);
             },
             StateTransition::ApplyOracleRegistration {
@@ -6312,6 +6498,16 @@ impl State {
             StateTransition::ApplyForecastScore { payload, block_height, block_timestamp } => {
                 self.apply_forecast_score(&payload, block_height, block_timestamp)?;
             },
+            StateTransition::ApplyNftAction { action, block_height, block_timestamp } => {
+                crate::nft::mutation::apply(
+                    self,
+                    &action,
+                    block_height,
+                    block_timestamp,
+                    &crate::crypto::chain_binding::ChainIdentity::active().chain_id,
+                )
+                .map_err(|e| StateError::Governance(format!("SP_NFT_ACTION_REFUSED: {e}")))?;
+            },
             StateTransition::CloseForecastBuckets { block_height, block_timestamp } => {
                 self.close_forecast_buckets(block_height, block_timestamp)?;
             },
@@ -6324,6 +6520,17 @@ impl State {
                 if !crate::consensus::station_registrar::station_registrar_key_active(block_height)
                     || !crate::crypto::chain_binding::feature_active(
                         crate::crypto::chain_binding::ConsensusFeature::StationRegistrationNonce,
+                        block_height,
+                    )
+                {
+                    return Err(StateError::InvalidTransition);
+                }
+                // `station_registrar_web_v1`: a website-class registrar
+                // transition is never extracted below its activation; refuse
+                // one there for the same reason.
+                if crate::consensus::station_registrar::RegistrarClass::of(&station.hardware_model)
+                    == crate::consensus::station_registrar::RegistrarClass::Web
+                    && !crate::consensus::station_registrar::station_registrar_web_active(
                         block_height,
                     )
                 {
@@ -6360,12 +6567,16 @@ impl State {
                     crate::crypto::chain_binding::ConsensusFeature::StationOwnerConsent,
                     block_height,
                 )?;
-                let result = self.apply_station_owner_transfer(
-                    &station_id,
-                    &from_owner_address,
-                    &to_owner_address,
-                    transfer_nonce,
-                );
+                let result = self
+                    .refuse_classical_owner_after_upgrade(&from_owner_address, block_height)
+                    .and_then(|()| {
+                        self.apply_station_owner_transfer(
+                            &station_id,
+                            &from_owner_address,
+                            &to_owner_address,
+                            transfer_nonce,
+                        )
+                    });
                 Self::log_station_owner_refusal("transfer", &station_id, block_height, result);
             }
             StateTransition::ApplyStationOwnerAction {
@@ -6379,13 +6590,17 @@ impl State {
                     crate::crypto::chain_binding::ConsensusFeature::StationOwnerActions,
                     block_height,
                 )?;
-                let result = self.apply_station_owner_action(
-                    &station_id,
-                    &owner_address,
-                    action,
-                    action_nonce,
-                    block_height,
-                );
+                let result = self
+                    .refuse_classical_owner_after_upgrade(&owner_address, block_height)
+                    .and_then(|()| {
+                        self.apply_station_owner_action(
+                            &station_id,
+                            &owner_address,
+                            action,
+                            action_nonce,
+                            block_height,
+                        )
+                    });
                 Self::log_station_owner_refusal("action", &station_id, block_height, result);
             }
             StateTransition::ApplyStationSubmitterKey {
@@ -6403,13 +6618,17 @@ impl State {
                     crate::crypto::chain_binding::ConsensusFeature::StationSubmitterKey,
                     block_height,
                 )?;
-                let result = self.apply_station_submitter_key(
-                    &station_id,
-                    &owner_address,
-                    action_nonce,
-                    submitter,
-                    block_height,
-                );
+                let result = self
+                    .refuse_classical_owner_after_upgrade(&owner_address, block_height)
+                    .and_then(|()| {
+                        self.apply_station_submitter_key(
+                            &station_id,
+                            &owner_address,
+                            action_nonce,
+                            submitter,
+                            block_height,
+                        )
+                    });
                 Self::log_station_owner_refusal("set submitter key", &station_id, block_height, result);
             }
             StateTransition::ApplyStationOwnerRecoveryFiling {
@@ -6442,12 +6661,16 @@ impl State {
                     crate::crypto::chain_binding::ConsensusFeature::StationOwnerConsent,
                     block_height,
                 )?;
-                let result = self.apply_station_owner_recovery_cancel(
-                    &station_id,
-                    &owner_address,
-                    recovery_nonce,
-                    block_height,
-                );
+                let result = self
+                    .refuse_classical_owner_after_upgrade(&owner_address, block_height)
+                    .and_then(|()| {
+                        self.apply_station_owner_recovery_cancel(
+                            &station_id,
+                            &owner_address,
+                            recovery_nonce,
+                            block_height,
+                        )
+                    });
                 Self::log_station_owner_refusal(
                     "recovery cancel",
                     &station_id,
@@ -6646,11 +6869,56 @@ impl State {
     where
         I: IntoIterator<Item = StateTransition>,
     {
+        self.apply_transitions_batch_deferring_root(transitions)?;
+        self.recalculate_state_root();
+        Ok(())
+    }
+
+    /// [`Self::apply_transitions_batch`] WITHOUT the trailing
+    /// `recalculate_state_root` (r4.8 replay speed).
+    ///
+    /// The transitions mutate the state exactly as `apply_transitions_batch`
+    /// does, and fail the same way; only the `O(state_size)` SHA3 root is
+    /// skipped, so `state_root` is left STALE. That is sound only where the
+    /// caller never reads `state_root` before something recomputes it:
+    ///
+    /// - a throwaway / scratch `State` that is dropped, or kept only to read
+    ///   non-root views (validation replays, the extractor's streak replay,
+    ///   producer metadata recompute);
+    /// - a block apply that runs [`Self::apply_block_finalization`] (or a
+    ///   `_checked` variant) next, which recomputes the root after its own
+    ///   mutations and overwrote this batch's root in every case before.
+    ///
+    /// No transition reads `state_root`; the only writers are
+    /// `recalculate_state_root` and `TransitionUndo` restoring the before-image
+    /// on a rejected transition. Callers that need the root afterwards use
+    /// [`Self::apply_transitions_batch`].
+    pub fn apply_transitions_batch_deferring_root<I>(
+        &mut self,
+        transitions: I,
+    ) -> Result<(), StateError>
+    where
+        I: IntoIterator<Item = StateTransition>,
+    {
         for transition in transitions {
             self.apply_transition_inner(transition)?;
         }
-        self.recalculate_state_root();
         Ok(())
+    }
+
+    /// Height-scoped [`Self::apply_transitions_batch_deferring_root`]: opens the
+    /// emission ledger exactly like [`Self::apply_transitions_batch_at_height`].
+    /// Only for block appliers that finalize next (see the root caveat there).
+    pub fn apply_transitions_batch_at_height_deferring_root<I>(
+        &mut self,
+        height: u64,
+        transitions: I,
+    ) -> Result<(), StateError>
+    where
+        I: IntoIterator<Item = StateTransition>,
+    {
+        self.open_emission_block(height);
+        self.apply_transitions_batch_deferring_root(transitions)
     }
 
     /// Height-scoped [`Self::apply_transitions_batch`] (#2846).
@@ -6677,6 +6945,21 @@ impl State {
         self.apply_transitions_batch(transitions)
     }
 
+    fn parent_partition(&self, height: u64) -> crate::consensus::proof_of_publishing::EmissionPartition {
+        crate::consensus::proof_of_publishing::partition_for_parent(
+            height, self.genesis_emission_config.as_ref(), || self.funding(),
+        )
+    }
+
+    /// Intra-block credits and burns only change the next block's budget.
+    pub(crate) fn partition_at(&self, height: u64) -> crate::consensus::proof_of_publishing::EmissionPartition {
+        if self.emission_ledger.height() == height && self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom()) {
+            *self.emission_ledger.partition()
+        } else {
+            self.parent_partition(height)
+        }
+    }
+
     /// Open the ADR-003 emission partition ledger for `height` (#2846).
     ///
     /// MUST run once, before any transition, at the top of every block on every
@@ -6693,8 +6976,12 @@ impl State {
         if self.emission_ledger.height() == height {
             return;
         }
+        if let Some(supply) = self.mainnet_supply() {
+            let (_, tail) = crate::consensus::mainnet_supply::budgets(height, supply.never_issued, supply.reissuable);
+            if let Some(book) = self.recycling_mut() { book.tail_left = tail; }
+        }
         self.emission_ledger = EmissionPartitionLedger::open_with_partition(height,
-            crate::consensus::proof_of_publishing::genesis_emission_partition(height, self.genesis_emission_config.as_ref()));
+            self.parent_partition(height));
     }
 
     /// The faucet sink `ApplyFaucetReward` pays in the block being applied
@@ -6719,6 +7006,42 @@ impl State {
         self.genesis_emission_config.as_ref().map(|config| config.chain_id.as_str())
     }
 
+    pub fn station_scaled_settlement(&self) -> bool {
+        self.genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom())
+    }
+
+    /// Scale the already apportioned slice. At full utilization this retains
+    /// every largest-remainder unit. Unused authorization never rolls over.
+    fn settlement_budget(&self, role: EmissionRole) -> u128 {
+        let ledger = &self.emission_ledger;
+        if !self.station_scaled_settlement() {
+            return ledger.remaining(role);
+        }
+        if ledger.spent(role) != 0 {
+            return 0;
+        }
+        let partition = ledger.partition();
+        partition.slice(role).checked_mul(ledger.station_minted)
+            .and_then(|v| v.checked_div(partition.slice(EmissionRole::Contribution)))
+            .unwrap_or(0).min(ledger.remaining(role))
+    }
+
+    /// Mainnet eligibility expires in the crossing block. Legacy chains
+    /// continue settling every outstanding decision in canonical order.
+    pub fn derive_due_attester_settlements(&self, height: u64)
+        -> Result<Vec<AttesterSettlementRecord>, StateError>
+    {
+        let budget = self.settlement_budget(EmissionRole::Attester);
+        let current_only = self.station_scaled_settlement();
+        if current_only && budget == 0 {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<_> = self.attester_settlement_due.iter()
+            .filter(|(_, vote)| !current_only || vote.crossing_height == height)
+            .map(|(id, _)| id.clone()).collect();
+        self.derive_attester_settlements(&ids, height, budget)
+    }
+
     /// Resolve the block's key against the authoritative height-effective roster.
     /// The bounded receipt and ledger both prevent repeat issuance.
     pub fn derive_producer_settlement(&self, height: u64, key: &[u8; 32])
@@ -6735,7 +7058,7 @@ impl State {
         Address::from_hex(&member.payout_address).ok()?;
         // Credit the available remainder, as for contribution and faucet mints.
         // The receipt and ledger record actual issuance, never the unpaid gap.
-        let amount = self.emission_ledger.remaining(EmissionRole::Producer)
+        let amount = self.settlement_budget(EmissionRole::Producer)
             .min(crate::consensus::proof_of_publishing::MAX_SUPPLY
                 .saturating_sub(self.issuance_committed_supply()));
         if amount == 0 {
@@ -6755,6 +7078,13 @@ impl State {
     /// identical on producer, applier and replay and never aborts a block.
     fn charge_emission_slice(&mut self, role: EmissionRole, amount: u128) -> bool {
         if self.node_settlement.is_some() && amount > self.mint_headroom() { return false; }
+        if let Some(mut book) = self.genesis_emission_config.as_ref().and_then(|c| c.policy.as_ref()).and_then(|p| p.recycling) {
+            if amount > self.mint_headroom() || book.pay(amount).is_none() || !self.emission_ledger.charge(role, amount) {
+                return false;
+            }
+            if let Some(dst) = self.recycling_mut() { *dst = book; }
+            return true;
+        }
         self.emission_ledger.charge(role, amount)
     }
 
@@ -6837,14 +7167,8 @@ impl State {
     ///   (from `attester_pay_v2`: a debt entry, written at the crossing block,
     ///   and no terminal marker; the live quorum is not re-checked).
     ///
-    /// The producer still chooses WHICH decisions settle, because that is the
-    /// one part which genuinely is not recoverable from post-state: it needs the
-    /// pre-transition quorum snapshot, and `AttestationSet::add` REPLACES an
-    /// oracle's record so a re-attestation is indistinguishable from a first
-    /// vote afterwards. That residual is what ADR-003 rule 6's "replayed, never
-    /// recomputed from local timing" protects — and it is bounded, because a
-    /// named decision must have live quorum (from `attester_pay_v2`: a debt
-    /// entry), must carry no marker, and can be named at most once.
+    /// The producer and applier both call `derive_due_attester_settlements`,
+    /// which fixes the decision set before applying this division.
     ///
     /// # Division (ADR-003 rule 5)
     ///
@@ -6855,7 +7179,8 @@ impl State {
     /// being where the competition is thin rather than for being live.
     ///
     /// Returns an empty vector when the slice is zero: nothing is emitted and no
-    /// marker is written, so the decisions stay payable in a later block.
+    /// marker is written here. Mainnet finalization closes unpaid decisions,
+    /// while legacy chains keep them payable in a later block.
     pub fn derive_attester_settlements(
         &self,
         decision_ids: &[String],
@@ -7178,7 +7503,7 @@ impl State {
     /// only [`Self::charge_emission_allowance`] does, so the window anchor is
     /// set by the first successful charge, never by a peek.
     fn remaining_emission_allowance(&self, address: Address, height: u64) -> u128 {
-        let cap = crate::consensus::proof_of_publishing::genesis_contribution_decision_base(height, self.genesis_emission_config.as_ref())
+        let cap = crate::consensus::proof_of_publishing::partition_decision_base(self.partition_at(height), self.genesis_emission_config.as_ref())
             .saturating_mul(crate::consensus::proof_of_publishing::PER_USER_WINDOW_MAX_DECISIONS);
         if self.emission_window_rolls_at(height) {
             return cap;
@@ -7368,6 +7693,21 @@ impl State {
     }
 
     pub fn apply_block_finalization(&mut self, block_height: u64) {
+        self.producer_discipline.prune(&self.producer_set_history, block_height);
+        // Mainnet has no carry. Close every unpaid crossing (including
+        // zero-budget and rounding-to-zero blocks) before committing the
+        // root. A terminal record with no allocations prevents re-attestation
+        // from reopening the decision. No accounts or coins are created.
+        if self.station_scaled_settlement() {
+            self.emission_ledger.station_minted = 0;
+            for (id, vote) in std::mem::take(&mut self.attester_settlement_due) {
+                self.attester_settlements.entry(id.clone()).or_insert(AttesterSettlementRecord {
+                    decision_id: id,
+                    finalization_height: vote.crossing_height,
+                    allocations: Vec::new(),
+                });
+            }
+        }
         // Flush deferred slashing in deterministic oracle_id order (#873).
         self.flush_deferred_slashing();
         // Decay oracle reputation once per block through the same producer/applier sink (#1883).
@@ -7458,7 +7798,14 @@ impl State {
         }
         self.apply_block_finalization(block.height);
         self.validate_node_finalized(block.height)?;
-        if version < SigningProtocolVersion::V2 {
+        // `state_root_check_v1`: from its activation the commitment is
+        // required and compared at V1 too. Below it, V1 reads nothing.
+        if version < SigningProtocolVersion::V2
+            && !crate::crypto::chain_binding::feature_active(
+                crate::crypto::chain_binding::ConsensusFeature::StateRootCheckV1,
+                block.height,
+            )
+        {
             return Ok(());
         }
         let committed = block.metadata.get(STATE_ROOT_METADATA_KEY).ok_or(
@@ -8613,6 +8960,13 @@ impl State {
         let identity = crate::crypto::chain_binding::ChainIdentity::active();
         signed.verify(&identity.chain_id, &identity.network_id).map_err(refuse)?;
         let signer = signed.account;
+        // Advisory actions are signed only with a classical key (ed25519 or
+        // passkey P-256), which stops speaking for an upgraded account.
+        if self.classical_signing_disabled(&signer, current_block) {
+            return Err(refuse(
+                "the account has upgraded to a tagged key; a classical signature no longer authorizes it",
+            ));
+        }
 
         // Strict nonce: the account must exist and the signed nonce (equal to
         // `tx.nonce` by `parse`) must be its current nonce. Not the
@@ -8906,6 +9260,35 @@ impl State {
         Ok(())
     }
 
+    /// Whether `account` owns a node bond (or a frozen node epoch) the bond
+    /// registry still tracks. See `NodeBondRegistry::has_owner`.
+    pub fn owns_node_bond(&self, account: &Address) -> bool {
+        self.node_bond_registry
+            .as_ref()
+            .is_some_and(|registry| registry.has_owner(account))
+    }
+
+    /// Whether `account` has upgraded to a tagged key that disables
+    /// classical-only signing (`crypto_agility_v1` downgrade lock), so an
+    /// ed25519 or passkey P-256 signature alone no longer speaks for it.
+    ///
+    /// In force from `pq_hybrid_sig_v1`. No account can hold such a key
+    /// before it: `TaggedKeyUpgrade` (the only writer of a `TaggedKey` rule;
+    /// `DeclareAuthorization` refuses one) is refused below
+    /// `tagged_key_upgrade_active`, which requires `pq_hybrid_sig_v1`. So below
+    /// it this is `false` at every height and nothing changes.
+    pub fn classical_signing_disabled(&self, account: &Address, height: u64) -> bool {
+        crate::crypto::chain_binding::feature_active(
+            crate::crypto::chain_binding::ConsensusFeature::PqHybridSigV1,
+            height,
+        ) && self
+            .authorization_declarations
+            .get(account)
+            .and_then(|declaration| declaration.current.as_ref())
+            .and_then(|current| current.declared.as_ref())
+            .is_some_and(crate::accounts::authorization::AuthorizationRule::disables_classical_only)
+    }
+
     fn apply_protocol_transaction(
         &mut self,
         tx: &Transaction,
@@ -8918,6 +9301,16 @@ impl State {
             // Session-key register/revoke derive only from launch extraction
             // (`StateTransition::ApplySessionKeyAction`), never from this sink.
             TransactionType::SessionKeyAction => Err(StateError::InvalidTransition),
+            // An NFT action derives only from launch extraction
+            // (`StateTransition::ApplyNftAction`, which carries the block
+            // timestamp), never from this sink.
+            TransactionType::NftAction => Err(StateError::InvalidTransition),
+            // A producer-set change derives only from launch extraction
+            // (`StateTransition::ApplyProducerSetChangeTx`), never from this sink.
+            TransactionType::ProducerSetChange => Err(StateError::InvalidTransition),
+            // Equivocation evidence derives only from launch extraction
+            // (`StateTransition::ApplyEquivocationEvidence`), never from this sink.
+            TransactionType::EquivocationEvidence => Err(StateError::InvalidTransition),
             // A forecast score derives only from launch extraction
             // (`StateTransition::ApplyForecastScore`, which carries the block
             // timestamp), never from this sink.
@@ -8935,6 +9328,16 @@ impl State {
                     .ok_or_else(|| StateError::Governance(
                         "SP_SEND_ALLOWLIST_PAYLOAD_INVALID: invalid send allowlist payload".to_string(),
                     ))?;
+                // An allowlist action is signed only with the account's
+                // classical (ed25519) key, which stops speaking for an
+                // account that has upgraded to a tagged key.
+                if self.classical_signing_disabled(&signed.account, current_block) {
+                    return Err(StateError::Governance(
+                        "SP_SEND_ALLOWLIST_ACTION_REFUSED: the account has upgraded to a tagged key; \
+                         a classical signature no longer authorizes its allowlist"
+                            .to_string(),
+                    ));
+                }
                 crate::accounts::send_allowlist::apply(
                     &mut self.send_allowlists,
                     &signed,
@@ -9011,6 +9414,24 @@ impl State {
                             .to_string(),
                     )
                 })?;
+                // A node bond owner signs bond, exit, withdrawal and receipt
+                // steps with the account's classical key only, which the
+                // upgrade would retire: the bond and node pay would be stuck.
+                // Refuse the upgrade while the account owns a live bond. Only
+                // reachable from `tagged_key_upgrade_active` (above), so no
+                // earlier block is affected.
+                if payload
+                    .account
+                    .trim()
+                    .parse::<Address>()
+                    .is_ok_and(|account| self.owns_node_bond(&account))
+                {
+                    return Err(StateError::Governance(
+                        "SP_TAGGED_KEY_UPGRADE_REJECTED: the account owns a node bond; \
+                         withdraw it before upgrading the account key"
+                            .to_string(),
+                    ));
+                }
                 let identity = crate::crypto::chain_binding::ChainIdentity::active();
                 let (account, _suite) = crate::accounts::tagged_key::apply_upgrade(
                     &mut self.authorization_declarations,
@@ -9116,6 +9537,7 @@ impl State {
                 Ok(())
             },
             TransactionType::ConfidentialTransfer => {
+                privacy_transfers_refused()?;
                 let payload = tx.parse_confidential_transfer_payload().ok_or_else(|| {
                     StateError::Privacy(
                         "SP_PRIVACY_CONFIDENTIAL_PAYLOAD_INVALID: invalid confidential payload"
@@ -9197,6 +9619,7 @@ impl State {
                 }
             },
             TransactionType::RewardClaim => {
+                privacy_transfers_refused()?;
                 let payload = tx.parse_reward_claim_payload().ok_or_else(|| {
                     StateError::Privacy(
                         "SP_PRIVACY_REWARD_CLAIM_PAYLOAD_INVALID: invalid reward claim payload"
@@ -10855,6 +11278,18 @@ fn stage_unique_privacy_entries(
     Ok(entries.to_vec())
 }
 
+/// `ConfidentialTransfer` and `RewardClaim` are refused at every height
+/// (mirrors the block classifier). Gate-off transitions are unchanged.
+fn privacy_transfers_refused() -> Result<(), StateError> {
+    if crate::crypto::chain_binding::privacy_transfers_allowed() {
+        Ok(())
+    } else {
+        Err(StateError::Privacy(
+            "SP_PRIVACY_TRANSFERS_INACTIVE: privacy transactions are not active".to_string(),
+        ))
+    }
+}
+
 fn validate_hex_blob(
     value: &str,
     min_bytes: usize,
@@ -12097,6 +12532,37 @@ pub enum StateTransition {
         payout_bond: Option<String>,
         block_height: u64,
     },
+    /// `nft_mutation_v1`: one weather NFT mint / transfer / oracle verify,
+    /// with the carrying block's own height and header timestamp. Refused
+    /// below the activation; all logic lives in `crate::nft::mutation::apply`.
+    /// APPENDED LAST (bincode is positional) and never emitted while the
+    /// feature is inactive.
+    ApplyNftAction {
+        action: crate::nft::mutation::NftAction,
+        block_height: u64,
+        block_timestamp: i64,
+    },
+    /// `producer_set_change_v1`: an owner-signed producer-set change carried
+    /// by a `ProducerSetChange` transaction. Every rule
+    /// (`consensus::producer_set_tx::validate_against_state`) is re-checked
+    /// here against the parent state, so producer, applier and WAL replay
+    /// append the same history. APPENDED LAST (bincode is positional) and never
+    /// emitted while the feature is inactive.
+    ApplyProducerSetChangeTx {
+        payload: crate::consensus::producer_set_tx::ProducerSetChangePayload,
+        block_height: u64,
+        /// The carrying block's header timestamp (unix seconds): the outsider
+        /// tenure rule is judged at it.
+        block_timestamp: i64,
+    },
+    /// `producer_equivocation_v1`: self-proving equivocation evidence. Removes
+    /// an equivocating producer's seat (`consensus::equivocation::apply`). APPENDED LAST (bincode is
+    /// positional) and never emitted while the feature for its kind is
+    /// inactive.
+    ApplyEquivocationEvidence {
+        evidence: crate::consensus::equivocation::EquivocationEvidence,
+        block_height: u64,
+    },
 }
 
 /// #3345: do two registered `owner_address` strings name the same owner?
@@ -12257,7 +12723,10 @@ mod tests {
     fn protocol_dispatch_intent(tx_type: TransactionType) -> ProtocolDispatchIntent {
         match tx_type {
             TransactionType::SlashEvidenceReport | TransactionType::NodeBondLifecycle | TransactionType::NodeServiceBatch | TransactionType::NodeFraudReport | TransactionType::SessionKeyAction
-            | TransactionType::ForecastScore => ProtocolDispatchIntent::Refused,
+            | TransactionType::ForecastScore
+            | TransactionType::NftAction
+            | TransactionType::ProducerSetChange
+            | TransactionType::EquivocationEvidence => ProtocolDispatchIntent::Refused,
             TransactionType::Transfer
             | TransactionType::GovernanceProposal
             | TransactionType::GovernanceVote
@@ -13184,6 +13653,49 @@ mod tests {
         assert_eq!(account.stake_locked, Balance::new(100));
         assert_eq!(account.spendable_balance, Balance::new(20));
         assert_eq!(account.balance, Balance::new(120));
+    }
+
+    /// r4.8: `apply_transitions_batch_deferring_root` mutates exactly like
+    /// `apply_transitions_batch` and only skips the root; after finalization
+    /// (which every block applier runs next) the two are byte-identical, and a
+    /// failing batch fails the same way.
+    #[test]
+    fn deferring_root_batch_then_finalization_matches_batch_r48() {
+        let (alice, bob) = (addr(1), addr(2));
+        let build = || {
+            let mut s = State::new();
+            s.create_account(alice, Balance::new(5_000));
+            s.create_account(bob, Balance::new(0));
+            s.recalculate_state_root();
+            s
+        };
+        let ok = vec![
+            StateTransition::ApplyReward { address: alice, amount: Balance::new(1_200), reason: "contribution".to_string() },
+            StateTransition::ApplyReward { address: bob, amount: Balance::new(70), reason: "contribution".to_string() },
+        ];
+        let mut with_root = build();
+        let mut deferred = build();
+        let root_before = deferred.state_root;
+        super::take_state_root_recomputes();
+        with_root.apply_transitions_batch_at_height(7, ok.clone()).unwrap();
+        assert_eq!(super::take_state_root_recomputes(), 1);
+        deferred.apply_transitions_batch_at_height_deferring_root(7, ok).unwrap();
+        assert_eq!(super::take_state_root_recomputes(), 0, "deferring batch pays no root");
+        assert_eq!(deferred.state_root, root_before, "root left stale");
+        assert_ne!(with_root.state_root, root_before, "the batch changed state");
+        assert_eq!(deferred.state_root_material(), with_root.state_root_material());
+        with_root.apply_block_finalization(7);
+        deferred.apply_block_finalization(7);
+        assert_eq!(deferred.state_root, with_root.state_root);
+        assert_eq!(deferred.state_root_material(), with_root.state_root_material());
+
+        let overdraw = vec![StateTransition::BalanceTransfer {
+            from: bob, to: alice, amount: Balance::new(999_999), nonce: None, current_block: 8,
+        }];
+        let a = with_root.clone().apply_transitions_batch(overdraw.clone()).map_err(|e| e.to_string());
+        let b = deferred.clone().apply_transitions_batch_deferring_root(overdraw).map_err(|e| e.to_string());
+        assert!(a.is_err());
+        assert_eq!(a, b);
     }
 
     #[test]
@@ -14343,6 +14855,8 @@ mod tests {
 
     #[test]
     fn process_governance_transaction_enforces_selective_disclosure_expiry() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let mut state = State::new();
         let sender = addr(37);
         state.create_account(sender, Balance::new(50));
@@ -20459,6 +20973,8 @@ mod tests {
 
     #[test]
     fn reward_claim_happy_path() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let (mut state, payload, current_block) = setup_reward_claim(8); // 8 stations = ring size 8
         // Build transaction.
         let mut tx = Transaction::new(vec![], vec![]);
@@ -20499,6 +21015,8 @@ mod tests {
 
     #[test]
     fn reward_claim_double_claim_rejected() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let (mut state, payload, current_block) = setup_reward_claim(8);
         // First claim should succeed.
         let mut tx1 = Transaction::new(vec![], vec![]);
@@ -20524,6 +21042,8 @@ mod tests {
     }
     #[test]
     fn reward_claim_wrong_epoch() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let (mut state, mut payload, _current_block) = setup_reward_claim(8);
         // Set wrong epoch.
         payload.epoch = 999;
@@ -20542,6 +21062,8 @@ mod tests {
     }
     #[test]
     fn reward_claim_ring_too_small() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         // Build a valid claim first, then tamper the signature ring below minimum size.
         let (mut state, mut payload, current_block) = setup_reward_claim(8);
         let mut sig: MLSAGSignature =
@@ -21873,6 +22395,8 @@ mod tests {
 
     #[test]
     fn reward_claim_advances_sender_nonce() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         // End-to-end proof that RewardClaim now participates in nonce
         // enforcement: a successful claim advances the sender's account nonce
         // from 0 to 1. Reuses the `setup_reward_claim` helper which builds a
@@ -22660,6 +23184,8 @@ mod tests {
     "forecast_late_score",
     "station_submitters",
     "attester_payout_bonds",
+    "weather_nft_ids",
+    "producer_discipline",
         ];
 
         let actual = State::state_root_material_field_names();
@@ -23323,6 +23849,8 @@ mod tests {
     /// `reward_claim_advances_sender_nonce`.
     #[test]
     fn reward_claim_nonce_enforced_before_ring_sig_validation() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         use crate::blockchain::transaction::RewardClaimPayload;
 
         let mut state = State::new();
@@ -23483,6 +24011,8 @@ mod tests {
     /// with a wrong nonce.
     #[test]
     fn confidential_transfer_nonce_enforced_in_apply_protocol_transaction() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let mut state = State::new();
         let sender = addr(0xDD);
         state.create_account(sender, Balance::new(1_000));
@@ -23842,6 +24372,8 @@ mod tests {
     /// tx types too.
     #[test]
     fn transfer_nonce_blocks_cross_type_replay_as_confidential_transfer() {
+        // Legacy rules, reached past the privacy refusal (test hook).
+        let _bypass = crate::crypto::chain_binding::privacy_gate_bypass_for_tests();
         let mut state = State::new();
         let sender = addr(0x3C);
         let recipient = addr(0x3D);

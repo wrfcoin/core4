@@ -246,7 +246,7 @@ mod every_call_site_enters_the_scope {
     fn the_current_layout_decoder() {
         let state = state_with(Some(sample_details()));
         let positional = with_positional_codec(|| bincode::serialize(&state)).unwrap();
-        let decoded = bounded_state_decode(&positional).expect("decode positional bytes");
+        let decoded = bounded_state_decode(&positional, true).expect("decode positional bytes");
         assert_eq!(decoded.audit_events, state.audit_events);
     }
 

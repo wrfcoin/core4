@@ -116,6 +116,14 @@ impl PopConsensusAdapter {
         self.pop.write().await.set_producer_signer(signer);
     }
 
+    /// Install the durable producer signing watermark (`producer_equivocation_v1`).
+    pub async fn set_producer_signing_guard(
+        &self,
+        guard: Arc<dyn wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard>,
+    ) {
+        self.pop.write().await.set_producer_signing_guard(guard);
+    }
+
     /// Bind this producer to its authorized-set member payout address (#2290
     /// §R2 / P1-3), so every block built here pays that canonical `Address` or
     /// production is refused. Call at startup alongside
@@ -378,6 +386,19 @@ impl ConsensusEngine for PopConsensusAdapter {
             warn!("producer-auth rejected block at height {} (pre-scoring): {}", block.height, reason);
             return Ok(false);
         }
+        // `producer_turn_order_v1`: the authenticated producer's turn must
+        // have come, judged from the block's and its parent's header
+        // timestamps (the parent is the tip: `prev_block_hash == chain.tip`
+        // was checked above). A no-op while the feature is inactive.
+        let parent_timestamp = chain.blocks().get(&chain.height).map(|parent| parent.timestamp.timestamp_millis());
+        if let Err(reason) = wrfcoin_shared_protocol::consensus::producer_turns::check_producer_turn(
+            block,
+            &chain.state.producer_set_history,
+            parent_timestamp,
+        ) {
+            warn!("producer turn order rejected block at height {}: {}", block.height, reason);
+            return Ok(false);
+        }
 
         let mut pop = self.pop.write().await;
         // Check the block under the governance policies of the state it builds
@@ -396,7 +417,7 @@ impl ConsensusEngine for PopConsensusAdapter {
             );
             return Ok(false);
         }
-        pop.set_verification_genesis(chain.state.genesis_emission_config.clone());
+        pop.set_verification_parent(&chain.state);
         let recent_timestamps: Vec<i64> = chain
             .blocks()
             .values()
@@ -578,6 +599,17 @@ impl ConsensusEngine for PopConsensusAdapter {
         // so this path and `create_next_block` sign identically. No-op when no
         // producer signer is configured (block stays unsigned).
         pop.stamp_producer_pubkey(&mut block);
+
+        // `producer_turn_order_v1`: refuse BEFORE signing, so this builder
+        // never signs a block out of turn (the acceptance boundary would
+        // reject it, and a signature at a height is a commitment).
+        let parent_timestamp = chain.blocks().get(&chain.height).map(|parent| parent.timestamp.timestamp_millis());
+        wrfcoin_shared_protocol::consensus::producer_turns::check_producer_turn(
+            &block,
+            &chain.state.producer_set_history,
+            parent_timestamp,
+        )
+        .map_err(|reason| ConsensusError::CreationFailed(format!("{reason}")))?;
 
         // Compute and set the block hash.
         let hash = block.calculate_hash();
