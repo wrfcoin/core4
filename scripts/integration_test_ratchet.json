@@ -40,6 +40,14 @@
     },
     {
       "package": "wrfcoin-consensus-engines",
+      "target": "tagged_bft_finality_v1"
+    },
+    {
+      "package": "wrfcoin-consensus-engines",
+      "target": "tagged_bft_finality_pq_v1"
+    },
+    {
+      "package": "wrfcoin-consensus-engines",
       "target": "pop_forecast_verification"
     },
     {
@@ -253,6 +261,10 @@
     {
       "package": "wrfcoin-native-chain",
       "target": "peer_churn_e2e"
+    },
+    {
+      "package": "wrfcoin-native-chain",
+      "target": "private_checkpoint_details_restart"
     },
     {
       "package": "wrfcoin-native-chain",
@@ -524,6 +536,14 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "pq_hybrid_sig_v1_admission_binding"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "pq_upgrade_downgrade_lock_paths"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "privacy_legacy_3413"
     },
     {
@@ -749,6 +769,14 @@
     {
       "package": "wrfcoin-shared-protocol",
       "target": "genesis_testnet_888"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "mainnet_emission"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "mainnet_genesis"
     },
     {
       "package": "wrfcoin-shared-protocol",
@@ -979,6 +1007,14 @@
     },
     {
       "package": "wrfcoin_cli",
+      "target": "mainnet_hsm_signer_roundtrip"
+    },
+    {
+      "package": "wrfcoin_cli",
+      "target": "service_cli_clap_contract"
+    },
+    {
+      "package": "wrfcoin_cli",
       "target": "service_target_integration"
     },
     {
@@ -1102,11 +1138,79 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "passkey_station_owner"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "station_owner_tagged_key_upgrade"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "pinned_key_retirement"
     },
     {
       "package": "wrfcoin-shared-protocol",
       "target": "pinned_key_retirement_inactive"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "crypto_agility_v1"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "crypto_agility_v1_inactive"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "bft_finality_v1_inactive"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "pq_hybrid_sig_v1_inactive"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "nft_mutation_v1_inactive"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "nft_mutation_v1"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "nft_mutation_v1_golden_roots"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "nft_mutation_v1_preimage"
+    },
+    {
+      "package": "wrfcoin-native-chain",
+      "target": "nft_mutation_v1_parity"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "pq_hybrid_sig_v1_stage2b"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "pq_golden_vectors_v1"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "pq_hybrid_sig_v1_schedule_crossing"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "weather_contract_v1_inactive"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "weather_contract_v1_overlay_inert"
+    },
+    {
+      "package": "wrfcoin-privacy",
+      "target": "nist_acvp_fips204"
     },
     {
       "package": "wrfcoin-shared-protocol",
@@ -1119,6 +1223,10 @@
     {
       "package": "wrfcoin-shared-protocol",
       "target": "device_submission_limit_lead_rule"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "late_data_pay_lead_rule"
     },
     {
       "package": "wrfcoin-shared-protocol",
@@ -1170,7 +1278,55 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "station_registrar_web_v1"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "station_registrar_web_v1_inactive"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "station_registrar_web_v1_preactivation_digest"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "producer_drops_unapplied_governance_txs"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "producer_reprune_guard"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "state_root_check_v1"
+    },
+    {
+      "package": "wrfcoin-native-chain",
+      "target": "state_root_check_v1_parity"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "producer_set_change_v1"
+    },
+    {
+      "package": "wrfcoin-native-chain",
+      "target": "producer_set_change_v1_parity"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "producer_turn_order_v1"
+    },
+    {
+      "package": "wrfcoin-native-chain",
+      "target": "producer_turn_order_v1_parity"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "equivocation_v1"
+    },
+    {
+      "package": "wrfcoin-native-chain",
+      "target": "producer_equivocation_v1_parity"
     }
   ],
   "external_coverage": [

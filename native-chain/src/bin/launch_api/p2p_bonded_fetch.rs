@@ -167,6 +167,13 @@ async fn sync_payload(state: &AppState) -> BondedFetchResponse {
     };
     // #3551: one full snapshot build at a time, process-wide.
     let _snapshot_build = snapshot_build_slot().lock().await;
+    // #3331 + bft_finality_v1: wait briefly for live BFT votes on the tip to
+    // settle before cutting (0ms fast-path when BFT is inert or finalized).
+    crate::routes::snapshot::wait_for_snapshot_tip_finalized(
+        &state.blockchain,
+        std::time::Duration::from_secs(4),
+    )
+    .await;
     let blockchain = state.blockchain.read().await;
     let cut = match snapshot_export_cut(state, &blockchain).await {
         Ok(cut) => cut,

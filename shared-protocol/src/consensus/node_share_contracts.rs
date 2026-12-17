@@ -53,7 +53,24 @@ pub const MAX_NODE_REGISTRATIONS: usize = 32;
 pub const MAX_NODE_BATCH_BYTES: usize = 16 * 1_024;
 pub const MAX_NODE_CLAIMS: usize = 8;
 pub const MAX_NODE_CLAIM_BYTES: usize = 1_536;
+/// Expanded node-claim wire limit once `crypto_agility_v1` activates.
+/// Holds up to three hybrid Ed25519 + ML-DSA-65 signatures (3 × 3,373 B)
+/// plus receipt and manifest framing while keeping pre-activation blocks on
+/// [`MAX_NODE_CLAIM_BYTES`] (1,536 B).
+pub const MAX_NODE_CLAIM_BYTES_CRYPTO_AGILITY_V1: usize = 16 * 1_024;
 pub const MAX_NODE_ALIAS_BYTES: usize = 128;
+
+/// Active node-claim wire byte limit at `height`.
+/// Below `crypto_agility_v1` activation this is [`MAX_NODE_CLAIM_BYTES`]
+/// (1,536 B); at and above activation it lifts to
+/// [`MAX_NODE_CLAIM_BYTES_CRYPTO_AGILITY_V1`] (16,384 B).
+pub fn max_node_claim_bytes_at_height(height: u64) -> usize {
+    if crate::crypto::chain_binding::crypto_agility_v1_active(height) {
+        MAX_NODE_CLAIM_BYTES_CRYPTO_AGILITY_V1
+    } else {
+        MAX_NODE_CLAIM_BYTES
+    }
+}
 pub const MAX_NODE_FRAUD_BYTES: usize = 8 * 1_024;
 pub const MAX_NODE_REGISTRY_BYTES: usize = 16 * 1_024;
 
@@ -379,24 +396,48 @@ impl BondedServiceClaim {
     /// Allocation-free bounds validation for retained claims. Transport still
     /// uses the frozen codec; this never re-encodes a claim into a fresh Vec.
     pub fn validate_wire_bounds(&self) -> Result<(), NodeContractError> {
+        self.validate_wire_bounds_with_limit(MAX_NODE_CLAIM_BYTES)
+    }
+
+    pub fn validate_wire_bounds_at_height(&self, height: u64) -> Result<(), NodeContractError> {
+        self.validate_wire_bounds_with_limit(max_node_claim_bytes_at_height(height))
+    }
+
+    fn validate_wire_bounds_with_limit(&self, limit: usize) -> Result<(), NodeContractError> {
         let size = codec().serialized_size(self).map_err(|_| NodeContractError::Bounds)?;
-        if size > MAX_NODE_CLAIM_BYTES as u64 { return Err(NodeContractError::Bounds); }
+        if size > limit as u64 { return Err(NodeContractError::Bounds); }
         Ok(())
     }
 
     pub fn to_wire(&self) -> Result<Vec<u8>, NodeContractError> {
+        self.to_wire_with_limit(MAX_NODE_CLAIM_BYTES)
+    }
+
+    pub fn to_wire_at_height(&self, height: u64) -> Result<Vec<u8>, NodeContractError> {
+        self.to_wire_with_limit(max_node_claim_bytes_at_height(height))
+    }
+
+    fn to_wire_with_limit(&self, limit: usize) -> Result<Vec<u8>, NodeContractError> {
         codec()
-            .with_limit(MAX_NODE_CLAIM_BYTES as u64)
+            .with_limit(limit as u64)
             .serialize(self)
             .map_err(|_| NodeContractError::Bounds)
     }
 
     pub fn from_wire(bytes: &[u8]) -> Result<Self, NodeContractError> {
-        if bytes.len() > MAX_NODE_CLAIM_BYTES {
+        Self::from_wire_with_limit(bytes, MAX_NODE_CLAIM_BYTES)
+    }
+
+    pub fn from_wire_at_height(bytes: &[u8], height: u64) -> Result<Self, NodeContractError> {
+        Self::from_wire_with_limit(bytes, max_node_claim_bytes_at_height(height))
+    }
+
+    fn from_wire_with_limit(bytes: &[u8], limit: usize) -> Result<Self, NodeContractError> {
+        if bytes.len() > limit {
             return Err(NodeContractError::Bounds);
         }
         codec()
-            .with_limit(MAX_NODE_CLAIM_BYTES as u64)
+            .with_limit(limit as u64)
             .deserialize(bytes)
             .map_err(|_| NodeContractError::Bounds)
     }

@@ -169,9 +169,10 @@ pub enum StationCommands {
     },
 
     /// `station_registrar_key`: check or sign ONE new phone-station
-    /// registration as a pinned registrar key, for the testnet registrar
-    /// service. Refuses anything the chain's registrar rule would not apply.
-    /// `--check` reads no key and writes nothing.
+    /// registration as an authorized registrar key. Refuses anything the
+    /// chain's registrar rule would not apply. `--check` reads no key and
+    /// writes nothing. On `mainnet` (chain `111`), signs only via PKCS#11 HSM
+    /// (`--features hsm`) against a verified block-one `station_registrar_keys`.
     RegistrarSign {
         /// One phone row as JSON: station_id, owner_address, owner_pubkey,
         /// owner_signature, latitude, longitude, hardware_model,
@@ -182,11 +183,12 @@ pub enum StationCommands {
         #[clap(long)]
         chain_id: String,
 
-        /// Must be testnet: the online registrar key is a software key.
+        /// Network identifier (`testnet`, or `mainnet` with `--chain-id 111`
+        /// and PKCS#11 HSM arguments).
         #[clap(long, default_value = "testnet")]
         network_id: String,
 
-        /// The chain's block-1 hash; the key must be pinned for it in this build.
+        /// The chain's block-1 hash (64 lowercase hex).
         #[clap(long)]
         genesis_hash: String,
 
@@ -195,12 +197,36 @@ pub enum StationCommands {
         expected_nonce: u64,
 
         /// Check the owner proof and the registrar limits only. No key read.
-        #[clap(long, conflicts_with_all = ["key_file", "submitted_at", "out"])]
+        #[clap(
+            long,
+            conflicts_with_all = [
+                "key_file",
+                "pkcs11_module",
+                "token_label",
+                "key_label",
+                "pin_env",
+                "submitted_at",
+                "out"
+            ]
+        )]
         check: bool,
 
-        /// Registrar private key file (64 hex seed). Read only after every check passed.
-        #[clap(long, required_unless_present = "check")]
+        /// Registrar private key file (64 hex seed). Testnet only; mutually
+        /// exclusive with PKCS#11 HSM options. Read only after every check passed.
+        #[clap(
+            long,
+            conflicts_with_all = ["pkcs11_module", "token_label", "key_label", "pin_env"]
+        )]
         key_file: Option<PathBuf>,
+
+        /// Public full block-one JSON for offline mainnet (`111`) registrar-key
+        /// verification against `--genesis-hash`. Optional when top-level
+        /// `--mainnet-block-one` + `--mainnet-block-hash` were supplied.
+        #[clap(long)]
+        mainnet_block_one: Option<PathBuf>,
+
+        #[clap(flatten)]
+        hsm: super::hsm_args::Pkcs11SignerArgs,
 
         /// Transaction timestamp (unix seconds).
         #[clap(long, required_unless_present = "check")]
@@ -209,6 +235,13 @@ pub enum StationCommands {
         /// Output artifact path.
         #[clap(long, required_unless_present = "check")]
         out: Option<PathBuf>,
+
+        /// `station_registrar_web_v1`: the row is a NEW website station
+        /// (`personal-weather-station`, a `pws-` id) and is checked by the
+        /// website rule. Without it only phone rows are accepted, as before.
+        /// A website registration applies only once that feature is active.
+        #[clap(long)]
+        web: bool,
     },
 
     /// Build the commit and reveal request bodies for one observation.
@@ -768,8 +801,11 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
             expected_nonce,
             check,
             key_file,
+            mainnet_block_one,
+            hsm,
             submitted_at,
             out,
+            web,
         } => {
             super::station_registrar::registrar_sign(super::station_registrar::RegistrarSignArgs {
                 row_file,
@@ -779,8 +815,11 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
                 expected_nonce: *expected_nonce,
                 check: *check,
                 key_file: key_file.as_ref(),
+                mainnet_block_one: mainnet_block_one.as_ref(),
+                hsm,
                 submitted_at: *submitted_at,
                 out: out.as_ref(),
+                web: *web,
             })
         },
         StationCommands::BuildObservation {

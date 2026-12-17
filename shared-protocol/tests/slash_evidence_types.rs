@@ -34,7 +34,15 @@ fn appended_evidence_transaction_discriminant_is_36() {
     assert_eq!(bincode::deserialize::<TransactionType>(&43u32.to_le_bytes()).unwrap(), TransactionType::AdvisoryGovernance);
     // The forecast score appends 44.
     assert_eq!(bincode::deserialize::<TransactionType>(&44u32.to_le_bytes()).unwrap(), TransactionType::ForecastScore);
-    assert!(bincode::deserialize::<TransactionType>(&45u32.to_le_bytes()).is_err());
+    // Account post-quantum key upgrades (`pq_hybrid_sig_v1` Stage 2B) append 45.
+    assert_eq!(bincode::deserialize::<TransactionType>(&45u32.to_le_bytes()).unwrap(), TransactionType::TaggedKeyUpgrade);
+    // Weather NFT actions (`nft_mutation_v1`) append 46.
+    assert_eq!(bincode::deserialize::<TransactionType>(&46u32.to_le_bytes()).unwrap(), TransactionType::NftAction);
+    // Producer-set changes (`producer_set_change_v1`) append 47.
+    assert_eq!(bincode::deserialize::<TransactionType>(&47u32.to_le_bytes()).unwrap(), TransactionType::ProducerSetChange);
+    // Equivocation evidence (`producer_equivocation_v1` / `attester_equivocation_v1`) appends 48.
+    assert_eq!(bincode::deserialize::<TransactionType>(&48u32.to_le_bytes()).unwrap(), TransactionType::EquivocationEvidence);
+    assert!(bincode::deserialize::<TransactionType>(&49u32.to_le_bytes()).is_err());
 }
 
 #[test]

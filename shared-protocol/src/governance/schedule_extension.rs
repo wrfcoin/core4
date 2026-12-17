@@ -246,6 +246,26 @@ impl FeatureScheduleExtension {
                 feature: pair[0].to_string(),
             });
         }
+        // Preserve historical 777 artifacts. Both current native networks
+        // require the pair even when admission is bypassed during replay.
+        if matches!((self.chain_id.as_str(), self.network_id.as_str()),
+            (crate::crypto::mainnet::CHAIN_ID, "mainnet") | ("888", "testnet"))
+        {
+            self.check_fee_pair()?;
+        }
+        Ok(())
+    }
+
+    fn check_fee_pair(&self) -> Result<(), ScheduleExtensionError> {
+        let height = |name: &str| self.entries.iter()
+            .find(|entry| entry.feature == name).map(|entry| entry.activation_height);
+        let sponsor = height("paymaster");
+        let burn = height("transfer_fee_burn");
+        if sponsor != burn {
+            return Err(ScheduleExtensionError::FeatureNotSchedulable {
+                feature: if sponsor.is_some() { "paymaster" } else { "transfer_fee_burn" }.into(),
+            });
+        }
         Ok(())
     }
 
@@ -440,6 +460,12 @@ pub enum ScheduleExtensionError {
     /// extension schedules `station_submitter_key` too late for an already
     /// scheduled limit).
     DeviceSubmissionLimitTooEarly { activation_height: u64, submitter_key_activation: Option<u64> },
+    /// ADMISSION POLICY, not validity: `late_data_pay` named less than
+    /// `LATE_DATA_PAY_DEVICE_LIMIT_LEAD_BLOCKS` blocks after
+    /// `device_submission_limit`, or without it scheduled at all (also when an
+    /// extension schedules `device_submission_limit` too late for an already
+    /// scheduled `late_data_pay`).
+    LateDataPayTooEarly { activation_height: u64, device_limit_activation: Option<u64> },
     /// SIGNING policy: a name held by [`HELD_FEATURE_PREFIXES`] is refused by
     /// every library signer that takes no faucet proof of possession
     /// ([`sign_feature_schedule_extension`] and `…_with_key`); it is signed
@@ -594,6 +620,14 @@ impl std::fmt::Display for ScheduleExtensionError {
                  least {} blocks after station_submitter_key ({})",
                 crate::crypto::chain_binding::DEVICE_SUBMISSION_LIMIT_SUBMITTER_KEY_LEAD_BLOCKS,
                 submitter_key_activation
+                    .map_or_else(|| "not scheduled".to_string(), |h| format!("activates at {h}")),
+            ),
+            Self::LateDataPayTooEarly { activation_height, device_limit_activation } => write!(
+                f,
+                "late_data_pay at height {activation_height} is too early: it must activate at \
+                 least {} blocks after device_submission_limit ({})",
+                crate::crypto::chain_binding::LATE_DATA_PAY_DEVICE_LIMIT_LEAD_BLOCKS,
+                device_limit_activation
                     .map_or_else(|| "not scheduled".to_string(), |h| format!("activates at {h}")),
             ),
             Self::FeatureHeld { feature, until } => write!(
@@ -1076,6 +1110,7 @@ pub fn check_admission_policy(
     extension: &FeatureScheduleExtension,
     node_genesis_hash: Option<&str>,
 ) -> Result<(), ScheduleExtensionError> {
+    extension.check_fee_pair()?;
     // The faucet-binding family first: known to the binary or not, a name
     // with the prefix is admitted only under a row for THIS chain instance.
     for entry in &extension.entries {
@@ -1121,6 +1156,11 @@ pub fn check_admission_policy(
         extension,
         schedule.activation_height(ConsensusFeature::StationSubmitterKey.name()),
         schedule.activation_height(ConsensusFeature::DeviceSubmissionLimit.name()),
+    )?;
+    check_late_data_pay_dependency(
+        extension,
+        schedule.activation_height(ConsensusFeature::DeviceSubmissionLimit.name()),
+        schedule.activation_height(ConsensusFeature::LateDataPay.name()),
     )?;
     if !extension.version_steps.is_empty() {
         return Err(ScheduleExtensionError::VersionStepsNotSupported);
@@ -1207,6 +1247,50 @@ pub fn check_device_submission_limit_dependency(
     }
 }
 
+/// `late_data_pay` cuts a reveal's pay by the age of its committed
+/// timestamp, which is trusted only once `device_submission_limit` restricts
+/// commits to the owner key or the station's approved submitter key, so an
+/// extension naming it is admitted only when `device_submission_limit`
+/// activates at least `LATE_DATA_PAY_DEVICE_LIMIT_LEAD_BLOCKS` blocks earlier
+/// (already scheduled, or in the same extension). An extension naming only
+/// `device_submission_limit` is checked against an already scheduled
+/// `late_data_pay` the same way. ADMISSION POLICY: a block already carrying
+/// such an extension stays valid, and the curve reads only its own flag.
+pub fn check_late_data_pay_dependency(
+    extension: &FeatureScheduleExtension,
+    scheduled_device_limit: Option<u64>,
+    scheduled_late_data_pay: Option<u64>,
+) -> Result<(), ScheduleExtensionError> {
+    let height_of = |feature: ConsensusFeature| {
+        extension
+            .entries
+            .iter()
+            .find(|entry| entry.feature == feature.name())
+            .map(|entry| entry.activation_height)
+    };
+    let named_pay = height_of(ConsensusFeature::LateDataPay);
+    let named_limit = height_of(ConsensusFeature::DeviceSubmissionLimit);
+    let (activation_height, device_limit_activation) = match (named_pay, named_limit) {
+        (Some(pay), limit) => (pay, scheduled_device_limit.or(limit)),
+        (None, Some(limit)) => match scheduled_late_data_pay {
+            Some(pay) => (pay, Some(limit)),
+            None => return Ok(()),
+        },
+        (None, None) => return Ok(()),
+    };
+    if crate::crypto::chain_binding::late_data_pay_schedule_allowed(
+        activation_height,
+        device_limit_activation,
+    ) {
+        Ok(())
+    } else {
+        Err(ScheduleExtensionError::LateDataPayTooEarly {
+            activation_height,
+            device_limit_activation,
+        })
+    }
+}
+
 /// The name of the feature that gates the extension transaction itself (V1).
 /// Scheduled through genesis on a new chain, or through the per-chain
 /// bootstrap table on the legacy live chain (S5).
@@ -1260,6 +1344,7 @@ pub struct ScheduleExtensionAuthority {
     genesis_hash: String,
     allowlist: Vec<String>,
     node_timing: Option<(u64, u64)>,
+    service_keys: Option<[String; 2]>,
 }
 
 impl ScheduleExtensionAuthority {
@@ -1387,6 +1472,11 @@ pub fn install_bond_admission_pin_for_tests(genesis_hash: &str, keys: Vec<String
 /// `genesis_hash`; empty when none is. Answers whether or not the feature is
 /// active: consensus callers gate it on the carrying height.
 pub fn bond_admission_keys(genesis_hash: &str) -> Vec<String> {
+    if let Some(keys) = schedule_extension_authority()
+        .filter(|a| a.genesis_hash() == genesis_hash).and_then(|a| a.service_keys.as_ref())
+    {
+        return vec![keys[0].clone()];
+    }
     #[cfg(any(test, feature = "consensus-test-hooks"))]
     if let Some((genesis, keys)) = TEST_BOND_ADMISSION_PIN.get() {
         if genesis == genesis_hash {
@@ -1464,6 +1554,11 @@ pub fn install_station_registrar_pin_for_tests(genesis_hash: &str, keys: Vec<Str
 /// hash is `genesis_hash`; empty when none is. Answers whether or not the
 /// feature is active: consensus callers gate it on the carrying height.
 pub fn station_registrar_keys(genesis_hash: &str) -> Vec<String> {
+    if let Some(keys) = schedule_extension_authority()
+        .filter(|a| a.genesis_hash() == genesis_hash).and_then(|a| a.service_keys.as_ref())
+    {
+        return vec![keys[1].clone()];
+    }
     #[cfg(any(test, feature = "consensus-test-hooks"))]
     if let Some((genesis, keys)) = TEST_STATION_REGISTRAR_PIN.get() {
         if genesis == genesis_hash {
@@ -1513,18 +1608,26 @@ pub fn authority_from_genesis(
             genesis_hash: row.genesis_hash.into(),
             allowlist: pin.keys.iter().map(|k| k.to_string()).collect(),
             node_timing: None,
+            service_keys: None,
         });
     }
     let block = block1?;
+    use crate::crypto::mainnet;
+    let network = block.metadata.get(cb::GENESIS_NETWORK_ID_KEY)?;
+    let main = mainnet::matches(block.metadata.get(cb::GENESIS_CHAIN_ID_KEY)?, network);
     if block.height != 1 || block.calculate_hash().to_hex() != block1_hash
-        || block.metadata.get(cb::GENESIS_NETWORK_ID_KEY)?.as_str() != "testnet"
+        || (!main && network != "testnet")
         || block.metadata.get(cb::GENESIS_CHAIN_ID_KEY)?.as_str() == "777" {
         return None;
     }
     cb::validate_testnet_genesis(block).ok()?;
     Some(ScheduleExtensionAuthority {
         chain_id: block.metadata.get(cb::GENESIS_CHAIN_ID_KEY)?.clone(),
-        network_id: "testnet".into(), genesis_hash: block1_hash.into(),
+        network_id: network.clone(), genesis_hash: block1_hash.into(),
+        service_keys: if main {
+            Some([block.metadata.get(mainnet::ADMISSION_KEYS)?.clone(),
+                  block.metadata.get(mainnet::REGISTRAR_KEYS)?.clone()])
+        } else { None },
         allowlist: cb::genesis_schedule_governance_keys(block).ok()?,
         node_timing: if block.metadata.contains_key(cb::GENESIS_NODE_EPOCH_KEY) { Some((512, 512)) } else { None },
     })
@@ -1548,6 +1651,7 @@ pub fn install_schedule_extension_authority_for_tests(
         genesis_hash: genesis_hash.to_string(),
         allowlist,
         node_timing: None,
+        service_keys: None,
     })
 }
 

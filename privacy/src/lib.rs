@@ -15,6 +15,7 @@
 
 pub mod error;
 pub mod key_image_registry;
+pub mod ml_dsa;
 pub mod mlsag_budget;
 pub mod p256_ecdsa;
 pub mod payload_encryption;
@@ -22,6 +23,7 @@ pub mod pedersen;
 pub mod range_proof;
 pub mod ring_signatures;
 pub mod stealth_addresses;
+pub mod stealth_indexed;
 pub mod types;
 
 #[cfg(test)]
@@ -31,6 +33,16 @@ mod tests;
 
 pub use error::{PrivacyError, PrivacyResult};
 pub use key_image_registry::KeyImageRegistry;
+pub use ml_dsa::{
+    ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SECRET_KEY_LEN, ML_DSA_65_SEED_DOMAIN,
+    ML_DSA_65_SIGNATURE_LEN, ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_87_SECRET_KEY_LEN,
+    ML_DSA_87_SEED_DOMAIN, ML_DSA_87_SIGNATURE_LEN, ML_DSA_MAX_CONTEXT_LEN, ML_DSA_SEED_LEN,
+    ML_DSA_SIGNING_RND_LEN, MlDsa65KeyPair, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature,
+    MlDsa87KeyPair, MlDsa87PublicKey, MlDsa87SecretKey, MlDsa87Signature, MlDsaError,
+    PQ_SEED_AEAD_CIPHERTEXT_LEN, PQ_SEED_AEAD_NONCE_LEN, WRFCOIN_MLDSA_CONTEXT,
+    derive_mldsa65_seed_from_master, derive_mldsa87_seed_from_master, seal_pq_seed_aead,
+    unseal_pq_seed_aead,
+};
 pub use p256_ecdsa::{P256Error, P256PublicKey, P256Signature, P256SigningKey};
 pub use mlsag_budget::{
     verify_batch_budgeted, verify_deferred, MlsagBudgetResult, MlsagVerifyItem,
@@ -41,6 +53,7 @@ pub use pedersen::{ConfidentialAsset, PedersenCommitment};
 pub use range_proof::{AggregatedRangeProof, RangeProof};
 pub use ring_signatures::{KeyImage, MLSAGSignature, RingMember, RingSignatureParams};
 pub use stealth_addresses::{StealthAddress, StealthKeys};
+pub use stealth_indexed::IndexedStealthOutput;
 pub use types::{PrivacyLevel, PrivacySettings};
 
 /// Re-export `Scalar` so downstream crates can construct blinding factors

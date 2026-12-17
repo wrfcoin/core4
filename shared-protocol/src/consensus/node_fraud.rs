@@ -191,7 +191,7 @@ fn binding<'a>(
     height: u64,
     identity: &ChainIdentity,
 ) -> Result<(&'a NodeBondAuthorization, &'a NodeBondAuthorization), StateError> {
-    c.validate_wire_bounds().map_err(|_| refused())?;
+    c.validate_wire_bounds_at_height(height).map_err(|_| refused())?;
     let bonds = state.node_bond_registry.as_ref().ok_or_else(refused)?;
     let t = &c.ticket;
     let frozen = bonds

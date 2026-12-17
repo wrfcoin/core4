@@ -130,6 +130,24 @@ const UNREGISTERED: &[(&str, &str)] = &[
          wrfcoin.security_key_spend.v1 over the pinned debit preimages",
     ),
     (
+        "TaggedKeySpendProofWire",
+        "hybrid/tagged spend signature container (Stage 2B): wraps an algorithm-tagged public key \
+         and signature over wrfcoin.tagged_key_debit.v1 || suite.tag() || inner debit preimage; \
+         never signed as a standalone object",
+    ),
+    (
+        "TaggedKeyUpgradePayload",
+        "dual-signature container (Stage 2B, TransactionType::TaggedKeyUpgrade): current key signs \
+         wrfcoin.tagged_key_upgrade_auth.v1 and new hybrid key signs wrfcoin.tagged_key_upgrade_pop.v1 \
+         (both pinned and exercised in shared-protocol/tests/pq_hybrid_sig_v1_stage2b.rs)",
+    ),
+    (
+        "NftAction",
+        "signature container (nft_mutation_v1, TransactionType::NftAction): mint, transfer and \
+         oracle verify each sign nft::mutation::signing_message under wrfcoin.nft_action.v1 || \
+         chain_id || kind byte; preimages pinned in shared-protocol/tests/nft_mutation_v1_preimage.rs",
+    ),
+    (
         "NodeBondLifecycle",
         "transport signature container (Node S2): owner, governance and payout keys sign \
          the registered NodeBondAuthorization; dedicated online keys sign the registered \
@@ -215,6 +233,28 @@ const UNREGISTERED: &[(&str, &str)] = &[
          producer_key_pop challenge domain over the ceremony id, the bundle's registration \
          commitment and a timestamp; verified by the coordinator, never a chain object and \
          never gossiped, so it carries no DOMAIN_TAG by design",
+    ),
+    (
+        "TaggedRotationPlan",
+        "local validator rotation-plan container (crypto_agility_v1, mirrors RotationPlan): \
+         carries an in-memory proof-of-possession signature over ROTATION_POP_DOMAIN_V3 \
+         for operator/ceremony validation, never a gossiped or on-chain signed object itself",
+    ),
+    (
+        "TaggedFinalityVote",
+        "algorithm-tagged BFT finality vote (bft_finality_v1): signs the SHA3-256 digest of \
+         tagged_signing_preimage_v3 under FINALITY_VOTE_V3_DOMAIN_TAG (wrfcoin.finality_vote.v3) \
+         binding chain_id, network_id, genesis_hash, CryptoSuiteId, epoch, validator_set_hash, \
+         block_height, block_hash, and voter_key_id; verified via TaggedPublicKey::verify_consensus",
+    ),
+    (
+        "WeatherContractAction",
+        "weather_contract_v1 proof of concept: its `settle` arm carries oracle signatures over \
+         trigger_attestation_message (TRIGGER_ATTESTATION_DOMAIN_TAG, \
+         wrfcoin.weather_contract.trigger_attestation.v1, chain_id and network_id bound, pinned by \
+         the module's golden vector). Not a transaction type or gossiped object yet and the feature \
+         is unschedulable; the wiring slice must move it to SIGNED_OBJECT_REGISTRY with a golden \
+         fixture and a DOMAIN_TAGS.md row",
     ),
     (
         "WebAuthnAssertion",

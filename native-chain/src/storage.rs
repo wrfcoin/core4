@@ -6,7 +6,7 @@
 #![allow(clippy::result_large_err)]
 
 use crate::blockchain::block::Block;
-use crate::blockchain::chain::{Blockchain, configured_max_in_memory_blocks};
+use crate::blockchain::chain::{Blockchain, MAX_REORG_DEPTH, configured_max_in_memory_blocks};
 use crate::blockchain::state::{State, StateTransition};
 use crate::crypto::hash::Hash;
 use crate::storage_encryption::StorageEncryption;
@@ -33,6 +33,15 @@ const META_LAST_CHECKPOINT: &str = "last_checkpoint_height";
 /// chain-safety: without this, `Blockchain::finalized_height` resets to 0 on
 /// every restart, allowing already-finalized blocks to be reorged (issue #1275).
 const META_FINALIZED_HEIGHT: &str = "finalized_height";
+/// Monotonic last-voted `(height: u64, block_hash: [u8; 32])` persisted BEFORE
+/// a producer broadcasts a `TaggedFinalityVote` (`bft_finality_v1`). Prevents
+/// crash-restart self-equivocation across a competing fork. Additive META key
+/// with zero checkpoint-format impact.
+const META_BFT_LAST_VOTED: &str = "bft_last_voted";
+/// The producer signing watermark (`producer_equivocation_v1`): the last
+/// `(height, signing digest)` this node reserved before signing a block.
+/// 40 bytes, height u64 little-endian then the digest. Additive META key.
+const META_PRODUCER_LAST_SIGNED: &str = "producer_last_signed";
 /// Key for the permissionless-replay dedup map persisted in the meta table (#1845).
 const META_PERMISSIONLESS_REPLAY: &str = "permissionless_replay_seen";
 /// #3093: the consensus protocol version of the binary that last ran this
@@ -40,6 +49,19 @@ const META_PERMISSIONLESS_REPLAY: &str = "permissionless_replay_seen";
 /// before anything is applied. Deliberately a META key rather than an
 /// envelope field: additive, no checkpoint-format bump, no #3091 conflict.
 const META_PROTOCOL_VERSION: &str = "protocol_version";
+/// Height at or below which the write-ahead log may have been pruned, so the
+/// log is complete only ABOVE it: 16 bytes, `floor` then the
+/// `META_LAST_CHECKPOINT` value it was written with, both u64 little-endian.
+/// A reorg rebuilds its fork point from a checkpoint at or below the fork plus
+/// this log, so a checkpoint below the floor cannot be the base.
+///
+/// Additive META key (no checkpoint-format change), the same way as
+/// `META_PROTOCOL_VERSION`. It is trusted only while `META_LAST_CHECKPOINT`
+/// still equals the value stored with it; otherwise (a database written by a
+/// binary that did not keep it, or changed by one since) the floor is taken to
+/// be the lowest non-anchor checkpoint, which every writer, old and new,
+/// leaves with a complete log above it.
+const META_WAL_COMPLETE_ABOVE: &str = "wal_complete_above";
 const WAL_V2_MAGIC: &[u8] = b"wrfwal2\0";
 
 /// Default number of blocks between full state checkpoints.
@@ -134,9 +156,13 @@ pub const CHECKPOINT_ENVELOPE_MAGIC: [u8; 8] = *b"WRFCKPT\0";
 /// written only when non-empty; while empty the format-18 or older writer is kept).
 /// Version20 appends the attester payout bond map (`attester_pay_v2`; written
 /// only when non-empty; while empty the format-19 or older writer is kept).
+/// Version21 appends the weather NFT id set (`nft_mutation_v1`; written only
+/// when non-empty; while empty the format-20 or older writer is kept).
+/// Version 22 appends queued producer authorization heights, consumed
+/// offences and pending seat removals. Empty metadata retains the previous writer and envelope.
 /// Version-3 through version-11 checkpoints
 /// migrate through registered, frozen layouts before decoding.
-pub const CHECKPOINT_FORMAT_VERSION: u32 = 20;
+pub const CHECKPOINT_FORMAT_VERSION: u32 = 22;
 
 /// Maximum number of decoded blocks [`Storage::scan_persisted_blocks`] holds in
 /// memory at once.
@@ -188,7 +214,29 @@ pub enum StorageError {
     /// holds chain history (a persisted height, a block or a WAL entry).
     #[error("{}", SNAPSHOT_INGEST_REQUIRES_FRESH_NODE)]
     ChainHistoryPresent,
+    /// `bft_finality_v1`: refusing to persist a BFT vote below or conflicting
+    /// with the already-persisted `META_BFT_LAST_VOTED` watermark.
+    #[error("BFT anti-equivocation vote guard refused: {0}")]
+    BftVoteRegressionOrConflict(String),
+    /// The state at a reorg fork point cannot be rebuilt from this database:
+    /// the newest checkpoint at or below the fork is below the height above
+    /// which the write-ahead log is complete. Rebuilding anyway would replay a
+    /// log with a gap (before this check: genesis state with an empty log).
+    #[error(
+        "{REORG_FORK_POINT_NOT_COVERED_CODE}: cannot rebuild the state at fork height \
+         {fork_height}: the newest checkpoint at or below it is at height \
+         {checkpoint_height}, but the write-ahead log is complete only above height \
+         {covered_from}"
+    )]
+    ForkPointNotCovered {
+        fork_height: u64,
+        checkpoint_height: u64,
+        covered_from: u64,
+    },
 }
+
+/// Log code of [`StorageError::ForkPointNotCovered`].
+pub const REORG_FORK_POINT_NOT_COVERED_CODE: &str = "NC_REORG_FORK_POINT_NOT_COVERED";
 
 /// The refusal a snapshot ingest gives on a node that is not fresh (#3288 3b).
 ///
@@ -392,7 +440,13 @@ pub fn verify_tip_state_root_commitment_at(
     use wrfcoin_shared_protocol::blockchain::block::STATE_ROOT_METADATA_KEY;
     use wrfcoin_shared_protocol::crypto::chain_binding::SigningProtocolVersion;
 
-    if version < SigningProtocolVersion::V2 || blockchain.height == 0 {
+    // `state_root_check_v1`: a tip at or above its activation committed a
+    // root at V1 too, so it is checked like a V2 tip.
+    let v1_checked = wrfcoin_shared_protocol::crypto::chain_binding::feature_active(
+        wrfcoin_shared_protocol::crypto::chain_binding::ConsensusFeature::StateRootCheckV1,
+        blockchain.height,
+    );
+    if (version < SigningProtocolVersion::V2 && !v1_checked) || blockchain.height == 0 {
         return Ok(());
     }
     // FAIL CLOSED on a missing tip block (gpt review of PR #2357): the
@@ -607,6 +661,260 @@ pub struct Storage {
     /// [`Storage::commit_migrated_checkpoints`]. Shared across clones so the
     /// handle the boot path holds sees what `load_state` recorded.
     pending_migrations: Arc<std::sync::Mutex<Vec<MigratedCheckpoint>>>,
+    /// Checkpoint heights at which [`Storage::checkpoint_state_bytes`]
+    /// declined to produce a checkpoint because the state did not encode, or
+    /// did not read back. The block at such a height is persisted WITHOUT a
+    /// checkpoint: the previous checkpoint and the WAL stay as they are.
+    /// Shared across clones; bounded (see `note_skipped_checkpoint`).
+    skipped_checkpoints: Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>,
+}
+
+/// Stable log code: a checkpoint was NOT written because the state did not
+/// encode or the encoded bytes did not read back. The node keeps running on
+/// its previous checkpoint and its write-ahead log.
+pub const CHECKPOINT_SKIPPED_CODE: &str = "SP_STORE_CHECKPOINT_SKIPPED_UNREADABLE";
+
+/// Stable log code: a checkpoint rewritten by a startup format migration did
+/// not decode, so the stored checkpoint was kept as it was.
+pub const CHECKPOINT_MIGRATION_UNREADABLE_CODE: &str = "SP_STORE_CHECKPOINT_MIGRATION_UNREADABLE";
+
+/// How many skipped checkpoint heights are remembered. A skip is consumed by
+/// the persist of the same block, so this only bounds a caller that asks for
+/// checkpoint bytes and then never persists.
+const MAX_REMEMBERED_SKIPPED_CHECKPOINTS: usize = 64;
+
+/// Encode a checkpoint and prove it reads back with THIS binary before anyone
+/// is allowed to store it.
+///
+/// A release build used to skip the read-back (it was a `debug_assert!`), and
+/// storing a checkpoint prunes the checkpoint before it and the write-ahead log
+/// it covers. A checkpoint that encodes and cannot be decoded therefore left a
+/// node with nothing to restart from. The read-back is a full decode. It is
+/// not a byte comparison: `State` holds hash maps, whose iteration order after
+/// a decode need not match the original, so equal states can encode to
+/// different bytes. Instead the decoded `state_root` FIELD is compared with the
+/// original's. That is the stored value, not a root recomputed from the
+/// decoded state. So this proves the bytes decode with this binary and that a
+/// misread of the fields laid out before `state_root` did not go unnoticed; it
+/// does not prove every decoded field equals the original.
+///
+/// The error is a short description of the codec failure, never state content.
+fn encode_verified_checkpoint(state: &State, height: u64) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    if forced_unreadable_for_test(state) {
+        return Err("forced unreadable checkpoint (test marker)".to_string());
+    }
+    let bytes = encode_state_checkpoint(state).map_err(|e| codec_failure_summary(&e.to_string()))?;
+    let decoded = decode_state_checkpoint(&bytes, height)
+        .map_err(|e| codec_failure_summary(&e.to_string()))?;
+    if decoded.state_root != state.state_root {
+        return Err("the decoded checkpoint carries a different state root".to_string());
+    }
+    Ok(bytes)
+}
+
+/// redb storage over a file opened READ-ONLY (see [`Storage::open_read_only`]).
+/// Reads come from the file; every write and resize goes to an in-memory
+/// overlay that later reads see, so redb works normally while the file on
+/// disk cannot change.
+#[derive(Debug)]
+struct ReadOnlyOverlayBackend {
+    file: std::sync::Mutex<std::fs::File>,
+    file_len: u64,
+    /// (len, writes in order). Later writes win where they overlap.
+    overlay: std::sync::Mutex<(u64, Vec<(u64, Vec<u8>)>)>,
+}
+
+impl ReadOnlyOverlayBackend {
+    fn new(file: std::fs::File) -> Result<Self, StorageError> {
+        let file_len = file
+            .metadata()
+            .map_err(|e| StorageError::Serialization(format!("stat: {e}")))?
+            .len();
+        Ok(Self {
+            file: std::sync::Mutex::new(file),
+            file_len,
+            overlay: std::sync::Mutex::new((file_len, Vec::new())),
+        })
+    }
+}
+
+fn overlay_lock_error() -> std::io::Error {
+    std::io::Error::other("read-only overlay lock poisoned")
+}
+
+impl redb::StorageBackend for ReadOnlyOverlayBackend {
+    fn len(&self) -> Result<u64, std::io::Error> {
+        Ok(self.overlay.lock().map_err(|_| overlay_lock_error())?.0)
+    }
+
+    fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, std::io::Error> {
+        use std::io::{Read, Seek, SeekFrom};
+        let overlay = self.overlay.lock().map_err(|_| overlay_lock_error())?;
+        let end = offset
+            .checked_add(len as u64)
+            .filter(|&end| end <= overlay.0)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "read past end"))?;
+        let mut buf = vec![0u8; len];
+        // From the file: the part below both its real length and the
+        // overlay length (a shrink hides the tail; a grow reads zeros).
+        let file_end = end.min(self.file_len).min(overlay.0);
+        if offset < file_end {
+            let mut file = self.file.lock().map_err(|_| overlay_lock_error())?;
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut buf[..(file_end - offset) as usize])?;
+        }
+        for (w_off, data) in &overlay.1 {
+            let w_end = w_off + data.len() as u64;
+            let lo = offset.max(*w_off);
+            let hi = end.min(w_end);
+            if lo < hi {
+                buf[(lo - offset) as usize..(hi - offset) as usize]
+                    .copy_from_slice(&data[(lo - w_off) as usize..(hi - w_off) as usize]);
+            }
+        }
+        Ok(buf)
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), std::io::Error> {
+        let mut overlay = self.overlay.lock().map_err(|_| overlay_lock_error())?;
+        if len < overlay.0 {
+            // Bytes past the new end must read as zero if the length grows again.
+            let zeros = vec![0u8; (overlay.0 - len) as usize];
+            overlay.1.push((len, zeros));
+        }
+        overlay.0 = len;
+        Ok(())
+    }
+
+    fn sync_data(&self, _eventual: bool) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
+        let mut overlay = self.overlay.lock().map_err(|_| overlay_lock_error())?;
+        let end = offset + data.len() as u64;
+        if end > overlay.0 {
+            overlay.0 = end;
+        }
+        overlay.1.push((offset, data.to_vec()));
+        Ok(())
+    }
+}
+
+/// Encode `state` as checkpoint bytes for an off-node checkpoint archive
+/// (`replay_verify --range-*`, r4.8 parallel range replay). The bytes are the
+/// same envelope the node writes to its own `checkpoints` table, read back and
+/// checked before they are returned, so an archive file and a node checkpoint
+/// row are interchangeable. Not used by the node.
+pub fn encode_checkpoint_archive_bytes(state: &State, height: u64) -> Result<Vec<u8>, String> {
+    encode_verified_checkpoint(state, height)
+}
+
+/// Decode checkpoint bytes from an off-node archive with the node's own
+/// decoder (format-version check and supported migrations included).
+pub fn decode_checkpoint_archive_bytes(bytes: &[u8], height: u64) -> Result<State, StorageError> {
+    decode_state_checkpoint(bytes, height)
+}
+
+/// Test builds only: the subject id of an audit event that makes
+/// [`encode_verified_checkpoint`] refuse the state, so the safety-net tests can
+/// drive the "does not read back" path without a real codec defect. Per state,
+/// so tests running in parallel do not affect each other.
+#[cfg(test)]
+pub(crate) const FORCED_UNREADABLE_CHECKPOINT_SUBJECT: &str = "test-forced-unreadable-checkpoint";
+
+#[cfg(test)]
+fn forced_unreadable_for_test(state: &State) -> bool {
+    state
+        .audit_events
+        .iter()
+        .any(|event| event.subject_id.as_deref() == Some(FORCED_UNREADABLE_CHECKPOINT_SUBJECT))
+}
+
+/// The first line of a codec error, cut short. Codec errors name the type or
+/// the unsupported operation; this keeps a long or multi-line one out of the
+/// log.
+fn codec_failure_summary(error: &str) -> String {
+    let first_line = error.lines().next().unwrap_or_default();
+    first_line.chars().take(160).collect()
+}
+
+/// Stable log code: at startup, the checkpoint the database names as its
+/// newest does not decode.
+pub const CHECKPOINT_UNREADABLE_AT_START_CODE: &str = "SP_STORE_CHECKPOINT_UNREADABLE_AT_START";
+
+/// What a node is carrying because checkpoints are not being written: read
+/// from the database, so it is right after a restart too.
+struct CheckpointBacklog {
+    /// Height of the newest stored checkpoint (0 = only the genesis anchor).
+    last_good_height: u64,
+    /// Write-ahead log entries currently retained.
+    wal_entries: u64,
+}
+
+fn checkpoint_backlog(db: &Database, encryption: Option<&StorageEncryption>) -> Option<CheckpointBacklog> {
+    let read_txn = db.begin_read().ok()?;
+    let meta = read_txn.open_table(META_TABLE).ok()?;
+    let last_good_height = meta
+        .get(META_LAST_CHECKPOINT)
+        .ok()
+        .flatten()
+        .and_then(|v| decrypt_value(encryption, v.value()).ok())
+        .and_then(|bytes| decode_u64_meta(&bytes, META_LAST_CHECKPOINT).ok())
+        .unwrap_or(0);
+    let wal_entries = read_txn.open_table(WAL_TABLE).ok()?.len().ok()?;
+    Some(CheckpointBacklog { last_good_height, wal_entries })
+}
+
+/// Refresh the retained-log gauge after a checkpoint was written.
+fn sample_wal_entries_retained(db: &Database, encryption: Option<&StorageEncryption>) {
+    if let Some(backlog) = checkpoint_backlog(db, encryption) {
+        wrfcoin_shared_protocol::monitoring::CORE_METRICS
+            .wal_entries_retained
+            .set(i64::try_from(backlog.wal_entries).unwrap_or(i64::MAX));
+    }
+}
+
+/// The one loud line for a checkpoint that was not written. `interval` is the
+/// checkpoint interval when known (periodic checkpoints), so the line can say
+/// how many checkpoints in a row have now been skipped.
+fn log_checkpoint_skipped(
+    kind: &str,
+    height: u64,
+    reason: &str,
+    backlog: Option<CheckpointBacklog>,
+    interval: Option<u64>,
+) {
+    // Exported on the node's metrics endpoint: the counter says a checkpoint
+    // was skipped, the gauge shows the log that is piling up behind it.
+    wrfcoin_shared_protocol::monitoring::CORE_METRICS.checkpoints_skipped_total.inc();
+    if let Some(backlog) = &backlog {
+        wrfcoin_shared_protocol::monitoring::CORE_METRICS
+            .wal_entries_retained
+            .set(i64::try_from(backlog.wal_entries).unwrap_or(i64::MAX));
+    }
+    let growth = match backlog {
+        Some(backlog) => {
+            let skipped = interval
+                .filter(|interval| *interval > 0)
+                .map(|interval| height.saturating_sub(backlog.last_good_height) / interval)
+                .map(|n| format!("checkpoints skipped since then: {n}; "))
+                .unwrap_or_default();
+            format!(
+                "last checkpoint that reads back: height {}; {skipped}write-ahead log entries \
+                 retained: {}",
+                backlog.last_good_height, backlog.wal_entries
+            )
+        },
+        None => "backlog figures unavailable".to_string(),
+    };
+    log::error!(
+        "{CHECKPOINT_SKIPPED_CODE}: {kind} checkpoint at height {height} was NOT written: the \
+         state does not survive a checkpoint encode and read-back ({reason}). The previous \
+         checkpoint and the write-ahead log are kept and the node keeps running. {growth}. The \
+         log grows until a checkpoint succeeds, and a restart replays all of it."
+    );
 }
 
 /// A checkpoint that was migrated in memory and not yet written back (#3091).
@@ -696,6 +1004,46 @@ impl Storage {
             wal_sequence,
             checkpoint_interval,
             pending_migrations: Arc::new(std::sync::Mutex::new(Vec::new())),
+            skipped_checkpoints: Arc::new(std::sync::Mutex::new(Default::default())),
+        })
+    }
+
+    /// Open an EXISTING database for reading only (offline tools such as
+    /// `replay_verify --range-export`). The file is opened read-only by the
+    /// OS, so nothing this handle does can change it: redb's own open-time
+    /// header writes (and any repair of an uncleanly closed file) land in an
+    /// in-memory overlay and are discarded on drop. A missing path is refused,
+    /// never created, and no table is created. Write methods on the returned
+    /// handle change only the overlay; tools must not rely on them.
+    pub fn open_read_only(path: &Path) -> Result<Self, StorageError> {
+        let file = std::fs::File::open(path).map_err(|e| {
+            StorageError::Serialization(format!("open {} read-only: {e}", path.display()))
+        })?;
+        if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            return Err(StorageError::Serialization(format!(
+                "{} is not a database file",
+                path.display()
+            )));
+        }
+        let db = Database::builder().create_with_backend(ReadOnlyOverlayBackend::new(file)?)?;
+        let wal_sequence = {
+            let read_txn = db.begin_read()?;
+            match read_txn.open_table(META_TABLE) {
+                Ok(meta) => match meta.get(META_WAL_SEQ).ok().flatten() {
+                    Some(v) => decode_u64_meta(&decrypt_value(None, v.value())?, META_WAL_SEQ)?,
+                    None => 0,
+                },
+                Err(redb::TableError::TableDoesNotExist(_)) => 0,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        Ok(Self {
+            db: Arc::new(db),
+            encryption: None,
+            wal_sequence,
+            checkpoint_interval: 0,
+            pending_migrations: Arc::new(std::sync::Mutex::new(Vec::new())),
+            skipped_checkpoints: Arc::new(std::sync::Mutex::new(Default::default())),
         })
     }
 
@@ -728,15 +1076,34 @@ impl Storage {
         if pending.is_empty() {
             return Ok(Vec::new());
         }
+        // The stored row is often the node's only checkpoint. Replace it only
+        // with bytes this binary has just decoded; otherwise keep it as it is
+        // (the in-memory migration runs again on the next start).
+        let pending: Vec<MigratedCheckpoint> = pending
+            .into_iter()
+            .filter(|migrated| match decode_state_checkpoint(&migrated.bytes, migrated.height) {
+                Ok(_) => true,
+                Err(error) => {
+                    wrfcoin_shared_protocol::monitoring::CORE_METRICS.checkpoints_skipped_total.inc();
+                    log::error!(
+                        "{CHECKPOINT_MIGRATION_UNREADABLE_CODE}: the migrated checkpoint at height \
+                         {} (from format {}) does not decode, so the stored checkpoint was kept \
+                         unchanged: {}",
+                        migrated.height,
+                        migrated.from_version,
+                        codec_failure_summary(&error.to_string()),
+                    );
+                    false
+                },
+            })
+            .collect();
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
         let write_txn = self.db.begin_write()?;
         {
             let mut checkpoints = write_txn.open_table(CHECKPOINTS_TABLE)?;
             for migrated in &pending {
-                debug_assert!(
-                    decode_state_checkpoint(&migrated.bytes, migrated.height).is_ok(),
-                    "commit_migrated_checkpoints: migrated bytes must decode at height {}",
-                    migrated.height
-                );
                 let encrypted = encrypt_value(self.encryption.as_ref(), &migrated.bytes)?;
                 checkpoints.insert(migrated.height, encrypted.as_slice())?;
             }
@@ -827,7 +1194,23 @@ impl Storage {
                     let (state, migrated) = decode_state_checkpoint_migrating(
                         &self.decrypt_value(v.value())?,
                         last_checkpoint_height,
-                    )?;
+                    )
+                    .inspect_err(|error| {
+                        // Say what happened and what to do, once, before the
+                        // typed error stops startup. No state content: only
+                        // the height and a summary of the codec error.
+                        log::error!(
+                            "{CHECKPOINT_UNREADABLE_AT_START_CODE}: the newest checkpoint, at \
+                             height {last_checkpoint_height}, does not decode ({}). The chain \
+                             height on disk is {height}. Older checkpoints and the log they \
+                             covered were pruned when this one was written, so this node \
+                             cannot rebuild its state from this database. The chain itself is \
+                             intact on the other nodes. Recovery: move this data directory \
+                             aside and resync, from a join snapshot or from genesis. Do not \
+                             delete it before the node is back.",
+                            codec_failure_summary(&error.to_string())
+                        );
+                    })?;
                     if let Some(migrated) = migrated {
                         // #3091: decoded through a registered migration.
                         // Recorded, NOT written: the write-back happens in
@@ -930,8 +1313,9 @@ impl Storage {
             if pending_height.is_some_and(|h| h != entry.block_height) {
                 let h = pending_height.expect("checked is_some_and above");
                 validate_node_inputs(&state, h, &block_transitions)?;
+                // Root deferred: `apply_block_finalization` next recomputes it (r4.8).
                 state
-                    .apply_transitions_batch_at_height(
+                    .apply_transitions_batch_at_height_deferring_root(
                         h,
                         std::mem::take(&mut block_transitions),
                     )
@@ -949,8 +1333,9 @@ impl Storage {
 
         if let Some(h) = pending_height {
             validate_node_inputs(&state, h, &block_transitions)?;
+            // Root deferred: `apply_block_finalization` next recomputes it (r4.8).
             state
-                .apply_transitions_batch_at_height(h, block_transitions)
+                .apply_transitions_batch_at_height_deferring_root(h, block_transitions)
                 .map_err(|e| {
                     StorageError::Serialization(format!("WAL replay batch error: {e}"))
                 })?;
@@ -1060,7 +1445,12 @@ impl Storage {
     ) -> Result<(), StorageError> {
         let db = Arc::clone(&self.db);
         let encryption = self.encryption.clone();
-        let checkpoint_due = self.needs_checkpoint(block.height);
+        // A checkpoint height whose checkpoint was declined
+        // (`checkpoint_state_bytes`) persists the block alone. A caller that
+        // simply forgot the bytes still gets the "missing checkpoint state
+        // bytes" error below, as before.
+        let skipped = checkpoint_state_bytes.is_none() && self.take_skipped_checkpoint(block.height);
+        let checkpoint_due = self.needs_checkpoint(block.height) && !skipped;
         let mut wal_seq = self.wal_sequence;
 
         let new_wal_seq = tokio::task::spawn_blocking(move || {
@@ -1096,6 +1486,14 @@ impl Storage {
         let db = Arc::clone(&self.db);
         let encryption = self.encryption.clone();
         let checkpoint_interval = self.checkpoint_interval;
+        // Fork blocks whose checkpoint was declined (`checkpoint_state_bytes`).
+        let skipped_heights: std::collections::BTreeSet<u64> = replacement
+            .iter()
+            .filter(|(block, _, checkpoint)| {
+                checkpoint.is_none() && self.take_skipped_checkpoint(block.height)
+            })
+            .map(|(block, _, _)| block.height)
+            .collect();
         let mut wal_seq = self.wal_sequence;
         let tip_bytes = bincode::serialize(&fork_tip)
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
@@ -1104,7 +1502,9 @@ impl Storage {
             rollback_in_transaction(&txn, encryption.as_ref(), fork_height, &tip_bytes)?;
             for (block, transitions, checkpoint) in replacement {
                 // Same rule as `Storage::needs_checkpoint`.
-                let checkpoint_due = block.height > 0 && block.height % checkpoint_interval == 0;
+                let checkpoint_due = block.height > 0
+                    && block.height % checkpoint_interval == 0
+                    && !skipped_heights.contains(&block.height);
                 persist_block_in_transaction(
                     &txn,
                     encryption.as_ref(),
@@ -1149,6 +1549,35 @@ impl Storage {
         })
         .await
         .map_err(|e| StorageError::SpawnBlocking(e.to_string()))?
+    }
+
+    /// Load the persisted crash-safe `(height, block_hash)` last voted on by
+    /// this node's BFT finality voter (`bft_finality_v1`), if any.
+    pub fn load_bft_last_voted(&self) -> Result<Option<(u64, [u8; 32])>, StorageError> {
+        load_bft_last_voted_sync(&self.db, self.encryption.as_ref())
+    }
+
+    /// Durably persist `(height, block_hash)` BEFORE broadcasting a BFT vote
+    /// (`bft_finality_v1`). Strictly monotonic: refuses regression (`height < prev`)
+    /// and refuses conflicting hashes at the same height (`height == prev && hash != prev`),
+    /// preventing crash-restart self-equivocation. Idempotent for identical `(height, hash)`.
+    pub async fn persist_bft_last_voted(
+        &self,
+        height: u64,
+        block_hash: [u8; 32],
+    ) -> Result<(), StorageError> {
+        let db = Arc::clone(&self.db);
+        let encryption = self.encryption.clone();
+        tokio::task::spawn_blocking(move || {
+            persist_bft_last_voted_sync(&db, encryption.as_ref(), height, block_hash)
+        })
+        .await
+        .map_err(|e| StorageError::SpawnBlocking(e.to_string()))?
+    }
+
+    /// This database's durable producer signing watermark.
+    pub fn producer_signing_guard(&self) -> StorageProducerSigningGuard {
+        StorageProducerSigningGuard { db: Arc::clone(&self.db), encryption: self.encryption.clone() }
     }
 
     pub fn needs_checkpoint(&self, height: u64) -> bool {
@@ -1223,15 +1652,47 @@ impl Storage {
         height: u64,
         state: &State,
     ) -> Result<Option<Vec<u8>>, StorageError> {
-        if self.needs_checkpoint(height) {
-            Ok(Some(Self::serialize_state(state)?))
-        } else {
-            Ok(None)
+        if !self.needs_checkpoint(height) {
+            return Ok(None);
+        }
+        match encode_verified_checkpoint(state, height) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(reason) => {
+                // Not an error for the caller: the block must still be
+                // persisted. Returning `Err` here used to stop block
+                // persistence at every checkpoint height for as long as the
+                // state held something the codec cannot round-trip.
+                log_checkpoint_skipped(
+                    "periodic",
+                    height,
+                    &reason,
+                    checkpoint_backlog(&self.db, self.encryption.as_ref()),
+                    Some(self.checkpoint_interval),
+                );
+                self.note_skipped_checkpoint(height);
+                Ok(None)
+            },
         }
     }
 
-    fn serialize_state(state: &State) -> Result<Vec<u8>, StorageError> {
-        encode_state_checkpoint(state)
+    fn note_skipped_checkpoint(&self, height: u64) {
+        if let Ok(mut skipped) = self.skipped_checkpoints.lock() {
+            skipped.insert(height);
+            while skipped.len() > MAX_REMEMBERED_SKIPPED_CHECKPOINTS {
+                let Some(oldest) = skipped.iter().next().copied() else { break };
+                skipped.remove(&oldest);
+            }
+        }
+    }
+
+    /// Whether the block at `height` is to be persisted without the checkpoint
+    /// its height calls for, because [`Self::checkpoint_state_bytes`] declined
+    /// to produce one. Consumes the record.
+    fn take_skipped_checkpoint(&self, height: u64) -> bool {
+        self.skipped_checkpoints
+            .lock()
+            .map(|mut skipped| skipped.remove(&height))
+            .unwrap_or(false)
     }
 
     fn decrypt_value(&self, stored: &[u8]) -> Result<Vec<u8>, StorageError> {
@@ -1346,6 +1807,63 @@ impl Storage {
                 },
             },
             None => Ok(None),
+        }
+    }
+
+    /// Every height that has a row in the checkpoint table, ascending, the
+    /// genesis anchor (0) included. Reads keys only: a row that would not
+    /// decode is still listed, unlike [`Self::load_checkpoint_at_or_before`].
+    pub fn checkpoint_heights(&self) -> Result<Vec<u64>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let checkpoints = read_txn.open_table(CHECKPOINTS_TABLE)?;
+        let mut heights = Vec::new();
+        for entry in checkpoints.iter()? {
+            heights.push(entry.map_err(StorageError::RedbStorage)?.0.value());
+        }
+        Ok(heights)
+    }
+
+    /// The checkpoint stored at exactly `height`. `Ok(None)`: no row there.
+    /// A row that does not decrypt or decode is an `Err` naming why, never a
+    /// silent `None` (offline tools must be able to say which one is damaged).
+    pub fn load_checkpoint_at(&self, height: u64) -> Result<Option<State>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let checkpoints = read_txn.open_table(CHECKPOINTS_TABLE)?;
+        let Some(row) = checkpoints.get(height)? else {
+            return Ok(None);
+        };
+        let data = self.decrypt_value(row.value())?;
+        decode_state_checkpoint(&data, height).map(Some)
+    }
+
+    /// The base to rebuild the state at reorg fork point `fork_height` from:
+    /// the newest checkpoint at or below it, returned only when the
+    /// write-ahead log is complete from that checkpoint up, so that
+    /// `load_wal_transitions_range(checkpoint + 1, fork_height)` is the whole
+    /// gap. Refuses with [`StorageError::ForkPointNotCovered`] otherwise,
+    /// instead of handing back an older base (the genesis anchor) whose log has
+    /// been pruned. `Ok(None)`: no checkpoint at or below the fork at all.
+    pub fn load_fork_point_base(
+        &self,
+        fork_height: u64,
+    ) -> Result<Option<(u64, State)>, StorageError> {
+        let covered_from = {
+            let read_txn = self.db.begin_read()?;
+            wal_complete_above(
+                &read_txn.open_table(META_TABLE)?,
+                &read_txn.open_table(CHECKPOINTS_TABLE)?,
+                self.encryption.as_ref(),
+            )?
+        };
+        match self.load_checkpoint_at_or_before(fork_height)? {
+            Some((checkpoint_height, _)) if checkpoint_height < covered_from => {
+                Err(StorageError::ForkPointNotCovered {
+                    fork_height,
+                    checkpoint_height,
+                    covered_from,
+                })
+            },
+            other => Ok(other),
         }
     }
 
@@ -1656,6 +2174,125 @@ fn persist_finalized_height_sync(
     Ok(())
 }
 
+fn decode_bft_last_voted(raw: &[u8]) -> Result<(u64, [u8; 32]), StorageError> {
+    if raw.len() != 40 {
+        return Err(StorageCorruptionError::MetaLengthInvalid {
+            key: META_BFT_LAST_VOTED.to_string(),
+            expected: 40,
+            actual: raw.len(),
+        }
+        .into());
+    }
+    let mut h_bytes = [0u8; 8];
+    h_bytes.copy_from_slice(&raw[..8]);
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&raw[8..40]);
+    Ok((u64::from_le_bytes(h_bytes), hash))
+}
+
+fn load_bft_last_voted_sync(
+    db: &Database,
+    encryption: Option<&StorageEncryption>,
+) -> Result<Option<(u64, [u8; 32])>, StorageError> {
+    let read_txn = db.begin_read()?;
+    let meta = read_txn.open_table(META_TABLE)?;
+    let Some(guard) = meta.get(META_BFT_LAST_VOTED)? else {
+        return Ok(None);
+    };
+    let plaintext = decrypt_value(encryption, guard.value())?;
+    Ok(Some(decode_bft_last_voted(&plaintext)?))
+}
+
+fn persist_bft_last_voted_sync(
+    db: &Database,
+    encryption: Option<&StorageEncryption>,
+    height: u64,
+    block_hash: [u8; 32],
+) -> Result<(), StorageError> {
+    let write_txn = db.begin_write()?;
+    {
+        let mut meta = write_txn.open_table(META_TABLE)?;
+        if let Some(existing_raw) = meta.get(META_BFT_LAST_VOTED)?.map(|g| g.value().to_vec()) {
+            let plaintext = decrypt_value(encryption, &existing_raw)?;
+            let (prev_height, prev_hash) = decode_bft_last_voted(&plaintext)?;
+            if height < prev_height {
+                return Err(StorageError::BftVoteRegressionOrConflict(format!(
+                    "non-monotonic BFT vote regression: height {height} < persisted {prev_height}"
+                )));
+            }
+            if height == prev_height && block_hash != prev_hash {
+                return Err(StorageError::BftVoteRegressionOrConflict(format!(
+                    "BFT self-equivocation at height {height}: block hash differs from persisted vote"
+                )));
+            }
+            if height == prev_height && block_hash == prev_hash {
+                return Ok(());
+            }
+        }
+        let mut payload = [0u8; 40];
+        payload[..8].copy_from_slice(&height.to_le_bytes());
+        payload[8..40].copy_from_slice(&block_hash);
+        let encrypted = encrypt_value(encryption, &payload)?;
+        meta.insert(META_BFT_LAST_VOTED, encrypted.as_slice())?;
+    }
+    write_txn.commit()?;
+    Ok(())
+}
+
+/// Durable producer signing watermark backed by this node's database
+/// (`producer_equivocation_v1`). See
+/// `wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard`.
+#[derive(Clone)]
+pub struct StorageProducerSigningGuard {
+    db: Arc<Database>,
+    encryption: Option<StorageEncryption>,
+}
+
+impl std::fmt::Debug for StorageProducerSigningGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StorageProducerSigningGuard")
+    }
+}
+
+impl StorageProducerSigningGuard {
+    /// The last reserved `(height, digest)`, if any.
+    pub fn last(&self) -> Result<Option<(u64, [u8; 32])>, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let meta = read_txn.open_table(META_TABLE)?;
+        let Some(raw) = meta.get(META_PRODUCER_LAST_SIGNED)? else {
+            return Ok(None);
+        };
+        let plaintext = decrypt_value(self.encryption.as_ref(), raw.value())?;
+        Ok(Some(decode_bft_last_voted(&plaintext)?))
+    }
+}
+
+impl wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard for StorageProducerSigningGuard {
+    /// One write transaction: read the watermark, apply the rule, write the
+    /// new pair and commit (durable) before the caller signs.
+    fn reserve(&self, height: u64, digest: [u8; 32]) -> anyhow::Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut meta = write_txn.open_table(META_TABLE)?;
+            let last = match meta.get(META_PRODUCER_LAST_SIGNED)?.map(|g| g.value().to_vec()) {
+                Some(raw) => Some(decode_bft_last_voted(&decrypt_value(self.encryption.as_ref(), &raw)?)?),
+                None => None,
+            };
+            wrfcoin_shared_protocol::consensus::block_producer_auth::check_signing_watermark(last, height, digest)?;
+            if last == Some((height, digest)) {
+                return Ok(());
+            }
+            let mut payload = [0u8; 40];
+            payload[..8].copy_from_slice(&height.to_le_bytes());
+            payload[8..40].copy_from_slice(&digest);
+            let encrypted = encrypt_value(self.encryption.as_ref(), &payload)?;
+            meta.insert(META_PRODUCER_LAST_SIGNED, encrypted.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+}
+
 /// Synchronous rollback: remove blocks and WAL entries above `target_height`.
 fn rollback_to_height_sync(
     db: &Database,
@@ -1721,6 +2358,9 @@ fn rollback_in_transaction(
         // so a crash-restart after a reorg doesn't replay from a stale anchor
         // (#1854).
         let mut checkpoints = write_txn.open_table(CHECKPOINTS_TABLE)?;
+        // Read before anything below changes META_LAST_CHECKPOINT or the
+        // checkpoints it is checked against; rollback never prunes below it.
+        let wal_floor = wal_complete_above(&meta, &checkpoints, encryption)?;
         let mut stale_checkpoints = Vec::new();
         let mut new_last_checkpoint = 0u64;
         for entry_result in checkpoints.iter()? {
@@ -1738,7 +2378,133 @@ fn rollback_in_transaction(
         let encrypted_checkpoint_height =
             encrypt_value(encryption, &new_last_checkpoint.to_le_bytes())?;
         meta.insert(META_LAST_CHECKPOINT, encrypted_checkpoint_height.as_slice())?;
+        write_wal_complete_above(&mut meta, encryption, wal_floor, new_last_checkpoint)?;
     }
+    Ok(())
+}
+
+/// See [`META_WAL_COMPLETE_ABOVE`]: the height above which the write-ahead log
+/// is complete.
+fn wal_complete_above(
+    meta: &impl ReadableTable<&'static str, &'static [u8]>,
+    checkpoints: &impl ReadableTable<u64, &'static [u8]>,
+    encryption: Option<&StorageEncryption>,
+) -> Result<u64, StorageError> {
+    let last_checkpoint = meta
+        .get(META_LAST_CHECKPOINT)?
+        .map(|v| decrypt_value(encryption, v.value()))
+        .transpose()?
+        .map(|bytes| decode_u64_meta(&bytes, META_LAST_CHECKPOINT))
+        .transpose()?
+        .unwrap_or(0);
+    if let Some(stored) = meta.get(META_WAL_COMPLETE_ABOVE)? {
+        let bytes = decrypt_value(encryption, stored.value())?;
+        if bytes.len() != 16 {
+            return Err(StorageCorruptionError::MetaLengthInvalid {
+                key: META_WAL_COMPLETE_ABOVE.to_string(),
+                expected: 16,
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        let floor = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+        let written_with = u64::from_le_bytes(bytes[8..].try_into().expect("8 bytes"));
+        if written_with == last_checkpoint {
+            return Ok(floor);
+        }
+    }
+    // Not recorded, or written before another binary changed the checkpoints.
+    for entry in checkpoints.iter()? {
+        let height = entry.map_err(StorageError::RedbStorage)?.0.value();
+        if height != GENESIS_ANCHOR_HEIGHT {
+            return Ok(height);
+        }
+    }
+    Ok(0)
+}
+
+fn write_wal_complete_above(
+    meta: &mut redb::Table<&'static str, &'static [u8]>,
+    encryption: Option<&StorageEncryption>,
+    floor: u64,
+    last_checkpoint: u64,
+) -> Result<(), StorageError> {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&floor.to_le_bytes());
+    bytes[8..].copy_from_slice(&last_checkpoint.to_le_bytes());
+    let encrypted = encrypt_value(encryption, &bytes)?;
+    meta.insert(META_WAL_COMPLETE_ABOVE, encrypted.as_slice())?;
+    Ok(())
+}
+
+/// Record a new checkpoint at `height` and prune what the reorg window no
+/// longer needs, in the caller's write transaction.
+///
+/// A reorg may fork anywhere from `tip - MAX_REORG_DEPTH` up, and rebuilds the
+/// fork point from a checkpoint at or below it plus the write-ahead log above
+/// that checkpoint ([`Storage::load_fork_point_base`]). So this keeps, besides
+/// the genesis anchor and the new checkpoint, the newest existing checkpoint
+/// at or below `height - MAX_REORG_DEPTH` (the base) and every checkpoint above
+/// it, and the whole log above the base. Only checkpoints below the base and
+/// log entries at or below it are removed. With no checkpoint that low yet,
+/// nothing is removed.
+///
+/// Before (activation-crossing run, 2026-11-21) this kept only the new
+/// checkpoint and removed the whole log at or below it, so a reorg whose fork
+/// point was below the newest checkpoint rebuilt from the genesis anchor and an
+/// empty log. Restart is unchanged: `load_state` replays from
+/// `META_LAST_CHECKPOINT` and skips log entries at or below it.
+fn record_checkpoint_and_prune(
+    write_txn: &redb::WriteTransaction,
+    encryption: Option<&StorageEncryption>,
+    height: u64,
+    encrypted_state: &[u8],
+) -> Result<(), StorageError> {
+    let mut checkpoints = write_txn.open_table(CHECKPOINTS_TABLE)?;
+    let mut meta = write_txn.open_table(META_TABLE)?;
+    let previous_floor = wal_complete_above(&meta, &checkpoints, encryption)?;
+
+    checkpoints.insert(height, encrypted_state)?;
+    let encrypted_checkpoint_height = encrypt_value(encryption, &height.to_le_bytes())?;
+    meta.insert(META_LAST_CHECKPOINT, encrypted_checkpoint_height.as_slice())?;
+
+    let window_floor = height.saturating_sub(MAX_REORG_DEPTH);
+    let mut existing = Vec::new();
+    for entry in checkpoints.iter()? {
+        existing.push(entry.map_err(StorageError::RedbStorage)?.0.value());
+    }
+    let base = existing
+        .iter()
+        .copied()
+        .filter(|h| *h != GENESIS_ANCHOR_HEIGHT && *h <= window_floor)
+        .max();
+    let mut floor = previous_floor;
+    if let Some(base) = base {
+        // Never the genesis anchor (#2501): it is the only reconstruction path
+        // for genesis-only state.
+        for h in existing {
+            if h != GENESIS_ANCHOR_HEIGHT && h < base {
+                checkpoints.remove(h)?;
+            }
+        }
+        let mut wal = write_txn.open_table(WAL_TABLE)?;
+        let mut to_remove = Vec::new();
+        for entry_result in wal.iter()? {
+            let (key, value) = entry_result.map_err(StorageError::RedbStorage)?;
+            let seq = key.value();
+            let raw = decrypt_value(encryption, value.value())?;
+            if let Ok((_crc, payload)) = decode_wal_prefix(&raw, seq) {
+                if decode_wal_entry(payload, seq)?.block_height <= base {
+                    to_remove.push(seq);
+                }
+            }
+        }
+        for seq in to_remove {
+            wal.remove(seq)?;
+        }
+        floor = floor.max(base);
+    }
+    write_wal_complete_above(&mut meta, encryption, floor, height)?;
     Ok(())
 }
 
@@ -1840,19 +2606,53 @@ fn decode_state_checkpoint_migrating(
             }
             .into());
         }
+        // Format 20 is what the format-20 reader read as its CURRENT format:
+        // read it exactly that way (trailing bytes allowed, the older NFT
+        // codec, no migration and no rewrite), with the same anchor check and
+        // error mapping as the current-format branch below.
+        if found == 20 {
+            return decode_format20_lenient(&bytes[header_len..])
+                .and_then(|state| { state.validate_node_bond_anchor(height).map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?; Ok((state, None)) })
+                .map_err(|e| {
+                    StorageCorruptionError::SnapshotUnreadable {
+                        height,
+                        error: e.to_string(),
+                    }
+                    .into()
+                });
+        }
+        // Read an existing format 21 row without rewriting it. Do not
+        // interpret bytes beyond its frozen layout as producer metadata.
+        if found == 21 {
+            return decode_format21_lenient(&bytes[header_len..])
+                .and_then(|state| {
+                    state.validate_node_bond_anchor(height)
+                        .map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?;
+                    Ok((state, None))
+                })
+                .map_err(|e| StorageCorruptionError::SnapshotUnreadable {
+                    height, error: e.to_string(),
+                }.into());
+        }
         if found < CHECKPOINT_FORMAT_VERSION {
             // #3091: an OLDER supported format migrates in place — or refuses
             // by name when no path is registered. A body that does not decode
             // as a complete State of the version it claims is corruption of
             // the row, not a format gap, and says so.
-            let migrated = migrations::migrate_to_current(found, &bytes[header_len..])
+            //
+            // `nft_mutation_v1`: exactly as the format-20 reader did it. The
+            // body migrates to format 20 along that reader's chain, with its
+            // errors and its `supported` format (20), and is then decoded the
+            // way it decoded format 20 (`decode_format20_lenient`), so every
+            // refusal and diagnostic is the one that reader gave.
+            let migrated = migrations::migrate_to_format20(found, &bytes[header_len..])
                 .map_err(|e| -> StorageError {
                     match e {
                         migrations::MigrationError::NoPath { .. } => {
                             StorageCorruptionError::CheckpointMigrationUnavailable {
                                 height,
                                 found,
-                                supported: CHECKPOINT_FORMAT_VERSION,
+                                supported: migrations::PRE_NFT_CURRENT_FORMAT,
                             }
                             .into()
                         },
@@ -1868,10 +2668,11 @@ fn decode_state_checkpoint_migrating(
                         },
                     }
                 })?;
-            let state = bounded_state_decode(&migrated[header_len..]).map_err(|e| {
+            let state = decode_format20_lenient(&migrated[header_len..]).map_err(|e| {
                 StorageError::Serialization(format!(
-                    "migrated checkpoint (format {found} -> {CHECKPOINT_FORMAT_VERSION}) at \
-                     height {height} does not decode: {e}"
+                    "migrated checkpoint (format {found} -> {}) at \
+                     height {height} does not decode: {e}",
+                    migrations::PRE_NFT_CURRENT_FORMAT
                 ))
             })?;
             state.validate_node_bond_anchor(height).map_err(|e| StorageError::Serialization(format!("node bond checkpoint anchor: {e}")))?;
@@ -1887,6 +2688,8 @@ fn decode_state_checkpoint_migrating(
             // appends it empty (five empty maps, 40 zero bytes).
             // Likewise the station submitter state (format 19): two empty maps.
             // Likewise the attester payout bond map (format 20): one empty map.
+            // `migrated` is a format-20 envelope (the weather NFT id set is
+            // never part of a migrated checkpoint: it is always empty there).
             let v19_body = &migrated[header_len..migrated.len() - migrations::EMPTY_ATTESTER_PAYOUT_BONDS_BYTES];
             let v18_body = &v19_body[..v19_body.len() - migrations::EMPTY_STATION_SUBMITTERS_BYTES];
             let v17_body = &v18_body[..v18_body.len() - migrations::EMPTY_FORECAST_LATE_SCORE_BYTES];
@@ -1921,7 +2724,8 @@ fn decode_state_checkpoint_migrating(
             });
             return Ok((state, pending));
         }
-        return bounded_state_decode(&bytes[header_len..])
+        // Current format retains the format-21 NFT property codec.
+        return bounded_state_decode(&bytes[header_len..], true)
             .and_then(|state| { state.validate_node_bond_anchor(height).map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?; Ok((state, None)) })
             .map_err(|e| {
                 StorageCorruptionError::SnapshotUnreadable {
@@ -1949,12 +2753,16 @@ fn decode_state_checkpoint_migrating(
         }
         .into());
     }
-    bounded_state_decode(bytes)
+    // Raw (un-enveloped) bytes: read exactly as the format-20 reader did,
+    // as a format-20 `State` (trailing bytes allowed) with that writer's NFT
+    // codec, then the deployed format10 fallback below.
+    decode_format20_lenient(bytes)
         .or_else(|current_error| {
             // Same deployed format10 without the historical envelope remains
             // readable, using the strict frozen decoder before appending.
-            match migrations::migrate_to_current(10, bytes) {
-                Ok(migrated) => bounded_state_decode(&migrated[12..]),
+            // The format-20 reader's chain to 20, then its decode.
+            match migrations::migrate_to_format20(10, bytes) {
+                Ok(migrated) => decode_format20_lenient(&migrated[12..]),
                 Err(_) => Err(current_error),
             }
         })
@@ -1968,6 +2776,34 @@ fn decode_state_checkpoint_migrating(
         })
 }
 
+/// A format-20 body (enveloped, or raw un-enveloped bytes), read the way the
+/// format-20 reader read its current format: as the format-20 `State` layout
+/// with trailing bytes allowed and NFT properties read as the JSON value. The
+/// bytes that layout consumes are then taken as the body, the empty weather
+/// NFT id set is appended (format 21), and the result is decoded with the
+/// same codec. Anything the format-20 reader ignored after that layout stays
+/// ignored.
+fn decode_format20_lenient(bytes: &[u8]) -> Result<State, bincode::Error> {
+    let consumed = migrations::format20_layout_len(bytes)?;
+    let mut body = bytes[..consumed].to_vec();
+    body.extend_from_slice(&[0u8; migrations::EMPTY_WEATHER_NFT_IDS_BYTES]);
+    body.extend_from_slice(&[0; migrations::EMPTY_PRODUCER_DISCIPLINE_BYTES]);
+    bounded_state_decode(&body, false)
+}
+
+fn decode_format21_lenient(bytes: &[u8]) -> Result<State, bincode::Error> {
+    use bincode::Options;
+    use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::with_positional_codec;
+    let mut cursor = std::io::Cursor::new(bytes);
+    let _: legacy::state_v21::State = with_positional_codec(|| {
+        bincode::DefaultOptions::new().with_fixint_encoding().allow_trailing_bytes()
+            .with_limit(bytes.len() as u64).deserialize_from(&mut cursor)
+    })?;
+    let mut body = bytes[..cursor.position() as usize].to_vec();
+    body.extend_from_slice(&[0; migrations::EMPTY_PRODUCER_DISCIPLINE_BYTES]);
+    bounded_state_decode(&body, true)
+}
+
 /// Decode a `State` with bincode's size limit set to the input length (#2881
 /// review, blocker 1 defense-in-depth): the leading-prefix check above stops
 /// the demonstrated top-level wild allocation, and the limit bounds every
@@ -1975,13 +2811,27 @@ fn decode_state_checkpoint_migrating(
 /// error instead of attempting the allocation. Wire-compatible with
 /// `bincode::serialize`'s default config (fixint + trailing bytes allowed);
 /// valid data reads at most its own length, so the limit never binds on it.
-fn bounded_state_decode(bytes: &[u8]) -> Result<State, bincode::Error> {
+///
+/// `nft_properties_as_text` is true for formats 21 and later: `NFTMetadata::properties` is
+/// JSON text there. Every older body is read with the codec its writer used,
+/// the JSON value itself, exactly as before `nft_mutation_v1`.
+fn bounded_state_decode(bytes: &[u8], nft_properties_as_text: bool) -> Result<State, bincode::Error> {
     use bincode::Options;
-    let mut state: State = bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .allow_trailing_bytes()
-        .with_limit(bytes.len() as u64)
-        .deserialize(bytes)?;
+    use wrfcoin_shared_protocol::blockchain::state::audit_details_codec::{
+        with_nft_properties_as_value, with_positional_codec,
+    };
+    // Positional checkpoint bytes: audit details are JSON text inside them
+    // (see `audit_details_codec`).
+    let decode = || {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(bytes.len() as u64)
+            .deserialize(bytes)
+    };
+    let mut state: State = with_positional_codec(|| {
+        if nft_properties_as_text { decode() } else { with_nft_properties_as_value(decode) }
+    })?;
     state.restore_node_emission_runtime()
         .map_err(|e| Box::new(bincode::ErrorKind::Custom(e.to_string())))?;
     Ok(state)
@@ -1994,11 +2844,14 @@ fn persist_genesis_state_sync(
     encryption: Option<&StorageEncryption>,
     state: &State,
 ) -> Result<(), StorageError> {
-    let state_bytes = encode_state_checkpoint(state)?;
-    debug_assert!(
-        decode_state_checkpoint(&state_bytes, GENESIS_ANCHOR_HEIGHT).is_ok(),
-        "persist_genesis_state: state checkpoint round-trip failed"
-    );
+    // The anchor is what a node below its first checkpoint restarts from, so
+    // it must read back. Refuse to write one that does not.
+    let state_bytes = encode_verified_checkpoint(state, GENESIS_ANCHOR_HEIGHT).map_err(|reason| {
+        StorageError::Serialization(format!(
+            "{CHECKPOINT_SKIPPED_CODE}: the genesis state does not read back as a checkpoint \
+             ({reason}); no anchor was written"
+        ))
+    })?;
 
     let incoming_root = state.state_root.to_string();
     let write_txn = db.begin_write()?;
@@ -2061,70 +2914,37 @@ fn persist_genesis_state_sync(
 }
 
 /// Synchronous shutdown-checkpoint: write a full State checkpoint at the given
-/// height, prune WAL entries at-or-below, and remove old checkpoints.
+/// height and prune what the reorg window no longer needs
+/// ([`record_checkpoint_and_prune`]).
 fn force_checkpoint_sync(
     db: &Database,
     encryption: Option<&StorageEncryption>,
     state: &State,
     height: u64,
 ) -> Result<(), StorageError> {
-    let state_bytes = encode_state_checkpoint(state)?;
-
-    // Round-trip verification (debug only): the root cause of the bincode
-    // round-trip failure (#1053) was `skip_serializing_if` on State fields,
-    // which is incompatible with bincode's positional format.  Now fixed,
-    // but keep a debug assertion as a canary.
-    debug_assert!(
-        decode_state_checkpoint(&state_bytes, height).is_ok(),
-        "force_checkpoint: state checkpoint round-trip failed at height {height}"
-    );
+    // Encode and read back BEFORE the transaction below, which replaces the
+    // previous checkpoint and prunes the write-ahead log it makes redundant.
+    // If the state does not survive the round trip, nothing is written: the
+    // previous checkpoint and the log are what the next start needs.
+    let state_bytes = match encode_verified_checkpoint(state, height) {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            log_checkpoint_skipped(
+                "shutdown",
+                height,
+                &reason,
+                checkpoint_backlog(db, encryption),
+                None,
+            );
+            return Ok(());
+        },
+    };
 
     let write_txn = db.begin_write()?;
-    {
-        let mut checkpoints = write_txn.open_table(CHECKPOINTS_TABLE)?;
-        let encrypted_state = encrypt_value(encryption, state_bytes.as_slice())?;
-        checkpoints.insert(height, encrypted_state.as_slice())?;
-
-        let mut meta = write_txn.open_table(META_TABLE)?;
-        let encrypted_checkpoint_height = encrypt_value(encryption, &height.to_le_bytes())?;
-        meta.insert(META_LAST_CHECKPOINT, encrypted_checkpoint_height.as_slice())?;
-
-        // Prune WAL entries at or below this height.
-        let mut wal = write_txn.open_table(WAL_TABLE)?;
-        let mut to_remove = Vec::new();
-        for entry_result in wal.iter()? {
-            let (key, value) = entry_result.map_err(StorageError::RedbStorage)?;
-            let seq = key.value();
-            let raw = decrypt_value(encryption, value.value())?;
-            if let Ok((_crc, payload)) = decode_wal_prefix(&raw, seq) {
-                let entry = decode_wal_entry(payload, seq)?;
-                if entry.block_height <= height {
-                    to_remove.push(seq);
-                }
-            }
-        }
-        for seq in to_remove {
-            wal.remove(seq)?;
-        }
-
-        // Remove old checkpoints (keep only the new one), EXCEPT the height-0
-        // genesis anchor: it is the only reconstruction path for genesis-only
-        // state, so pruning it here would silently restore #2501 at the first
-        // shutdown checkpoint — and because this same transaction prunes the
-        // WAL, the loss would not surface until a much later restart.
-        let mut old_checkpoints = Vec::new();
-        for entry_result in checkpoints.iter()? {
-            let (key, _) = entry_result.map_err(StorageError::RedbStorage)?;
-            let h = key.value();
-            if h != GENESIS_ANCHOR_HEIGHT && h < height {
-                old_checkpoints.push(h);
-            }
-        }
-        for h in old_checkpoints {
-            checkpoints.remove(h)?;
-        }
-    }
+    let encrypted_state = encrypt_value(encryption, state_bytes.as_slice())?;
+    record_checkpoint_and_prune(&write_txn, encryption, height, &encrypted_state)?;
     write_txn.commit()?;
+    sample_wal_entries_retained(db, encryption);
 
     log::info!(
         "Shutdown checkpoint at height {} ({} bytes)",
@@ -2152,10 +2972,16 @@ fn install_snapshot_sync(
     blocks: &[Block],
     finalized_height: u64,
 ) -> Result<(), StorageError> {
-    debug_assert!(
-        decode_state_checkpoint(state_bytes, height).is_ok(),
-        "install_snapshot: state checkpoint round-trip failed at height {height}"
-    );
+    // Installing a snapshot makes these bytes the node's only checkpoint. If
+    // they do not read back, refuse before anything is written: the join
+    // fails now, visibly, instead of at the next restart.
+    if let Err(error) = decode_state_checkpoint(state_bytes, height) {
+        return Err(StorageError::Serialization(format!(
+            "{CHECKPOINT_SKIPPED_CODE}: snapshot state at height {height} does not read back \
+             as a checkpoint ({}); nothing was installed",
+            codec_failure_summary(&error.to_string())
+        )));
+    }
     let write_txn = db.begin_write()?;
     {
         let mut meta = write_txn.open_table(META_TABLE)?;
@@ -2229,6 +3055,7 @@ fn persist_block_sync(
     )?;
     write_txn.commit()?;
     if let Some(state_bytes) = checkpoint_state_bytes.filter(|_| checkpoint_due) {
+        sample_wal_entries_retained(db, encryption);
         log::info!(
             "Created checkpoint at height {} (state size: {} bytes)",
             block.height,
@@ -2304,51 +3131,12 @@ fn persist_block_in_transaction(
             ))
         })?;
 
-        // Round-trip verification (debug only): see #1053 fix — the root cause
-        // was `skip_serializing_if` on State fields.  Keep a debug assertion as canary.
-        debug_assert!(
-            decode_state_checkpoint(state_bytes, block.height).is_ok(),
-            "persist_block_sync: state checkpoint round-trip failed at height {}",
-            block.height
-        );
+        // No read-back here: production callers take these bytes from
+        // `checkpoint_state_bytes`, which has already decoded them
+        // (`encode_verified_checkpoint`, in every build, not only debug).
 
         let encrypted_state = encrypt_value(encryption, state_bytes)?;
-
-        {
-            let mut checkpoints = write_txn.open_table(CHECKPOINTS_TABLE)?;
-            checkpoints.insert(block.height, encrypted_state.as_slice())?;
-
-            let mut meta = write_txn.open_table(META_TABLE)?;
-            let encrypted_checkpoint_height =
-                encrypt_value(encryption, &block.height.to_le_bytes())?;
-            meta.insert(META_LAST_CHECKPOINT, encrypted_checkpoint_height.as_slice())?;
-
-            // Prune WAL entries for blocks at or before the checkpoint.
-            // All WAL entries at checkpoint time belong to blocks ≤ current height
-            // by construction, so key-only iteration is sufficient.
-            let mut wal = write_txn.open_table(WAL_TABLE)?;
-            let to_remove: Vec<u64> = wal
-                .iter()?
-                .map(|r| r.map(|(k, _)| k.value()).map_err(StorageError::RedbStorage))
-                .collect::<Result<Vec<_>, _>>()?;
-            for seq in to_remove {
-                wal.remove(seq)?;
-            }
-
-            // Remove old checkpoints (keep only the latest), EXCEPT the height-0
-            // genesis anchor — see the matching note in `force_checkpoint_sync`.
-            let mut old_checkpoints = Vec::new();
-            for entry_result in checkpoints.iter()? {
-                let (key, _value) = entry_result.map_err(StorageError::RedbStorage)?;
-                let h = key.value();
-                if h != GENESIS_ANCHOR_HEIGHT && h < block.height {
-                    old_checkpoints.push(h);
-                }
-            }
-            for h in old_checkpoints {
-                checkpoints.remove(h)?;
-            }
-        }
+        record_checkpoint_and_prune(write_txn, encryption, block.height, &encrypted_state)?;
     }
 
     Ok(())
@@ -2474,6 +3262,31 @@ fn is_legacy_json_incompatibility(error: &Box<bincode::ErrorKind>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// `producer_equivocation_v1`: the signing watermark is durable. After a
+    /// restart (reopen) the node still refuses a second, different block at the
+    /// last signed height and any lower height.
+    #[test]
+    fn producer_signing_watermark_survives_reopen() {
+        use wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.redb");
+        {
+            let storage = Storage::open(&path, 1).unwrap();
+            let guard = storage.producer_signing_guard();
+            assert_eq!(guard.last().unwrap(), None);
+            guard.reserve(7, [1; 32]).unwrap();
+            guard.reserve(7, [1; 32]).expect("the identical digest again");
+            assert!(guard.reserve(7, [2; 32]).is_err());
+        }
+        let storage = Storage::open(&path, 1).unwrap();
+        let guard = storage.producer_signing_guard();
+        assert_eq!(guard.last().unwrap(), Some((7, [1; 32])));
+        assert!(guard.reserve(7, [2; 32]).is_err(), "a different block at the signed height after restart");
+        assert!(guard.reserve(6, [3; 32]).is_err(), "a lower height after restart");
+        guard.reserve(8, [4; 32]).unwrap();
+        assert_eq!(guard.last().unwrap(), Some((8, [4; 32])));
+    }
+
     #[tokio::test]
     async fn produced_block_raw_bytes_match_legacy_encoding_3544() {
         let dir = tempfile::tempdir().unwrap();
@@ -2499,6 +3312,10 @@ mod tests {
     }
 
     use super::*;
+
+    mod checkpoint_safety_net_tests;
+    mod audit_details_codec_tests;
+    mod reorg_window_retention_tests;
     use crate::blockchain::block::Block;
     use crate::blockchain::chain::Blockchain;
     use crate::blockchain::state::{
@@ -2570,6 +3387,32 @@ mod tests {
 
     fn temp_db_path() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("wrfcoin-storage-test-{}.redb", fastrand::u64(..)))
+    }
+
+    /// `(sequence, block_height)` of every WAL entry in the database at `path`,
+    /// in sequence order. A checkpoint keeps the log of the reorg window below
+    /// it (`record_checkpoint_and_prune`), so tests about the replay tail
+    /// select the entries above the checkpoint by height, not by count.
+    fn wal_entry_heights(path: &std::path::Path) -> Vec<(u64, u64)> {
+        let db = Database::create(path).unwrap();
+        let read_txn = db.begin_read().unwrap();
+        let wal = read_txn.open_table(WAL_TABLE).unwrap();
+        wal.iter()
+            .unwrap()
+            .map(|entry| {
+                let (key, value) = entry.unwrap();
+                let (_, payload) = decode_wal_prefix(value.value(), key.value()).unwrap();
+                (key.value(), decode_wal_entry(payload, key.value()).unwrap().block_height)
+            })
+            .collect()
+    }
+
+    fn wal_heights_above(path: &std::path::Path, checkpoint: u64) -> Vec<u64> {
+        wal_entry_heights(path)
+            .into_iter()
+            .map(|(_, h)| h)
+            .filter(|h| *h > checkpoint)
+            .collect()
     }
 
     fn addr(b: u8) -> Address {
@@ -2888,18 +3731,15 @@ mod tests {
             }
         }
 
-        // Verify WAL entries are pruned after the successful checkpoint at height 5.
-        // Only the entry at height 6 should remain.
-        {
-            let db = Database::create(&path).unwrap();
-            let read_txn = db.begin_read().unwrap();
-            let wal = read_txn.open_table(WAL_TABLE).unwrap();
-            assert_eq!(
-                wal.len().unwrap(),
-                1,
-                "Only 1 WAL entry (height 6) should remain after checkpoint at height 5"
-            );
-        }
+        // Only the entry at height 6 is above the checkpoint at height 5 (the
+        // replay tail). The entries 1..=5 are kept: they are inside the reorg
+        // window, and `reorg_window_retention_tests` checks the pruning below it.
+        assert_eq!(wal_heights_above(&path, 5), vec![6], "replay tail above checkpoint 5");
+        assert_eq!(
+            wal_entry_heights(&path).into_iter().map(|(_, h)| h).collect::<Vec<_>>(),
+            (1..=6).collect::<Vec<u64>>(),
+            "the log below checkpoint 5 is inside the reorg window and kept"
+        );
 
         // Verify full state recovery via load_state (checkpoint + WAL replay of height 6).
         {
@@ -3761,6 +4601,13 @@ mod tests {
                     assert!(none.is_none(), "a migrated checkpoint needs no second migration");
                     assert_eq!(again.state_root, state.state_root);
                 },
+                // Format 20 was the current format before `nft_mutation_v1`:
+                // it is read exactly as that reader read it, never rewritten.
+                Ok((state, None)) if version == 20 || version == 21 => {
+                    assert_eq!(state.oracle_quorum, 1);
+                    assert_eq!(state.pending_commits.len(), 1);
+                    assert!(state.weather_nft_ids.is_empty());
+                },
                 Ok((state, None)) => {
                     assert_eq!(
                         version, 10,
@@ -3781,7 +4628,7 @@ mod tests {
                         "v{version} has a registered path but refused"
                     );
                     assert_eq!(found, version);
-                    assert_eq!(supported, CHECKPOINT_FORMAT_VERSION);
+                    assert_eq!(supported, migrations::PRE_NFT_CURRENT_FORMAT);
                 },
                 other => panic!(
                     "v{version} fixture must migrate or refuse with the named migration gap \
@@ -4355,9 +5202,8 @@ mod tests {
             }
         }
 
-        // Reopen and query checkpoints.
-        // Note: persist_block_sync keeps only the latest checkpoint,
-        // so only the checkpoint at height 10 should survive.
+        // Reopen and query checkpoints. Both checkpoints (5 and 10) are inside
+        // the reorg window, so both are kept.
         {
             let storage = Storage::open(&path, 5).unwrap();
 
@@ -4376,15 +5222,18 @@ mod tests {
                 cp_height * 10,
             );
 
-            // Query before the checkpoint should return None.
-            let cp_before = storage
-                .load_checkpoint_at_or_before(cp_height.saturating_sub(1))
-                .unwrap();
-            assert!(
-                cp_before.is_none(),
-                "No checkpoint should exist before height {}",
-                cp_height
-            );
+            assert_eq!(cp_height, 10, "the nearest checkpoint at or below 12");
+
+            // Below it, the older checkpoint in the reorg window is the nearest.
+            let (older, older_state) = storage
+                .load_checkpoint_at_or_before(cp_height - 1)
+                .unwrap()
+                .expect("the checkpoint at 5 is kept inside the reorg window");
+            assert_eq!(older, 5);
+            assert_eq!(older_state.get_account(&addr(21)).unwrap().balance, Balance(50));
+
+            // Below every checkpoint there is none.
+            assert!(storage.load_checkpoint_at_or_before(4).unwrap().is_none());
         }
 
         let _ = std::fs::remove_file(&path);
@@ -4637,14 +5486,13 @@ mod tests {
                 "META_LAST_CHECKPOINT must be set after successful checkpoint"
             );
 
-            // WAL should be empty — all entries pruned after checkpoint.
-            let wal = read_txn.open_table(WAL_TABLE).unwrap();
-            assert_eq!(
-                wal.len().unwrap(),
-                0,
-                "WAL entries must be pruned after successful checkpoint"
-            );
         }
+        // Nothing is above the checkpoint: no replay tail. The entries below it
+        // are inside the reorg window and kept (`reorg_window_retention_tests`).
+        assert!(
+            wal_heights_above(&path, interval).is_empty(),
+            "no WAL entry may be above the checkpoint"
+        );
 
         // State is recoverable from checkpoint (no WAL replay needed).
         {
@@ -4707,17 +5555,13 @@ mod tests {
             }
         }
 
-        // WAL should be empty — checkpoint at height 4 pruned all entries.
-        {
-            let db = Database::create(&path).unwrap();
-            let read_txn = db.begin_read().unwrap();
-            let wal = read_txn.open_table(WAL_TABLE).unwrap();
-            assert_eq!(
-                wal.len().unwrap(),
-                0,
-                "WAL entries must be pruned after successful checkpoint"
-            );
-        }
+        // Nothing is above the checkpoint at height 4; the log below it is
+        // inside the reorg window and kept (`reorg_window_retention_tests`
+        // checks the pruning below the window).
+        assert!(
+            wal_heights_above(&path, interval).is_empty(),
+            "no WAL entry may be above the checkpoint"
+        );
 
         // State is fully recoverable from checkpoint.
         {
@@ -5496,17 +6340,13 @@ mod tests {
             // Storage drops here — simulates abrupt kill after block 7.
         }
 
-        // Sanity-check: exactly 2 WAL entries should remain (heights 6 and 7).
-        {
-            let db = redb::Database::create(&path).unwrap();
-            let read_txn = db.begin_read().unwrap();
-            let wal = read_txn.open_table(WAL_TABLE).unwrap();
-            assert_eq!(
-                wal.len().unwrap(),
-                (TOTAL_BLOCKS - CHECKPOINT_AT) as u64,
-                "WAL must contain only post-checkpoint entries"
-            );
-        }
+        // Sanity-check: exactly 2 WAL entries above the checkpoint (heights 6
+        // and 7). The log below it is inside the reorg window and kept.
+        assert_eq!(
+            wal_heights_above(&path, CHECKPOINT_AT),
+            (CHECKPOINT_AT + 1..=TOTAL_BLOCKS).collect::<Vec<u64>>(),
+            "the replay tail must be exactly the post-checkpoint entries"
+        );
 
         // Phase 2: first restart — checkpoint load + WAL replay.
         {
@@ -6314,8 +7154,9 @@ mod tests {
     /// checkpoint anchor does not suppress CRC verification for subsequent
     /// WAL replay.
     ///
-    /// Setup: 5 blocks, checkpoint interval=3 fires at height 3 (pruning WAL
-    /// entries 1–3). WAL entries 4 and 5 survive. Corrupting entry 5 must
+    /// Setup: 5 blocks, checkpoint interval=3 fires at height 3 (WAL entries
+    /// 1–3 are kept for the reorg window, not replayed). WAL entries 4 and 5
+    /// are the replay tail. Corrupting entry 5 must
     /// fail the reload even though the checkpoint at height 3 is intact.
     #[tokio::test]
     async fn wal_post_checkpoint_crc_corruption_fails_closed() {
@@ -6358,22 +7199,15 @@ mod tests {
             }
         }
 
-        // Verify post-checkpoint state: 2 WAL entries (blocks 4 and 5) survive.
+        // Verify post-checkpoint state: 2 WAL entries (blocks 4 and 5) above
+        // the checkpoint. The log below it is inside the reorg window and kept.
         let (seq_4, seq_5) = {
-            let db = redb::Database::create(&path).unwrap();
-            let read_txn = db.begin_read().unwrap();
-            let wal = read_txn.open_table(WAL_TABLE).unwrap();
-            assert_eq!(
-                wal.len().unwrap(),
-                (TOTAL_BLOCKS - CHECKPOINT_AT) as u64,
-                "only post-checkpoint WAL entries (blocks 4 and 5) must survive"
-            );
-            let seqs: Vec<u64> = wal
-                .iter()
-                .unwrap()
-                .map(|r| r.unwrap().0.value())
+            let seqs: Vec<u64> = wal_entry_heights(&path)
+                .into_iter()
+                .filter(|(_, h)| *h > CHECKPOINT_AT)
+                .map(|(seq, _)| seq)
                 .collect();
-            assert_eq!(seqs.len(), 2, "must have exactly 2 surviving sequences");
+            assert_eq!(seqs.len(), 2, "must have exactly 2 post-checkpoint sequences");
             (seqs[0], seqs[1])
         };
 
@@ -6418,5 +7252,72 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn bft_last_voted_persists_and_enforces_monotonicity_across_restarts() {
+        for encrypted in [false, true] {
+            let suffix = if encrypted { "enc" } else { "plain" };
+            let path = std::env::temp_dir().join(format!(
+                "wrfcoin_bft_last_voted_{suffix}_{}.redb",
+                uuid::Uuid::new_v4()
+            ));
+            let enc_hex = if encrypted {
+                Some("5a".repeat(32))
+            } else {
+                None
+            };
+            let open = |p: &std::path::Path| {
+                Storage::open_with_encryption(p, enc_hex.as_deref(), 100).unwrap()
+            };
+
+            let hash_a = [0x11u8; 32];
+            let hash_b = [0x22u8; 32];
+            let hash_c = [0x33u8; 32];
+
+            // Initial empty DB returns None; persisting (10, hash_a) succeeds.
+            {
+                let storage = open(&path);
+                assert_eq!(storage.load_bft_last_voted().unwrap(), None);
+                storage.persist_bft_last_voted(10, hash_a).await.unwrap();
+                assert_eq!(storage.load_bft_last_voted().unwrap(), Some((10, hash_a)));
+            }
+
+            // Reopen simulates crash/restart: state survives, idempotent retry ok,
+            // conflicting hash at same height and lower height are both refused.
+            {
+                let storage = open(&path);
+                assert_eq!(storage.load_bft_last_voted().unwrap(), Some((10, hash_a)));
+
+                // Idempotent same-(height, hash) retry is permitted.
+                storage.persist_bft_last_voted(10, hash_a).await.unwrap();
+
+                // Same height, conflicting block hash MUST be refused (anti-equivocation).
+                let conflict = storage.persist_bft_last_voted(10, hash_b).await;
+                assert!(
+                    matches!(conflict, Err(StorageError::BftVoteRegressionOrConflict(_))),
+                    "same-height conflicting vote must be refused: {conflict:?}"
+                );
+
+                // Height regression MUST be refused.
+                let regression = storage.persist_bft_last_voted(9, hash_c).await;
+                assert!(
+                    matches!(regression, Err(StorageError::BftVoteRegressionOrConflict(_))),
+                    "regressing vote height must be refused: {regression:?}"
+                );
+
+                // Strictly advancing height succeeds.
+                storage.persist_bft_last_voted(11, hash_c).await.unwrap();
+                assert_eq!(storage.load_bft_last_voted().unwrap(), Some((11, hash_c)));
+            }
+
+            // Final reopen verifies updated watermark persisted.
+            {
+                let storage = open(&path);
+                assert_eq!(storage.load_bft_last_voted().unwrap(), Some((11, hash_c)));
+            }
+
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

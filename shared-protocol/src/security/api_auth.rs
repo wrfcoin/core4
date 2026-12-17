@@ -11,18 +11,28 @@ pub enum ApiRole {
     Oracle,
     /// Read-only access to all endpoints.
     Reader,
+    /// The station registrar service's scoped token (`WRFCOIN_REGISTRAR_TOKEN`).
+    ///
+    /// It satisfies no other role, not even Reader: the node admits it only on
+    /// the fixed route list in `launch_api`'s `REGISTRAR_ROUTES`, and refuses it
+    /// (403) everywhere else. Operator does NOT satisfy it either; no route
+    /// requires it, so that never matters.
+    Registrar,
 }
 
 impl ApiRole {
     /// Returns `true` if `self` satisfies the `required` role.
     ///
-    /// Operator satisfies all roles. Each other role satisfies itself and Reader.
+    /// Operator satisfies all roles but Registrar. Contributor and Oracle each
+    /// satisfy themselves and Reader. Registrar satisfies only itself: its
+    /// access is a route list, not a rank.
     pub fn satisfies(self, required: ApiRole) -> bool {
         match required {
-            ApiRole::Reader => true,
+            ApiRole::Reader => self != ApiRole::Registrar,
             ApiRole::Contributor => matches!(self, ApiRole::Operator | ApiRole::Contributor),
             ApiRole::Oracle => matches!(self, ApiRole::Operator | ApiRole::Oracle),
             ApiRole::Operator => self == ApiRole::Operator,
+            ApiRole::Registrar => self == ApiRole::Registrar,
         }
     }
 }
@@ -34,6 +44,7 @@ impl std::fmt::Display for ApiRole {
             ApiRole::Contributor => write!(f, "contributor"),
             ApiRole::Oracle => write!(f, "oracle"),
             ApiRole::Reader => write!(f, "reader"),
+            ApiRole::Registrar => write!(f, "registrar"),
         }
     }
 }
@@ -455,5 +466,21 @@ mod tests {
         assert!(!ApiRole::Reader.satisfies(ApiRole::Operator));
         assert!(!ApiRole::Reader.satisfies(ApiRole::Contributor));
         assert!(!ApiRole::Reader.satisfies(ApiRole::Oracle));
+    }
+
+    #[test]
+    fn registrar_satisfies_only_registrar() {
+        assert!(ApiRole::Registrar.satisfies(ApiRole::Registrar));
+        assert!(!ApiRole::Registrar.satisfies(ApiRole::Reader));
+        assert!(!ApiRole::Registrar.satisfies(ApiRole::Contributor));
+        assert!(!ApiRole::Registrar.satisfies(ApiRole::Oracle));
+        assert!(!ApiRole::Registrar.satisfies(ApiRole::Operator));
+    }
+
+    #[test]
+    fn no_other_role_satisfies_registrar() {
+        for role in [ApiRole::Operator, ApiRole::Contributor, ApiRole::Oracle, ApiRole::Reader] {
+            assert!(!role.satisfies(ApiRole::Registrar), "{role} must not satisfy registrar");
+        }
     }
 }

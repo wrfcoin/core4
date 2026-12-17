@@ -16,9 +16,35 @@
 //!
 //! See `docs/operator/hsm-migration.md` for provisioning recipes.
 
+use crate::crypto::agility::{
+    CryptoSuiteId, ML_DSA_65_SIG_LEN, ML_DSA_87_SIG_LEN, SLH_DSA_SHA2_192S_SIG_LEN,
+};
 use crate::crypto::signature::{PrivateKey, PublicKey, Signature};
 use anyhow::{Result, anyhow, bail};
 use std::fmt;
+
+/// Minimum PKCS#11 `C_Sign` output buffer capacity required for a single
+/// token-side signature under `suite` (`crypto_agility_v1`).
+///
+/// Preserves the existing 128-byte buffer for `Ed25519` (`CKM_EDDSA`) while
+/// sizing future FIPS 204 (`CKM_ML_DSA`) and FIPS 205 (`CKM_SLH_DSA`) HSM
+/// signing paths without hardcoded 128-byte truncation. For hybrid suites
+/// (`0x10`/`0x11`/`0x14`/`0x20`), this sizes the single ML-DSA/SLH-DSA token
+/// signature half (the classical Ed25519/P-256 half is produced separately by
+/// its paired token or YubiKey).
+pub fn pkcs11_signature_buffer_len(suite: CryptoSuiteId) -> Result<usize> {
+    match suite {
+        CryptoSuiteId::Ed25519 | CryptoSuiteId::P256WebAuthn => Ok(128),
+        CryptoSuiteId::MlDsa65
+        | CryptoSuiteId::HybridEd25519MlDsa65
+        | CryptoSuiteId::HybridP256WebAuthnMlDsa65 => Ok(ML_DSA_65_SIG_LEN),
+        CryptoSuiteId::MlDsa87 | CryptoSuiteId::HybridEd25519MlDsa87 => Ok(ML_DSA_87_SIG_LEN),
+        CryptoSuiteId::HybridEd25519SlhDsa192s => Ok(SLH_DSA_SHA2_192S_SIG_LEN),
+        CryptoSuiteId::Secp256k1OffChain => {
+            bail!("crypto suite {suite:?} is not supported on consensus PKCS#11 signers")
+        },
+    }
+}
 
 /// Canonical env var names for signer configuration. Single source of truth
 /// so docs, tests, and call sites cannot drift.
@@ -71,6 +97,20 @@ pub mod env_vars {
     /// [`HSM_PUBKEY_LABEL`] for the producer role. Defaults to
     /// [`HSM_PRODUCER_KEY_LABEL`] when unset.
     pub const HSM_PRODUCER_PUBKEY_LABEL: &str = "WRFCOIN_HSM_PRODUCER_PUBKEY_LABEL";
+
+    /// Path to the owner-only (`0600`) hardware-sealed post-quantum ML-DSA
+    /// envelope ([`super::hybrid::SealedPqEnvelope`]) paired with the producer's
+    /// classical YubiKey/HSM signer (Stage 2E). Unset keeps the node classical.
+    pub const PRODUCER_PQ_SEALED_ENVELOPE: &str = "WRFCOIN_PQ_SEALED_ENVELOPE";
+
+    /// Unsealer backend for [`PRODUCER_PQ_SEALED_ENVELOPE`]: `"yubikey"`
+    /// (default, derives KEK via RFC 8032 challenge signed by the host's
+    /// YubiKey/PKCS#11 signer) or `"tpm2"` (bare-metal Linux `/dev/tpmrm0`).
+    pub const PRODUCER_PQ_UNSEALER: &str = "WRFCOIN_PQ_UNSEALER";
+
+    /// TPM 2.0 persistent handle (`0x81xxxxxx`) used when
+    /// [`PRODUCER_PQ_UNSEALER`] is `"tpm2"`.
+    pub const PRODUCER_PQ_TPM2_HANDLE: &str = "WRFCOIN_PQ_TPM2_HANDLE";
 
     // -- Oracle attestation signing (#2464) --------------------------------
     //
@@ -521,6 +561,11 @@ impl BlockSigner for EnvKeySigner {
 
 #[cfg(feature = "hsm")]
 mod pkcs11;
+
+pub mod hybrid;
+pub use hybrid::{
+    HybridCompositeSigner, PqSigner, SoftwareMlDsa65Signer, SoftwareMlDsa87Signer,
+};
 
 mod testnet_oracle_key;
 pub use testnet_oracle_key::{

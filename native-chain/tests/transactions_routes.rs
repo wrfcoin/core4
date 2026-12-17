@@ -154,6 +154,7 @@ fn test_state_with_tokens(
         state_diverged: Arc::new(AtomicBool::new(false)),
         event_tx: websocket::new_event_channel().0,
         finality_signal_tx,
+        bft_participation_bps: Arc::new(AtomicU64::new(0)),
         #[cfg(feature = "p2p")]
         p2p: None,
         #[cfg(feature = "p2p")]
@@ -417,27 +418,54 @@ async fn contribution_reveal_happy_path() {
         contribution_type,
     );
 
+    let reveal_body = serde_json::json!({
+        "contributor": "wrf1abc123",
+        "station_id": station_id,
+        "commit_hash": computed_hash,
+        "nonce": nonce,
+        "payload": data,
+        "timestamp": timestamp,
+        "compute_receipt": {
+            "task_id": "task-2026-01",
+            "worker_id": "ff00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "work_hash": "c0ffee00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "work_factor": 1000,
+            "completed_at": 1730500000,
+            "nonce": "compute-nonce-001"
+        }
+    });
+    let post_reveal = || {
+        test::TestRequest::post()
+            .uri("/transactions/contribution/reveal")
+            .insert_header(("Authorization", format!("Bearer {TEST_CONTRIBUTOR_TOKEN}")))
+            .set_json(&reveal_body)
+            .to_request()
+    };
+
+    // A reveal whose commit this node has never seen is refused and not queued.
+    let resp = test::call_service(&app, post_reveal()).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let error: serde_json::Value = test::read_body_json(resp).await;
+    assert!(error.to_string().contains("SP_REVEAL_COMMIT_UNKNOWN"), "{error}");
+    assert!(state.mempool.read().await.get_all_transactions().is_empty());
+
+    // The client submits the commit first, then the reveal.
+    let (auth_pubkey, auth_signature) = commit_auth_fields(station_id, &computed_hash, 1003);
     let req = test::TestRequest::post()
-        .uri("/transactions/contribution/reveal")
+        .uri("/transactions/contribution/commit")
         .insert_header(("Authorization", format!("Bearer {TEST_CONTRIBUTOR_TOKEN}")))
         .set_json(serde_json::json!({
             "contributor": "wrf1abc123",
             "station_id": station_id,
             "commit_hash": computed_hash,
-            "nonce": nonce,
-            "payload": data,
-            "timestamp": timestamp,
-            "compute_receipt": {
-                "task_id": "task-2026-01",
-                "worker_id": "ff00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-                "work_hash": "c0ffee00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-                "work_factor": 1000,
-                "completed_at": 1730500000,
-                "nonce": "compute-nonce-001"
-            }
+            "auth_pubkey": auth_pubkey,
+            "auth_signature": auth_signature,
         }))
         .to_request();
     let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = test::call_service(&app, post_reveal()).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
 
     let body: serde_json::Value = test::read_body_json(resp).await;
@@ -889,7 +917,7 @@ async fn forecast_reveal_rejects_unusable_receipts_before_enqueue() {
     use wrfcoin_native_chain::blockchain::transaction::ForecastVerificationReceipt;
     use wrfcoin_native_chain::blockchain::state::StateTransition;
     let state = forecast_state();
-    let (_, valid, sk) = forecast_route_fixture();
+    let (commit, valid, sk) = forecast_route_fixture();
     let oracle = valid["verification_receipt"]["oracle_id"].as_str().unwrap().to_string();
     state.blockchain.write().await.apply_state_transition(StateTransition::SetOracleConfig {
         oracle_set: vec![oracle], oracle_quorum: 1,
@@ -933,6 +961,11 @@ async fn forecast_reveal_rejects_unusable_receipts_before_enqueue() {
         assert!(error.to_string().contains("message"), "clear error body for {kind}");
         assert!(state.mempool.read().await.get_all_transactions().is_empty(), "{kind} must not enqueue");
     }
+    // The commit goes in first; the usable reveal is then accepted.
+    let resp = test::call_service(&app, test::TestRequest::post()
+        .uri("/transactions/forecast/commit").insert_header(bearer(TEST_FORECASTER_TOKEN))
+        .set_json(commit).to_request()).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
     let resp = test::call_service(&app, test::TestRequest::post()
         .uri("/transactions/forecast/reveal").insert_header(bearer(TEST_FORECASTER_TOKEN))
         .set_json(&valid).to_request()).await;
@@ -947,13 +980,27 @@ async fn forecast_reveal_rejects_unusable_receipts_before_enqueue() {
 
 #[actix_web::test]
 async fn forecast_reveal_without_receipt_retains_baseline_submission() {
-    let (_, mut body, _) = forecast_route_fixture();
+    let (commit, mut body, _) = forecast_route_fixture();
     body.as_object_mut().unwrap().remove("verification_receipt");
-    let app = test::init_service(test_app(forecast_state())).await;
-    let resp = test::call_service(&app, test::TestRequest::post()
+    let state = forecast_state();
+    let app = test::init_service(test_app(state.clone())).await;
+    let post_reveal = || test::TestRequest::post()
         .uri("/transactions/forecast/reveal").insert_header(bearer(TEST_FORECASTER_TOKEN))
-        .set_json(body).to_request()).await;
+        .set_json(&body).to_request();
+    // Without its commit the reveal is refused and not queued.
+    let resp = test::call_service(&app, post_reveal()).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let error: serde_json::Value = test::read_body_json(resp).await;
+    assert!(error.to_string().contains("SP_REVEAL_COMMIT_UNKNOWN"), "{error}");
+    assert!(state.mempool.read().await.get_all_transactions().is_empty());
+    // Commit first, then the receipt-less reveal is accepted.
+    let resp = test::call_service(&app, test::TestRequest::post()
+        .uri("/transactions/forecast/commit").insert_header(bearer(TEST_FORECASTER_TOKEN))
+        .set_json(commit).to_request()).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
+    let resp = test::call_service(&app, post_reveal()).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert_eq!(state.mempool.read().await.get_all_transactions().len(), 2);
 }
 
 /// Key-bound relay fixture: a forecaster whose address is derived from its
@@ -1254,7 +1301,7 @@ async fn relayed_duplicate_commit_id_is_refused_without_charging() {
 #[actix_web::test]
 async fn relayed_reveal_that_does_not_rederive_charges_nothing() {
     let (state, _) = relay_quota_state(1).await;
-    let (_, reveal, _) = relayed_forecast_fixture_n(84_000, 0);
+    let (commit, reveal, _) = relayed_forecast_fixture_n(84_000, 0);
     let mut tampered = reveal.clone();
     tampered["payload"] = serde_json::json!({"temperature": -40.0});
     let mut untimed = reveal.clone();
@@ -1264,6 +1311,10 @@ async fn relayed_reveal_that_does_not_rederive_charges_nothing() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
         assert!(error.to_string().contains("does not match commit_hash"), "{error}");
     }
+    // Each relay submits the commit before its reveal (commit and reveal
+    // budgets are separate).
+    let (status, body) = post_forecast(&state, "commit", TEST_CONTRIBUTOR_TOKEN, &commit).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
     let (status, body) = post_forecast(&state, "reveal", TEST_CONTRIBUTOR_TOKEN, &reveal).await;
     assert_eq!(status, StatusCode::CREATED, "budget intact: {body}");
     // Resending the accepted reveal from another relay: duplicate, uncharged.
@@ -1272,7 +1323,9 @@ async fn relayed_reveal_that_does_not_rederive_charges_nothing() {
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
         assert!(error.to_string().contains("FORECAST_REVEAL_DUPLICATE"), "{error}");
     }
-    let (_, other, _) = relayed_forecast_fixture_n(84_000, 1);
+    let (other_commit, other, _) = relayed_forecast_fixture_n(84_000, 1);
+    let (status, body) = post_forecast(&state, "commit", TEST_RELAY_B_TOKEN, &other_commit).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
     let (status, body) = post_forecast(&state, "reveal", TEST_RELAY_B_TOKEN, &other).await;
     assert_eq!(status, StatusCode::CREATED, "relay B budget intact: {body}");
 }
@@ -1651,7 +1704,7 @@ async fn forecast_routes_are_wired_through_configure_launch_routes() {
 #[actix_web::test]
 async fn forecast_edge_tracks_the_consensus_oracle_set_after_rotation() {
     use wrfcoin_native_chain::blockchain::state::StateTransition;
-    let (_, body, _) = forecast_route_fixture();
+    let (commit, body, _) = forecast_route_fixture();
     let oracle = body["verification_receipt"]["oracle_id"].as_str().unwrap().to_string();
     for keep_oracle in [false, true] {
         let state = forecast_state();
@@ -1671,11 +1724,19 @@ async fn forecast_edge_tracks_the_consensus_oracle_set_after_rotation() {
         }
         let app = test::init_service(App::new().app_data(state.clone())
             .configure(routes::configure_launch_routes)).await;
+        // The commit is pending in both cases, so only the oracle set decides the reveal.
+        let resp = test::call_service(&app, test::TestRequest::post()
+            .uri("/transactions/forecast/commit").insert_header(bearer(TEST_FORECASTER_TOKEN))
+            .set_json(&commit).to_request()).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
         let resp = test::call_service(&app, test::TestRequest::post()
             .uri("/transactions/forecast/reveal").insert_header(bearer(TEST_FORECASTER_TOKEN))
             .set_json(&body).to_request()).await;
         assert_eq!(resp.status(), if keep_oracle { StatusCode::CREATED } else { StatusCode::UNPROCESSABLE_ENTITY });
-        assert_eq!(state.mempool.read().await.get_all_transactions().len(), usize::from(keep_oracle));
+        let reveals = state.mempool.read().await.get_transactions_by_type(
+            wrfcoin_native_chain::blockchain::transaction::TransactionType::ForecastReveal, 10).len();
+        assert_eq!(reveals, usize::from(keep_oracle));
+        assert_eq!(state.mempool.read().await.get_all_transactions().len(), 1 + usize::from(keep_oracle));
     }
 }
 
@@ -1702,4 +1763,229 @@ async fn forecast_wallet_quotas_preserve_bodies_and_return_clear_429s() {
         assert!(error.to_string().contains("FORECAST_QUOTA_EXCEEDED"));
     }
     assert_eq!(state.mempool.read().await.get_all_transactions().len(), 2);
+}
+
+#[actix_web::test]
+async fn all_observations_cursor_requires_reader_and_matches_before_station_route() {
+    let state = test_state(None);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(routes::configure_launch_routes),
+    )
+    .await;
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some("invalid-reader-token"), StatusCode::FORBIDDEN),
+        (Some(TEST_READER_TOKEN), StatusCode::OK),
+    ] {
+        let mut req = test::TestRequest::get().uri("/transactions/contributions/observations");
+        if let Some(t) = token {
+            req = req.insert_header(bearer(t));
+        }
+        let resp = test::call_service(&app, req.to_request()).await;
+        assert_eq!(resp.status(), expected);
+        if expected == StatusCode::OK {
+            let body: serde_json::Value = test::read_body_json(resp).await;
+            assert_eq!(body["data"]["items"], serde_json::json!([]));
+            assert_eq!(body["data"]["settled_height"], 0);
+            assert!(body["data"]["settled_block_timestamp"].is_null());
+            assert_eq!(body["data"]["has_more"], false);
+        }
+    }
+}
+
+#[actix_web::test]
+async fn all_observations_cursor_scans_multiple_stations_with_tenth_degree_and_finalized_cap() {
+    use wrfcoin_native_chain::blockchain::block::Block;
+    use wrfcoin_shared_protocol::contributions::commit_reveal::RevealRecord;
+    use wrfcoin_shared_protocol::oracle::attestation::{AttestationRecord, AttestationSet};
+    use wrfcoin_shared_protocol::station_registry::{
+        ContributionProvenanceClass, DataQualityTier, StationLocation, WeatherStation,
+    };
+
+    let state = test_state(None);
+    let tx_a = observation_tx("station-alpha", "a-1");
+    let tx_b = observation_tx("station-beta", "b-1");
+    let tx_unreg = observation_tx("station-unregistered", "u-1");
+    let tx_unfinalized = observation_tx("station-alpha", "a-tail");
+    let commit_a = tx_a.parse_reveal_payload().unwrap().commit_id;
+    let commit_b = tx_b.parse_reveal_payload().unwrap().commit_id;
+
+    {
+        let mut chain = state.blockchain.write().await;
+        chain.state.oracle_quorum = 1;
+        chain
+            .state
+            .station_registry
+            .register(WeatherStation {
+                station_id: "station-alpha".to_string(),
+                owner_address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                location: StationLocation {
+                    latitude: 46.812345,
+                    longitude: -92.14321,
+                    elevation_meters: Some(210.0),
+                },
+                hardware_model: "WS-5000".to_string(),
+                calibration_date: None,
+                is_active: true,
+                reputation_score: 100,
+                data_quality_tier: DataQualityTier::Gold,
+                provenance_class: ContributionProvenanceClass::Real,
+                ring_public_key: None,
+            })
+            .unwrap();
+        chain
+            .state
+            .station_registry
+            .register(WeatherStation {
+                station_id: "station-beta".to_string(),
+                owner_address: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                location: StationLocation {
+                    latitude: 46.84999,
+                    longitude: -92.15001,
+                    elevation_meters: None,
+                },
+                hardware_model: "AcuRite".to_string(),
+                calibration_date: None,
+                is_active: true,
+                reputation_score: 100,
+                data_quality_tier: DataQualityTier::Gold,
+                provenance_class: ContributionProvenanceClass::Real,
+                ring_public_key: None,
+            })
+            .unwrap();
+
+        chain.state.pending_reveals.insert(
+            commit_a.clone(),
+            RevealRecord {
+                commit_id: commit_a.clone(),
+                station_id: "station-alpha".to_string(),
+                provenance_class: ContributionProvenanceClass::Real,
+                revealed_at: 1700000000,
+                reveal_id: "reveal-a".to_string(),
+                canonical_calibration_attestation_cid: None,
+                quality_score: None,
+            },
+        );
+        chain.state.pending_reveals.insert(
+            commit_b.clone(),
+            RevealRecord {
+                commit_id: commit_b.clone(),
+                station_id: "station-beta".to_string(),
+                provenance_class: ContributionProvenanceClass::Synthetic,
+                revealed_at: 1700000000,
+                reveal_id: "reveal-b".to_string(),
+                canonical_calibration_attestation_cid: None,
+                quality_score: None,
+            },
+        );
+        let mut att_a = AttestationSet::default();
+        att_a.by_oracle.insert(
+            "oracle-1".to_string(),
+            AttestationRecord {
+                oracle_id: "oracle-1".to_string(),
+                approved: true,
+                confidence: 0.95,
+                timestamp: 1700000001,
+            },
+        );
+        chain.state.attestations.insert(commit_a.clone(), att_a);
+
+        // Block 1: tx_a + tx_unreg + tx_b.
+        let mut b1 = Block::new(1, chain.tip, vec![tx_a, tx_unreg, tx_b], 1, 1);
+        b1.set_hash(b1.calculate_hash());
+        chain.add_block(b1.clone()).unwrap();
+        // Block 2: unfinalized tail observation (not finalized when finalized_height = 1).
+        let mut b2 = Block::new(1, chain.tip, vec![tx_unfinalized], 1, 2);
+        b2.set_hash(b2.calculate_hash());
+        chain.add_block(b2.clone()).unwrap();
+        chain.set_finalized_height(1);
+        drop(chain);
+        state.storage.write().await.persist_block(b1, vec![], None).await.unwrap();
+        state.storage.write().await.persist_block(b2, vec![], None).await.unwrap();
+    }
+
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(routes::configure_launch_routes),
+    )
+    .await;
+
+    // Default finalized_only=true stops at settled_height=1, paginates with limit=1.
+    let resp1 = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/transactions/contributions/observations?limit=1")
+            .insert_header(bearer(TEST_READER_TOKEN))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let body1: serde_json::Value = test::read_body_json(resp1).await;
+    let d1 = &body1["data"];
+    assert_eq!(d1["chain_height"], 2);
+    assert_eq!(d1["settled_height"], 1);
+    assert!(d1["settled_block_timestamp"].as_str().unwrap().contains('T'));
+    assert_eq!(d1["items"].as_array().unwrap().len(), 1);
+    assert_eq!(d1["items"][0]["commit_id"], commit_a);
+    assert_eq!(d1["items"][0]["station_id"], "station-alpha");
+    assert_eq!(
+        d1["items"][0]["owner_address"],
+        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
+    assert_eq!(d1["items"][0]["lat_e1"], 468);
+    assert_eq!(d1["items"][0]["lon_e1"], -921);
+    assert_eq!(d1["items"][0]["height"], 1);
+    assert_eq!(d1["items"][0]["temperature_c"], 20.5);
+    assert_eq!(d1["items"][0]["provenance_class"], "real");
+    assert_eq!(d1["items"][0]["has_quorum"], true);
+    assert!(d1["items"][0]["block_timestamp"].as_str().unwrap().contains('T'));
+    // Fine coordinates and raw non-weather payload fields must never leak.
+    let raw1 = body1.to_string();
+    for forbidden in ["46.812345", "-92.14321", "must-not-leak", "MAC", "totalRewards"] {
+        assert!(!raw1.contains(forbidden), "leaked forbidden field {forbidden}");
+    }
+
+    // Page 2 resumes inside block 1, skips station-unregistered, returns station-beta,
+    // and stops at settled_height=1 (never returns block 2's unfinalized reveal).
+    let next_after = d1["next_after"].as_u64().unwrap();
+    let next_offset = d1["next_offset"].as_u64().unwrap();
+    let resp2 = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri(&format!(
+                "/transactions/contributions/observations?after={next_after}&offset={next_offset}&limit=10"
+            ))
+            .insert_header(bearer(TEST_READER_TOKEN))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2: serde_json::Value = test::read_body_json(resp2).await;
+    let d2 = &body2["data"];
+    assert_eq!(d2["items"].as_array().unwrap().len(), 1);
+    assert_eq!(d2["items"][0]["commit_id"], commit_b);
+    assert_eq!(d2["items"][0]["lat_e1"], 468);
+    assert_eq!(d2["items"][0]["lon_e1"], -922);
+    assert_eq!(d2["items"][0]["provenance_class"], "synthetic");
+    assert_eq!(d2["items"][0]["has_quorum"], false);
+    assert_eq!(d2["next_after"], 1);
+    assert_eq!(d2["next_offset"], 0);
+    assert_eq!(d2["has_more"], false);
+
+    // finalized_only=false reaches block 2.
+    let resp3 = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/transactions/contributions/observations?after=1&finalized_only=false")
+            .insert_header(bearer(TEST_READER_TOKEN))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp3.status(), StatusCode::OK);
+    let body3: serde_json::Value = test::read_body_json(resp3).await;
+    assert_eq!(body3["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(body3["data"]["items"][0]["height"], 2);
 }

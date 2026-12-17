@@ -1,3 +1,7 @@
+use crate::crypto::agility::{
+    AgilityError, CryptoSuiteId, KeyId, TaggedPublicKey, TaggedSignature,
+};
+use crate::crypto::chain_binding::{crypto_agility_v1_active, pq_hybrid_sig_v1_active};
 use crate::crypto::signature::{PublicKey, Signature};
 use anyhow::{Result, anyhow};
 use rustc_hash::FxHashMap;
@@ -14,12 +18,40 @@ pub enum SigningRole {
 }
 
 /// One key epoch entry for an identity and role.
+///
+/// Storage layout (4 positional fields) is preserved across checkpoint formats
+/// v5..v20. Classical Ed25519 keys are stored as 64-char raw hex; tagged keys
+/// (`crypto_agility_v1`) are stored as canonical tagged hex (`alg_tag || key_bytes`,
+/// always >= 66 hex chars, never colliding with 64-char legacy Ed25519 hex).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KeyEpochRecord {
     pub epoch: u64,
     pub public_key: String,
     pub activated_at: i64,
     pub revoked_at: Option<i64>,
+}
+
+impl KeyEpochRecord {
+    /// Parse this epoch's stored key as a canonical [`TaggedPublicKey`].
+    /// Legacy 64-hex Ed25519 records decode as `CryptoSuiteId::Ed25519`.
+    pub fn tagged_public_key(&self) -> std::result::Result<TaggedPublicKey, AgilityError> {
+        if self.public_key.len() == 64 {
+            let pk = PublicKey::from_hex(&self.public_key)
+                .map_err(|_| AgilityError::MalformedEd25519)?;
+            return Ok(TaggedPublicKey::from_ed25519(&pk));
+        }
+        TaggedPublicKey::from_hex(&self.public_key)
+    }
+
+    /// Algorithm suite of this epoch's public key.
+    pub fn suite(&self) -> std::result::Result<CryptoSuiteId, AgilityError> {
+        self.tagged_public_key().map(|k| k.suite())
+    }
+
+    /// Canonical 32-byte [`KeyId`] of this epoch's public key.
+    pub fn key_id(&self) -> std::result::Result<KeyId, AgilityError> {
+        self.tagged_public_key().map(|k| k.key_id())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -47,6 +79,48 @@ impl RoleKeyLifecycle {
         });
         self.epochs.sort_by_key(|entry| entry.epoch);
         Ok(())
+    }
+
+    fn insert_tagged_epoch(
+        &mut self,
+        epoch: u64,
+        public_key: &TaggedPublicKey,
+        activated_at: i64,
+    ) -> Result<()> {
+        if self.epochs.iter().any(|entry| entry.epoch == epoch) {
+            return Err(anyhow!("key epoch {epoch} already exists"));
+        }
+        if !public_key.suite().is_consensus_allowed() {
+            return Err(anyhow!(
+                "crypto suite {:?} is forbidden in consensus key registry",
+                public_key.suite()
+            ));
+        }
+        self.epochs.push(KeyEpochRecord {
+            epoch,
+            public_key: public_key.to_hex(),
+            activated_at,
+            revoked_at: None,
+        });
+        self.epochs.sort_by_key(|entry| entry.epoch);
+        Ok(())
+    }
+
+    fn has_active_pq_epoch(&self, signed_at: i64) -> bool {
+        self.epochs.iter().any(|entry| {
+            // Fast-path: legacy 64-hex Ed25519 keys are always classical, so
+            // avoid hex/Ed25519 decoding on every verification when no PQ
+            // epochs are registered.
+            entry.public_key.len() != 64
+                && signed_at >= entry.activated_at
+                && entry
+                    .revoked_at
+                    .map(|revoked_at| signed_at < revoked_at)
+                    .unwrap_or(true)
+                && entry
+                    .suite()
+                    .is_ok_and(CryptoSuiteId::disables_classical_only_on_upgrade)
+        })
     }
 
     fn revoke_epoch(&mut self, epoch: u64, revoked_at: i64) -> Result<()> {
@@ -111,6 +185,19 @@ impl SigningKeyRegistry {
             .flat_map(|lifecycle| lifecycle.epochs.iter().map(|epoch| epoch.public_key.clone()))
             .collect()
     }
+    /// The earliest `activated_at` (unix seconds) of any key epoch `identity`
+    /// holds in `role`, revoked or not; `None` when it holds none. The
+    /// producer entry rule reads it as the start of an attester's tenure.
+    pub fn earliest_activation(&self, identity: &str, role: SigningRole) -> Option<i64> {
+        self.entries
+            .get(identity)?
+            .get(&role)?
+            .epochs()
+            .iter()
+            .map(|e| e.activated_at)
+            .min()
+    }
+
     /// Seed legacy mode where identity string is also the first signing key.
     pub fn ensure_legacy_identity_key(
         &mut self,
@@ -137,6 +224,83 @@ impl SigningKeyRegistry {
         let role_map = self.entries.entry(identity.to_string()).or_default();
         let lifecycle = role_map.entry(role).or_default();
         lifecycle.insert_epoch(epoch, public_key, activated_at)
+    }
+
+    /// Register an algorithm-tagged key epoch (`crypto_agility_v1`) without
+    /// altering the checkpoint wire layout of [`KeyEpochRecord`].
+    pub fn register_tagged_key_epoch(
+        &mut self,
+        identity: &str,
+        role: SigningRole,
+        epoch: u64,
+        public_key: &TaggedPublicKey,
+        activated_at: i64,
+    ) -> Result<()> {
+        let role_map = self.entries.entry(identity.to_string()).or_default();
+        let lifecycle = role_map.entry(role).or_default();
+        lifecycle.insert_tagged_epoch(epoch, public_key, activated_at)
+    }
+
+    /// Height-gated tagged key-epoch registration (`Stage 2B`, closes `#246`
+    /// review item #3).
+    ///
+    /// Refuses unless `crypto_agility_v1` is active at `height`; for hybrid or
+    /// post-quantum suites, additionally requires `pq_hybrid_sig_v1` active at
+    /// `height` so timestamp alone can never register a tagged/PQ epoch before
+    /// the consensus activation height.
+    pub fn register_tagged_key_epoch_at_height(
+        &mut self,
+        height: u64,
+        identity: &str,
+        role: SigningRole,
+        epoch: u64,
+        public_key: &TaggedPublicKey,
+        activated_at: i64,
+    ) -> Result<()> {
+        if !crypto_agility_v1_active(height) {
+            return Err(anyhow!(
+                "crypto_agility_v1 is not active at height {height}; refusing tagged key epoch registration"
+            ));
+        }
+        if public_key.suite().is_post_quantum() && !pq_hybrid_sig_v1_active(height) {
+            return Err(anyhow!(
+                "pq_hybrid_sig_v1 is not active at height {height}; refusing post-quantum key epoch registration for suite {:?}",
+                public_key.suite()
+            ));
+        }
+        self.register_tagged_key_epoch(identity, role, epoch, public_key, activated_at)
+    }
+
+    /// True when `(identity, role)` has an active hybrid or post-quantum epoch
+    /// at `signed_at`, disabling standalone classical-only signatures.
+    pub fn has_active_pq_epoch(&self, identity: &str, role: SigningRole, signed_at: i64) -> bool {
+        self.entries
+            .get(identity)
+            .and_then(|role_map| role_map.get(&role))
+            .is_some_and(|lifecycle| lifecycle.has_active_pq_epoch(signed_at))
+    }
+
+    /// Active keys for `(identity, role)` at `signed_at`, decoded as canonical
+    /// [`TaggedPublicKey`] entries (legacy 64-hex keys decode as `Ed25519`).
+    pub fn active_tagged_keys_at(
+        &self,
+        identity: &str,
+        role: SigningRole,
+        signed_at: i64,
+    ) -> Vec<(u64, TaggedPublicKey)> {
+        self.active_keys_at(identity, role, signed_at)
+            .into_iter()
+            .filter_map(|(epoch, key_hex)| {
+                let parsed = if key_hex.len() == 64 {
+                    PublicKey::from_hex(&key_hex)
+                        .ok()
+                        .map(|pk| TaggedPublicKey::from_ed25519(&pk))
+                } else {
+                    TaggedPublicKey::from_hex(&key_hex).ok()
+                };
+                parsed.map(|pk| (epoch, pk))
+            })
+            .collect()
     }
 
     pub fn revoke_key_epoch(
@@ -213,6 +377,12 @@ impl SigningKeyRegistry {
         message: &[u8],
         signature_hex: &str,
     ) -> bool {
+        // Downgrade lock (`crypto_agility_v1`): once an identity has an active
+        // hybrid/PQ epoch for this role, classical Ed25519-only signatures are
+        // unconditionally refused.
+        if self.has_active_pq_epoch(identity, role, signed_at) {
+            return false;
+        }
         let signature = match Signature::from_hex(signature_hex) {
             Ok(sig) => sig,
             Err(_) => return false,
@@ -235,6 +405,9 @@ impl SigningKeyRegistry {
         message: &[u8],
         signature_hex: &str,
     ) -> bool {
+        if self.has_active_pq_epoch(identity, role, signed_at) {
+            return false;
+        }
         let signature = match Signature::from_hex(signature_hex) {
             Ok(sig) => sig,
             Err(_) => return false,
@@ -271,6 +444,91 @@ impl SigningKeyRegistry {
         PublicKey::from_hex(&key_hex)
             .map(|pk| pk.verify(message, &signature))
             .unwrap_or(false)
+    }
+
+    /// Verify a [`TaggedSignature`] against the active epochs for `(identity, role)`
+    /// at `signed_at` using suite-bound v3 preimages (`crypto_agility_v1`).
+    ///
+    /// Refuses non-consensus suites and enforces the classical-only downgrade
+    /// lock whenever a hybrid or post-quantum epoch is active at `signed_at`.
+    pub fn verify_tagged_signature_for_identity_role(
+        &self,
+        identity: &str,
+        role: SigningRole,
+        signed_at: i64,
+        message: &[u8],
+        signature: &TaggedSignature,
+    ) -> std::result::Result<bool, AgilityError> {
+        self.verify_tagged_signature_for_identity_role_with_policy(
+            identity,
+            role,
+            signed_at,
+            message,
+            signature,
+            false,
+        )
+    }
+
+    /// Height-aware tagged signature verification for `(identity, role)`
+    /// (`Stage 2B`): consults `pq_hybrid_sig_v1_active(height)` so registered
+    /// hybrid ML-DSA-65/87 epochs verify once active and fail closed below
+    /// activation.
+    pub fn verify_tagged_signature_for_identity_role_at_height(
+        &self,
+        height: u64,
+        identity: &str,
+        role: SigningRole,
+        signed_at: i64,
+        message: &[u8],
+        signature: &TaggedSignature,
+    ) -> std::result::Result<bool, AgilityError> {
+        self.verify_tagged_signature_for_identity_role_with_policy(
+            identity,
+            role,
+            signed_at,
+            message,
+            signature,
+            pq_hybrid_sig_v1_active(height),
+        )
+    }
+
+    fn verify_tagged_signature_for_identity_role_with_policy(
+        &self,
+        identity: &str,
+        role: SigningRole,
+        signed_at: i64,
+        message: &[u8],
+        signature: &TaggedSignature,
+        pq_hybrid_active: bool,
+    ) -> std::result::Result<bool, AgilityError> {
+        if !signature.suite().is_consensus_allowed() {
+            return Err(AgilityError::SuiteForbiddenInConsensus(signature.suite()));
+        }
+        if self.has_active_pq_epoch(identity, role, signed_at)
+            && !signature.suite().is_post_quantum()
+        {
+            return Ok(false);
+        }
+        let mut not_active_err = None;
+        for (_epoch, pk) in self.active_tagged_keys_at(identity, role, signed_at) {
+            if pk.suite() != signature.suite() {
+                continue;
+            }
+            match pk.verify_consensus_with_policy(message, signature, pq_hybrid_active) {
+                Ok(()) => return Ok(true),
+                Err(AgilityError::SuiteNotActiveYet(s)) => {
+                    not_active_err = Some(AgilityError::SuiteNotActiveYet(s));
+                },
+                Err(AgilityError::SuiteForbiddenInConsensus(s)) => {
+                    return Err(AgilityError::SuiteForbiddenInConsensus(s));
+                },
+                Err(_) => {},
+            }
+        }
+        if let Some(err) = not_active_err {
+            return Err(err);
+        }
+        Ok(false)
     }
 
     pub fn snapshot_for_role(&self, role: SigningRole) -> Vec<(String, Vec<KeyEpochRecord>)> {

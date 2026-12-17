@@ -791,6 +791,10 @@ pub struct AppState {
     /// gadget is activated.
     #[allow(dead_code)]
     pub finality_signal_tx: FinalitySignalSender,
+    /// Latest BFT finality committee participation in basis points (`0..=10_000`)
+    /// from the most recently emitted or accepted `TaggedFinalityCertificate`.
+    /// Stays `0` while `bft_finality_v1` is inactive.
+    pub bft_participation_bps: Arc<AtomicU64>,
     #[cfg(feature = "p2p")]
     pub p2p: Option<P2pClient>,
     /// Supervised lifecycle of the inbound P2P protocol event consumer.

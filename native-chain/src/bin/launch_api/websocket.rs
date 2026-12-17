@@ -421,8 +421,10 @@ fn resolve_ws_principal(
     token_store: &FxHashMap<String, AuthPrincipal>,
 ) -> Result<AuthPrincipal, WsAuthError> {
     let token = extract_ws_bearer_token(req).ok_or(WsAuthError::MissingToken)?;
-    token_store
-        .get(token.as_str())
+    crate::helpers::principal_for_token(token_store, token.as_str())
+        // The registrar's scoped token is admitted only on its HTTP route list
+        // (helpers::REGISTRAR_ROUTES); it never opens a websocket.
+        .filter(|principal| principal.role != ApiRole::Registrar)
         .cloned()
         .ok_or(WsAuthError::InvalidToken)
 }
@@ -1106,6 +1108,27 @@ mod tests {
             .to_http_request();
         let error = resolve_ws_principal(&req, &test_token_store()).expect_err("invalid token");
         assert_eq!(error, WsAuthError::InvalidToken);
+    }
+
+    /// The registrar's scoped token is an HTTP route list; it never opens a
+    /// websocket, in any of the three places a token may ride.
+    #[test]
+    fn resolve_ws_principal_refuses_the_registrar_token() {
+        let mut store = test_token_store();
+        store.insert("registrar-token".to_string(), AuthPrincipal::with_role(ApiRole::Registrar));
+        for req in [
+            TestRequest::default()
+                .insert_header((header::AUTHORIZATION, "Bearer registrar-token"))
+                .to_http_request(),
+            TestRequest::default().uri("/ws?token=registrar-token").to_http_request(),
+        ] {
+            let error = resolve_ws_principal(&req, &store).expect_err("registrar token"); // secret-leak-ok: test-only constant tokens, never a real credential
+            assert_eq!(error, WsAuthError::InvalidToken); // secret-leak-ok: an error variant NAME, no token value
+        }
+        let req = TestRequest::default()
+            .insert_header((header::AUTHORIZATION, "Bearer reader-token"))
+            .to_http_request();
+        assert!(resolve_ws_principal(&req, &store).is_ok(), "other tokens unchanged"); // secret-leak-ok: test-only constant tokens, never a real credential
     }
 
     #[test]

@@ -25,6 +25,13 @@
 #endif
 
 #define AppName "WRFCoin Node"
+; Windows version info (setup.exe Properties > Details) needs a numeric version: AppVersion
+; up to its first "-" (CI passes <VERSION>-g<commit>, e.g. 0.11.0-g7322babf -> 0.11.0).
+#if Pos("-", AppVersion) > 0
+  #define NumVersion Copy(AppVersion, 1, Pos("-", AppVersion) - 1)
+#else
+  #define NumVersion AppVersion
+#endif
 #define Launcher "{sys}\WindowsPowerShell\v1.0\powershell.exe"
 ; -WindowStyle Hidden: the user sees no console window (a brief flash at most).
 ; A VBScript shim would hide even that, but VBScript is being retired from
@@ -39,6 +46,16 @@ AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion} (chain 888)
 AppPublisher=WRFCoin
 AppPublisherURL=https://github.com/wrfcoin/core4
+; Product name and version on the setup.exe (and its uninstaller), which code-signing
+; programmes require on every signed file. Without these Inno leaves the file version 0.0.0.0.
+VersionInfoVersion={#NumVersion}
+VersionInfoProductName={#AppName}
+VersionInfoProductVersion={#NumVersion}
+VersionInfoProductTextVersion={#AppVersion}
+VersionInfoTextVersion={#AppVersion}
+VersionInfoCompany=WRFCoin
+VersionInfoDescription={#AppName} setup
+VersionInfoCopyright=WRFCoin contributors, Apache-2.0
 ; Per-user: never asks for administrator rights; {autopf} resolves to
 ; %LOCALAPPDATA%\Programs and shortcuts go to the user's own Start menu.
 PrivilegesRequired=lowest

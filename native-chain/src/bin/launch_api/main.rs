@@ -1,3 +1,4 @@
+mod bft_runtime;
 mod finality_events;
 mod genesis_producers;
 mod helpers;
@@ -496,6 +497,8 @@ fn collect_token_store() -> Result<FxHashMap<String, AuthPrincipal>, ()> {
             }
         }
     }
+    // determinism-ok: API auth config read once at startup; never consensus state
+    insert_registrar_token(&mut store, std::env::var(REGISTRAR_TOKEN_ENV).ok());
     if store.is_empty() {
         // Debug-only escape hatch: WRFCOIN_ALLOW_NO_AUTH=1 bypasses token enforcement.
         // This block is absent in release builds — production binaries always reject
@@ -522,6 +525,38 @@ fn collect_token_store() -> Result<FxHashMap<String, AuthPrincipal>, ()> {
         return Err(());
     }
     Ok(store)
+}
+
+/// The station registrar service's own scoped bearer (`ApiRole::Registrar`).
+/// Unset or empty = no registrar token, exactly as before this variable existed.
+const REGISTRAR_TOKEN_ENV: &str = "WRFCOIN_REGISTRAR_TOKEN";
+/// A registrar token shorter than this is ignored (a generated one is 64 hex).
+const REGISTRAR_TOKEN_MIN_LEN: usize = 32;
+
+/// Add the registrar's scoped token to the store, or refuse it with a warning
+/// that never prints the value. Refused: shorter than
+/// [`REGISTRAR_TOKEN_MIN_LEN`], or equal to a token already configured — an
+/// insert would overwrite that token's role (e.g. demote the operator token to
+/// the registrar's routes), so the existing mapping always wins.
+fn insert_registrar_token(store: &mut FxHashMap<String, AuthPrincipal>, value: Option<String>) {
+    let Some(token) = value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    if token.len() < REGISTRAR_TOKEN_MIN_LEN {
+        eprintln!( // secret-leak-ok: prints the env var NAME and a length constant, never the token value
+            "WARN: {REGISTRAR_TOKEN_ENV} is shorter than {REGISTRAR_TOKEN_MIN_LEN} characters; \
+             ignored (registrar token OFF)."
+        );
+        return;
+    }
+    if crate::helpers::principal_for_token(store, &token).is_some() {
+        eprintln!( // secret-leak-ok: prints the env var NAME and a length constant, never the token value
+            "WARN: {REGISTRAR_TOKEN_ENV} equals another configured API token; ignored \
+             (registrar token OFF, the other token keeps its role)."
+        );
+        return;
+    }
+    store.insert(token, AuthPrincipal::with_role(ApiRole::Registrar));
 }
 
 fn identity_claim_from_env(env_var: &str) -> Option<String> {
@@ -1423,6 +1458,7 @@ fn genesis_producer_members(
 const DEBUG_SEED_API_ENV: &str = "WRFCOIN_ENABLE_DEBUG_SEED_API";
 const MEMPOOL_MAX_SIZE_BYTES_ENV: &str = "WRFCOIN_MEMPOOL_MAX_SIZE_BYTES";
 const MEMPOOL_MAX_TXS_PER_SENDER_ENV: &str = "WRFCOIN_MEMPOOL_MAX_TXS_PER_SENDER";
+const MEMPOOL_MAX_ATTESTATIONS_PER_ORACLE_ENV: &str = "WRFCOIN_MEMPOOL_MAX_ATTESTATIONS_PER_ORACLE";
 const MEMPOOL_MAX_AGE_SECS_ENV: &str = "WRFCOIN_MEMPOOL_MAX_AGE_SECS";
 /// Seconds between two passes that age out pool entries older than the
 /// configured max age (`WRFCOIN_MEMPOOL_MAX_AGE_SECS`, default 4 h).
@@ -1614,7 +1650,7 @@ fn mempool_config_from_values(
 }
 
 fn mempool_config_from_env() -> Result<Config, String> {
-    mempool_config_from_values(
+    let mut config = mempool_config_from_values(
         // determinism-ok: startup-only node-local admission limits are copied into Config before the mempool is constructed
         std::env::var(MEMPOOL_MAX_SIZE_BYTES_ENV).ok().as_deref(),
         // determinism-ok: startup-only node-local admission limits are copied into Config before the mempool is constructed
@@ -1625,7 +1661,14 @@ fn mempool_config_from_env() -> Result<Config, String> {
         std::env::var(MEMPOOL_MAX_AGE_SECS_ENV).ok().as_deref(),
         // determinism-ok: startup-only node-local admission limits are copied into Config before the mempool is constructed
         std::env::var(MEMPOOL_MIN_FEE_RATE_ENV).ok().as_deref(),
-    )
+    )?;
+    config.mempool_max_attestations_per_oracle = parse_positive_mempool_override(
+        MEMPOOL_MAX_ATTESTATIONS_PER_ORACLE_ENV,
+        // determinism-ok: startup-only node-local admission limits are copied into Config before the mempool is constructed
+        std::env::var(MEMPOOL_MAX_ATTESTATIONS_PER_ORACLE_ENV).ok().as_deref(),
+        config.mempool_max_attestations_per_oracle,
+    )?;
+    Ok(config)
 }
 
 /// Whether the node-local debug seeding endpoint (`POST /debug/seed-account`)
@@ -2509,6 +2552,18 @@ async fn main() -> std::io::Result<()> {
             .collect();
 
         let identity = ChainIdentity::from_config();
+        if wrfcoin_shared_protocol::crypto::mainnet::matches(&identity.chain_id, &identity.network_id) {
+            let key = if chain_is_uncut {
+                // determinism-ok: writer input pinned before block 1 and checked against the committed metadata
+                std::env::var("WRFCOIN_GENESIS_SCHEDULE_GOVERNANCE_KEYS").ok()
+            } else {
+                genesis_metadata.iter().find(|(name, _)| name == "schedule_governance_keys")
+                    .map(|(_, key)| key.clone())
+            };
+            wrfcoin_shared_protocol::crypto::mainnet::pin_cut_governance(
+                key.ok_or_else(|| std::io::Error::other("missing mainnet genesis governance key"))?,
+            ).map_err(std::io::Error::other)?;
+        }
         // determinism-ok: startup checks this local request against durable genesis metadata, then installs the resolved process-wide version before replay or validation
         let configured = std::env::var(SIGNING_PROTOCOL_VERSION_ENV)
             .ok()
@@ -2635,6 +2690,13 @@ async fn main() -> std::io::Result<()> {
             let genesis_producers = genesis_producer_members().map_err(|e| {
                 std::io::Error::other(format!("genesis producer set config invalid (#2290): {e}"))
             })?;
+            if wrfcoin_shared_protocol::crypto::mainnet::matches(&declared_identity.chain_id, &declared_identity.network_id) {
+                let mut ids: Vec<_> = genesis_producers.iter().map(|p| p.producer_id.as_str()).collect();
+                ids.sort_unstable();
+                if ids != wrfcoin_shared_protocol::crypto::mainnet::PRODUCER_IDS {
+                    return Err(std::io::Error::other("mainnet requires the three genesis producer seats"));
+                }
+            }
             if !genesis_producers.is_empty() {
                 let n = genesis_producers.len();
                 chain.state.seed_genesis_producer_set(genesis_producers).map_err(|e| {
@@ -3210,8 +3272,53 @@ async fn main() -> std::io::Result<()> {
             "PRODUCER_NOT_AUTHORIZED_FOR_NEXT_BLOCK — {message}"
         ))
     })?;
+    // Retain a shared handle for `bft_finality_v1` vote signing so the BFT
+    // overlay reuses the node's exact producer signer (YubiKey / HSM / keyfile).
+    let producer_signer_for_bft = producer_signer.clone();
+    // Stage 2E: optionally pair the classical producer signer with a
+    // hardware-sealed ML-DSA-65/87 envelope when `WRFCOIN_PQ_SEALED_ENVELOPE`
+    // is configured. Fails closed if configured and unsealing fails.
+    let producer_hybrid_signer = if let Some(ref classical) = producer_signer {
+        match wrfcoin_shared_protocol::crypto::signer::hybrid::load_producer_hybrid_signer_from_env(
+            classical.clone(),
+        ) {
+            Ok(Some(hybrid)) => {
+                log::info!(
+                    "[producer-pq-signer] hardware-sealed hybrid signer ready: suite={:?} key_id={} provenance={}",
+                    hybrid.suite(),
+                    hybrid.tagged_public_key().key_id().to_hex(),
+                    hybrid.pq_provenance(),
+                );
+                Some(hybrid)
+            },
+            Ok(None) => None,
+            Err(err) => {
+                eprintln!(
+                    "FATAL: {} is set, but failed to unseal hybrid PQ producer signer: {err:#}",
+                    protocol_signer::env_vars::PRODUCER_PQ_SEALED_ENVELOPE,
+                );
+                std::process::exit(1);
+            },
+        }
+    // determinism-ok: startup configuration validation, never enters consensus verification or replay.
+    } else if std::env::var(protocol_signer::env_vars::PRODUCER_PQ_SEALED_ENVELOPE)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        eprintln!(
+            "FATAL: {} is set, but no classical producer signer is configured; hybrid PQ signing requires both",
+            protocol_signer::env_vars::PRODUCER_PQ_SEALED_ENVELOPE,
+        );
+        std::process::exit(1);
+    } else {
+        None
+    };
     if let Some(producer_signer) = producer_signer {
         pop_adapter.set_producer_signer(producer_signer).await;
+        // `producer_equivocation_v1`: the durable signing watermark lives in
+        // this node's database, so a restart or reorg can never make this
+        // producer sign two different blocks at one height.
+        pop_adapter.set_producer_signing_guard(Arc::new(storage.producer_signing_guard())).await;
     }
     // #2290 §R2 / P1-3: bind the coinbase recipient to this producer's member
     // payout address, so a block that would pay anyone else is refused locally
@@ -3248,6 +3355,8 @@ async fn main() -> std::io::Result<()> {
     // Cut inputs only: persisted block 1 is the verification reference.
     let mut cut_policy = std::collections::BTreeMap::new();
     for (env, key) in [
+        ("WRFCOIN_GENESIS_STATION_REGISTRAR_KEYS", wrfcoin_shared_protocol::crypto::mainnet::REGISTRAR_KEYS),
+        ("WRFCOIN_GENESIS_BOND_ADMISSION_KEYS", wrfcoin_shared_protocol::crypto::mainnet::ADMISSION_KEYS),
         ("WRFCOIN_GENESIS_NODE_SHARE_EPOCH_BLOCKS", wrfcoin_shared_protocol::crypto::chain_binding::GENESIS_NODE_EPOCH_KEY),
         ("WRFCOIN_GENESIS_NODE_SHARE_CHALLENGE_BLOCKS", wrfcoin_shared_protocol::crypto::chain_binding::GENESIS_NODE_CHALLENGE_KEY),
         ("WRFCOIN_GENESIS_FLAT_REWARD_BASE_UNITS", wrfcoin_shared_protocol::crypto::chain_binding::GENESIS_FLAT_REWARD_UNITS_KEY),
@@ -3336,6 +3445,22 @@ async fn main() -> std::io::Result<()> {
     let (finality_signal_tx, finality_signal_rx) =
         wrfcoin_shared_protocol::consensus::finality::finality_signal_channel();
 
+    // Seed raw BFT Prometheus gauges from persisted `META_FINALIZED_HEIGHT` at
+    // boot so a restarted node on a BFT-active chain immediately reports its
+    // restored finalized height and active status instead of flashing 0 until
+    // the next block finalizes. Remains strictly 0 while `bft_finality_v1` is
+    // unscheduled (`finalized_height() == 0`).
+    let restored_finalized_height = blockchain.finalized_height();
+    if restored_finalized_height > 0 {
+        wrfcoin_shared_protocol::monitoring::CORE_METRICS.mark_bft_finality_active();
+        wrfcoin_shared_protocol::monitoring::CORE_METRICS
+            .record_bft_advance(restored_finalized_height);
+        log::info!(
+            "Restored BFT finalized height from storage: height={restored_finalized_height} \
+             (bft_finality_active latched to 1)"
+        );
+    }
+
     // BFT finality gadget binding for inbound p2p vote/cert fan-out (#1388).
     //
     // The local gadget instance is intentionally unattached here — the
@@ -3396,6 +3521,38 @@ async fn main() -> std::io::Result<()> {
         Arc::new(derived)
     };
 
+    let bft_last_voted_init = match storage.load_bft_last_voted() {
+        Ok(Some((h, hash))) => {
+            log::info!(
+                "Loaded persisted BFT last-voted watermark: height={h} hash={} (bft_finality_v1)",
+                hex::encode(hash)
+            );
+            Some((h, hash))
+        },
+        Ok(None) => None,
+        Err(e) => {
+            log::error!(
+                "REFUSING TO START: failed to load persisted META_BFT_LAST_VOTED ({e}) — \
+                 refusing to boot without crash-safe anti-equivocation state."
+            );
+            return Err(std::io::Error::other(format!(
+                "failed to load META_BFT_LAST_VOTED: {e}"
+            )));
+        },
+    };
+    let bft_participation_bps = Arc::new(AtomicU64::new(0));
+    let tagged_bft_runtime = Arc::new(RwLock::new(
+        bft_runtime::BftFinalityRuntime::new(
+            wrfcoin_shared_protocol::crypto::domain_signing::signing_chain_id(),
+            wrfcoin_shared_protocol::crypto::domain_signing::signing_network_id(),
+            genesis_hash.as_deref(),
+            bft_last_voted_init,
+            producer_signer_for_bft,
+            bft_participation_bps.clone(),
+        )
+        .with_hybrid_signer(producer_hybrid_signer),
+    ));
+
     #[cfg(feature = "p2p")]
     let p2p_consumer_health = P2pConsumerHealth::new(p2p_event_rx.is_some());
 
@@ -3445,6 +3602,7 @@ async fn main() -> std::io::Result<()> {
         p2p_consumer_health: p2p_consumer_health.clone(),
         event_tx: websocket::new_event_channel().0,
         finality_signal_tx,
+        bft_participation_bps,
         #[cfg(feature = "p2p")]
         p2p: p2p_client,
         #[cfg(feature = "p2p")]
@@ -3710,6 +3868,48 @@ async fn main() -> std::io::Result<()> {
         p2p_bonded_fetch::spawn_bonded_fetch_server(requests, state.clone(), client);
     }
 
+    // Spawn background BFT vote-emitter task (`bft_finality_v1`, Slice 2).
+    // Strictly inert (zero signing, zero storage writes, zero P2P traffic)
+    // while `ConsensusFeature::BftFinalityV1` is unscheduled / inactive at tip
+    // height or while `state_diverged` is latched.
+    {
+        let bft_rt = tagged_bft_runtime.clone();
+        let state_for_bft = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if state_for_bft
+                    .state_diverged
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    continue;
+                }
+                let genesis_hex = state_for_bft.genesis_hash.get();
+                let outcome = {
+                    let mut rt = bft_rt.write().await;
+                    rt.maybe_cast_vote(
+                        &state_for_bft.blockchain,
+                        &state_for_bft.storage,
+                        genesis_hex.as_deref(),
+                        Some(&state_for_bft.finality_signal_tx),
+                    )
+                    .await
+                };
+                #[cfg(feature = "p2p")]
+                if let bft_runtime::VoteCastOutcome::Voted { vote, certificate } = outcome {
+                    bft_runtime::broadcast_tagged_vote(&state_for_bft.p2p, &vote);
+                    if let Some(cert) = certificate {
+                        bft_runtime::broadcast_tagged_certificate(&state_for_bft.p2p, &cert);
+                    }
+                }
+                #[cfg(not(feature = "p2p"))]
+                let _ = outcome;
+            }
+        });
+    }
+
     // Spawn P2P event consumer to process incoming blocks/transactions from peers.
     #[cfg(feature = "p2p")]
     if let Some(event_rx) = p2p_event_rx {
@@ -3720,6 +3920,7 @@ async fn main() -> std::io::Result<()> {
         let p2p = state.p2p.clone();
         let da_runtime = state.da_challenge_runtime.clone();
         let bft = bft_finality_for_p2p.clone();
+        let tagged_bft = Some(tagged_bft_runtime.clone());
         let fin_tx = Some(state.finality_signal_tx.clone());
         #[cfg(feature = "execution")]
         let forecast_task_assignments = state.forecast_task_assignments.clone();
@@ -3734,7 +3935,7 @@ async fn main() -> std::io::Result<()> {
         // makes the runtime gate exercisable in tests without env globals.
         let recovery_policy =
             wrfcoin_native_chain::p2p_divergence::StateDivergenceRecoveryPolicy::from_env();
-        let consumer = p2p_events::run_p2p_event_loop(
+        let consumer = p2p_events::run_p2p_event_loop_with_tagged_bft(
             event_rx,
             bc,
             mp,
@@ -3743,6 +3944,7 @@ async fn main() -> std::io::Result<()> {
             p2p,
             da_runtime,
             bft,
+            tagged_bft,
             fin_tx,
             #[cfg(feature = "execution")]
             forecast_task_assignments,
@@ -4242,6 +4444,8 @@ mod tests {
     mod node_share_slice6b;
     #[cfg(feature = "p2p")]
     mod producer_persist_3544;
+    #[cfg(feature = "p2p")]
+    mod mine_expected_parent;
     #[path = "reward_address_index.rs"]
     mod reward_address_index;
     #[path = "reward_history_newest.rs"]
@@ -4372,8 +4576,15 @@ mod tests {
     mod node_fraud_route;
     #[path = "security_key_route.rs"]
     mod security_key_route;
+    #[path = "tagged_key_route.rs"]
+    mod tagged_key_route;
     #[path = "forecast_late_score_route.rs"]
     mod forecast_late_score_route;
+    #[path = "nft_action_route.rs"]
+    mod nft_action_route;
+
+    #[path = "mainnet_station_settlement.rs"]
+    mod mainnet_station_settlement;
 
     #[cfg(unix)]
     #[path = "payout_signer_3499.rs"]
@@ -5403,6 +5614,7 @@ mod tests {
     const TEST_CONTRIBUTOR_TOKEN: &str = "test-contributor-token";
     const TEST_ORACLE_TOKEN: &str = "test-oracle-token";
     const TEST_READER_TOKEN: &str = "test-reader-token";
+    const TEST_REGISTRAR_TOKEN: &str = "test-registrar-token";
 
     /// Token-store tests mutate process-global env (`WRFCOIN_OPERATOR_TOKEN`
     /// and friends), so they take THE process-env lock.
@@ -5437,6 +5649,7 @@ mod tests {
             "WRFCOIN_READER_WALLET_ADDRESS",
             "WRFCOIN_READER_CONTRIBUTOR_ID",
             "WRFCOIN_READER_ORACLE_NODE_ID",
+            "WRFCOIN_REGISTRAR_TOKEN",
             "WRFCOIN_ALLOW_NO_AUTH",
         ] {
             std::env::remove_var(env_var);
@@ -5578,6 +5791,10 @@ mod tests {
         store.insert(
             TEST_READER_TOKEN.to_string(),
             AuthPrincipal::with_role(ApiRole::Reader),
+        );
+        store.insert(
+            TEST_REGISTRAR_TOKEN.to_string(),
+            AuthPrincipal::with_role(ApiRole::Registrar),
         );
         Arc::new(store)
     }
@@ -5775,6 +5992,7 @@ mod tests {
             p2p_consumer_health: P2pConsumerHealth::new(false),
             event_tx: websocket::new_event_channel().0,
             finality_signal_tx,
+            bft_participation_bps: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "p2p")]
             p2p: None,
             #[cfg(feature = "p2p")]
@@ -5894,6 +6112,7 @@ mod tests {
             p2p_consumer_health: P2pConsumerHealth::new(false),
             event_tx: websocket::new_event_channel().0,
             finality_signal_tx,
+            bft_participation_bps: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "p2p")]
             p2p: None,
             #[cfg(feature = "p2p")]
@@ -6008,6 +6227,7 @@ mod tests {
                 p2p_consumer_health: P2pConsumerHealth::new(false),
                 event_tx: websocket::new_event_channel().0,
                 finality_signal_tx,
+                bft_participation_bps: Arc::new(AtomicU64::new(0)),
                 #[cfg(feature = "p2p")]
                 p2p: None,
                 #[cfg(feature = "p2p")]
@@ -6098,6 +6318,7 @@ mod tests {
             p2p_consumer_health: P2pConsumerHealth::new(false),
             event_tx: websocket::new_event_channel().0,
             finality_signal_tx,
+            bft_participation_bps: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "p2p")]
             p2p: None,
             #[cfg(feature = "p2p")]
@@ -9105,6 +9326,39 @@ mod tests {
         .await;
         assert_eq!(mismatch_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
+        let reveal_request = || {
+            test::TestRequest::post()
+                .uri("/transactions/contribution/reveal")
+                .insert_header(("Authorization", format!("Bearer {TEST_CONTRIBUTOR_TOKEN}")))
+                .set_json(json!({
+                    "contributor": contributor,
+                    "station_id": station_id,
+                    "payload": payload,
+                    "nonce": nonce,
+                    "commit_hash": valid_commit_hash,
+                    "timestamp": timestamp
+                }))
+                .to_request()
+        };
+        // A matching reveal for a commit that is neither on chain nor pending
+        // is refused by the mempool.
+        let unknown_commit_resp = test::call_service(&app, reveal_request()).await;
+        assert_eq!(unknown_commit_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.mempool.read().await.size(), 0);
+
+        state.blockchain.write().await.state.pending_commits.insert(
+            valid_commit_hash.clone(),
+            wrfcoin_shared_protocol::contributions::commit_reveal::CommitRecord {
+                commit_id: valid_commit_hash.clone(),
+                station_id: station_id.to_string(),
+                contribution_type: "contribution".to_string(),
+                provenance_class: Default::default(),
+                committed_at: 1,
+                commit_expires_at: u64::MAX,
+                reveal_expires_at: u64::MAX,
+            },
+        );
+
         let valid_resp = test::call_service(
             &app,
             test::TestRequest::post()
@@ -10489,7 +10743,7 @@ mod tests {
         if crate::helpers::test_env::isolated_chain_domain(
             "tests::transactions_submit_rate_limit_returns_429_with_retry_after",
             "wrfcoin-main",
-            "mainnet",
+            "dev",
             "0x2727272727272727272727272727272727272727",
             "none",
         ) {
@@ -10580,7 +10834,7 @@ mod tests {
         if crate::helpers::test_env::isolated_chain_domain(
             "tests::transactions_submit_accepts_passkey_transfer_only_once_active_at_next_height",
             "wrfcoin-main",
-            "mainnet",
+            "dev",
             "0x3400340034003400340034003400340034003400",
             "none",
         ) {
@@ -10683,7 +10937,7 @@ mod tests {
         if crate::helpers::test_env::isolated_chain_domain(
             "tests::transactions_submit_accepts_sponsorship_only_once_paymaster_active_at_next_height",
             "wrfcoin-main",
-            "mainnet",
+            "dev",
             "0x1101110111011101110111011101110111011101",
             "none",
         ) {
@@ -10781,7 +11035,7 @@ mod tests {
         if crate::helpers::test_env::isolated_chain_domain(
             "tests::transactions_submit_declares_and_enforces_the_transfer_fee_at_next_height",
             "wrfcoin-main",
-            "mainnet",
+            "dev",
             "0x1101110111011101110111011101110111011101",
             "none",
         ) {
@@ -11837,7 +12091,7 @@ mod tests {
         if crate::helpers::test_env::isolated_chain_domain(
             "tests::mine_block_applies_explicit_transparent_opt_out_transfer",
             "wrfcoin-main",
-            "mainnet",
+            "dev",
             "0x2727272727272727272727272727272727272727",
             "none",
         ) {
@@ -13055,6 +13309,47 @@ mod tests {
 
         /// Privacy POST endpoints paired with minimally valid JSON bodies.
         fn privacy_post_endpoints_with_bodies() -> Vec<(&'static str, serde_json::Value)> {
+            all_privacy_post_endpoints_with_bodies()
+                .into_iter()
+                .filter(|(path, _)| {
+                    cfg!(feature = "privacy-server-keys") || !CUSTODY_ROUTES.contains(path)
+                })
+                .collect()
+        }
+
+        /// Routes that hold or use private keys on the node: compiled only
+        /// with `privacy-server-keys`.
+        const CUSTODY_ROUTES: [&str; 5] = [
+            "/privacy/keys/register",
+            "/privacy/stealth-keys/generate",
+            "/privacy/stealth-address/create",
+            "/privacy/ring-signature/create",
+            "/privacy/payload/decrypt",
+        ];
+
+        #[cfg(not(feature = "privacy-server-keys"))]
+        #[actix_web::test]
+        async fn key_custody_routes_absent_by_default() {
+            let state = test_state(None);
+            let app = test::init_service(test_app(state.clone())).await;
+            for (endpoint, body) in all_privacy_post_endpoints_with_bodies() {
+                if !CUSTODY_ROUTES.contains(&endpoint) {
+                    continue;
+                }
+                let resp = test::call_service(
+                    &app,
+                    test::TestRequest::post()
+                        .uri(endpoint)
+                        .insert_header(("Authorization", format!("Bearer {TEST_CONTRIBUTOR_TOKEN}"))) // secret-leak-ok: a test-only constant token, never a real credential
+                        .set_json(&body)
+                        .to_request(),
+                )
+                .await;
+                assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{endpoint} must not be served");
+            }
+        }
+
+        fn all_privacy_post_endpoints_with_bodies() -> Vec<(&'static str, serde_json::Value)> {
             vec![
                 ("/privacy/stealth-keys/generate", json!({})),
                 (
@@ -13189,6 +13484,7 @@ mod tests {
             }
         }
 
+        #[cfg(feature = "privacy-server-keys")]
         #[actix_web::test]
         async fn privacy_stealth_keys_generate_succeeds_with_auth() {
             let state = test_state(None);
@@ -13206,6 +13502,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK);
         }
 
+        #[cfg(feature = "privacy-server-keys")]
         #[actix_web::test]
         async fn privacy_key_register_returns_key_id() {
             let state = test_state(None);
@@ -13232,6 +13529,7 @@ mod tests {
             );
         }
 
+        #[cfg(feature = "privacy-server-keys")]
         #[actix_web::test]
         async fn ring_signature_create_uses_key_id_not_raw_private_key() {
             let state = test_state(None);
@@ -13274,6 +13572,7 @@ mod tests {
             assert_ne!(resp.status(), StatusCode::NOT_FOUND);
         }
 
+        #[cfg(feature = "privacy-server-keys")]
         #[actix_web::test]
         async fn ring_signature_create_rejects_unknown_key_id() {
             let state = test_state(None);
@@ -13295,6 +13594,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         }
 
+        #[cfg(feature = "privacy-server-keys")]
         #[actix_web::test]
         async fn ring_signature_api_signs_binary_canonical_preimages_2121() {
             let state = test_state(None);
@@ -13360,6 +13660,7 @@ mod tests {
             assert_eq!(verify_body["valid"], true);
         }
 
+        #[cfg(feature = "privacy-server-keys")]
         #[actix_web::test]
         async fn payload_decrypt_uses_key_id() {
             let state = test_state(None);
@@ -15792,6 +16093,55 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn opaque_chain_id_crosses_native_boundaries() {
+        use wrfcoin_cli::forecast_receipt::binding_from_env;
+        use wrfcoin_p2p::{genesis_handshake::GenesisHandshakeMessage, P2pConfig};
+        use wrfcoin_shared_protocol::{
+            blockchain::transaction::transparent_transfer_authorization_message,
+            crypto::{chain_binding::ChainIdentity, domain_signing::declared_chain_identity},
+        };
+
+        if crate::helpers::test_env::isolated_chain_domain(
+            "tests::opaque_chain_id_crosses_native_boundaries", "001", "mainnet", "", "",
+        ) {
+            return;
+        }
+
+        let declared = declared_chain_identity().unwrap();
+        assert_eq!(declared.chain_id, "001");
+        let genesis = ChainIdentity::from_genesis_metadata([
+            ("chain_id", "001"), ("network_id", "mainnet"),
+        ]).unwrap();
+        assert_eq!(ChainIdentity::active(), &genesis);
+
+        let app = test::init_service(test_app(test_state(None))).await;
+        let info: serde_json::Value = test::call_and_read_body_json(
+            &app, test::TestRequest::get().uri("/network/info").to_request(),
+        ).await;
+        assert_eq!(info["chain_id"].as_str(), Some("001"));
+        assert_eq!(info["network_id"].as_str(), Some("mainnet"));
+
+        let config = P2pConfig::default();
+        let hello = GenesisHandshakeMessage::new(
+            config.network_id, config.chain_id, "ab".repeat(32), 2,
+        );
+        let peer = GenesisHandshakeMessage::from_bytes(&hello.to_bytes().unwrap()).unwrap();
+        assert_eq!(peer.chain_id, "001");
+        hello.verify_match(&peer).unwrap();
+        let other = GenesisHandshakeMessage { chain_id: "1".into(), ..peer };
+        assert!(hello.verify_match(&other).is_err());
+
+        let binding = binding_from_env("001", "mainnet").unwrap();
+        assert_eq!(binding.chain_id(), "001");
+        assert!(binding_from_env("1", "mainnet").is_err());
+
+        // Independent length-prefixed bytes, not another call to the encoder.
+        let wallet = transparent_transfer_authorization_message("from", "to", 9, 1);
+        let domain = b"\x03\0\0\x00001\x07\0\0\0mainnet";
+        assert!(wallet.windows(domain.len()).any(|bytes| bytes == domain));
+    }
+
+    #[actix_web::test]
     async fn network_info_includes_network_id_and_chain_id() {
         let state = test_state(None);
         let app = test::init_service(test_app(state.clone())).await;
@@ -16087,7 +16437,7 @@ mod tests {
             &app,
             test::TestRequest::get()
                 .uri("/metrics")
-                .insert_header(("Authorization", format!("Bearer {TEST_READER_TOKEN}")))
+                .insert_header(("Authorization", format!("Bearer {TEST_READER_TOKEN}")))  // secret-leak-ok: fixed test reader token in a cfg(test) request
                 .to_request(),
         )
         .await;
@@ -17903,6 +18253,65 @@ mod tests {
         assert_eq!(body["state_root_hex"], expected_root);
     }
 
+    /// The list carries each station's hardware model, owner-ledger suspension
+    /// and the registrar ceiling slot it holds by the chain's own rule, so the
+    /// station registrar counts its soft ceilings exactly as the chain does.
+    #[actix_web::test]
+    async fn station_list_carries_the_registrar_ceiling_slot() {
+        use wrfcoin_shared_protocol::blockchain::station_owner::StationOwnerLedgerEntry;
+        use wrfcoin_shared_protocol::station_registry::ContributionProvenanceClass;
+        let state = test_state(None);
+        {
+            let mut blockchain = state.blockchain.write().await;
+            blockchain.height = 150;
+            for (id, model, active) in [
+                ("mob-a", "phone-barometer", true),
+                ("mob-b", "phone-barometer", true),
+                ("mob-c", "phone-barometer", false),
+                ("mob-d", "Ambient WS-2902", true),
+                ("pws-a", "personal-weather-station", true),
+            ] {
+                let mut station = canonical_station_2780(
+                    "0x465230af3383c16d024c5f4b87ed2d1b595be148",
+                    ContributionProvenanceClass::Real,
+                    active,
+                );
+                station.station_id = id.to_string();
+                station.hardware_model = model.to_string();
+                blockchain
+                    .apply_state_transition(StateTransition::ApplyStationRegistration { station })
+                    .expect("canonical station transition should apply");
+            }
+            blockchain.state.station_owner_ledger.insert(
+                "mob-b".to_string(),
+                StationOwnerLedgerEntry { owner_deactivated: true, ..Default::default() },
+            );
+        }
+        let app = test::init_service(test_app(state)).await;
+        let (status, body) = get_station_list_3342!(
+            &app,
+            "/transactions/station/registrations",
+            Some(TEST_OPERATOR_TOKEN), // secret-leak-ok: a test-only constant token, never a real credential
+        );
+        assert_eq!(status, StatusCode::OK);
+        let rows = body["stations"].as_array().expect("stations array");
+        let row = |id: &str| rows.iter().find(|r| r["station_id"] == id).expect("row").clone();
+        assert_eq!(row("mob-a")["hardware_model"], "phone-barometer");
+        assert_eq!(row("mob-a")["owner_suspended"], false);
+        assert_eq!(row("mob-a")["ceiling_slot"], "phone");
+        // Registry-active but owner-deactivated: no slot.
+        assert_eq!(row("mob-b")["is_active"], true);
+        assert_eq!(row("mob-b")["owner_suspended"], true);
+        assert!(row("mob-b")["ceiling_slot"].is_null());
+        assert!(row("mob-b").get("ceiling_slot").is_some(), "always present, null when no slot");
+        // Inactive: no slot.
+        assert!(row("mob-c")["ceiling_slot"].is_null());
+        // A mob- id on another model: no slot.
+        assert_eq!(row("mob-d")["hardware_model"], "Ambient WS-2902");
+        assert!(row("mob-d")["ceiling_slot"].is_null());
+        assert_eq!(row("pws-a")["ceiling_slot"], "web");
+    }
+
     /// #3342: keyset pagination walks the registry exactly once.
     #[actix_web::test]
     async fn station_list_paginates_by_keyset_3342() {
@@ -18003,6 +18412,66 @@ mod tests {
                     !wire.contains("10.12") && !wire.contains("20.65"),
                     "{role}: finer than 0.1 degree must not reach a non-operator"
                 );
+            }
+        }
+    }
+
+    /// Exact registered elevation (#3285) plus the public 0.1 degree cell
+    /// narrows a station to one contour line, so the pending surface gives it
+    /// only to the node operator and the attester (Oracle role), which
+    /// recomputes sea-level pressure against it. Reader, Contributor and the
+    /// registrar's scoped token get `null`, as on the per-station read.
+    #[actix_web::test]
+    async fn pending_attestations_give_exact_elevation_only_to_the_operator_and_oracle() {
+        let state = test_state(None);
+        // PWS-A is seeded from canonical_station_2780: elevation 350 m.
+        seed_station_list_3342(&state, &["PWS-A"]).await;
+        let station_id = "PWS-A";
+        let nonce = "elevation-roles-nonce";
+        let timestamp = 1_700_000_000_i64;
+        let data = json!({ "pressure_hpa": 1001.5 });
+        let commit_id =
+            Transaction::compute_commit_id(&data, nonce, station_id, timestamp, "weather_observation");
+        let mut reveal = age_test_entry("elevation-roles-reveal");
+        reveal.tx_type = TransactionType::ContributionReveal;
+        reveal.sender_address = Address::new([0x5c; 20]);
+        reveal.data = Some(
+            json!({
+                "commit_id": commit_id,
+                "station_id": station_id,
+                "timestamp": timestamp,
+                "contribution_type": "weather_observation",
+                "data": data,
+                "nonce": nonce,
+            })
+            .to_string(),
+        );
+        reveal.set_id();
+        state.mempool.write().await.add_transaction(reveal).expect("reveal admitted");
+        let app = test::init_service(test_app(state)).await;
+
+        let cases: [(&str, &str, bool); 5] = [
+            ("reader", TEST_READER_TOKEN, false), // secret-leak-ok: test-only constant token
+            ("contributor", TEST_CONTRIBUTOR_TOKEN, false), // secret-leak-ok: test-only constant token
+            ("registrar", TEST_REGISTRAR_TOKEN, false), // secret-leak-ok: test-only constant token
+            ("oracle", TEST_ORACLE_TOKEN, true), // secret-leak-ok: test-only constant token
+            ("operator", TEST_OPERATOR_TOKEN, true), // secret-leak-ok: test-only constant token
+        ];
+        for (role, token, exact) in cases {
+            let (status, body) =
+                get_station_list_3342!(&app, "/transactions/oracle/pending", Some(token));
+            assert_eq!(status, StatusCode::OK, "{role}");
+            let entry = body["observations"]
+                .as_array()
+                .expect("observations array")
+                .iter()
+                .find(|o| o["station_id"] == station_id)
+                .cloned()
+                .unwrap_or_else(|| panic!("{role}: the reveal must be listed"));
+            if exact {
+                assert_eq!(entry["elevation_meters"], 350.0, "{role}: {entry}");
+            } else {
+                assert!(entry["elevation_meters"].is_null(), "{role}: {entry}");
             }
         }
     }
@@ -18196,8 +18665,9 @@ mod tests {
         );
         assert_eq!(body["provenance_class"], "real");
         assert_eq!(body["is_active"], true);
-        // #3285: the registered elevation, for the collectors' sea-level key.
-        assert_eq!(body["elevation_meters"], 350.0);
+        // #3285: the registered elevation is the operator's only (see
+        // canonical_station_reader_gives_exact_elevation_to_the_operator_only).
+        assert!(body["elevation_meters"].is_null(), "{body}");
         assert_eq!(body["observed_at_height"], 150);
         assert_eq!(body["settled_height"], 120);
         assert_eq!(body["state_root_hex"], expected_root);
@@ -18409,6 +18879,53 @@ mod tests {
         assert_eq!(body["error"]["code"], "OWNER_TX_FEATURE_NOT_ACTIVE");
     }
 
+    /// Exact elevation plus the public 0.1 degree cell narrows a station to
+    /// one contour line, so the per-station read gives it to the node
+    /// operator's token only; Reader and the registrar's scoped token get
+    /// `null`, as on the station list.
+    #[actix_web::test]
+    async fn canonical_station_reader_gives_exact_elevation_to_the_operator_only() {
+        use wrfcoin_shared_protocol::station_registry::ContributionProvenanceClass;
+
+        let state = test_state(None);
+        {
+            let mut blockchain = state.blockchain.write().await;
+            blockchain
+                .apply_state_transition(StateTransition::ApplyStationRegistration {
+                    station: canonical_station_2780(
+                        "0x465230af3383c16d024c5f4b87ed2d1b595be148",
+                        ContributionProvenanceClass::Real,
+                        true,
+                    ),
+                })
+                .expect("canonical station transition should apply");
+        }
+        let app = test::init_service(test_app(state)).await;
+        for (token, expect_exact) in [
+            (TEST_OPERATOR_TOKEN, true),
+            (TEST_READER_TOKEN, false),
+            (TEST_REGISTRAR_TOKEN, false),
+            (TEST_ORACLE_TOKEN, false),
+        ] {
+            let response = test::call_service(
+                &app,
+                test::TestRequest::get()
+                    .uri("/transactions/station/registrations/PWS-EXAMPLE-AMBIENT-01")
+                    .insert_header(("Authorization", format!("Bearer {token}"))) // secret-leak-ok: a test-only constant token, never a real credential
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{token}"); // secret-leak-ok: the role name of a test-only constant token
+            let body: serde_json::Value = test::read_body_json(response).await;
+            assert_eq!(body["station_id"], "PWS-EXAMPLE-AMBIENT-01", "{token}"); // secret-leak-ok: the role name of a test-only constant token
+            if expect_exact {
+                assert_eq!(body["elevation_meters"], 350.0, "{token}: {body}"); // secret-leak-ok: the role name of a test-only constant token
+            } else {
+                assert!(body["elevation_meters"].is_null(), "{token}: {body}"); // secret-leak-ok: the role name of a test-only constant token
+            }
+        }
+    }
+
     /// #3285: a station registered without an elevation reports `null`, so
     /// a collector submits no sea-level pressure key rather than guessing.
     #[actix_web::test]
@@ -18433,7 +18950,7 @@ mod tests {
             &app,
             test::TestRequest::get()
                 .uri("/transactions/station/registrations/PWS-EXAMPLE-AMBIENT-01")
-                .insert_header(("Authorization", format!("Bearer {TEST_READER_TOKEN}"))) // secret-leak-ok: a test-only constant token, never a real credential
+                .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}"))) // secret-leak-ok: a test-only constant token, never a real credential
                 .to_request(),
         )
         .await;
@@ -18995,5 +19512,383 @@ mod tests {
         .expect("serve must not wait on a shutdown task that never started");
         assert!(served.is_ok());
         assert_eq!(outcome, None);
+    }
+
+    // -----------------------------------------------------------------------
+    // The registrar's scoped token (WRFCOIN_REGISTRAR_TOKEN, ApiRole::Registrar)
+    // -----------------------------------------------------------------------
+
+    /// Every (method, path) literally registered in `routes/mod.rs`, nested
+    /// scope prefixes applied. Read from the source so a route added later is
+    /// swept too; the caller asserts a floor so a blind parse cannot pass.
+    fn registrar_sweep_routes_from_source() -> Vec<(String, String)> {
+        let raw = include_str!("routes/mod.rs");
+        // Drop `//` comments (outside string literals) so parens in prose do
+        // not skew the depth count.
+        let mut src = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        let mut in_str = false;
+        while let Some(c) = chars.next() {
+            if in_str {
+                src.push(c);
+                if c == '\\' {
+                    if let Some(n) = chars.next() {
+                        src.push(n);
+                    }
+                } else if c == '"' {
+                    in_str = false;
+                }
+            } else if c == '/' && chars.peek() == Some(&'/') {
+                for n in chars.by_ref() {
+                    if n == '\n' {
+                        src.push('\n');
+                        break;
+                    }
+                }
+            } else {
+                if c == '"' {
+                    in_str = true;
+                }
+                src.push(c);
+            }
+        }
+        let b = src.as_bytes();
+        let read_str = |at: usize| -> Option<(String, usize)> {
+            let mut i = at;
+            while i < b.len() && (b[i] as char).is_whitespace() {
+                i += 1;
+            }
+            if b.get(i) != Some(&b'"') {
+                return None;
+            }
+            let end = src[i + 1..].find('"')? + i + 1;
+            Some((src[i + 1..end].to_string(), end + 1))
+        };
+        let read_method = |at: usize| -> Option<String> {
+            let rest = src[at..].trim_start();
+            let rest = rest.strip_prefix("web::")?;
+            let name: String = rest.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+            matches!(name.as_str(), "get" | "post" | "put" | "delete" | "patch")
+                .then(|| name.to_ascii_uppercase())
+        };
+        let mut routes = Vec::new();
+        let mut depth: i64 = 0;
+        let mut scopes: Vec<(String, i64)> = Vec::new();
+        let mut resource: Option<(String, i64)> = None;
+        let mut in_str = false;
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if in_str {
+                if c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            let rest = &src[i..];
+            let prefix = || scopes.iter().map(|(p, _)| p.as_str()).collect::<String>();
+            if rest.starts_with("web::scope(") {
+                if let Some((p, _)) = read_str(i + "web::scope(".len()) {
+                    if !p.is_empty() {
+                        scopes.push((p, depth));
+                    }
+                }
+            } else if rest.starts_with("web::resource(") {
+                if let Some((p, _)) = read_str(i + "web::resource(".len()) {
+                    resource = Some((format!("{}{}", prefix(), p), depth));
+                }
+            } else if rest.starts_with(".route(") {
+                let at = i + ".route(".len();
+                if let Some((p, after)) = read_str(at) {
+                    let after_comma = src[after..].trim_start().strip_prefix(',').map(|r| src.len() - r.len());
+                    if let Some(m) = after_comma.and_then(read_method) {
+                        routes.push((m, format!("{}{}", prefix(), p)));
+                    }
+                } else if let (Some(m), Some((p, d))) = (read_method(at), resource.as_ref()) {
+                    if *d == depth {
+                        routes.push((m, p.clone()));
+                    }
+                }
+            }
+            match c {
+                b'"' => in_str = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    while scopes.last().is_some_and(|(_, d)| depth < *d) {
+                        scopes.pop();
+                    }
+                    if resource.as_ref().is_some_and(|(_, d)| depth < *d) {
+                        resource = None;
+                    }
+                },
+                _ => {},
+            }
+            i += 1;
+        }
+        routes.sort();
+        routes.dedup();
+        routes
+    }
+
+    /// A concrete URI for a route pattern: every `{param}` becomes `PWS-A`.
+    fn registrar_sweep_uri(pattern: &str) -> String {
+        let mut out = String::new();
+        let mut in_param = false;
+        for c in pattern.chars() {
+            match (in_param, c) {
+                (false, '{') => {
+                    in_param = true;
+                    out.push_str("PWS-A");
+                },
+                (true, '}') => in_param = false,
+                (true, _) => {},
+                (false, c) => out.push(c),
+            }
+        }
+        out
+    }
+
+    macro_rules! registrar_sweep_call {
+        ($app:expr, $method:expr, $uri:expr, $token:expr, $body:expr $(,)?) => {{
+            let method: &str = $method;
+            let uri: &str = $uri;
+            let token: Option<&str> = $token;
+            let body: &str = $body;
+            let method = actix_web::http::Method::from_bytes(method.as_bytes()).expect("method");
+            let mut request = test::TestRequest::default().method(method).uri(uri);
+            if let Some(token) = token {
+                request = request.insert_header(("Authorization", format!("Bearer {token}"))); // secret-leak-ok: test-only constant tokens, never a real credential
+            }
+            if !body.is_empty() {
+                request = request
+                    .insert_header(("content-type", "application/json"))
+                    .set_payload(body.to_string());
+            }
+            let call = test::call_service($app, request.to_request());
+            match tokio::time::timeout(std::time::Duration::from_secs(20), call).await {
+                Ok(response) => response.status(),
+                Err(_) => panic!("{uri} did not answer within 20 s"),
+            }
+        }};
+    }
+
+    /// The registrar token is admitted on each of its routes: past auth (never
+    /// 401/403), and on the reads, a real answer.
+    #[actix_web::test]
+    async fn registrar_token_is_admitted_on_exactly_its_routes() {
+        let state = test_state(None);
+        seed_station_list_3342(&state, &["PWS-A"]).await;
+        let app = test::init_service(test_app(state)).await;
+        let reg = Some(TEST_REGISTRAR_TOKEN); // secret-leak-ok: test-only constant token
+
+        let list = registrar_sweep_call!(&app, "GET", "/transactions/station/registrations?limit=1000", reg, "");
+        assert_eq!(list, StatusCode::OK, "station list");
+        let one = registrar_sweep_call!(&app, "GET", "/transactions/station/registrations/PWS-A", reg, "");
+        assert_eq!(one, StatusCode::OK, "one station");
+        let ledger = registrar_sweep_call!(&app, "GET", "/transactions/station/registrations/PWS-NEW/owner-ledger", reg, "");
+        assert!(
+            ledger != StatusCode::UNAUTHORIZED && ledger != StatusCode::FORBIDDEN,
+            "owner ledger must pass auth, got {ledger}"
+        );
+        let pending = registrar_sweep_call!(&app, "GET", "/transactions/oracle/pending?limit=1", reg, "");
+        assert_eq!(pending, StatusCode::OK, "oracle pending");
+        // An empty batch passes auth and is then refused for its content (422),
+        // where a Reader is refused at auth (403).
+        let empty = r#"{"chain_id":"x","network_id":"y","transactions":[]}"#;
+        let submit = registrar_sweep_call!(&app, "POST", "/transactions/station/registrations", reg, empty);
+        assert_eq!(submit, StatusCode::UNPROCESSABLE_ENTITY, "submit passes auth");
+        let reader_submit = registrar_sweep_call!(
+            &app, "POST", "/transactions/station/registrations", Some(TEST_READER_TOKEN), empty, // secret-leak-ok: test-only constant token
+        );
+        assert_eq!(reader_submit, StatusCode::FORBIDDEN, "a Reader still may not submit");
+        // The registrar needs this one too; it takes no token at all.
+        let info = registrar_sweep_call!(&app, "GET", "/network/info", reg, "");
+        assert_eq!(info, StatusCode::OK, "network info");
+    }
+
+    /// Off its routes the registrar token is worth nothing: wherever an
+    /// anonymous caller is refused for lack of a token (401), it is refused
+    /// (403); and it never gets a success an anonymous caller would not.
+    /// Swept over every route registered in routes/mod.rs.
+    #[actix_web::test]
+    async fn registrar_token_is_refused_on_every_other_route() {
+        let state = test_state(None);
+        seed_station_list_3342(&state, &["PWS-A"]).await;
+        let app = test::init_service(test_app(state)).await;
+        let routes = registrar_sweep_routes_from_source();
+        assert!(routes.len() >= 150, "route parse looks blind: {} routes", routes.len());
+        for allowed in crate::helpers::REGISTRAR_ROUTES {
+            assert!(
+                crate::helpers::registrar_path_allowed(allowed.0, &registrar_sweep_uri(allowed.1)),
+                "the rate limiter's path matcher must admit {allowed:?}"
+            );
+            assert!(
+                routes.iter().any(|(m, p)| m == allowed.0 && p == allowed.1),
+                "REGISTRAR_ROUTES names {allowed:?}, which routes/mod.rs does not register"
+            );
+        }
+        for budget_only in crate::helpers::REGISTRAR_BUDGET_ONLY_ROUTES {
+            assert!(
+                routes.iter().any(|(m, p)| m == budget_only.0 && p == budget_only.1),
+                "REGISTRAR_BUDGET_ONLY_ROUTES names {budget_only:?}, which routes/mod.rs does not register"
+            );
+        }
+        let mut refused = 0;
+        let mut swept = 0;
+        for (method, pattern) in &routes {
+            if crate::helpers::REGISTRAR_ROUTES
+                .iter()
+                .any(|(m, p)| *m == method.as_str() && *p == pattern.as_str())
+            {
+                continue;
+            }
+            swept += 1;
+            let uri = registrar_sweep_uri(pattern);
+            assert!(
+                !crate::helpers::registrar_path_allowed(method, &uri),
+                "{method} {pattern}: the rate limiter's path matcher must agree with REGISTRAR_ROUTES"
+            );
+            let body = if method == "GET" { "" } else { "{}" };
+            let anon = registrar_sweep_call!(&app, method, &uri, None, body);
+            let reg = registrar_sweep_call!(&app, method, &uri, Some(TEST_REGISTRAR_TOKEN), body); // secret-leak-ok: test-only constant token
+            if anon == StatusCode::UNAUTHORIZED {
+                assert_eq!(reg, StatusCode::FORBIDDEN, "{method} {pattern}: registrar must be refused");
+                refused += 1;
+            } else {
+                assert!(
+                    !reg.is_success() || anon.is_success(),
+                    "{method} {pattern}: registrar got {reg} where anonymous got {anon}"
+                );
+            }
+        }
+        // The sweep must actually reach the role checks, not just 404s.
+        assert!(refused >= 40, "only {refused} of {swept} routes refused anonymous callers");
+    }
+
+    /// A direct check of the gate on routes the sweep cannot reach with a `{}`
+    /// body (typed JSON extraction runs before the handler): every required
+    /// role is refused off the list.
+    #[actix_web::test]
+    async fn require_role_refuses_registrar_off_list_for_every_required_role() {
+        let state = test_state(None);
+        for required in [ApiRole::Reader, ApiRole::Contributor, ApiRole::Oracle, ApiRole::Operator, ApiRole::Registrar] {
+            let req = test::TestRequest::get()
+                .uri("/node/shutdown")
+                .insert_header(("Authorization", format!("Bearer {TEST_REGISTRAR_TOKEN}"))) // secret-leak-ok: test-only constant token
+                .to_http_request();
+            let refused = crate::helpers::require_role(&req, &state, required)
+                .expect_err("off-list route must refuse the registrar token");
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "required {required}");
+        }
+    }
+
+    /// The registrar reads the station list on the public 0.1 degree grid with
+    /// no elevation; the operator still gets the exact location.
+    #[actix_web::test]
+    async fn registrar_station_list_is_coarse_operator_list_is_exact() {
+        let state = test_state(None);
+        seed_station_list_3342(&state, &["PWS-A"]).await;
+        let app = test::init_service(test_app(state)).await;
+        let (status, body) = get_station_list_3342!(
+            &app,
+            "/transactions/station/registrations",
+            Some(TEST_REGISTRAR_TOKEN), // secret-leak-ok: test-only constant token
+        );
+        assert_eq!(status, StatusCode::OK);
+        let row = &body["stations"][0];
+        assert_eq!(row["latitude"], 10.1);
+        assert_eq!(row["longitude"], 20.7);
+        assert!(row["elevation_meters"].is_null());
+        assert_eq!(row["is_active"], true);
+        assert_eq!(row["owner_address"], "0x465230af3383c16d024c5f4b87ed2d1b595be148");
+        let (status, body) = get_station_list_3342!(
+            &app,
+            "/transactions/station/registrations",
+            Some(TEST_OPERATOR_TOKEN), // secret-leak-ok: test-only constant token
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["stations"][0]["latitude"], 10.123456);
+        assert_eq!(body["stations"][0]["elevation_meters"], 350.0);
+    }
+
+    /// The operator token is unchanged: still admitted on the registrar's
+    /// routes and on operator-only routes off that list.
+    #[actix_web::test]
+    async fn operator_token_unchanged_by_registrar_role() {
+        let state = test_state(None);
+        seed_station_list_3342(&state, &["PWS-A"]).await;
+        let app = test::init_service(test_app(state)).await;
+        let op = Some(TEST_OPERATOR_TOKEN); // secret-leak-ok: test-only constant token
+        let empty = r#"{"chain_id":"x","network_id":"y","transactions":[]}"#;
+        assert_eq!(registrar_sweep_call!(&app, "GET", "/transactions/station/registrations", op, ""), StatusCode::OK);
+        assert_eq!(registrar_sweep_call!(&app, "POST", "/transactions/station/registrations", op, empty), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(registrar_sweep_call!(&app, "GET", "/network/audit-log", op, ""), StatusCode::OK);
+        assert_eq!(
+            registrar_sweep_call!(&app, "GET", "/network/audit-log", Some(TEST_REGISTRAR_TOKEN), ""), // secret-leak-ok: test-only constant token
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// Unset = no registrar token. Set = one Registrar principal. Too short, or
+    /// equal to a configured token = ignored, and the other token keeps its role.
+    #[tokio::test]
+    async fn registrar_token_env_is_off_when_unset_and_never_overrides_another_token() {
+        let operator = "o".repeat(64);
+        let mut base = FxHashMap::default();
+        base.insert(operator.clone(), AuthPrincipal::with_role(ApiRole::Operator));
+
+        let mut store = base.clone();
+        insert_registrar_token(&mut store, None);
+        assert_eq!(store, base, "unset adds nothing");
+        insert_registrar_token(&mut store, Some("   ".to_string()));
+        assert_eq!(store, base, "blank adds nothing");
+        insert_registrar_token(&mut store, Some("short".to_string()));
+        assert_eq!(store, base, "a short token is ignored"); // secret-leak-ok: test-only constant tokens, never a real credential
+        insert_registrar_token(&mut store, Some(format!(" {operator} ")));
+        assert_eq!(store, base, "a copy of the operator token is ignored"); // secret-leak-ok: test-only constant tokens, never a real credential
+        assert_eq!(store.get(&operator).map(|p| p.role), Some(ApiRole::Operator));
+
+        let registrar = "r".repeat(64);
+        insert_registrar_token(&mut store, Some(registrar.clone()));
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.get(&registrar), Some(&AuthPrincipal::with_role(ApiRole::Registrar)));
+        assert_eq!(store.get(&operator).map(|p| p.role), Some(ApiRole::Operator));
+    }
+
+    #[tokio::test]
+    async fn collect_token_store_reads_the_registrar_env() {
+        let _guard = token_store_env_lock();
+        clear_token_store_env();
+        let operator = format!("op-{:060}", fastrand::u64(..));
+        std::env::set_var("WRFCOIN_OPERATOR_TOKEN", &operator);
+        let unset = collect_token_store().expect("operator set"); // secret-leak-ok: test-only constant tokens, never a real credential
+        let registrar = format!("rg-{:060}", fastrand::u64(..));
+        std::env::set_var("WRFCOIN_REGISTRAR_TOKEN", &registrar);
+        let set = collect_token_store().expect("both set"); // secret-leak-ok: test-only constant tokens, never a real credential
+        clear_token_store_env();
+
+        assert_eq!(unset.len(), 1);
+        assert!(unset.values().all(|p| p.role != ApiRole::Registrar));
+        assert_eq!(set.len(), 2);
+        assert_eq!(set.get(&registrar).map(|p| p.role), Some(ApiRole::Registrar));
+        assert_eq!(set.get(&operator).map(|p| p.role), Some(ApiRole::Operator));
+    }
+
+    #[tokio::test]
+    async fn principal_lookup_is_exact() {
+        let store = test_token_store();
+        assert_eq!(crate::helpers::principal_for_token(&store, TEST_OPERATOR_TOKEN).map(|p| p.role), Some(ApiRole::Operator)); // secret-leak-ok: test-only constant tokens, never a real credential
+        assert!(crate::helpers::principal_for_token(&store, "test-operator-toke").is_none()); // secret-leak-ok: test-only constant tokens, never a real credential
+        assert!(crate::helpers::principal_for_token(&store, "test-operator-tokeN").is_none()); // secret-leak-ok: test-only constant tokens, never a real credential
+        assert!(crate::helpers::principal_for_token(&store, "").is_none()); // secret-leak-ok: test-only constant tokens, never a real credential
+        assert!(crate::helpers::token_bytes_eq(b"abc", b"abc")); // secret-leak-ok: test-only constant tokens, never a real credential
+        assert!(!crate::helpers::token_bytes_eq(b"abc", b"abd")); // secret-leak-ok: test-only constant tokens, never a real credential
+        assert!(!crate::helpers::token_bytes_eq(b"abc", b"abcd")); // secret-leak-ok: test-only constant tokens, never a real credential
     }
 }

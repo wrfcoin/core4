@@ -14,10 +14,12 @@
 //!
 //! None of these submit anything or read a feature schedule. The chain still
 //! refuses an admission co-sign until `bond_admission_key` is active.
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use clap::Args;
 use serde_json::{Value, json};
 use std::{io::Write, path::PathBuf};
+use super::hsm_args::Pkcs11SignerArgs;
+use super::node_deposit::bond_admission_keys;
 use wrfcoin_shared_protocol::{
     blockchain::transaction::Transaction,
     common::types::Address,
@@ -25,18 +27,22 @@ use wrfcoin_shared_protocol::{
     crypto::{
         chain_binding::{ChainIdentity, SigningProtocolVersion},
         domain_signing::verify_domain_for,
+        mainnet,
         signature::{PublicKey, Signature},
         signer::BlockSigner,
     },
-    governance::schedule_extension::bond_admission_keys,
 };
 
-use super::node_bond::{BondSignerRole, read_transaction, sign_packet};
+use super::node_bond::{
+    BondSignerRole, read_transaction, sign_packet, sign_packet_with_admission_keys,
+};
 
 /// Domain of the node's peer-identity signature in an admission request.
 pub const ADMISSION_PEER_DOMAIN: &[u8] = b"wrfcoin_bond_admission_peer_v1";
 /// The only network on which `admit` accepts a software admission key.
 pub const SOFTWARE_ADMISSION_NETWORK: &str = "testnet";
+/// Mainnet network identifier accepted with chain id `111` and a PKCS#11 HSM signer.
+pub const MAINNET_ADMISSION_NETWORK: &str = "mainnet";
 
 #[derive(Args)]
 pub struct AdmitArgs {
@@ -49,12 +55,27 @@ pub struct AdmitArgs {
     #[clap(long)]
     pub network_id: String,
     /// Owner-only file (Unix mode 0600; Windows: only your account) holding the
-    /// admission key's 32-byte ed25519 seed as hex. Testnet only. Without it,
-    /// only the check runs.
-    #[clap(long, requires = "out")]
+    /// admission key's 32-byte ed25519 seed as hex. Testnet only; mutually
+    /// exclusive with PKCS#11 HSM options. Without a signer, only the check runs.
+    #[clap(
+        long,
+        requires = "out",
+        conflicts_with_all = ["pkcs11_module", "token_label", "key_label", "pin_env"]
+    )]
     pub key_file: Option<PathBuf>,
+    /// Public full block-one JSON for offline mainnet (`111`) bond-admission
+    /// key verification against `--genesis-hash`. Optional when top-level
+    /// `--mainnet-block-one` + `--mainnet-block-hash` were supplied.
+    #[clap(long, requires = "genesis_hash")]
+    pub mainnet_block_one: Option<PathBuf>,
+    /// Independently obtained canonical block-1 hash (64 lowercase hex) for
+    /// `--mainnet-block-one`.
+    #[clap(long, requires = "mainnet_block_one")]
+    pub genesis_hash: Option<String>,
+    #[clap(flatten)]
+    pub hsm: Pkcs11SignerArgs,
     /// Write the co-signed packet to this new file; never overwrite.
-    #[clap(long, requires = "key_file")]
+    #[clap(long)]
     pub out: Option<PathBuf>,
 }
 
@@ -102,6 +123,30 @@ pub(crate) fn check(
     tx: &Transaction,
     identity: &ChainIdentity,
 ) -> Result<(NodeBondLifecycle, Value)> {
+    check_with_authority(tx, identity, None, None)
+}
+
+fn check_with_authority(
+    tx: &Transaction,
+    identity: &ChainIdentity,
+    mainnet_block_one: Option<&std::path::Path>,
+    expected_genesis_hash: Option<&str>,
+) -> Result<(NodeBondLifecycle, Value)> {
+    let is_mainnet = identity.network_id == MAINNET_ADMISSION_NETWORK;
+    if is_mainnet {
+        ensure!(
+            identity.chain_id == mainnet::CHAIN_ID,
+            "mainnet node bond admit requires --chain-id {}, not {}",
+            mainnet::CHAIN_ID,
+            identity.chain_id
+        );
+    } else if identity.chain_id == mainnet::CHAIN_ID {
+        bail!(
+            "chain id {} is reserved for --network-id {}",
+            mainnet::CHAIN_ID,
+            MAINNET_ADMISSION_NETWORK
+        );
+    }
     let p = NodeBondLifecycle::parse(tx)
         .ok_or_else(|| anyhow::anyhow!("invalid Node lifecycle transaction"))?;
     let a = &p.signed.authorization;
@@ -113,9 +158,18 @@ pub(crate) fn check(
         anyhow::anyhow!("packet names no co-signer; assemble with --admission-cosign")
     })?;
     let genesis = hex::encode(a.genesis_hash);
+    let allowed = if is_mainnet {
+        vec![super::mainnet_keys::resolve_admission_key(
+            mainnet_block_one,
+            expected_genesis_hash,
+            &genesis,
+        )?]
+    } else {
+        bond_admission_keys(&genesis)
+    };
     ensure!(
-        bond_admission_keys(&genesis).contains(&hex::encode(key)),
-        "co-signer is not a bond admission key this binary pins for the packet's genesis"
+        allowed.contains(&hex::encode(key)),
+        "co-signer is not a bond admission key authorized for the packet's genesis"
     );
     ensure!(
         p.governance_signature.is_empty(),
@@ -217,33 +271,123 @@ fn write_new(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub async fn handle_admit(args: &AdmitArgs) -> Result<Value> {
-    let mut tx = read_transaction(&args.transaction_file)?;
+    handle_admit_inner(args, None).await
+}
+
+async fn handle_admit_inner(
+    args: &AdmitArgs,
+    injected_hsm: Option<&dyn BlockSigner>,
+) -> Result<Value> {
     let identity = ChainIdentity::new(&args.chain_id, &args.network_id);
-    let (p, summary) = check(&tx, &identity)?;
-    let (Some(key_file), Some(out)) = (&args.key_file, &args.out) else {
+    let is_mainnet = identity.network_id == MAINNET_ADMISSION_NETWORK;
+    let has_hsm = args.hsm.any_specified() || injected_hsm.is_some();
+    ensure!(
+        !(args.key_file.is_some() && has_hsm),
+        "--key-file and PKCS#11 HSM options are mutually exclusive"
+    );
+    if args.key_file.is_some() {
+        ensure!(
+            identity.network_id == SOFTWARE_ADMISSION_NETWORK,
+            "a software admission key is accepted on testnet only; use the PKCS#11 HSM signer"
+        );
+    }
+    if is_mainnet {
+        ensure!(
+            identity.chain_id == mainnet::CHAIN_ID,
+            "mainnet node bond admit requires --chain-id {}, not {}",
+            mainnet::CHAIN_ID,
+            identity.chain_id
+        );
+    } else if identity.chain_id == mainnet::CHAIN_ID {
+        bail!(
+            "chain id {} is reserved for --network-id {}",
+            mainnet::CHAIN_ID,
+            MAINNET_ADMISSION_NETWORK
+        );
+    }
+    if (args.key_file.is_some() || has_hsm) && args.out.is_none() {
+        bail!("--out is required to write the co-signed packet");
+    }
+    if args.out.is_some() && args.key_file.is_none() && !has_hsm {
+        bail!("--out requires either --key-file (testnet only) or PKCS#11 HSM options");
+    }
+    let mut tx = read_transaction(&args.transaction_file)?;
+    let (p, summary) = check_with_authority(
+        &tx,
+        &identity,
+        args.mainnet_block_one.as_deref(),
+        args.genesis_hash.as_deref(),
+    )?;
+    let Some(out) = &args.out else {
         return Ok(json!({"admissible": true, "signed": false, "summary": summary}));
     };
-    ensure!(
-        identity.network_id == SOFTWARE_ADMISSION_NETWORK,
-        "a software admission key is accepted on testnet only; use the dedicated HSM signer"
-    );
     ensure!(
         !out.exists(),
         "output packet already exists; inspect before retry"
     );
-    let signer = wrfcoin_cli::bond_grant::server_key(key_file)
-        .map_err(|_| anyhow::anyhow!("admission key file refused (owner-only 64-hex seed file)"))?;
-    let public: [u8; 32] = signer.public_key().as_bytes().try_into()?;
-    ensure!(
-        p.governance_key == Some(public),
-        "admission key file does not match the packet's co-signer"
-    );
-    sign_packet(&mut tx, BondSignerRole::Admission, &identity, &signer)?;
+    let genesis = hex::encode(p.signed.authorization.genesis_hash);
+    let admission_public = if has_hsm {
+        let owned_signer: Option<Box<dyn BlockSigner>> = match injected_hsm {
+            Some(_) => None,
+            None => Some(args.hsm.build_signer()?),
+        };
+        let signer: &dyn BlockSigner = match injected_hsm {
+            Some(s) => s,
+            None => owned_signer
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("PKCS#11 HSM signer unavailable"))?,
+        };
+        let signer_pubkey = signer.public_key();
+        let signer_hex = signer_pubkey.to_hex();
+        let authorized = if is_mainnet {
+            let expected = super::mainnet_keys::resolve_admission_key(
+                args.mainnet_block_one.as_deref(),
+                args.genesis_hash.as_deref(),
+                &genesis,
+            )?;
+            ensure!(
+                signer_hex == expected,
+                "HSM token public key {signer_hex} does not match block-one \
+                 bond_admission_keys ({expected}) for genesis {genesis}"
+            );
+            vec![expected]
+        } else {
+            bond_admission_keys(&genesis)
+        };
+        let public: [u8; 32] = signer_pubkey.as_bytes().try_into()?;
+        ensure!(
+            p.governance_key == Some(public),
+            "HSM admission key does not match the packet's co-signer"
+        );
+        sign_packet_with_admission_keys(
+            &mut tx,
+            BondSignerRole::Admission,
+            &identity,
+            signer,
+            Some(&authorized),
+        )?;
+        signer_pubkey
+    } else {
+        // Testnet software `--key-file` path: unchanged byte-for-byte.
+        let key_file = args
+            .key_file
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("--key-file is required to sign"))?;
+        let signer = wrfcoin_cli::bond_grant::server_key(key_file).map_err(|_| {
+            anyhow::anyhow!("admission key file refused (owner-only 64-hex seed file)")
+        })?;
+        let public: [u8; 32] = signer.public_key().as_bytes().try_into()?;
+        ensure!(
+            p.governance_key == Some(public),
+            "admission key file does not match the packet's co-signer"
+        );
+        sign_packet(&mut tx, BondSignerRole::Admission, &identity, &signer)?;
+        signer.public_key()
+    };
     // Check the co-sign as the chain will, before anything leaves this host.
     let signed = NodeBondLifecycle::parse(&tx)
         .ok_or_else(|| anyhow::anyhow!("invalid Node lifecycle transaction"))?;
     let sig = Signature::from_bytes(&signed.governance_signature)?;
-    let admission_public = signer.public_key();
     ensure!( // secret-leak-ok: verifies a public signature with a public key; the message is a fixed string
         verify_domain_for(
             &admission_public,
@@ -488,6 +632,9 @@ mod tests {
             chain_id: "777".into(),
             network_id: "testnet".into(),
             key_file: Some(key.clone()),
+            mainnet_block_one: None,
+            genesis_hash: None,
+            hsm: Pkcs11SignerArgs::default(),
             out: Some(out.clone()),
         };
         let answer = handle_admit(&args).await.unwrap();
@@ -540,6 +687,9 @@ mod tests {
             chain_id: "777".into(),
             network_id: network.into(),
             key_file: Some(key.clone()),
+            mainnet_block_one: None,
+            genesis_hash: None,
+            hsm: Pkcs11SignerArgs::default(),
             out: Some(d.join(out)),
         };
         // This fixture's possession signatures are for testnet, so a mainnet
@@ -574,26 +724,82 @@ mod tests {
         }
     }
 
-    /// The network rule on its own: a packet whose possession signatures are
-    /// valid for a non-testnet identity is still refused a software co-sign.
-    #[tokio::test]
-    async fn admit_software_key_network_rule() {
-        pin();
-        let d = dir("network");
-        let mainnet = ChainIdentity::new("1", "mainnet");
-        let mut p = request(NodeBondAction::Deposit);
-        let digest = node_contract_digest(&p.signed.authorization, &mainnet);
+    use super::super::mainnet_keys::fixture as mainnet_fixture;
+
+    #[derive(Debug)]
+    struct TestAdmissionHsm {
+        key: wrfcoin_shared_protocol::crypto::signature::PrivateKey,
+        provenance: wrfcoin_shared_protocol::crypto::signer::SignerProvenance,
+    }
+    impl TestAdmissionHsm {
+        fn from_seed(seed: u8) -> Self {
+            Self {
+                key: fixture::key(seed),
+                provenance: wrfcoin_shared_protocol::crypto::signer::SignerProvenance::Pkcs11 {
+                    module_path: "/synthetic/libsofthsm2.so".into(),
+                    token_label: "wrfcoin-mainnet-bond-admission".into(),
+                    key_label: "wrfcoin-mainnet-bond-admission".into(),
+                },
+            }
+        }
+    }
+    impl BlockSigner for TestAdmissionHsm {
+        fn sign(&self, payload: &[u8]) -> anyhow::Result<Signature> {
+            Ok(self.key.sign(payload))
+        }
+        fn public_key(&self) -> PublicKey {
+            PublicKey::from_private_key(&self.key)
+        }
+        fn provenance(&self) -> &wrfcoin_shared_protocol::crypto::signer::SignerProvenance {
+            &self.provenance
+        }
+    }
+
+    fn write_mainnet_block_one(dir: &std::path::Path) -> (PathBuf, [u8; 32], String, String) {
+        let block = mainnet_fixture::genesis();
+        let hash = block.calculate_hash_for(
+            SigningProtocolVersion::V2,
+            Some(&ChainIdentity::new("111", "mainnet")),
+        );
+        let hash_bytes: [u8; 32] = *hash.as_bytes();
+        let hash_hex = hash.to_hex();
+        let admission_key = block.metadata[mainnet::ADMISSION_KEYS].clone();
+        let path = dir.join("block1.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&block).unwrap()).unwrap();
+        (path, hash_bytes, hash_hex, admission_key)
+    }
+
+    fn mainnet_request(
+        identity: &ChainIdentity,
+        genesis_bytes: [u8; 32],
+        cosigner_seed: u8,
+    ) -> NodeBondLifecycle {
+        use wrfcoin_shared_protocol::crypto::domain_signing::sign_domain_for;
+        let mut p = fixture::auth(10, 1, 0, NodeBondAction::Deposit, 1);
+        p.signed.authorization.genesis_hash = genesis_bytes;
+        p.governance_key = Some(fixture::pk(cosigner_seed));
+        p.governance_signature.clear();
+        let a = &p.signed.authorization;
+        p.signed.owner_signature =
+            sign_domain_for(&fixture::key(10), a, identity, SigningProtocolVersion::V2)
+                .as_bytes()
+                .to_vec();
+        p.payout_signature =
+            sign_domain_for(&fixture::key(10), a, identity, SigningProtocolVersion::V2)
+                .as_bytes()
+                .to_vec();
+        let digest = node_contract_digest(a, identity);
         for (role, byte) in [
             (NodeBondKeyRole::Server, 11u8),
             (NodeBondKeyRole::Consumer, 12u8),
         ] {
-            let sig = wrfcoin_shared_protocol::crypto::domain_signing::sign_domain_for(
+            let sig = sign_domain_for(
                 &fixture::key(byte),
                 &NodeBondPossession {
                     authorization_preimage_hash: digest,
                     role,
                 },
-                &mainnet,
+                identity,
                 SigningProtocolVersion::V2,
             )
             .as_bytes()
@@ -603,14 +809,39 @@ mod tests {
                 NodeBondKeyRole::Consumer => p.signed.consumer_signature = sig,
             }
         }
-        check(&packet(&p), &mainnet).unwrap();
+        p
+    }
+
+    fn dummy_hsm_args() -> Pkcs11SignerArgs {
+        Pkcs11SignerArgs {
+            pkcs11_module: Some(PathBuf::from("/usr/lib/softhsm/libsofthsm2.so")),
+            token_label: Some("wrfcoin-mainnet-bond-admission".into()),
+            key_label: Some("wrfcoin-mainnet-bond-admission".into()),
+            pin_env: Some("WRFCOIN_HSM_PIN".into()),
+        }
+    }
+
+    /// The network rule on its own: a packet whose possession signatures are
+    /// valid for mainnet `111` (and whose block-one authority verifies) is
+    /// still refused a software co-sign.
+    #[tokio::test]
+    async fn admit_software_key_network_rule() {
+        pin();
+        let d = dir("network");
+        let (block1, genesis_bytes, genesis_hex, _) = write_mainnet_block_one(&d);
+        let mainnet_id = ChainIdentity::new("111", "mainnet");
+        let p = mainnet_request(&mainnet_id, genesis_bytes, 3);
+        check_with_authority(&packet(&p), &mainnet_id, Some(&block1), Some(&genesis_hex)).unwrap();
         let input = write_packet(&d, "mainnet.json", &p);
-        let key = secret(d.join("k.seed"), hex::encode([60u8; 32]).as_bytes(), 0o600);
+        let key = secret(d.join("k.seed"), hex::encode([3u8; 32]).as_bytes(), 0o600);
         let error = handle_admit(&AdmitArgs {
             transaction_file: input,
-            chain_id: "1".into(),
+            chain_id: "111".into(),
             network_id: "mainnet".into(),
             key_file: Some(key),
+            mainnet_block_one: Some(block1),
+            genesis_hash: Some(genesis_hex),
+            hsm: Pkcs11SignerArgs::default(),
             out: Some(d.join("o.json")),
         })
         .await
@@ -618,6 +849,169 @@ mod tests {
         .to_string();
         assert!(error.contains("testnet only"), "{error}");
         assert!(!d.join("o.json").exists());
+    }
+
+    #[tokio::test]
+    async fn mainnet_admit_refuses_non_111_chain_ids_and_conflicting_signer_flags() {
+        pin();
+        let d = dir("mainnet-chains");
+        let (block1, genesis_bytes, genesis_hex, _) = write_mainnet_block_one(&d);
+        let signer = TestAdmissionHsm::from_seed(3);
+
+        for (i, bad_chain) in ["1", "0111", "112", "007", "111 "].into_iter().enumerate() {
+            let id = ChainIdentity::new(bad_chain, "mainnet");
+            let p = mainnet_request(&id, genesis_bytes, 3);
+            let input = write_packet(&d, &format!("p-{i}.json"), &p);
+            let out = d.join(format!("out-{i}.json"));
+            let err = handle_admit_inner(
+                &AdmitArgs {
+                    transaction_file: input,
+                    chain_id: bad_chain.into(),
+                    network_id: "mainnet".into(),
+                    key_file: None,
+                    mainnet_block_one: Some(block1.clone()),
+                    genesis_hash: Some(genesis_hex.clone()),
+                    hsm: dummy_hsm_args(),
+                    out: Some(out.clone()),
+                },
+                Some(&signer),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("--chain-id 111"), "{bad_chain}: {err}");
+            assert!(!out.exists(), "{bad_chain}");
+        }
+
+        // --key-file and HSM flags are mutually exclusive.
+        let id = ChainIdentity::new("111", "mainnet");
+        let p = mainnet_request(&id, genesis_bytes, 3);
+        let input = write_packet(&d, "p-111.json", &p);
+        let key = secret(d.join("k.seed"), hex::encode([3u8; 32]).as_bytes(), 0o600);
+        let err = handle_admit(&AdmitArgs {
+            transaction_file: input,
+            chain_id: "111".into(),
+            network_id: "mainnet".into(),
+            key_file: Some(key),
+            mainnet_block_one: Some(block1),
+            genesis_hash: Some(genesis_hex),
+            hsm: dummy_hsm_args(),
+            out: Some(d.join("conflict.json")),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("mutually exclusive"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn mainnet_admit_verifies_block_one_and_signs_matching_hsm_key() {
+        pin();
+        let d = dir("mainnet-hsm");
+        let (block1, genesis_bytes, genesis_hex, expected_admission_key) =
+            write_mainnet_block_one(&d);
+        let id = ChainIdentity::new("111", "mainnet");
+        let p = mainnet_request(&id, genesis_bytes, 3);
+        let input = write_packet(&d, "deposit.json", &p);
+        let out = d.join("admitted.json");
+        let matching = TestAdmissionHsm::from_seed(3);
+
+        // Wrong block-one hash -> refused.
+        let err = handle_admit_inner(
+            &AdmitArgs {
+                transaction_file: input.clone(),
+                chain_id: "111".into(),
+                network_id: "mainnet".into(),
+                key_file: None,
+                mainnet_block_one: Some(block1.clone()),
+                genesis_hash: Some("bb".repeat(32)),
+                hsm: dummy_hsm_args(),
+                out: Some(out.clone()),
+            },
+            Some(&matching),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("does not match"), "{err}");
+        assert!(!out.exists());
+
+        // Token key differs from block-one bond_admission_keys (even if it is in
+        // compiled-in testnet pins!) -> refused.
+        let wrong = TestAdmissionHsm::from_seed(60);
+        let err = handle_admit_inner(
+            &AdmitArgs {
+                transaction_file: input.clone(),
+                chain_id: "111".into(),
+                network_id: "mainnet".into(),
+                key_file: None,
+                mainnet_block_one: Some(block1.clone()),
+                genesis_hash: Some(genesis_hex.clone()),
+                hsm: dummy_hsm_args(),
+                out: Some(out.clone()),
+            },
+            Some(&wrong),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("bond_admission_keys"), "{err}");
+        assert!(!out.exists());
+
+        // Matching token key -> co-signs and passes consensus verification.
+        let answer = handle_admit_inner(
+            &AdmitArgs {
+                transaction_file: input,
+                chain_id: "111".into(),
+                network_id: "mainnet".into(),
+                key_file: None,
+                mainnet_block_one: Some(block1),
+                genesis_hash: Some(genesis_hex),
+                hsm: dummy_hsm_args(),
+                out: Some(out.clone()),
+            },
+            Some(&matching),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer["signed"], true);
+        let tx: Transaction = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        let signed = NodeBondLifecycle::parse(&tx).unwrap();
+        signed
+            .verify_with_gates(&id, &genesis_bytes, &[], &[expected_admission_key], false)
+            .unwrap();
+        assert!(
+            signed
+                .verify_with_gates(&id, &genesis_bytes, &[], &[], false)
+                .is_err()
+        );
+    }
+
+    #[cfg(not(feature = "hsm"))]
+    #[tokio::test]
+    async fn mainnet_admit_hsm_args_return_clear_error_without_hsm_feature() {
+        pin();
+        let d = dir("mainnet-no-hsm");
+        let (block1, genesis_bytes, genesis_hex, _) = write_mainnet_block_one(&d);
+        let id = ChainIdentity::new("111", "mainnet");
+        let p = mainnet_request(&id, genesis_bytes, 3);
+        let input = write_packet(&d, "deposit.json", &p);
+        let out = d.join("out.json");
+        let err = handle_admit(&AdmitArgs {
+            transaction_file: input,
+            chain_id: "111".into(),
+            network_id: "mainnet".into(),
+            key_file: None,
+            mainnet_block_one: Some(block1),
+            genesis_hash: Some(genesis_hex),
+            hsm: dummy_hsm_args(),
+            out: Some(out.clone()),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--features hsm"), "{err}");
+        assert!(!out.exists());
     }
 
     #[test]

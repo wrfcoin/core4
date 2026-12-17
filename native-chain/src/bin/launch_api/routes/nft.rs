@@ -1,7 +1,10 @@
 use actix_web::{HttpRequest, HttpResponse, Responder, http::StatusCode, web};
 use serde::Deserialize;
 
-use crate::helpers::{envelope_error, envelope_success, live_network_mutation_rejected, require_role, validate_nft_id};
+use crate::helpers::{
+    enforce_legacy_submit_rate_limit, enqueue_protocol_transaction_with_nonce, envelope_error, envelope_success,
+    live_network_mutation_rejected, require_role, validate_nft_id,
+};
 use crate::state::AppState;
 use wrfcoin_native_chain::blockchain::chain::Blockchain;
 use wrfcoin_native_chain::blockchain::state::{ComputationalNFT, StateTransition};
@@ -10,6 +13,11 @@ use wrfcoin_native_chain::nft::execution::{WeatherModelMintInput, build_weather_
 use wrfcoin_native_chain::nft::verification::VerificationStatus;
 use wrfcoin_native_chain::security::api_auth::ApiRole;
 use wrfcoin_native_chain::weather::validation::WeatherObservation;
+use wrfcoin_native_chain::blockchain::transaction::TransactionType;
+use wrfcoin_shared_protocol::crypto::chain_binding::ChainIdentity;
+use wrfcoin_shared_protocol::nft::mutation::{
+    NftAction, NftActionPayload, nft_mutation_v1_active, verify_stateless as nft_verify_stateless,
+};
 
 fn nft_response(nft: &ComputationalNFT) -> serde_json::Value {
     serde_json::json!({
@@ -439,6 +447,79 @@ pub async fn transfer_nft(
         "status": "ok",
         "nft_id": nft_id_str
     }))
+}
+
+// ---------------------------------------------------------------------------
+// nft_mutation_v1: NFT changes through blocks
+// ---------------------------------------------------------------------------
+
+/// `POST /nft/action` — admit a client-signed weather NFT action (mint,
+/// transfer or oracle verify) as an `NftAction` transaction. Refused while
+/// `nft_mutation_v1` is not active at the next height, and when the action's
+/// state-free checks fail (the same `verify_stateless` admission and block
+/// validation run). The stateful checks (station ownership, current owner,
+/// version, oracle key) run when the block is applied.
+pub async fn submit_nft_action(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<NftActionPayload>,
+) -> impl Responder {
+    if let Err(resp) = require_role(&req, &state, ApiRole::Contributor) {
+        return resp;
+    }
+    let payload = body.into_inner();
+    let next_height = state.blockchain.read().await.height.saturating_add(1);
+    if !nft_mutation_v1_active(next_height) {
+        return envelope_error(
+            &req,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "FEATURE_NOT_ACTIVE",
+            format!("nft_mutation_v1 is not active at the next block height {next_height}"),
+        );
+    }
+    let chain_id = &ChainIdentity::active().chain_id;
+    if let Err(err) = nft_verify_stateless(&payload.action, chain_id) {
+        // A failed attempt costs a signature check: charge the caller's budget.
+        if let Err(resp) = enforce_legacy_submit_rate_limit(&req, &state).await {
+            return resp;
+        }
+        return envelope_error(
+            &req,
+            StatusCode::BAD_REQUEST,
+            "AUTHORIZATION_INVALID",
+            format!("NFT action does not verify: {err}"),
+        );
+    }
+    let (kind, sender) = match &payload.action {
+        NftAction::MintWeather { public_key, .. } => ("mint_weather", public_key.clone()),
+        NftAction::Transfer { public_key, .. } => ("transfer", public_key.clone()),
+        NftAction::Verify { oracle_id, .. } => ("verify", oracle_id.clone()),
+    };
+    let sender = match wrfcoin_native_chain::crypto::signature::PublicKey::from_hex(sender.trim()) {
+        Ok(pk) => Address::from_public_key(&pk).to_string(),
+        Err(_) => sender,
+    };
+    let payload_value = match serde_json::to_value(&payload) {
+        Ok(value) => value,
+        Err(_) => {
+            return envelope_error(&req, StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "could not encode the action");
+        },
+    };
+    match enqueue_protocol_transaction_with_nonce(state.clone(), TransactionType::NftAction, &sender, payload_value, 0)
+        .await
+    {
+        Ok(accepted) => envelope_success(
+            &req,
+            StatusCode::ACCEPTED,
+            serde_json::json!({
+                "accepted": true,
+                "tx_id": accepted.id,
+                "tx_type": accepted.tx_type,
+                "kind": kind,
+            }),
+        ),
+        Err(err) => envelope_error(&req, StatusCode::BAD_REQUEST, "TRANSACTION_REJECTED", err),
+    }
 }
 
 // ---------------------------------------------------------------------------

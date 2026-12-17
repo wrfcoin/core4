@@ -52,7 +52,16 @@ class LaunchApiSpecCheckTest(unittest.TestCase):
     def test_privacy_routes_are_labelled_feature_gated(self):
         privacy = [r for r in parse_routes(ROUTES) if r["path"].startswith("/privacy/")]
         self.assertGreaterEqual(len(privacy), 13)
-        self.assertEqual({r["feature"] for r in privacy}, {"privacy"})
+        custody = {
+            "/privacy/keys/register",
+            "/privacy/stealth-keys/generate",
+            "/privacy/stealth-address/create",
+            "/privacy/ring-signature/create",
+            "/privacy/payload/decrypt",
+        }
+        for r in privacy:
+            expected = "privacy+privacy-server-keys" if r["path"] in custody else "privacy"
+            self.assertEqual(r["feature"], expected, r["path"])
         ungated = [r for r in parse_routes(ROUTES) if r["path"] == "/health"]
         self.assertEqual([r["feature"] for r in ungated], [None])
 
@@ -71,16 +80,16 @@ class LaunchApiSpecCheckTest(unittest.TestCase):
 
     def test_gated_route_in_spec_without_marker_is_red(self):
         document = yaml.safe_load(SPEC.read_text())
-        document["paths"]["/privacy/keys/register"] = {
+        document["paths"]["/privacy/commitment/create"] = {
             "post": {"responses": {"200": {"description": "gated"}}}
         }
         path = self._write_spec(document)
         errors = check(path, ROUTES)
         self.assertIn(
-            "feature-gated operation not marked x-feature: privacy: POST /privacy/keys/register",
+            "feature-gated operation not marked x-feature: privacy: POST /privacy/commitment/create",
             errors,
         )
-        document["paths"]["/privacy/keys/register"]["post"]["x-feature"] = "privacy"
+        document["paths"]["/privacy/commitment/create"]["post"]["x-feature"] = "privacy"
         self.assertEqual(check(self._write_spec(document), ROUTES), [])
 
 

@@ -95,6 +95,12 @@ pub struct LegacyTransactionSubmitRequest {
     /// ignored otherwise.
     #[serde(default)]
     pub security_key_auth: Option<wrfcoin_shared_protocol::accounts::security_key::SecurityKeyAssertionWire>,
+    /// Hybrid post-quantum (`0x10` Ed25519+ML-DSA-65 or `0x11` Ed25519+ML-DSA-87)
+    /// spend proof over `tagged_debit_message(suite, transfer_preimage)` (Stage 2D).
+    /// Required when the `from` account has upgraded to `AuthorizationRule::TaggedKey`
+    /// or is a native `addr_v2` hybrid PQ account once `pq_hybrid_sig_v1` is active.
+    #[serde(default)]
+    pub tagged_key_auth: Option<wrfcoin_shared_protocol::accounts::tagged_key::TaggedKeySpendProofWire>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -292,6 +298,9 @@ pub async fn submit_transaction_compat(
     // Set when the `from` account's security-key policy is in force at tip+1
     // and the supplied assertion verified; carried as `security_key_auth`.
     let mut security_key_member = None;
+    // Set when a hybrid PQ `tagged_key_auth` spend proof verified; carried as
+    // `tagged_key_auth` in `Transaction::data` (Stage 2D).
+    let mut tagged_key_member = None;
     let (tx_type, payload_value, privacy_mode) = {
         // #1727: a transparent transfer debits `from` with no per-input
         // signature, so it must carry a verifiable `from`-bound authorization.
@@ -375,6 +384,21 @@ pub async fn submit_transaction_compat(
                              (a WebAuthn assertion over the security-key spend challenge)",
                         );
                     },
+                    (
+                        _,
+                        Err(
+                            wrfcoin_shared_protocol::accounts::authorization::AuthorizationError::ClassicalOnlyDisabledByUpgrade
+                            | wrfcoin_shared_protocol::accounts::authorization::AuthorizationError::TaggedSignatureRequired,
+                        ),
+                    ) => {
+                        return envelope_error(
+                            &req,
+                            StatusCode::BAD_REQUEST,
+                            "TAGGED_KEY_REQUIRED",
+                            "this account upgraded to a post-quantum hybrid key: standalone \
+                             classical Ed25519 signatures are disabled; supply tagged_key_auth",
+                        );
+                    },
                     (_, Err(error)) => {
                         if let Err(resp) = enforce_legacy_submit_rate_limit(&req, &state).await {
                             return resp;
@@ -406,6 +430,30 @@ pub async fn submit_transaction_compat(
                             "passkey_p256_auth is not active at the next block height \
                              {next_height}; use auth_pubkey/auth_signature (ed25519)"
                         ),
+                    );
+                }
+                let classical_disabled = {
+                    let chain = state.blockchain.read().await;
+                    from.parse::<Address>().ok().is_some_and(|account| {
+                        let decl = wrfcoin_shared_protocol::accounts::authorization::AuthorizationView::declared(
+                            &chain.state,
+                            &account,
+                        );
+                        wrfcoin_shared_protocol::accounts::authorization::authorization_for(
+                            &decl,
+                            next_height,
+                            wrfcoin_shared_protocol::accounts::authorization::DEBIT_TIME_UNPLUMBED_2168,
+                        )
+                        .disables_classical_only()
+                    })
+                };
+                if classical_disabled {
+                    return envelope_error(
+                        &req,
+                        StatusCode::BAD_REQUEST,
+                        "TAGGED_KEY_REQUIRED",
+                        "this account upgraded to a post-quantum hybrid key: standalone \
+                         passkey signatures are disabled; supply tagged_key_auth",
                     );
                 }
                 let mut payload = build_transparent_opt_out_payload(
@@ -506,6 +554,53 @@ pub async fn submit_transaction_compat(
                 }
                 payload
             },
+            (None, None) if body.tagged_key_auth.is_some() => {
+                let next_height = state.blockchain.read().await.height.saturating_add(1);
+                if !wrfcoin_shared_protocol::accounts::tagged_key::tagged_key_upgrade_active(next_height) {
+                    return envelope_error(
+                        &req,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "FEATURE_NOT_ACTIVE",
+                        format!(
+                            "pq_hybrid_sig_v1 is not active at the next block height \
+                             {next_height}; use auth_pubkey/auth_signature (ed25519)"
+                        ),
+                    );
+                }
+                let payload = build_transparent_opt_out_payload(
+                    from,
+                    to,
+                    amount,
+                    body.transparent_opt_out_reason.as_deref(),
+                    None,
+                    None,
+                );
+                let checked = {
+                    let chain = state.blockchain.read().await;
+                    payload.authorize_with_view_security_and_tagged_key(
+                        &chain.state,
+                        nonce_u64,
+                        next_height,
+                        wrfcoin_shared_protocol::accounts::authorization::DEBIT_TIME_UNPLUMBED_2168,
+                        None,
+                        body.tagged_key_auth.as_ref(),
+                    )
+                };
+                if let Err(error) = checked {
+                    // Each refused attempt can cost an ML-DSA + Ed25519 verify.
+                    if let Err(resp) = enforce_legacy_submit_rate_limit(&req, &state).await {
+                        return resp;
+                    }
+                    return envelope_error(
+                        &req,
+                        StatusCode::BAD_REQUEST,
+                        "AUTHORIZATION_INVALID",
+                        format!("tagged_key_auth failed verification: {error}"),
+                    );
+                }
+                tagged_key_member = body.tagged_key_auth.clone();
+                payload
+            },
             (None, None) => {
                 // #3258 review R1: a failed authorization is charged to
                 // the caller's budget (see the AUTHORIZATION_INVALID arm).
@@ -518,7 +613,8 @@ pub async fn submit_transaction_compat(
                     "VALIDATION_ERROR",
                     "transparent transfers require auth_pubkey and auth_signature \
                      (ed25519 over from|to|amount|nonce) from the from-account key, \
-                     or passkey_auth once passkey_p256_auth is active",
+                     tagged_key_auth once pq_hybrid_sig_v1 is active, or passkey_auth \
+                     once passkey_p256_auth is active",
                 );
             },
         };
@@ -558,6 +654,12 @@ pub async fn submit_transaction_compat(
         if let (Some(proof), Some(object)) = (security_key_member.take(), value.as_object_mut()) {
             object.insert(
                 wrfcoin_shared_protocol::accounts::security_key::SECURITY_KEY_AUTH_MEMBER.to_string(),
+                serde_json::to_value(proof).unwrap_or(serde_json::Value::Null),
+            );
+        }
+        if let (Some(proof), Some(object)) = (tagged_key_member.take(), value.as_object_mut()) {
+            object.insert(
+                wrfcoin_shared_protocol::accounts::tagged_key::TAGGED_KEY_AUTH_MEMBER.to_string(),
                 serde_json::to_value(proof).unwrap_or(serde_json::Value::Null),
             );
         }
@@ -1984,4 +2086,192 @@ pub async fn get_station_observations(
         "has_more": after < chain.height, "chain_height": chain.height,
         "state_tip": chain.tip.to_string(), "scanned_transactions": scanned,
     }))
+}
+
+/// Internal all-stations observation cursor query (backend daily-release
+/// materializer only; gated by `ApiRole::Reader`, never public or edge-exposed).
+/// `after` is the last fully scanned height; `offset` resumes within `after + 1`.
+#[derive(Debug, Deserialize)]
+pub struct AllObservationsQuery {
+    pub after: Option<u64>,
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+    /// When `true` (default), caps the scan at `settled_height`
+    /// (`max(chain.height - MAX_REORG_DEPTH, chain.finalized_height())`) so
+    /// callers only consume irreversible finalized blocks.
+    pub finalized_only: Option<bool>,
+}
+
+/// Internal, Reader-gated all-stations observation cursor for the backend
+/// daily-release materializer.
+///
+/// NOT public and must never be admitted on the edge or public route ledger:
+/// each item pairs `station_id`, `owner_address` and the public 0.1-degree
+/// grid cell (`lat_e1`, `lon_e1`, never fine coordinates) so the materializer
+/// can enforce the 5-distinct-owner k-anonymity rule per 0.1-degree cell
+/// without holding an Operator token or storing raw observations.
+///
+/// Read-only and non-consensus. Bounded to `<= 64` heights, `<= 1000` scanned
+/// transactions and `<= 100` returned items per call.
+pub async fn get_all_contribution_observations(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    query: web::Query<AllObservationsQuery>,
+) -> impl Responder {
+    if let Err(resp) = require_role(&req, &state, ApiRole::Reader) {
+        return resp;
+    }
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let finalized_only = query.finalized_only.unwrap_or(true);
+    let mut after = query.after.unwrap_or(0);
+    let mut offset = query.offset.unwrap_or(0);
+    let chain = state.blockchain.read().await;
+    let probabilistic_floor = chain
+        .height
+        .saturating_sub(wrfcoin_shared_protocol::blockchain::chain::MAX_REORG_DEPTH);
+    let settled_height = probabilistic_floor.max(chain.finalized_height());
+    let scan_ceiling = if finalized_only { settled_height } else { chain.height };
+
+    let settled_block_timestamp = if settled_height == 0 {
+        None
+    } else if let Some(block) = chain.block_at_height(settled_height) {
+        Some(block.timestamp.to_rfc3339())
+    } else {
+        let storage = state.storage.read().await;
+        match storage.load_blocks_range(settled_height, settled_height) {
+            Ok(mut blocks) if blocks.len() == 1 => Some(blocks.remove(0).timestamp.to_rfc3339()),
+            _ => None,
+        }
+    };
+
+    let mut items = Vec::new();
+    let mut scanned = 0usize;
+    let mut heights = 0usize;
+    while after < scan_ceiling && items.len() < limit && scanned < 1000 && heights < 64 {
+        let height = after + 1;
+        let block = match chain.block_at_height(height) {
+            Some(block) => block.clone(),
+            None => {
+                let storage = state.storage.read().await;
+                match storage.load_blocks_range(height, height) {
+                    Ok(mut blocks) if blocks.len() == 1 => blocks.remove(0),
+                    _ => {
+                        return envelope_error(
+                            &req,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "OBSERVATION_HISTORY_UNAVAILABLE",
+                            "requested block history is unavailable",
+                        );
+                    },
+                }
+            },
+        };
+        if offset > block.transactions.len() {
+            return envelope_error(
+                &req,
+                StatusCode::BAD_REQUEST,
+                "INVALID_CURSOR",
+                "offset exceeds the next block's transaction count",
+            );
+        }
+        heights += 1;
+        let block_timestamp = block.timestamp.to_rfc3339();
+        while offset < block.transactions.len() && items.len() < limit && scanned < 1000 {
+            let Some(tx) = block.transactions.get(offset) else {
+                break;
+            };
+            offset += 1;
+            scanned += 1;
+            if tx.tx_type != TransactionType::ContributionReveal {
+                continue;
+            }
+            let Some(reveal) = tx.parse_reveal_payload() else {
+                continue;
+            };
+            if reveal.contribution_type != "contribution" {
+                continue;
+            }
+            let Ok(Some(parsed)) =
+                wrfcoin_shared_protocol::weather::schema::parse_weather_payload(&reveal.data)
+            else {
+                continue;
+            };
+            let Some(temperature_c) = parsed.observation.temperature_c else {
+                continue;
+            };
+            if !temperature_c.is_finite() {
+                continue;
+            }
+            let Some(station) = chain.state.station_registry.get(&reveal.station_id) else {
+                continue;
+            };
+            // determinism-ok: read-only API projection on the public 0.1 degree grid; never consensus arithmetic
+            let Some(lat_e1) =
+                wrfcoin_native_chain::weather::public_location::tenth_degree_cell(
+                    station.location.latitude,
+                )
+            else {
+                continue;
+            };
+            // determinism-ok: read-only API projection on the public 0.1 degree grid; never consensus arithmetic
+            let Some(lon_e1) =
+                wrfcoin_native_chain::weather::public_location::tenth_degree_cell(
+                    station.location.longitude,
+                )
+            else {
+                continue;
+            };
+            let provenance = chain
+                .state
+                .pending_reveals
+                .get(&reveal.commit_id)
+                .map(|record| record.provenance_class)
+                .or_else(|| {
+                    chain
+                        .state
+                        .contribution_reward_records
+                        .get(&reveal.commit_id)
+                        .map(|record| record.provenance_class)
+                });
+            let has_quorum = chain
+                .state
+                .attestations
+                .get(&reveal.commit_id)
+                .is_some_and(|summary| summary.has_quorum(chain.state.oracle_quorum));
+            items.push(serde_json::json!({
+                "commit_id": reveal.commit_id,
+                "station_id": reveal.station_id,
+                "owner_address": station.owner_address,
+                "lat_e1": lat_e1,
+                "lon_e1": lon_e1,
+                "height": height,
+                "block_timestamp": block_timestamp,
+                "observed_at": reveal.timestamp,
+                "temperature_c": temperature_c,
+                "provenance_class": provenance.map(|p| p.as_str()),
+                "has_quorum": has_quorum,
+            }));
+        }
+        if offset == block.transactions.len() {
+            after = height;
+            offset = 0;
+        }
+    }
+
+    envelope_success(
+        &req,
+        StatusCode::OK,
+        serde_json::json!({
+            "items": items,
+            "limit": limit,
+            "next_after": after,
+            "next_offset": offset,
+            "has_more": after < scan_ceiling,
+            "chain_height": chain.height,
+            "settled_height": settled_height,
+            "settled_block_timestamp": settled_block_timestamp,
+            "state_tip": chain.tip.to_string(),
+            "scanned_transactions": scanned,
+        }),
+    )
 }

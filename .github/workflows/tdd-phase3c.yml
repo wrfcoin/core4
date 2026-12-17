@@ -154,6 +154,7 @@ jobs:
           test "$ok_count" -ge 31
           test "$summary_count" -eq 1
           test "$summary_passed" -eq "$ok_count"
+          node tests/security/check-collector-health.test.cjs
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -238,7 +239,7 @@ jobs:
           echo "WRFCOIN_HEAVY_BUILD_MIN_FREE_GIB=10" >> "$GITHUB_ENV"
           python3 -c "import shutil; print(f'free for the heavy-build guard: {shutil.disk_usage(\".\").free / 1024**3:.1f} GiB (hosted floor 10)')"
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '20'
 

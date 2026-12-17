@@ -186,7 +186,7 @@ token: 'jwt_' + secureToken;
 
 ### Security Standards
 
-- **ISO 27001:** Partial compliance (security controls implemented)
+- **ISO 27001:** Not certified (some security controls implemented)
 - **OWASP Top 10:** XSS and crypto issues resolved
 - **Enterprise Security:** HSM validation in progress
 

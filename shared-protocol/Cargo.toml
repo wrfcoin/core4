@@ -1,6 +1,7 @@
 [package]
 name = "wrfcoin-shared-protocol"
 version = "0.1.0"
+license.workspace = true
 edition = "2021"
 
 [features]
@@ -25,7 +26,7 @@ consensus-test-hooks = []
 # from default to keep the minimal build surface small and to allow tests
 # to run without a PKCS#11 module installed. See core4#1394 and
 # `docs/operator/hsm-migration.md`.
-hsm = ["dep:cryptoki", "dep:cryptoki-sys"]
+hsm = ["dep:cryptoki", "dep:cryptoki-sys", "dep:libloading"]
 # External data-hub connectors (HTTP/CSV ingestion of third-party weather
 # feeds). OFF by default — see the note on `reqwest`/`csv` below.
 # `src/data_hub/sources.rs` already carried `#[cfg(feature = "data_hub")]` on
@@ -103,13 +104,23 @@ cryptoki-sys = { version = "0.1", optional = true }
 # Windows only: read a key file's owner and DACL so `security::key_file::
 # open_owner_only_key_file` can refuse a key another account can read (the
 # Windows counterpart of the Unix 0600 check). Already in the lock file.
+# `Win32_System_LibraryLoader`: the `hsm` signer loads a PKCS#11 module with its
+# DLL search limited to the module's own folder and System32 (signer/pkcs11.rs);
+# `Win32_System_ProcessStatus`: its Windows test counts loaded module instances.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
+# Windows `hsm` only: load the PKCS#11 module once, with restricted DLL search
+# flags, and hand that same loaded library to cryptoki-sys (whose
+# `Pkcs11::from_library` takes this crate's `Library`; same 0.7 line, already in
+# the lock file through cryptoki-sys).
+libloading = { version = "0.7", optional = true }
 
 [dev-dependencies]
 # Integration tests link the library without cfg(test). Enable its test-only

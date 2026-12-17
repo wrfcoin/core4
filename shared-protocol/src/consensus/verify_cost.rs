@@ -105,6 +105,12 @@ pub struct VerifyWork {
     pub groth16: u32,
     /// Bulletproof-style range proof verifications.
     pub range_proofs: u32,
+    /// ML-DSA-65 (FIPS 204) signature verifications (`crypto_agility_v1` / Stage 2).
+    pub ml_dsa_65: u32,
+    /// ML-DSA-87 (FIPS 204) signature verifications (`crypto_agility_v1` / Stage 2).
+    pub ml_dsa_87: u32,
+    /// SLH-DSA-SHA2-192s (FIPS 205) signature verifications (`crypto_agility_v1` / Stage 2).
+    pub slh_dsa: u32,
 }
 
 impl VerifyWork {
@@ -114,6 +120,9 @@ impl VerifyWork {
         ring_members: 0,
         groth16: 0,
         range_proofs: 0,
+        ml_dsa_65: 0,
+        ml_dsa_87: 0,
+        slh_dsa: 0,
     };
 
     /// One ordinary signature and nothing else.
@@ -121,6 +130,39 @@ impl VerifyWork {
         Self {
             ed25519: count,
             ..Self::NONE
+        }
+    }
+
+    /// Primitive verification work forced by one signature under `suite`.
+    pub const fn for_suite(suite: crate::crypto::agility::CryptoSuiteId) -> Self {
+        use crate::crypto::agility::CryptoSuiteId;
+        match suite {
+            CryptoSuiteId::Ed25519 => Self { ed25519: 1, ..Self::NONE },
+            CryptoSuiteId::P256WebAuthn | CryptoSuiteId::Secp256k1OffChain => {
+                Self { ecdsa: 1, ..Self::NONE }
+            },
+            CryptoSuiteId::HybridEd25519MlDsa65 => Self {
+                ed25519: 1,
+                ml_dsa_65: 1,
+                ..Self::NONE
+            },
+            CryptoSuiteId::HybridEd25519MlDsa87 => Self {
+                ed25519: 1,
+                ml_dsa_87: 1,
+                ..Self::NONE
+            },
+            CryptoSuiteId::MlDsa65 => Self { ml_dsa_65: 1, ..Self::NONE },
+            CryptoSuiteId::MlDsa87 => Self { ml_dsa_87: 1, ..Self::NONE },
+            CryptoSuiteId::HybridEd25519SlhDsa192s => Self {
+                ed25519: 1,
+                slh_dsa: 1,
+                ..Self::NONE
+            },
+            CryptoSuiteId::HybridP256WebAuthnMlDsa65 => Self {
+                ecdsa: 1,
+                ml_dsa_65: 1,
+                ..Self::NONE
+            },
         }
     }
 
@@ -132,6 +174,9 @@ impl VerifyWork {
             ring_members: self.ring_members.saturating_add(other.ring_members),
             groth16: self.groth16.saturating_add(other.groth16),
             range_proofs: self.range_proofs.saturating_add(other.range_proofs),
+            ml_dsa_65: self.ml_dsa_65.saturating_add(other.ml_dsa_65),
+            ml_dsa_87: self.ml_dsa_87.saturating_add(other.ml_dsa_87),
+            slh_dsa: self.slh_dsa.saturating_add(other.slh_dsa),
         }
     }
 
@@ -157,6 +202,9 @@ pub struct VerifyPricing {
     pub per_ring_sig_member: u64,
     pub per_groth16_verify: u64,
     pub per_range_proof: u64,
+    pub per_ml_dsa_65: u64,
+    pub per_ml_dsa_87: u64,
+    pub per_slh_dsa: u64,
     /// Maximum verification units one block may force on a validator.
     pub block_verify_budget: u64,
 }
@@ -205,6 +253,18 @@ impl VerifyPricing {
         // reading cannot have produced an under-charge. Re-calibrate on an
         // idle box.
         per_range_proof: 40_000,
+        // MEASURED on amd64 (`libcrux-ml-dsa =0.0.12` portable `--release`,
+        // 2026-12-07): 71.4 µs vs 26.0 µs Ed25519 = 2.74x; kept fail-expensive
+        // at 5x (500) to retain arm64 headroom.
+        per_ml_dsa_65: 500,
+        // MEASURED on amd64 (`libcrux-ml-dsa =0.0.12` portable `--release`,
+        // 2026-12-07): 114.1 µs vs 26.0 µs Ed25519 = 4.38x; kept fail-expensive
+        // at 8x (800) to retain arm64 headroom.
+        per_ml_dsa_87: 800,
+        // NOT MEASURED YET (Stage 2 calibration pending): published FIPS 205
+        // SLH-DSA-SHA2-192s verify is ~50-180x Ed25519; priced fail-expensive
+        // at 200x (cold governance backup root only).
+        per_slh_dsa: 20_000,
         // Derived, not guessed: at the measured rates one unit is ~0.216 µs of
         // verification, so this budget is ~1.08 s of CPU per block — about 7%
         // of the 15 s `TARGET_BLOCK_TIME_SECONDS`. A validator that cannot
@@ -223,7 +283,10 @@ impl VerifyPricing {
                 .saturating_add(term(work.ecdsa, self.per_ecdsa))
                 .saturating_add(term(work.ring_members, self.per_ring_sig_member))
                 .saturating_add(term(work.groth16, self.per_groth16_verify))
-                .saturating_add(term(work.range_proofs, self.per_range_proof)),
+                .saturating_add(term(work.range_proofs, self.per_range_proof))
+                .saturating_add(term(work.ml_dsa_65, self.per_ml_dsa_65))
+                .saturating_add(term(work.ml_dsa_87, self.per_ml_dsa_87))
+                .saturating_add(term(work.slh_dsa, self.per_slh_dsa)),
         )
     }
 }
@@ -331,12 +394,20 @@ impl VerifyCost for Transaction {
             // Register: owner signature + session-key possession proof
             // (charged for the larger case; revoke verifies one).
             TransactionType::SessionKeyAction => 2,
+            // One ed25519 (mint / transfer) or one oracle-key signature (verify).
+            TransactionType::NftAction => 1,
+            // One governance ed25519 signature.
+            TransactionType::ProducerSetChange => 1,
+            // Two signatures (two headers or two votes).
+            TransactionType::EquivocationEvidence => 2,
             TransactionType::NodeBondLifecycle => crate::consensus::node_bond_registry::NodeBondLifecycle::parse(self)
                 .map(|p| if matches!(p.signed.authorization.action,
                     crate::consensus::node_share_contracts::NodeBondAction::Deposit | crate::consensus::node_share_contracts::NodeBondAction::Update) { 5 } else { 1 })
                 .unwrap_or(5),
             // Security-key action: the phrase key's ed25519 signature.
             TransactionType::SecurityKeyAction => 1,
+            // Account PQ upgrade (Stage 2B): current key auth + new key PoP (2 Ed25519 halves).
+            TransactionType::TaggedKeyUpgrade => 2,
             // Advisory governance: the signer's ed25519 signature over the
             // action. A new type, so no pre-activation price moves.
             TransactionType::AdvisoryGovernance => 1,
@@ -428,6 +499,11 @@ impl VerifyCost for Transaction {
                     crate::accounts::security_key::ACTION_PRICED_P256_VERIFICATIONS,
                 );
             },
+            // Account PQ upgrade (Stage 2B): fail-expensive worst-case hybrid->hybrid
+            // ML-DSA-87 dual verification (current auth + new key PoP).
+            TransactionType::TaggedKeyUpgrade => {
+                work.ml_dsa_87 = work.ml_dsa_87.saturating_add(2);
+            },
             _ => {},
         }
 
@@ -449,6 +525,20 @@ impl VerifyCost for Transaction {
             && self.security_key_spend_proof().is_some()
         {
             work.ecdsa = work.ecdsa.saturating_add(1);
+        }
+        // Stage 2B hybrid PQ spend proof (`tagged_key_auth`): charged only once
+        // account PQ upgrades are active at `height`; below activation `work` is
+        // byte-identical to `verify_work`.
+        if matches!(
+            self.tx_type,
+            TransactionType::Transfer | TransactionType::Stake | TransactionType::Unstake
+        ) && crate::accounts::tagged_key::tagged_key_upgrade_active(height)
+        {
+            if let Some(proof) = self.tagged_key_spend_proof() {
+                if let Ok((pk, _sig)) = proof.parse() {
+                    work = work.saturating_add(VerifyWork::for_suite(pk.suite()));
+                }
+            }
         }
         // `passkey_bond_payout`: from activation a node-bond lifecycle carrying
         // a well-formed `payout_passkey` member is charged one P-256
@@ -474,6 +564,22 @@ impl VerifyCost for Transaction {
             )
             && crate::governance::advisory::SignedAdvisoryAction::parse(self)
                 .is_some_and(|signed| signed.is_passkey())
+        {
+            work.ecdsa = work.ecdsa.saturating_add(1);
+        }
+        // `passkey_station_owner`: a station registration or owner action
+        // (both ride `StationRegistration`) carrying a well-formed
+        // `owner_passkey` member is charged one P-256 verification.
+        // Fail-expensive: charged whenever the member is present, even where an
+        // ed25519 proof wins or verification refuses it. Below activation this
+        // is exactly `verify_work`.
+        if self.tx_type == TransactionType::StationRegistration
+            && crate::crypto::chain_binding::passkey_station_owner_active(height)
+            && self
+                .data
+                .as_deref()
+                .and_then(crate::accounts::passkey_station::owner_passkey_member)
+                .is_some()
         {
             work.ecdsa = work.ecdsa.saturating_add(1);
         }
@@ -1026,5 +1132,35 @@ mod tests {
         // Zero rate prices nothing; the function is linear in the rate.
         assert_eq!(minimum_fee_for(&dear, &pricing, 0), 0);
         assert_eq!(minimum_fee_for(&dear, &pricing, 2), dear_fee * 2);
+    }
+
+    #[test]
+    fn pq_verify_work_slots_price_hybrids_and_keep_classical_costs_unchanged() {
+        use crate::crypto::agility::CryptoSuiteId;
+        let pricing = VerifyPricing::CALIBRATED;
+
+        assert_eq!(pricing.units(&VerifyWork::NONE), VerifyUnits::ZERO);
+        assert_eq!(
+            pricing.units(&VerifyWork::for_suite(CryptoSuiteId::Ed25519)),
+            VerifyUnits(pricing.per_ed25519)
+        );
+        assert_eq!(
+            pricing.units(&VerifyWork::for_suite(CryptoSuiteId::HybridEd25519MlDsa65)),
+            VerifyUnits(pricing.per_ed25519 + pricing.per_ml_dsa_65)
+        );
+        assert_eq!(
+            pricing.units(&VerifyWork::for_suite(CryptoSuiteId::HybridEd25519MlDsa87)),
+            VerifyUnits(pricing.per_ed25519 + pricing.per_ml_dsa_87)
+        );
+        assert_eq!(
+            pricing.units(&VerifyWork::for_suite(CryptoSuiteId::HybridEd25519SlhDsa192s)),
+            VerifyUnits(pricing.per_ed25519 + pricing.per_slh_dsa)
+        );
+        assert_eq!(
+            pricing.units(&VerifyWork::for_suite(CryptoSuiteId::HybridP256WebAuthnMlDsa65)),
+            VerifyUnits(pricing.per_ecdsa + pricing.per_ml_dsa_65)
+        );
+        assert!(pricing.per_ml_dsa_87 > pricing.per_ml_dsa_65);
+        assert!(pricing.per_slh_dsa > pricing.per_ml_dsa_87);
     }
 }

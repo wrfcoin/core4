@@ -1182,9 +1182,12 @@ where
     // required (#1979: replaces eager pre-clone/restore with copy-on-commit).
     let mut staged_chain = chain.clone();
     let working_state = &mut staged_chain.state;
-    if let Err(e) = working_state
-        .apply_transitions_batch_at_height(block.height, applied_transitions.iter().cloned())
-    {
+    // Root deferred: `apply_block_finalization_checked_at` below recomputes it
+    // after its own mutations, and nothing reads it in between (r4.8).
+    if let Err(e) = working_state.apply_transitions_batch_at_height_deferring_root(
+        block.height,
+        applied_transitions.iter().cloned(),
+    ) {
         log::error!(
             "P2P block {} state transition failed ({e}) — rejecting block",
             block.height
@@ -1700,12 +1703,29 @@ where
     // state (oracle set, quorum) instead of the current tip state (#972).
     let fork_state = {
         let st = storage.read().await;
-        let (cp_height, mut state) = match st.load_checkpoint_at_or_before(plan.fork_height) {
+        // `load_fork_point_base` returns a checkpoint only when the WAL is
+        // complete from it up to the fork point. Before, a checkpoint above the
+        // fork point left only the genesis anchor and an empty WAL here, and the
+        // fork point was silently rebuilt as genesis state (activation-crossing
+        // run, 2026-11-21).
+        let (cp_height, mut state) = match st.load_fork_point_base(plan.fork_height) {
             Ok(Some(pair)) => pair,
             Ok(None) => {
-                log::warn!(
+                log::error!(
                     "Reorg aborted: no checkpoint at or before fork height {}",
                     plan.fork_height
+                );
+                return ReorgOutcome::Transient;
+            },
+            Err(e @ wrfcoin_native_chain::storage::StorageError::ForkPointNotCovered { .. }) => {
+                log::error!(
+                    "Reorg aborted: {e}. This node cannot rebuild the fork-point state from its \
+                     own database, so it will stay on its current branch (local height {}) while \
+                     peers offer a longer one (tip height {}). Nothing was changed. Recovery: \
+                     stop the node, move its data directory aside and resync, from a join \
+                     snapshot or from genesis.",
+                    chain.height,
+                    plan.blocks_to_apply.last().map_or(0, |b| b.height),
                 );
                 return ReorgOutcome::Transient;
             },
@@ -1752,10 +1772,13 @@ where
                     // Unchecked by design: this reconstructs persisted fork-point
                     // state without a candidate Block or commitment to compare.
                     state.apply_block_finalization(ph); // state-root-unchecked-ok: fork-point-wal-group
-                if let Err(e) = state.validate_node_finalized(ph) {
-                    log::error!("Reorg aborted: Node settlement replay failed at height {ph}: {e}");
-                    return ReorgOutcome::Transient;
-                }
+                    if let Err(e) = state.validate_node_finalized(ph) {
+                        log::error!("Reorg aborted: Node settlement replay failed at height {ph}: {e}");
+                        return ReorgOutcome::Transient;
+                    }
+                    // Only the temporary fork state has changed. Let the
+                    // shared runtime service the swarm between WAL heights.
+                    tokio::task::yield_now().await;
                 }
                 pending_height = Some(h);
                 block_transitions.push(t);
@@ -1853,6 +1876,9 @@ where
             );
             return ReorgOutcome::InvalidChain;
         }
+        // Yield with a complete disposable height and the write guard
+        // still held. No cancellation point is added to live replacement.
+        tokio::task::yield_now().await;
     }
 
     let old_tip = chain.tip;
@@ -1957,8 +1983,9 @@ where
                 blk.height,
                 blk.timestamp.timestamp(),
             );
+            // Root deferred: the checked finalization below recomputes it (r4.8).
             if let Err(e) = evolving_state
-                .apply_transitions_batch_at_height(blk.height, transitions.iter().cloned())
+                .apply_transitions_batch_at_height_deferring_root(blk.height, transitions.iter().cloned())
             {
                 log::error!(
                     "Reorg persist preparation rejected: state transition batch failed at \
@@ -2130,6 +2157,8 @@ fn note_payload_decode_failure(kind: &str, context: &str, error: &dyn std::fmt::
 /// - **Peer lifecycle / status**: logged for observability.
 /// - **Weather**: currently cached or logged depending on content-ref availability.
 /// - **Forecast / compute events**: wired into execution/scheduler in-memory state.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn run_p2p_event_loop(
     event_rx: mpsc::Receiver<P2pEvent>,
     blockchain: Arc<RwLock<Blockchain>>,
@@ -2139,6 +2168,57 @@ pub async fn run_p2p_event_loop(
     p2p: Option<P2pClient>,
     da_challenge_runtime: DaChallengeRuntime,
     bft_finality: Option<Arc<RwLock<BftFinalityGadget>>>,
+    finality_signal_tx: Option<FinalitySignalSender>,
+    #[cfg(feature = "execution")] forecast_task_assignments: Arc<
+        RwLock<FxHashMap<String, ForecastArtifactManifest>>,
+    >,
+    #[cfg(feature = "execution")] forecast_node_heartbeats: Arc<RwLock<FxHashMap<String, i64>>>,
+    #[cfg(feature = "execution")] forecast_task_results: Arc<
+        RwLock<FxHashMap<String, ForecastVerificationReceipt>>,
+    >,
+    state_diverged: Arc<AtomicBool>,
+    recovery_policy: StateDivergenceRecoveryPolicy,
+    peer_reputation: crate::peer_reputation::SharedPeerReputation,
+    commit_signing_key: Arc<wrfcoin_native_chain::crypto::signature::PrivateKey>,
+) {
+    run_p2p_event_loop_with_tagged_bft(
+        event_rx,
+        blockchain,
+        mempool,
+        storage,
+        consensus,
+        p2p,
+        da_challenge_runtime,
+        bft_finality,
+        None,
+        finality_signal_tx,
+        #[cfg(feature = "execution")]
+        forecast_task_assignments,
+        #[cfg(feature = "execution")]
+        forecast_node_heartbeats,
+        #[cfg(feature = "execution")]
+        forecast_task_results,
+        state_diverged,
+        recovery_policy,
+        peer_reputation,
+        commit_signing_key,
+    )
+    .await;
+}
+
+/// Production P2P event consumer entrypoint with an attached algorithm-tagged
+/// BFT finality runtime (`bft_finality_v1`, Slice 2).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_p2p_event_loop_with_tagged_bft(
+    event_rx: mpsc::Receiver<P2pEvent>,
+    blockchain: Arc<RwLock<Blockchain>>,
+    mempool: Arc<RwLock<Mempool>>,
+    storage: Arc<RwLock<Storage>>,
+    consensus: Arc<TypedConsensusManager<PopConsensusAdapter>>,
+    p2p: Option<P2pClient>,
+    da_challenge_runtime: DaChallengeRuntime,
+    bft_finality: Option<Arc<RwLock<BftFinalityGadget>>>,
+    tagged_bft_runtime: Option<Arc<RwLock<crate::bft_runtime::BftFinalityRuntime>>>,
     finality_signal_tx: Option<FinalitySignalSender>,
     #[cfg(feature = "execution")] forecast_task_assignments: Arc<
         RwLock<FxHashMap<String, ForecastArtifactManifest>>,
@@ -2169,7 +2249,7 @@ pub async fn run_p2p_event_loop(
     // weather gossip is not turned into transactions.
     commit_signing_key: Arc<wrfcoin_native_chain::crypto::signature::PrivateKey>,
 ) {
-    run_p2p_event_loop_with_persist_control(
+    run_p2p_event_loop_inner(
         event_rx,
         blockchain,
         mempool,
@@ -2178,6 +2258,7 @@ pub async fn run_p2p_event_loop(
         p2p,
         da_challenge_runtime,
         bft_finality,
+        tagged_bft_runtime,
         finality_signal_tx,
         #[cfg(feature = "execution")]
         forecast_task_assignments,
@@ -2195,7 +2276,59 @@ pub async fn run_p2p_event_loop(
     .await;
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 async fn run_p2p_event_loop_with_persist_control(
+    event_rx: mpsc::Receiver<P2pEvent>,
+    blockchain: Arc<RwLock<Blockchain>>,
+    mempool: Arc<RwLock<Mempool>>,
+    storage: Arc<RwLock<Storage>>,
+    consensus: Arc<TypedConsensusManager<PopConsensusAdapter>>,
+    p2p: Option<P2pClient>,
+    da_challenge_runtime: DaChallengeRuntime,
+    bft_finality: Option<Arc<RwLock<BftFinalityGadget>>>,
+    finality_signal_tx: Option<FinalitySignalSender>,
+    #[cfg(feature = "execution")] forecast_task_assignments: Arc<
+        RwLock<FxHashMap<String, ForecastArtifactManifest>>,
+    >,
+    #[cfg(feature = "execution")] forecast_node_heartbeats: Arc<RwLock<FxHashMap<String, i64>>>,
+    #[cfg(feature = "execution")] forecast_task_results: Arc<
+        RwLock<FxHashMap<String, ForecastVerificationReceipt>>,
+    >,
+    state_diverged: Arc<AtomicBool>,
+    recovery_policy: StateDivergenceRecoveryPolicy,
+    peer_reputation: crate::peer_reputation::SharedPeerReputation,
+    commit_signing_key: Arc<wrfcoin_native_chain::crypto::signature::PrivateKey>,
+    persist_control: Option<EventPersistTestControl>,
+) {
+    run_p2p_event_loop_inner(
+        event_rx,
+        blockchain,
+        mempool,
+        storage,
+        consensus,
+        p2p,
+        da_challenge_runtime,
+        bft_finality,
+        None,
+        finality_signal_tx,
+        #[cfg(feature = "execution")]
+        forecast_task_assignments,
+        #[cfg(feature = "execution")]
+        forecast_node_heartbeats,
+        #[cfg(feature = "execution")]
+        forecast_task_results,
+        state_diverged,
+        recovery_policy,
+        peer_reputation,
+        commit_signing_key,
+        persist_control,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_p2p_event_loop_inner(
     mut event_rx: mpsc::Receiver<P2pEvent>,
     blockchain: Arc<RwLock<Blockchain>>,
     mempool: Arc<RwLock<Mempool>>,
@@ -2204,6 +2337,7 @@ async fn run_p2p_event_loop_with_persist_control(
     p2p: Option<P2pClient>,
     da_challenge_runtime: DaChallengeRuntime,
     bft_finality: Option<Arc<RwLock<BftFinalityGadget>>>,
+    tagged_bft_runtime: Option<Arc<RwLock<crate::bft_runtime::BftFinalityRuntime>>>,
     finality_signal_tx: Option<FinalitySignalSender>,
     #[cfg(feature = "execution")] forecast_task_assignments: Arc<
         RwLock<FxHashMap<String, ForecastArtifactManifest>>,
@@ -2304,15 +2438,16 @@ async fn run_p2p_event_loop_with_persist_control(
                     }
                 }
                 // Released before the pool lock, as every other ingress does.
-                let (signing_keys, height, admissible) = {
+                let (signing_keys, height, admissible, chain_commits) = {
                     let chain = blockchain.read().await;
                     let admissible = admissible_gossip_txs(&chain.state, chain.height, decoded);
-                    (chain.state.signing_keys.clone(), chain.height, admissible)
+                    let (admissible, chain_commits) = order_gossip_batch(&chain.state, admissible);
+                    (chain.state.signing_keys.clone(), chain.height, admissible, chain_commits)
                 };
                 let mut mp = mempool.write().await;
                 for tx in admissible {
                     // Mempool naturally rejects duplicates.
-                    let _ = ingest_gossiped_transaction_at_height(&mut mp, tx, &signing_keys, Some(height));
+                    let _ = ingest_gossiped_transaction_with_chain_commits(&mut mp, tx, &signing_keys, Some(height), &|id| chain_commits.contains(id));
                 }
             },
 
@@ -2905,12 +3040,43 @@ async fn run_p2p_event_loop_with_persist_control(
                     .await;
             },
 
-            // #1388: a peer broadcast a finality vote on the
-            // wrfcoin/finality-votes/1 topic. Decode, hand to the gadget
-            // via the cryptographically-verified path, and re-broadcast
-            // any newly-produced certificate so peers that missed
-            // individual votes still see the finality decision.
+            // #1388 + bft_finality_v1: a peer broadcast a finality vote on the
+            // wrfcoin/finality-votes/1 topic. Route v2 (`0x02`) algorithm-tagged
+            // votes to `BftFinalityRuntime` (gated on `bft_finality_v1`), and
+            // preserve the legacy `bft_finality` fallback for non-v2 payloads.
             P2pEvent::FinalityVote { peer_id, vote_bytes } => {
+                if crate::bft_runtime::is_tagged_v2_wire_payload(&vote_bytes) {
+                    if let Some(runtime) = tagged_bft_runtime.as_ref() {
+                        let peer_label = peer_id.to_string();
+                        let outcome = {
+                            let mut rt = runtime.write().await;
+                            rt.handle_inbound_vote(
+                                &peer_label,
+                                &vote_bytes,
+                                &blockchain,
+                                None,
+                                finality_signal_tx.as_ref(),
+                            )
+                            .await
+                        };
+                        match outcome {
+                            crate::bft_runtime::InboundVoteOutcome::DecodeFailed => {
+                                note_payload_decode_failure(
+                                    "finality_vote",
+                                    &format!("v2 from {peer_id}"),
+                                    &"malformed tagged v2 vote payload",
+                                );
+                            },
+                            crate::bft_runtime::InboundVoteOutcome::Accepted {
+                                certificate: Some(cert),
+                            } => {
+                                crate::bft_runtime::broadcast_tagged_certificate(&p2p, &cert);
+                            },
+                            _ => {},
+                        }
+                        continue;
+                    }
+                }
                 let Some(gadget) = bft_finality.as_ref() else {
                     log::debug!(
                         "P2P FinalityVote from {peer_id} dropped — no BFT gadget attached"
@@ -2963,13 +3129,38 @@ async fn run_p2p_event_loop_with_persist_control(
                 }
             },
 
-            // #1388/#1783: a peer broadcast a complete certificate. Certificate
-            // gossip is untrusted P2P input, so it must be validated before it
-            // can advance the local finality signal channel. The gate below is
-            // intentionally fail-closed: no attached gadget, stale height,
-            // unknown/noncanonical local block, invalid signature set, or
-            // below-quorum vote weight all drop the certificate.
+            // #1388/#1783 + bft_finality_v1: a peer broadcast a complete
+            // certificate. Route v2 (`0x02`) algorithm-tagged certificates to
+            // `BftFinalityRuntime` (gated on `bft_finality_v1`); legacy payloads
+            // stay on the existing fail-closed `bft_finality` path.
             P2pEvent::FinalityCertificate { peer_id, cert_bytes } => {
+                if crate::bft_runtime::is_tagged_v2_wire_payload(&cert_bytes) {
+                    if let Some(runtime) = tagged_bft_runtime.as_ref() {
+                        let peer_label = peer_id.to_string();
+                        let outcome = {
+                            let mut rt = runtime.write().await;
+                            rt.handle_inbound_cert(
+                                &peer_label,
+                                &cert_bytes,
+                                &blockchain,
+                                None,
+                                finality_signal_tx.as_ref(),
+                            )
+                            .await
+                        };
+                        if matches!(
+                            outcome,
+                            crate::bft_runtime::InboundCertOutcome::DecodeFailed
+                        ) {
+                            note_payload_decode_failure(
+                                "finality_certificate",
+                                &format!("v2 from {peer_id}"),
+                                &"malformed tagged v2 certificate payload",
+                            );
+                        }
+                        continue;
+                    }
+                }
                 let Some(gadget) = bft_finality.as_ref() else {
                     log::warn!(
                         "P2P FinalityCertificate from {peer_id} dropped — no BFT gadget attached"
@@ -3101,6 +3292,12 @@ static GOSSIP_STATION_REGISTRATIONS_DECLINED: std::sync::atomic::AtomicU64 =
 static GOSSIP_STATION_OWNER_TXS_DECLINED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Gossiped reveals refused because their commit was neither on chain nor
+/// pending here (SP_REVEAL_COMMIT_UNKNOWN). Most are junk; a steady count of
+/// real ones would mean the commit/reveal race below is biting on testnet.
+pub(crate) static GOSSIP_REVEALS_COMMIT_UNKNOWN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Log the first this-many declines individually.
 const DECLINED_LOG_FIRST: u64 = 10;
 
@@ -3127,6 +3324,20 @@ pub(crate) fn admissible_gossip_txs(
         })
         .filter(|tx| oracle_attestation_admissible(state, tx))
         .filter(|tx| forecast_score_admissible(state, tx))
+        // A debit authorized only by a tagged (post-quantum) key proof is
+        // offered to the pool only if that key speaks for the account in
+        // chain state at the next block, as the submit route checks.
+        .filter(|tx| {
+            let ok = wrfcoin_shared_protocol::mempool::tagged_spend_admission::tagged_spend_admissible(
+                state,
+                tx,
+                height.saturating_add(1),
+            );
+            if !ok {
+                log::debug!("P2P tagged-key debit not admitted: the key does not authorize the account");
+            }
+            ok
+        })
         .collect()
 }
 
@@ -3230,13 +3441,63 @@ pub(crate) fn ingest_gossiped_transaction(
     ingest_gossiped_transaction_at_height(mempool, tx, signing_keys, None)
 }
 
+/// The admissible part of a gossip batch, ready for the pool: commits before
+/// reveals (so a reveal batched with its commit is admitted), and the commit
+/// ids of its reveals that are on chain. Read under the same chain lock as
+/// `admissible_gossip_txs`.
+pub(crate) fn order_gossip_batch(
+    state: &wrfcoin_native_chain::blockchain::state::State,
+    mut admissible: Vec<Transaction>,
+) -> (Vec<Transaction>, std::collections::HashSet<String>) {
+    admissible.sort_by_key(|tx| tx.parse_reveal_payload().is_some());
+    let chain_commits = reveal_commits_on_chain(state, &admissible);
+    (admissible, chain_commits)
+}
+
+/// The commit ids of the reveals in `txs` that are on chain, read under the
+/// same chain lock as the rest of the gossip batch's checks.
+pub(crate) fn reveal_commits_on_chain(
+    state: &wrfcoin_native_chain::blockchain::state::State,
+    txs: &[Transaction],
+) -> std::collections::HashSet<String> {
+    txs.iter()
+        .filter_map(|tx| tx.parse_reveal_payload())
+        .map(|reveal| reveal.commit_id)
+        .filter(|id| state.pending_commits.contains_key(id))
+        .collect()
+}
+
 /// The height is obtained from the same canonical chain read as signing keys.
 /// Unknown height remains fail-closed; peers cannot select the activation gate.
+/// No reveal-commit check; the live ingress uses
+/// [`ingest_gossiped_transaction_with_chain_commits`].
 pub(crate) fn ingest_gossiped_transaction_at_height(
     mempool: &mut Mempool,
     tx: Transaction,
     signing_keys: &wrfcoin_native_chain::security::key_registry::SigningKeyRegistry,
     current_height: Option<u64>,
+) -> GossipIngest {
+    ingest_gossiped_transaction_checked(mempool, tx, signing_keys, current_height, None)
+}
+
+/// As [`ingest_gossiped_transaction_at_height`], and a reveal is admitted only
+/// when its commit is on chain (`commit_on_chain`) or pending in the pool.
+pub(crate) fn ingest_gossiped_transaction_with_chain_commits(
+    mempool: &mut Mempool,
+    tx: Transaction,
+    signing_keys: &wrfcoin_native_chain::security::key_registry::SigningKeyRegistry,
+    current_height: Option<u64>,
+    commit_on_chain: &dyn Fn(&str) -> bool,
+) -> GossipIngest {
+    ingest_gossiped_transaction_checked(mempool, tx, signing_keys, current_height, Some(commit_on_chain))
+}
+
+fn ingest_gossiped_transaction_checked(
+    mempool: &mut Mempool,
+    tx: Transaction,
+    signing_keys: &wrfcoin_native_chain::security::key_registry::SigningKeyRegistry,
+    current_height: Option<u64>,
+    commit_on_chain: Option<&dyn Fn(&str) -> bool>,
 ) -> GossipIngest {
     // Node admission policy (no consensus effect): station registrations are
     // admitted only through the operator-only registrations route, which
@@ -3272,12 +3533,130 @@ pub(crate) fn ingest_gossiped_transaction_at_height(
         }
         return GossipIngest::RefusedByPolicy("station_owner_tx_gossip");
     }
-    match mempool.add_transaction_with_signing_keys_at_height(tx, Some(signing_keys), current_height) {
+    let admitted = match commit_on_chain {
+        Some(commit_on_chain) => mempool.add_transaction_with_chain_commits(
+            tx,
+            Some(signing_keys),
+            current_height,
+            commit_on_chain,
+        ),
+        None => mempool.add_transaction_with_signing_keys_at_height(tx, Some(signing_keys), current_height),
+    };
+    match admitted {
         Ok(()) => GossipIngest::Admitted,
         Err(e) => {
+            if e.to_string().starts_with("SP_REVEAL_COMMIT_UNKNOWN") {
+                let total = GOSSIP_REVEALS_COMMIT_UNKNOWN.fetch_add(1, Ordering::Relaxed) + 1;
+                // Rate-limited like the other gossip declines; the counter is exact.
+                if should_log_declined_registration(total) {
+                    log::info!(
+                        "P2P reveal not admitted: its commit is neither on chain nor pending here \
+                         (refused so far: {total})"
+                    );
+                }
+            }
             log::debug!("P2P transaction rejected by mempool: {e}");
             GossipIngest::Rejected
         },
+    }
+}
+
+#[cfg(test)]
+mod reveal_commit_gossip_tests {
+    use super::*;
+    use wrfcoin_native_chain::blockchain::state::State;
+    use wrfcoin_native_chain::config::settings::Config;
+    use wrfcoin_native_chain::security::key_registry::SigningKeyRegistry;
+    use wrfcoin_shared_protocol::blockchain::transaction::{CommitPayload, TransactionInput, TransactionOutput};
+    use wrfcoin_shared_protocol::contributions::commit_reveal::CommitRecord;
+    use wrfcoin_shared_protocol::crypto::hash::hash_string;
+    use wrfcoin_shared_protocol::crypto::signature::PrivateKey;
+
+    fn launch_tx(tx_type: TransactionType, data: String, tag: &str) -> Transaction {
+        let mut tx = Transaction::new(
+            vec![TransactionInput { txid: hash_string(tag), vout: 0, signature: None, public_key: None, coinbase_data: None }],
+            vec![TransactionOutput { amount: 1, address: format!("wrf-{tag}"), script: "OP_TRUE".to_string(), nft_data: None }],
+        );
+        tx.tx_type = tx_type;
+        tx.data = Some(data);
+        tx.set_id();
+        tx
+    }
+
+    /// A reveal and its commit id.
+    fn reveal(tag: &str) -> (Transaction, String) {
+        let station_id = format!("station-{tag}");
+        let nonce = format!("nonce-{tag}");
+        let data = serde_json::json!({ "t": tag });
+        let commit_id = Transaction::compute_commit_id(&data, &nonce, &station_id, 1_700_000_000, "contribution");
+        let payload = serde_json::json!({
+            "commit_id": commit_id, "station_id": station_id, "timestamp": 1_700_000_000_i64,
+            "contribution_type": "contribution", "data": data, "nonce": nonce,
+        });
+        (launch_tx(TransactionType::ContributionReveal, payload.to_string(), tag), commit_id)
+    }
+
+    fn commit(commit_id: &str, tag: &str) -> Transaction {
+        use rand::SeedableRng;
+        let key = PrivateKey::generate(&mut rand::rngs::StdRng::seed_from_u64(61));
+        let mut payload = CommitPayload {
+            commit_id: commit_id.to_string(),
+            station_id: "station-gossip".to_string(),
+            timestamp: 1_700_000_000,
+            contribution_type: "contribution".to_string(),
+            auth_pubkey: None,
+            auth_signature: None,
+        };
+        payload.sign_authorization(&key);
+        launch_tx(TransactionType::ContributionCommit, serde_json::to_string(&payload).unwrap(), tag)
+    }
+
+    fn ingest_batch(state: &State, mp: &mut Mempool, batch: Vec<Transaction>) -> Vec<GossipIngest> {
+        let keys = SigningKeyRegistry::default();
+        let (admissible, chain_commits) = order_gossip_batch(state, admissible_gossip_txs(state, 1, batch));
+        admissible
+            .into_iter()
+            .map(|tx| {
+                ingest_gossiped_transaction_with_chain_commits(mp, tx, &keys, Some(1), &|id| chain_commits.contains(id))
+            })
+            .collect()
+    }
+
+    /// Gossiped reveals: refused for an unknown commit, admitted for a commit
+    /// on chain, and admitted when the batch carries the commit even if the
+    /// reveal comes first in it.
+    #[test]
+    fn gossiped_reveal_needs_a_known_commit() {
+        let mut state = State::new();
+        let (on_chain, on_chain_id) = reveal("on-chain");
+        state.pending_commits.insert(
+            on_chain_id.clone(),
+            CommitRecord {
+                commit_id: on_chain_id.clone(),
+                station_id: "station-on-chain".to_string(),
+                contribution_type: "contribution".to_string(),
+                provenance_class: Default::default(),
+                committed_at: 1,
+                commit_expires_at: 100,
+                reveal_expires_at: 100,
+            },
+        );
+        let (unknown, _) = reveal("unknown");
+        let (batched, batched_id) = reveal("batched");
+        let batched_commit = commit(&batched_id, "batched-commit");
+
+        let mut mp = Mempool::new(&Config::default());
+        let refused_before = GOSSIP_REVEALS_COMMIT_UNKNOWN.load(Ordering::Relaxed);
+        assert_eq!(ingest_batch(&state, &mut mp, vec![unknown]), vec![GossipIngest::Rejected]);
+        assert!(GOSSIP_REVEALS_COMMIT_UNKNOWN.load(Ordering::Relaxed) > refused_before, "the refusal is counted");
+        assert_eq!(mp.size(), 0, "a reveal for an unknown commit is not stored");
+        assert_eq!(ingest_batch(&state, &mut mp, vec![on_chain]), vec![GossipIngest::Admitted]);
+        assert_eq!(
+            ingest_batch(&state, &mut mp, vec![batched, batched_commit]),
+            vec![GossipIngest::Admitted, GossipIngest::Admitted],
+            "the commit is ingested first, so its reveal in the same batch is admitted"
+        );
+        assert_eq!(mp.size(), 3);
     }
 }
 
@@ -4759,6 +5138,54 @@ mod tests {
         );
     }
 
+    /// Interrupt the actual reorg future at each cooperative suspension.
+    /// Two common WAL heights and two fork heights give one boundary each.
+    #[tokio::test]
+    #[serial_test::serial(upgrade_deadline)]
+    async fn cancelling_reorg_at_replay_yields_preserves_live_and_durable_state() {
+        use std::future::Future;
+        let storage = test_storage();
+        storage.read().await.persist_genesis_state(&Blockchain::default().state).await.unwrap();
+        let (common, shared) = committed_fixture_blocks(Blockchain::default(), 2, 0x41).await;
+        let (_, local) = committed_fixture_blocks(common.clone(), 1, 0x41).await;
+        let (_, fork) = committed_fixture_blocks(common, 2, 0x42).await;
+        let chain = Arc::new(RwLock::new(Blockchain::default()));
+        for block in shared.into_iter().chain(local) {
+            feed_committed_block_at_v2(block, &chain, &storage).await;
+        }
+        let before = chain_mark(&chain).await;
+        assert_eq!(before.height, 3);
+        let consensus = test_consensus();
+        for boundary in 1..=2 {
+            let control = super::ForkPersistTestControl {
+                omit_checkpoint_height: None,
+                // Ensure even a missing yield cannot start a background write.
+                barrier: Some((Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()))),
+            };
+            let mut attempt = Box::pin(tokio::task::unconstrained(
+                super::try_reorg_with_persist_control_at(
+                    SigningProtocolVersion::V2, fork.clone(), &chain, &storage,
+                    &consensus, None, std::convert::identity, Some(&control),
+                ),
+            ));
+            for _ in 0..boundary {
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(attempt.as_mut().poll(&mut cx).is_pending());
+            }
+            assert!(chain.try_read().is_err(), "write guard must still be held");
+            drop(attempt);
+            assert_eq!(chain_mark(&chain).await, before, "boundary {boundary}");
+            let durable = storage.read().await.load_state().unwrap().unwrap();
+            assert_eq!((durable.height, durable.tip), (before.height, before.tip));
+            assert_eq!(durable.state.state_root.to_string(), before.state_root);
+        }
+        let result = super::try_reorg_inner(
+            SigningProtocolVersion::V2, fork, &chain, &storage, &consensus, None, std::convert::identity,
+        ).await;
+        assert_eq!(result, super::ReorgOutcome::Reorged);
+        assert_eq!(chain.read().await.height, 4);
+    }
+
     #[tokio::test]
     #[serial_test::serial(upgrade_deadline)]
     async fn v2_reorg_accepts_the_same_fork_when_both_checked_sites_pass_2085() {
@@ -4789,6 +5216,143 @@ mod tests {
             1,
             "positive control: the accepted fork tip must be durable"
         );
+    }
+
+    /// Reorg after a checkpoint ABOVE the fork point (activation-crossing run,
+    /// 2026-11-21). The node checkpoints at its side tip, the way a clean
+    /// shutdown on a minority branch does, and only then sees the longer
+    /// branch. The fork-point state must still be rebuilt from durable storage
+    /// (not from the genesis anchor), the longer branch must be installed, and
+    /// a restart must reconstruct the same state root.
+    #[tokio::test]
+    #[serial_test::serial(upgrade_deadline)]
+    async fn reorg_after_a_checkpoint_above_the_fork_point_rebuilds_the_fork_state() {
+        let storage = test_storage();
+        storage
+            .read()
+            .await
+            .persist_genesis_state(&Blockchain::default().state)
+            .await
+            .expect("genesis anchor");
+        let (common_chain, common_blocks) =
+            committed_fixture_blocks(Blockchain::default(), 1, 0x41).await;
+        let (_, local_blocks) = committed_fixture_blocks(common_chain.clone(), 1, 0x41).await;
+        let (_, fork) = committed_fixture_blocks(common_chain, 2, 0x42).await;
+
+        let chain = Arc::new(RwLock::new(Blockchain::default()));
+        feed_committed_block_at_v2(common_blocks[0].clone(), &chain, &storage).await;
+        feed_committed_block_at_v2(local_blocks[0].clone(), &chain, &storage).await;
+        assert_eq!(chain.read().await.height, 2, "fixture control: local side tip at 2");
+        // The shutdown checkpoint at the side tip, above the fork point (1).
+        let side_state = chain.read().await.state.clone();
+        storage
+            .read()
+            .await
+            .force_checkpoint(&side_state, 2)
+            .await
+            .expect("side-tip checkpoint");
+
+        let (client, _commands) = P2pClient::for_testing_with_commands(libp2p::PeerId::random());
+        let outcome = super::try_reorg_inner(
+            SigningProtocolVersion::V2,
+            fork.clone(),
+            &chain,
+            &storage,
+            &test_consensus(),
+            Some(&client),
+            std::convert::identity,
+        )
+        .await;
+        assert_eq!(outcome, super::ReorgOutcome::Reorged, "the longer branch must be installed");
+        let live = chain_mark(&chain).await;
+        assert_eq!(live.height, 3);
+        assert_eq!(live.tip, fork[1].hash.expect("fork tip hash"));
+
+        let restarted = storage.read().await.load_state().unwrap().expect("durable chain");
+        assert_eq!(restarted.height, 3);
+        assert_eq!(restarted.tip, live.tip);
+        assert_eq!(
+            restarted.state.state_root.to_string(),
+            live.state_root,
+            "a restart after the reorg must rebuild the live state root"
+        );
+    }
+
+    /// A database whose write-ahead log no longer covers the fork point (the
+    /// layout an older binary leaves: one checkpoint above the fork, the log
+    /// below it pruned) must refuse the reorg as retryable and leave the
+    /// live chain and durable storage untouched, never rebuild the fork point
+    /// from the genesis anchor.
+    #[tokio::test]
+    #[serial_test::serial(upgrade_deadline)]
+    async fn reorg_refuses_when_the_wal_does_not_cover_the_fork_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.redb");
+        let storage = Arc::new(RwLock::new(
+            Storage::open(&path, DEFAULT_CHECKPOINT_INTERVAL).unwrap(),
+        ));
+        storage
+            .read()
+            .await
+            .persist_genesis_state(&Blockchain::default().state)
+            .await
+            .expect("genesis anchor");
+        let (common_chain, common_blocks) =
+            committed_fixture_blocks(Blockchain::default(), 1, 0x41).await;
+        let (_, local_blocks) = committed_fixture_blocks(common_chain.clone(), 1, 0x41).await;
+        let (_, fork) = committed_fixture_blocks(common_chain, 2, 0x42).await;
+
+        let chain = Arc::new(RwLock::new(Blockchain::default()));
+        feed_committed_block_at_v2(common_blocks[0].clone(), &chain, &storage).await;
+        feed_committed_block_at_v2(local_blocks[0].clone(), &chain, &storage).await;
+        let side_state = chain.read().await.state.clone();
+        storage
+            .read()
+            .await
+            .force_checkpoint(&side_state, 2)
+            .await
+            .expect("side-tip checkpoint");
+        // The older binary's layout: that checkpoint pruned the whole log below it.
+        drop(storage);
+        {
+            let db = redb::Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let wal_table: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("wal");
+                let mut wal = txn.open_table(wal_table).unwrap();
+                wal.retain(|_, _| false).unwrap();
+                // ... and never wrote the log-coverage META key.
+                let meta_table: redb::TableDefinition<&str, &[u8]> =
+                    redb::TableDefinition::new("meta");
+                txn.open_table(meta_table).unwrap().remove("wal_complete_above").unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let storage = Arc::new(RwLock::new(
+            Storage::open(&path, DEFAULT_CHECKPOINT_INTERVAL).unwrap(),
+        ));
+        let before = chain_mark(&chain).await;
+        let durable_before = storage.read().await.load_state().unwrap().unwrap();
+
+        let (client, mut commands) =
+            P2pClient::for_testing_with_commands(libp2p::PeerId::random());
+        let outcome = super::try_reorg_inner(
+            SigningProtocolVersion::V2,
+            fork,
+            &chain,
+            &storage,
+            &test_consensus(),
+            Some(&client),
+            std::convert::identity,
+        )
+        .await;
+        assert_eq!(outcome, super::ReorgOutcome::Transient);
+        assert_eq!(chain_mark(&chain).await, before, "refused reorg changed the live chain");
+        assert!(commands.try_recv().is_err(), "refused reorg published to peers");
+        let durable_after = storage.read().await.load_state().unwrap().unwrap();
+        assert_eq!(durable_after.height, durable_before.height);
+        assert_eq!(durable_after.tip, durable_before.tip);
+        assert_eq!(durable_after.state.state_root, durable_before.state.state_root);
     }
 
     /// End to end: a follower on the losing side of a one-block fork backtracks,
@@ -5544,6 +6108,59 @@ mod tests {
         let outside = oracle_attestation_tx(&outside_id, &outside_sk, "outside-set", 10);
         pool.add_transaction_with_signing_keys(outside, Some(&chain.state.signing_keys))
             .expect("the pool alone cannot see the oracle set");
+    }
+
+    #[test]
+    fn gossip_refuses_a_debit_whose_only_authorization_is_a_tagged_proof_the_state_does_not_back() {
+        use wrfcoin_shared_protocol::blockchain::transaction::{TransactionType, TransparentTransferPayload};
+        use wrfcoin_shared_protocol::common::types::Address;
+        use wrfcoin_shared_protocol::crypto::signature::{PrivateKey, PublicKey};
+
+        let sk = PrivateKey::from_bytes(&[0x5a; 32]).unwrap();
+        let from = Address::from_public_key(&PublicKey::from_private_key(&sk));
+        let to = Address([0xCD; 20]);
+        let transfer = |payload: &TransparentTransferPayload, tagged: bool| {
+            let mut value = serde_json::to_value(payload).unwrap();
+            if tagged {
+                value.as_object_mut().unwrap().insert(
+                    wrfcoin_shared_protocol::accounts::tagged_key::TAGGED_KEY_AUTH_MEMBER.to_string(),
+                    serde_json::json!({ "public_key": "10", "signature": "10" }),
+                );
+            }
+            let mut tx = Transaction::new(vec![], vec![]);
+            tx.tx_type = TransactionType::Transfer;
+            tx.sender_address = from;
+            tx.nonce = 0;
+            tx.data = Some(serde_json::to_string(&value).unwrap());
+            tx.set_id();
+            tx
+        };
+        let mut payload = TransparentTransferPayload {
+            from: from.to_hex(),
+            to: to.to_hex(),
+            amount: 5,
+            transparent_opt_out: true,
+            opt_out_audit_tag: None,
+            auth_pubkey: None,
+            auth_signature: None,
+            authority: None,
+            authority_signature: None,
+            passkey_auth: None,
+            session_key_auth: None,
+            sponsorship: None,
+        };
+        let tagged_only = transfer(&payload, true);
+        payload.sign_authorization(&sk, 0);
+        let classical = transfer(&payload, false);
+
+        let chain = Blockchain::default();
+        let admitted =
+            super::admissible_gossip_txs(&chain.state, chain.height, vec![tagged_only, classical.clone()]);
+        assert_eq!(
+            admitted.iter().map(|tx| tx.id).collect::<Vec<_>>(),
+            vec![classical.id],
+            "a tagged-only debit the chain state does not back is not offered to the pool"
+        );
     }
 
     #[tokio::test]
@@ -7723,6 +8340,9 @@ mod tests {
             field!("station_submitters", |s| field_json(&s.station_submitters)),
             // A BTreeMap: compared as one ordered value.
             field!("attester_payout_bonds", |s| field_json(&s.attester_payout_bonds)),
+            // A BTreeSet: compared as one ordered value.
+            field!("weather_nft_ids", |s| field_json(&s.weather_nft_ids)),
+            field!("producer_discipline", |s| field_json(&s.producer_discipline)),
         ]
     }
 
@@ -7954,7 +8574,7 @@ mod tests {
         use wrfcoin_shared_protocol::consensus::node_share_contracts::NodeBondAction;
         let source = include_str!("p2p_events.rs");
         let ingress = source.split("P2pEvent::NewTransactions(tx_bytes_vec) => {").nth(1).unwrap().split("P2pEvent::PeerConnected").next().unwrap();
-        assert!(ingress.contains("ingest_gossiped_transaction_at_height(&mut mp, tx, &signing_keys, Some(height))"), "actual P2P ingress must pass canonical height to the exercised helper");
+        assert!(ingress.contains("ingest_gossiped_transaction_with_chain_commits(&mut mp, tx, &signing_keys, Some(height),"), "actual P2P ingress must pass canonical height to the exercised helper");
         let _state = f::state();
         let tx = f::transaction(&f::auth(10, 1, 0, NodeBondAction::Deposit, 1), 1_000_000);
         let keys = wrfcoin_native_chain::security::key_registry::SigningKeyRegistry::default();
@@ -11667,6 +12287,11 @@ mod tests {
             // Producer/applier/WAL parity with a bound attester paid for a
             // reject vote: native-chain/tests/attester_pay_v2_parity.rs.
             "attester_payout_bonds",
+            // Producer/applier/WAL parity across the activation with minted,
+            // transferred and verified weather NFTs:
+            // native-chain/tests/nft_mutation_v1_parity.rs.
+            "weather_nft_ids",
+            "producer_discipline",
         ]
         .into_iter()
         .collect();
@@ -11985,8 +12610,7 @@ mod tests {
         applier_chain
     }
 
-    /// Mine an ordinary block, or assemble a historical privacy block outside
-    /// admission policy (Refs #3408), then apply identical bytes to an applier B
+    /// Mine an ordinary block, then apply identical bytes to an applier B
     /// (seeded identically, ZK-accepting). Asserts the tx is actually included
     /// and that producer/applier reach height 1 with identical state_root.
     /// Returns `(producer_chain, applier_chain)` for per-test ledger checks.
@@ -12000,23 +12624,14 @@ mod tests {
         let producer_chain = Arc::new(RwLock::new(producer_genesis));
         let producer_mempool = Arc::new(RwLock::new(Mempool::new(&Config::default())));
         let tx_id = protocol_tx.id;
-        let historical_privacy = matches!(
-            protocol_tx.tx_type,
-            TransactionType::ConfidentialTransfer | TransactionType::RewardClaim
-        );
         {
             let mut mp = producer_mempool.write().await;
-            if historical_privacy {
-                mp.add_transaction(protocol_tx.clone())
-                    .expect_err("local policy refuses privacy admission, not historical blocks");
-            } else {
-                mp.add_transaction(protocol_tx.clone())
-                    .unwrap_or_else(|e| panic!("[{label}] mempool must admit protocol tx: {e}"));
-            }
+            mp.add_transaction(protocol_tx.clone())
+                .unwrap_or_else(|e| panic!("[{label}] mempool must admit protocol tx: {e}"));
         }
 
         let producer_consensus = test_consensus();
-        let mut block_1 = producer_consensus
+        let block_1 = producer_consensus
             .create_pop_block_with_state(
                 Arc::clone(&producer_chain),
                 Arc::clone(&producer_mempool),
@@ -12024,39 +12639,6 @@ mod tests {
             )
             .await
             .unwrap_or_else(|e| panic!("[{label}] producer must mine block: {e}"));
-
-        if historical_privacy {
-            // These two fixtures move no transparent value and have no oracle
-            // effects, so their governance transition commutes with the empty
-            // block's reward/finalization. Retain the old incoming-block parity
-            // coverage without providing a production mempool bypass.
-            let mut producer = producer_chain.write().await;
-            producer.state.apply_transition(
-                wrfcoin_shared_protocol::blockchain::state::StateTransition::ProcessGovernanceTransaction {
-                    tx: protocol_tx.clone(),
-                    current_block: block_1.height,
-                },
-            ).expect("historical privacy transition");
-            producer.state.recalculate_state_root();
-            block_1.transactions.push(protocol_tx);
-            if block_1.metadata.contains_key("state_root") {
-                block_1.metadata.insert(
-                    "state_root".into(),
-                    producer.state.state_root.to_string(),
-                );
-            }
-            let hash = block_1.calculate_hash();
-            block_1.set_hash(hash);
-            // Install the historical fixture through the existing replay sink
-            // so its block index and tip also correspond to these exact bytes.
-            let mut replayed = Blockchain::default();
-            seed_genesis(&mut replayed);
-            wrfcoin_shared_protocol::consensus::proof_of_publishing::ProofOfPublishing::new(1, 60, 0, 10)
-                .replay_received_block_for_test_support(&mut replayed, &mut block_1)
-                .expect("historical privacy replay");
-            assert_eq!(replayed.state.state_root, producer.state.state_root);
-            *producer = replayed;
-        }
 
         assert!(
             block_1.transactions.iter().any(|t| t.id == tx_id),
@@ -12133,6 +12715,71 @@ mod tests {
         );
     }
 
+    /// `ConfidentialTransfer` / `RewardClaim` are refused at every height:
+    /// producer/applier parity means neither side processes them. Asserts
+    ///   * producer-side **mempool admission** refuses the tx;
+    ///   * the **protocol sink** refuses it with `SP_PRIVACY_TRANSFERS_INACTIVE`
+    ///     and leaves the seeded state root unchanged; and
+    ///   * applier-side **block validation** (`verify_block`) refuses a block
+    ///     carrying it, even with a ZK verifier that accepts every proof.
+    async fn assert_privacy_tx_refused(
+        label: &str,
+        seed: &(dyn Fn(&mut Blockchain) + Send + Sync),
+        tx: Transaction,
+    ) {
+        use rustc_hash::FxHashSet;
+        use wrfcoin_shared_protocol::blockchain::state::PopLivenessPolicy;
+        use wrfcoin_shared_protocol::consensus::proof_of_publishing::{
+            ProofOfPublishing, adjusted_block_reward,
+        };
+
+        let mut mempool = Mempool::new(&Config::default());
+        assert!(
+            mempool.add_transaction(tx.clone()).is_err(),
+            "[{label}] mempool must refuse the privacy tx at admission"
+        );
+
+        let mut chain = Blockchain::default();
+        seed(&mut chain);
+        let root_before = chain.state.state_root;
+        let err = chain
+            .state
+            .apply_transition(
+                wrfcoin_shared_protocol::blockchain::state::StateTransition::ProcessGovernanceTransaction {
+                    tx: tx.clone(),
+                    current_block: 1,
+                },
+            )
+            .expect_err("the protocol sink must refuse a privacy tx at every height")
+            .to_string();
+        assert!(err.contains("SP_PRIVACY_TRANSFERS_INACTIVE"), "[{label}] {err}");
+        assert_eq!(chain.state.state_root, root_before, "[{label}] refusal must not move the root");
+
+        let height = 1u64;
+        let mut block_txs = vec![Transaction::new_coinbase(
+            "privacy-refusal-miner",
+            adjusted_block_reward(height),
+            height,
+        )];
+        block_txs.push(tx);
+        let mut pop = ProofOfPublishing::new(1, 60, 0, 10);
+        pop.set_pop_liveness_policy(PopLivenessPolicy {
+            useful_work_activation_height: 0,
+        })
+        .expect("liveness policy");
+        pop.set_zk_verifier(Arc::new(AlwaysOkZkVerifier));
+        let score = pop.calculate_block_publishing_score(&block_txs, height);
+        let mut block = Block::new(3, CryptoHash::default(), block_txs, 1, height);
+        block
+            .metadata
+            .insert("publishing_score".to_string(), format!("{score}"));
+        let accepted = pop
+            .verify_block(&block, &FxHashSet::default(), 2, &[])
+            .await
+            .unwrap_or_else(|e| panic!("[{label}] verify_block returned Err: {e}"));
+        assert!(!accepted, "[{label}] verify_block must REFUSE a block carrying the privacy tx");
+    }
+
     /// #1758 + #1762 — ShieldedDeposit is disabled at the consensus layer.
     /// Producer/applier parity under the disabled surface means neither side
     /// processes it: mempool admission AND block validation both reject.
@@ -12177,9 +12824,9 @@ mod tests {
         assert_disabled_shielded_tx_rejected("shielded-deposit", tx).await;
     }
 
-    /// #1758 — ConfidentialTransfer producer/applier parity. A Standard-level
-    /// confidential transfer registers an output commitment and advances the
-    /// sender nonce; it must apply exactly once through the governance sink.
+    /// #1758 — ConfidentialTransfer producer/applier parity: the type is refused
+    /// at every height, so neither side processes it (admission, sink and
+    /// block validation all refuse).
     #[tokio::test]
     async fn producer_applier_block_apply_parity_confidential_transfer() {
         use wrfcoin_native_chain::blockchain::transaction::{
@@ -12229,25 +12876,8 @@ mod tests {
         tx.data = Some(serde_json::to_string(&payload).unwrap());
         tx.set_id();
 
-        let (producer_chain, applier_chain) =
-            mine_and_apply_protocol_tx_parity("confidential-transfer", &seed, tx).await;
-
-        let producer = producer_chain.read().await;
-        let applier = applier_chain.read().await;
-        assert!(
-            producer.state.privacy_commitments.contains(&commitment),
-            "producer must register the confidential output commitment"
-        );
-        assert!(
-            applier.state.privacy_commitments.contains(&commitment),
-            "applier must register the confidential output commitment exactly as producer"
-        );
-        // Sender nonce advanced once (no double-apply).
-        assert_eq!(
-            producer.state.get_account(&sender).map(|a| a.nonce),
-            applier.state.get_account(&sender).map(|a| a.nonce),
-            "sender nonce must match across producer/applier"
-        );
+        let _ = &commitment;
+        assert_privacy_tx_refused("confidential-transfer", &seed, tx).await;
     }
 
     /// #1758 + #1762 — ShieldedWithdrawal is disabled at the consensus layer.
@@ -12300,13 +12930,10 @@ mod tests {
         assert_disabled_shielded_tx_rejected("shielded-withdrawal", tx).await;
     }
 
-    /// #1758 — RewardClaim producer/applier parity. The anonymized claim is
-    /// authorized by a real MLSAG ring signature over active ring-key stations
-    /// (replicating the shared-protocol `setup_reward_claim` fixture). On apply
-    /// it records the epoch key image and registers the amount commitment
-    /// exactly once. Stations + the signature are generated once and seeded
-    /// identically into both genesis states so the ring members resolve on the
-    /// applier too. (`wrfcoin-privacy` is a dev-dependency so this runs under
+    /// #1758 — RewardClaim producer/applier parity: the type is refused at every
+    /// height, so neither side processes it. The fixture is still a fully valid
+    /// claim (real MLSAG ring signature over active ring-key stations, seeded
+    /// into the chain), so the refusal is the gate's, not a malformed payload's. (`wrfcoin-privacy` is a dev-dependency so this runs under
     /// `--features p2p` without the optional `privacy` feature.)
     #[tokio::test]
     async fn producer_applier_block_apply_parity_reward_claim() {
@@ -12410,25 +13037,8 @@ mod tests {
         tx.data = Some(serde_json::to_string(&payload).unwrap());
         tx.set_id();
 
-        let (producer_chain, applier_chain) =
-            mine_and_apply_protocol_tx_parity("reward-claim", &seed, tx).await;
-
-        let producer = producer_chain.read().await;
-        let applier = applier_chain.read().await;
-        let ki_entry = format!("{epoch}:{key_image_hex}");
-        assert!(
-            producer.state.reward_claim_key_images.contains(&ki_entry),
-            "producer must record the reward-claim key image"
-        );
-        assert!(
-            applier.state.reward_claim_key_images.contains(&ki_entry),
-            "applier must record the reward-claim key image exactly as producer"
-        );
-        assert!(
-            producer.state.privacy_commitments.contains(&commitment)
-                && applier.state.privacy_commitments.contains(&commitment),
-            "both sides must register the claim's amount commitment exactly once"
-        );
+        let _ = (&key_image_hex, &commitment);
+        assert_privacy_tx_refused("reward-claim", &seed, tx).await;
     }
 
     /// mobile#215 — end-to-end producer/applier parity for an authorized
@@ -16066,6 +16676,15 @@ mod tests {
         use wrfcoin_native_chain::crypto::hash::hash_string;
         use wrfcoin_native_chain::crypto::signature::{PrivateKey, PublicKey};
 
+        // A and B must both sign and validate with the same explicit dev
+        // identity. A child process also isolates the installed base schedule.
+        fn dev_pair(name: &str) -> bool {
+            crate::helpers::test_env::isolated_chain_domain(
+                &format!("p2p_events::tests::snapshot_tip_carry_3288::{name}"),
+                "wrfcoin-main", "dev", "", "none",
+            )
+        }
+
         const SNAPSHOT_HEIGHT: u64 = 70;
         const RESTART_HEIGHT: u64 = 80;
         const FINAL_HEIGHT: u64 = 90;
@@ -16307,6 +16926,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_snapshot_synced_node_follows_the_chain_across_restarts_3288() {
+            if dev_pair("a_snapshot_synced_node_follows_the_chain_across_restarts_3288") { return; }
             let a = mine_source_chain().await;
             // B's operator pins A's genesis, as WRFCOIN_GENESIS_HASH would.
             let _pin = TestGenesisPin::set(a.blocks[0].hash.expect("hashed").to_hex());
@@ -16361,6 +16981,7 @@ mod tests {
         /// fork point (#3330 review R5a).
         #[tokio::test]
         async fn a_restarted_snapshot_node_refuses_a_fork_below_the_snapshot_3288() {
+            if dev_pair("a_restarted_snapshot_node_refuses_a_fork_below_the_snapshot_3288") { return; }
             let a = mine_source_chain().await;
             // B's operator pins A's genesis, as WRFCOIN_GENESIS_HASH would.
             let _pin = TestGenesisPin::set(a.blocks[0].hash.expect("hashed").to_hex());
@@ -16406,20 +17027,7 @@ mod tests {
         /// Own process (re-exec child): the provisional base is process-wide.
         #[tokio::test]
         async fn a_snapshot_joined_fresh_node_resolves_block1_inputs_3277() {
-            const CHILD: &str = "WRFCOIN_SNAPSHOT_JOIN_BLOCK1_3277_CHILD";
-            if std::env::var_os(CHILD).is_none() {
-                let status = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "p2p_events::tests::snapshot_tip_carry_3288::a_snapshot_joined_fresh_node_resolves_block1_inputs_3277",
-                        "--nocapture",
-                    ])
-                    .env(CHILD, "1")
-                    .status()
-                    .expect("re-exec child");
-                assert!(status.success(), "isolated snapshot-join child failed");
-                return;
-            }
+            if dev_pair("a_snapshot_joined_fresh_node_resolves_block1_inputs_3277") { return; }
             use wrfcoin_shared_protocol::crypto::chain_binding::{
                 base_feature_schedule_is_provisional, install_uncut_chain_protocol,
                 resolve_uncut_chain_protocol_with_schedule, try_feature_schedule, ChainIdentity,
@@ -16469,6 +17077,7 @@ mod tests {
         /// `snapshot_import_replaces_feature_schedule_extensions_3277`.
         #[tokio::test]
         async fn a_tip_carry_install_makes_the_imported_extensions_the_overlay_3288() {
+            if dev_pair("a_tip_carry_install_makes_the_imported_extensions_the_overlay_3288") { return; }
             use wrfcoin_shared_protocol::crypto::chain_binding::{
                 feature_schedule_extension_entries, refresh_feature_schedule_extensions,
             };
@@ -16527,6 +17136,7 @@ mod tests {
         /// prev_block_hash is not the local tip.
         #[tokio::test]
         async fn control_a_state_and_height_only_install_cannot_take_the_next_block_3288() {
+            if dev_pair("control_a_state_and_height_only_install_cannot_take_the_next_block_3288") { return; }
             let a = mine_source_chain().await;
             // B's operator pins A's genesis, as WRFCOIN_GENESIS_HASH would.
             let _pin = TestGenesisPin::set(a.blocks[0].hash.expect("hashed").to_hex());
@@ -16549,6 +17159,7 @@ mod tests {
         /// refused with the fresh-node message, and nothing changes.
         #[tokio::test]
         async fn a_node_with_history_refuses_the_install_3288() {
+            if dev_pair("a_node_with_history_refuses_the_install_3288") { return; }
             let a = mine_source_chain().await;
             // B's operator pins A's genesis, as WRFCOIN_GENESIS_HASH would.
             let _pin = TestGenesisPin::set(a.blocks[0].hash.expect("hashed").to_hex());
@@ -17032,14 +17643,25 @@ mod station_registration_admission_tests {
                 let source = std::fs::read_to_string(&path).unwrap(); // key-file-exempt: reads Rust source for a guard test
                 let body = source.find("\n#[cfg(test)]\nmod ").map_or(source.as_str(), |cut| &source[..cut]);
                 let rel = path.strip_prefix(&root).unwrap().display().to_string();
-                for (at, _) in body.match_indices("add_transaction_with_signing_keys_at_height(") {
-                    let args: String = body[at..].chars().skip(44).take(120).collect();
-                    let keys_arg = args.split(',').nth(1).unwrap_or("").trim().to_string();
-                    found.push((rel.clone(), keys_arg));
+                for entry_point in [
+                    "add_transaction_with_signing_keys_at_height(",
+                    "add_transaction_with_chain_commits(",
+                ] {
+                    for (at, _) in body.match_indices(entry_point) {
+                        if body[..at].ends_with("fn ") {
+                            continue;
+                        }
+                        let args: String = body[at..].chars().skip(entry_point.len()).take(160).collect();
+                        let keys_arg = args.split(',').nth(1).unwrap_or("").trim().to_string();
+                        found.push((rel.clone(), keys_arg));
+                    }
                 }
                 // The gossip ingest passes a real registry, so each of its callers
                 // must run `admissible_gossip_txs` first. Pin them.
-                for (at, _) in body.match_indices("ingest_gossiped_transaction_at_height(") {
+                for (at, _) in body
+                    .match_indices("ingest_gossiped_transaction_at_height(")
+                    .chain(body.match_indices("ingest_gossiped_transaction_with_chain_commits("))
+                {
                     if body[..at].ends_with("fn ") {
                         continue;
                     }
@@ -17059,7 +17681,7 @@ mod station_registration_admission_tests {
             ingest_calls,
             vec![(
                 "p2p_events.rs".to_string(),
-                "let _ = ingest_gossiped_transaction_at_height(&mut mp, tx, &signing_keys, Some(height));".to_string()
+                "let _ = ingest_gossiped_transaction_with_chain_commits(&mut mp, tx, &signing_keys, Some(height), &|id| chain_commits.contains(id));".to_string()
             )],
             "the only non-test gossip ingest caller is the live NewTransactions arm"
         );
@@ -17069,7 +17691,7 @@ mod station_registration_admission_tests {
             let arm = &arm[..arm.find("P2pEvent::PeerConnected(").unwrap()];
             let filtered = arm.find("let admissible = admissible_gossip_txs(&chain.state, chain.height, decoded);").unwrap();
             let looped = arm.find("for tx in admissible {").unwrap();
-            let ingested = arm.find("ingest_gossiped_transaction_at_height(").unwrap();
+            let ingested = arm.find("ingest_gossiped_transaction_with_chain_commits(").unwrap();
             assert!(filtered < looped && looped < ingested, "the live arm ingests only what admissible_gossip_txs kept");
         }
         found.sort();

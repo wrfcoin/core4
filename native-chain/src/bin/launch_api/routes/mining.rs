@@ -21,6 +21,15 @@ use wrfcoin_shared_protocol::monitoring::CORE_METRICS;
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MineBlockRequest {
     pub miner_address: String,
+    /// Compare-and-mine: the tip hash (64 hex) the caller decided on. When set, the node builds only if its own
+    /// tip is still exactly this block, checked under the production lock and held to commit by the
+    /// stale-tip compare-and-swap below; otherwise 409 CONFLICT, nothing built. Absent = unchanged behaviour.
+    /// Older nodes ignore the field (this struct does not deny unknown fields).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_parent: Option<String>,
+    /// Optional companion to `expected_parent`: the height of that block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_parent_height: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -69,6 +78,28 @@ pub(crate) async fn mine_block_with_persist_control(
     }
     if let Err(resp) = validate_participant_id(&req, &request.miner_address, "miner_address") {
         return resp;
+    }
+    let expected_parent = match request.expected_parent.as_deref() {
+        None => None,
+        Some(hex) if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some(hex.to_ascii_lowercase())
+        },
+        Some(_) => {
+            return envelope_error(
+                &req,
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+                "Invalid expected_parent format. Expected a 32-byte block hash as 64 hex characters.",
+            );
+        },
+    };
+    if request.expected_parent_height.is_some() && expected_parent.is_none() {
+        return envelope_error(
+            &req,
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "expected_parent_height needs expected_parent.",
+        );
     }
     let _miner_address = match request.miner_address.parse::<Address>() {
         Ok(addr) => addr,
@@ -145,6 +176,31 @@ pub(crate) async fn mine_block_with_persist_control(
     // ---------------------------------------------------------------------
     let (staged_blockchain, base_height, base_tip) = {
         let blockchain = state.blockchain.read().await;
+        // Compare-and-mine: decided on under the production lock, against the same snapshot the commit-time
+        // compare-and-swap below holds the live chain to. So the block is built on exactly `expected_parent`
+        // or not at all: a peer block that arrived after the caller's read, or a same-height replacement,
+        // is refused here with the stale-tip 409 instead of being built on unchecked.
+        if let Some(expected) = expected_parent.as_deref() {
+            let height_differs = request
+                .expected_parent_height
+                .is_some_and(|h| h != blockchain.height);
+            if blockchain.tip.to_hex() != expected || height_differs {
+                log::info!(
+                    target: "consensus",
+                    "Not mining: expected parent {expected} at {:?}, tip is {} at height {}",
+                    request.expected_parent_height,
+                    blockchain.tip,
+                    blockchain.height,
+                );
+                return envelope_error(
+                    &req,
+                    StatusCode::CONFLICT,
+                    "CONFLICT",
+                    "Consensus stateful block creation failed: stale tip — the chain tip is not the \
+                     expected_parent. Nothing was built. Re-read the tip and decide again.",
+                );
+            }
+        }
         (blockchain.clone(), blockchain.height, blockchain.tip)
     };
     let staged_mempool = state.mempool.read().await.clone();
@@ -202,6 +258,9 @@ pub(crate) async fn mine_block_with_persist_control(
             // refusal reaches operators as 409 or 500 depending on which guard
             // happened to see it first.
             let is_producer_unauthorized = msg.contains("SP_CONS_PRODUCER_UNAUTHORIZED");
+            // `producer_turn_order_v1`: not this producer's turn yet. A retry
+            // after the reported timestamp succeeds; 409 like a stale tip.
+            let is_not_your_turn = msg.contains("SP_CONS_NOT_YOUR_TURN");
             // #2523: a block-1 cut that would install no oracle set is an
             // operator/ceremony error, not a node fault. It must not reach the
             // operator as 500 — that reads as "our bug, retry", and a retry
@@ -222,6 +281,8 @@ pub(crate) async fn mine_block_with_persist_control(
                 (StatusCode::SERVICE_UNAVAILABLE, "PARTITION_READ_ONLY")
             } else if is_producer_unauthorized {
                 (StatusCode::CONFLICT, "PRODUCER_NOT_AUTHORIZED")
+            } else if is_not_your_turn {
+                (StatusCode::CONFLICT, "NOT_YOUR_TURN")
             } else if is_block_one_no_oracle_set {
                 (StatusCode::UNPROCESSABLE_ENTITY, "BLOCK_ONE_NO_ORACLE_SET")
             } else if is_block_one_no_faucet_address {

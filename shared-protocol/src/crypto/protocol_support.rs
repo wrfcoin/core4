@@ -96,6 +96,18 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "station_registrar_key_retire_1",
     "forecast_late_score_v2",
     "attester_pay_v2",
+    "crypto_agility_v1",
+    "bft_finality_v1",
+    "pq_hybrid_sig_v1",
+    "station_registrar_web_v1",
+    "passkey_station_owner",
+    "weather_contract_v1",
+    "nft_mutation_v1",
+    "state_root_check_v1",
+    "producer_set_change_v1",
+    "producer_turn_order_v1",
+    "producer_equivocation_v1",
+    "attester_equivocation_v1",
 ];
 
 /// One entry of the known-vulnerable registry: a version that must never be
@@ -198,6 +210,7 @@ pub fn upgrade_required_in_feature_schedule(
     let unpinned: Vec<&str> = [
         ConsensusFeature::BondAdmissionKey,
         ConsensusFeature::StationRegistrarKey,
+        ConsensusFeature::StationRegistrarWebV1,
         ConsensusFeature::BondAdmissionKeyRetire0,
         ConsensusFeature::BondAdmissionKeyRetire1,
         ConsensusFeature::StationRegistrarKeyRetire0,
@@ -367,7 +380,19 @@ mod tests {
                 "station_registrar_key_retire_0",
                 "station_registrar_key_retire_1",
                 "forecast_late_score_v2",
-                "attester_pay_v2"
+                "attester_pay_v2",
+                "crypto_agility_v1",
+                "bft_finality_v1",
+                "pq_hybrid_sig_v1",
+                "station_registrar_web_v1",
+                "passkey_station_owner",
+                "weather_contract_v1",
+                "nft_mutation_v1",
+                "state_root_check_v1",
+                "producer_set_change_v1",
+                "producer_turn_order_v1",
+                "producer_equivocation_v1",
+                "attester_equivocation_v1"
             ]
         );
     }

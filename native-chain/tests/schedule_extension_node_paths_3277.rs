@@ -16,6 +16,7 @@
 //! | fresh node, snapshot join (never applies block 1) | `routes/snapshot.rs` `install_verified_snapshot` → the same hook on the carried, pin-verified block 1 |
 //! | a node that mines block 1 | `routes/mining.rs` `mine_block` → the same hook |
 //! | `replay_verify` | `replay_core` → `install_protocol_from_block1` + the authority installer |
+//! | `replay_verify --range-*` (r4.8) | `range.rs` `start_chain` → the same two installers |
 //!
 //! A new site anywhere in `native-chain/src` fails the test until it is
 //! listed (core4#3368 review P3-1). `the_block1_hook_installs_bootstrap_and_authority_on_a_fresh_node`
@@ -150,6 +151,20 @@ const SITES: &[(&str, &str, Site)] = &[
         "main",
         Site::Via("src/bin/replay_verify/replay_core.rs", "replay_persisted_chain_observed_and_checkpoints"),
     ),
+    // r4.8 range replay: a worker starts from an archived checkpoint.
+    (
+        "src/bin/replay_verify/range.rs",
+        "start_chain",
+        Site::Calls(&[
+            "install_protocol_from_block1(",
+            "install_schedule_extension_authority_for_block1(",
+        ]),
+    ),
+    (
+        "src/bin/replay_verify/range.rs",
+        "run_range_inner",
+        Site::Via("src/bin/replay_verify/range.rs", "start_chain"),
+    ),
     // The station owner key audit (#3565): replays a DB copy like replay_verify.
     (
         "src/station_owner_audit.rs",
@@ -211,6 +226,12 @@ fn production_files() -> Vec<String> {
         for entry in std::fs::read_dir(dir).expect("read_dir") {
             let path = entry.expect("entry").path();
             if path.is_dir() {
+                // A `tests` directory under `src` holds out-of-line test
+                // modules (`#[cfg(test)] mod tests { mod x; }`), never
+                // production code.
+                if path.file_name().is_some_and(|name| name == "tests") {
+                    continue;
+                }
                 walk(&path, out);
             } else if path.extension().is_some_and(|e| e == "rs") {
                 out.push(path);

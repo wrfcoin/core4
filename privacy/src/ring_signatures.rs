@@ -33,6 +33,10 @@ pub const MIN_RING_SIZE: usize = 7;
 /// per-signature verification time < 100 ms on constrained hardware (N100 CPU).
 pub const MAX_RING_SIZE: usize = 1024;
 
+/// Maximum ring size accepted by [`MLSAGSignature::verify_strict`], the
+/// verifier consensus uses once `confidential_transfer_v1` is active.
+pub const MAX_RING_SIZE_STRICT: usize = 32;
+
 use curve25519_dalek::{
     constants::RISTRETTO_BASEPOINT_TABLE,
     ristretto::{CompressedRistretto, RistrettoPoint},
@@ -288,6 +292,34 @@ impl MLSAGSignature {
         private_key: &[u8; 32],
         ring_members: &[RingMember],
     ) -> PrivacyResult<Self> {
+        // A zero key (or any encoding of it, e.g. `l`) signs with the identity
+        // key image, which anyone can produce.
+        if Scalar::from_bytes_mod_order(*private_key) == Scalar::ZERO {
+            return Err(PrivacyError::InvalidKey("private key reduces to zero".into()));
+        }
+        let signer = (&Scalar::from_bytes_mod_order(*private_key) * RISTRETTO_BASEPOINT_TABLE)
+            .compress()
+            .to_bytes();
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(signer);
+        for (i, member) in ring_members.iter().enumerate() {
+            if member.public_key == [0u8; 32] {
+                return Err(PrivacyError::RingSignature(format!("decoy {i} is the identity")));
+            }
+            if !seen.insert(member.public_key) {
+                return Err(PrivacyError::RingSignature(format!(
+                    "decoy {i} repeats the signer or an earlier decoy"
+                )));
+            }
+        }
+        Self::sign_inner(message, private_key, ring_members)
+    }
+
+    fn sign_inner(
+        message: &[u8],
+        private_key: &[u8; 32],
+        ring_members: &[RingMember],
+    ) -> PrivacyResult<Self> {
         if ring_members.is_empty() {
             return Err(PrivacyError::RingSignature(
                 "ring must contain at least one decoy member".into(),
@@ -397,6 +429,76 @@ impl MLSAGSignature {
         })
     }
 
+    /// [`Self::sign`] without the hygiene checks: builds rings the strict
+    /// verifier must refuse (duplicate or identity members, a zero key).
+    /// Test-support only; never call it from wallet or node code.
+    #[doc(hidden)]
+    pub fn sign_unchecked(
+        message: &[u8],
+        private_key: &[u8; 32],
+        ring_members: &[RingMember],
+    ) -> PrivacyResult<Self> {
+        Self::sign_inner(message, private_key, ring_members)
+    }
+
+    /// Strict verification, used by consensus once `confidential_transfer_v1`
+    /// is active. On top of [`Self::verify`] it refuses:
+    /// - a ring outside `[MIN_RING_SIZE, MAX_RING_SIZE_STRICT]`;
+    /// - repeated ring members, or a member that is the identity point;
+    /// - an identity key image;
+    /// - any non-canonical scalar (`c` or an `s_i` not reduced mod `l`), so
+    ///   one signature has exactly one byte encoding of its scalars.
+    ///
+    /// Structural problems are `Err`; a well-formed signature that does not
+    /// close is `Ok(false)`.
+    pub fn verify_strict(&self, message: &[u8]) -> PrivacyResult<bool> {
+        let n = self.ring.len();
+        if !(MIN_RING_SIZE..=MAX_RING_SIZE_STRICT).contains(&n) {
+            return Err(PrivacyError::RingSignature(format!(
+                "ring size {n} outside [{MIN_RING_SIZE}, {MAX_RING_SIZE_STRICT}]"
+            )));
+        }
+        if self.s.len() != n {
+            return Err(PrivacyError::RingSignature(
+                "response count does not match ring size".into(),
+            ));
+        }
+        let c0 = canonical_scalar(&self.c, "initial challenge")?;
+        if self.key_image.image == [0u8; 32] {
+            return Err(PrivacyError::RingSignature("key image is the identity".into()));
+        }
+        let key_image_point = CompressedRistretto(self.key_image.image)
+            .decompress()
+            .ok_or_else(|| PrivacyError::RingSignature("key image decompression failed".into()))?;
+
+        let mut seen = std::collections::BTreeSet::new();
+        let mut points = Vec::with_capacity(n);
+        let mut responses = Vec::with_capacity(n);
+        for (i, member) in self.ring.iter().enumerate() {
+            if member.public_key == [0u8; 32] {
+                return Err(PrivacyError::RingSignature(format!(
+                    "ring member {i} is the identity"
+                )));
+            }
+            if !seen.insert(member.public_key) {
+                return Err(PrivacyError::RingSignature(format!(
+                    "ring member {i} repeats an earlier member"
+                )));
+            }
+            points.push(member.to_point()?);
+            responses.push(canonical_scalar(&self.s[i], "response scalar")?);
+        }
+
+        let mut current_c = c0;
+        for i in 0..n {
+            let hp_i = hash_to_point(&self.ring[i].public_key);
+            let l_i = &responses[i] * RISTRETTO_BASEPOINT_TABLE + current_c * points[i];
+            let r_i = responses[i] * hp_i + current_c * key_image_point;
+            current_c = challenge_hash(message, &l_i, &r_i, &key_image_point);
+        }
+        Ok(current_c == c0)
+    }
+
     /// Verify this MLSAG ring signature against `message`.
     ///
     /// Returns `Ok(true)` if the signature is valid, `Ok(false)` otherwise.
@@ -478,6 +580,22 @@ impl MLSAGSignature {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// Whether `bytes` is the canonical encoding of a Ristretto point other than
+/// the identity. Consensus uses it for key images and commitments, so one
+/// group element has exactly one accepted spelling.
+pub fn is_canonical_nonidentity_point(bytes: &[u8; 32]) -> bool {
+    *bytes != [0u8; 32] && CompressedRistretto(*bytes).decompress().is_some()
+}
+
+/// Parse a 32-byte scalar that must already be reduced mod `l`.
+fn canonical_scalar(bytes: &[u8], what: &str) -> PrivacyResult<Scalar> {
+    let array: [u8; 32] = bytes.try_into().map_err(|_| {
+        PrivacyError::RingSignature(format!("{what} must be 32 bytes, got {}", bytes.len()))
+    })?;
+    Option::<Scalar>::from(Scalar::from_canonical_bytes(array))
+        .ok_or_else(|| PrivacyError::RingSignature(format!("{what} is not canonical")))
+}
 
 /// Compute a Fiat-Shamir challenge: `H("wrfcoin-mlsag-v1" || m || L || R || I) -> Scalar`.
 fn challenge_hash(
@@ -1060,3 +1178,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "ring_signatures_strict_tests.rs"]
+mod strict_tests;

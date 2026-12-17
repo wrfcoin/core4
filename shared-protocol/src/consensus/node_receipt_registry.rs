@@ -436,7 +436,7 @@ pub fn validate_receipt_anchor(state: &State, height: u64) -> Result<(), StateEr
     let mut pairs = BTreeMap::new();
     for (key, record) in &receipts.accepted {
         let t = &record.claim.ticket;
-        record.claim.validate_wire_bounds().map_err(|_| refused())?;
+        record.claim.validate_wire_bounds_at_height(height).map_err(|_| refused())?;
         if *key != ticket_key(&record.claim)
             || record.included_height > height
             || epoch_at(registry.activation_height, record.included_height) != Some(t.context.epoch)

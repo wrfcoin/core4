@@ -60,11 +60,15 @@ impl KeyImageRegistry {
     }
 
     /// Check whether a key image has already been spent.
+    ///
+    /// Fails CLOSED: if the lock is poisoned the set cannot be trusted, so the
+    /// answer is "spent". This registry is a node-local helper and never the
+    /// consensus authority; consensus reads `State::privacy_spent_key_images`.
     pub fn is_spent(&self, key_image: &KeyImage) -> bool {
         self.spent
             .read()
             .map(|set| set.contains(&key_image.image))
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     /// Return the number of key images currently registered.
@@ -95,6 +99,22 @@ mod tests {
         let scalar = Scalar::from_bytes_mod_order_wide(&priv_bytes);
         let private_key = scalar.to_bytes();
         KeyImage::generate(&private_key).unwrap()
+    }
+
+    #[test]
+    fn is_spent_fails_closed_when_lock_poisoned() {
+        let registry = std::sync::Arc::new(KeyImageRegistry::new());
+        let ki = generate_key_image();
+        let poisoner = registry.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.spent.write().unwrap();
+            panic!("poison the registry lock");
+        })
+        .join();
+        assert!(
+            registry.is_spent(&ki),
+            "a double-spend check that cannot read its set must answer spent"
+        );
     }
 
     #[test]

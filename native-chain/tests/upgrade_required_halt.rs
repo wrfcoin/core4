@@ -136,6 +136,7 @@ fn test_state() -> web::Data<state::AppState> {
         state_diverged: Arc::new(AtomicBool::new(false)),
         event_tx: websocket::new_event_channel().0,
         finality_signal_tx: wrfcoin_shared_protocol::consensus::finality::finality_signal_channel().0,
+        bft_participation_bps: Arc::new(AtomicU64::new(0)),
         #[cfg(feature = "p2p")]
         p2p: None,
         #[cfg(feature = "p2p")]

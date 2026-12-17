@@ -45,6 +45,7 @@ that exploitation is currently demonstrated.
 | `GET /node/bonds` | `http` | `native-chain/src/bin/launch_api/routes/node_bonds.rs:node_bonds::list` | `authenticated` | no | no | global-read (keyset page capped at 200 rows; 404 while the Node feature is unscheduled) |
 | `GET /blockchain` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_blockchain_compat` | `public` | no | no | global-read |
 | `GET /chain/blocks` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_chain_blocks` | `public` | no | no | global-read |
+| `GET /chain/producers` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_chain_producers` | `public` | no | no | global-read |
 | `GET /chain/block/{height}` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_chain_block_by_height` | `public` | no | no | global-read |
 | `GET /addresses/{address}/transactions` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_address_transactions` | `authenticated` | no | no | global-read |
 | `GET /addresses/{address}/credits` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_address_credits` | `authenticated` | no | no | global-read (page above 100 rows refused; at most 1000 index keys checked per read; `order=newest` reads the same index newest first) |
@@ -57,6 +58,7 @@ that exploitation is currently demonstrated.
 | `GET /accounts/{address}/session-keys` | `http` | `native-chain/src/bin/launch_api/routes/session_keys.rs:session_keys::list_session_keys` | `authenticated` | no | no | global-read |
 | `POST /session-keys/submit` | `http` | `native-chain/src/bin/launch_api/routes/session_keys.rs:session_keys::submit_session_key_action` | `authenticated` | yes | no | global-write + legacy-submit (failed authorization) |
 | `GET /accounts/{address}/security-key` | `http` | `native-chain/src/bin/launch_api/routes/security_key.rs:security_key::get_security_key_status` | `public` | no | no | global-read |
+| `GET /accounts/{address}/tagged-key` | `http` | `native-chain/src/bin/launch_api/routes/tagged_key.rs:tagged_key::get_tagged_key_status` | `public` | no | no | global-read |
 | `GET /addresses/{address}` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_address_compat` | `authenticated` | no | no | global-read |
 | `GET /prometheus` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_prometheus_metrics` | `authenticated` | no | no | global-read |
 | `GET /metrics` | `http` | `native-chain/src/bin/launch_api/routes/chain.rs:chain::get_prometheus_metrics` | `authenticated` | no | no | global-read |
@@ -105,6 +107,7 @@ that exploitation is currently demonstrated.
 | `POST /transactions/oracle/attestation` | `http` | `native-chain/src/bin/launch_api/routes/oracle.rs:oracle::submit_oracle_attestation` | `authenticated` | yes | no | global-write |
 | `POST /transactions/oracle/registrations` | `http` | `native-chain/src/bin/launch_api/routes/oracle.rs:oracle::submit_oracle_registrations` | `admin` | yes | no | global-write |
 | `POST /transactions/governance/schedule-extensions` | `http` | `native-chain/src/bin/launch_api/routes/schedule_extension.rs:schedule_extension::submit_schedule_extension` | `admin` | yes | no | global-write |
+| `POST /transactions/governance/producer-set-changes` | `http` | `native-chain/src/bin/launch_api/routes/producer_set.rs:producer_set::submit_producer_set_change` | `admin` | yes | no | global-write |
 | `POST /transactions/oracle/operators` | `http` | `native-chain/src/bin/launch_api/routes/oracle.rs:oracle::register_oracle_operator` | `admin` | yes | no | global-write |
 | `POST /transactions/station/registrations` | `http` | `native-chain/src/bin/launch_api/routes/station.rs:station::submit_station_registrations` | `admin` | yes | no | global-write |
 | `GET /transactions/station/registrations` | `http` | `native-chain/src/bin/launch_api/routes/station.rs:station::list_station_registrations` | `admin` | no | no (O(1) registry ceiling, bounded page selection) | global-read |
@@ -113,6 +116,7 @@ that exploitation is currently demonstrated.
 | `GET /accounts/{address}/send-allowlist` | `http` | `native-chain/src/bin/launch_api/routes/send_allowlist.rs:send_allowlist::show` | `authenticated` | no | no | global-read |
 | `POST /transactions/station/owner-actions` | `http` | `native-chain/src/bin/launch_api/routes/station.rs:station::submit_station_owner_transactions` | `authenticated` | yes | no | global-write |
 | `GET /transactions/contributions/status` | `http` | `native-chain/src/bin/launch_api/routes/transactions.rs:transactions::get_contribution_statuses` | `authenticated` | no | no | global-read |
+| `GET /transactions/contributions/observations` | `http` | `native-chain/src/bin/launch_api/routes/transactions.rs:transactions::get_all_contribution_observations` | `authenticated` | no | yes | global-read (internal: backend daily-release materializer only; Reader token required; bounded to 64 heights / 1000 txs / 100 items; never public or edge-admitted) |
 | `GET /transactions/contributions/{station_id}/observations` | `http` | `native-chain/src/bin/launch_api/routes/transactions.rs:transactions::get_station_observations` | `authenticated` | no | yes | global-read |
 | `GET /transactions/contributions/{commit_id}/reward-evidence` | `http` | `native-chain/src/bin/launch_api/routes/transactions.rs:transactions::get_contribution_reward_evidence` | `authenticated` | no | no | global-read (block search bounded by `WRFCOIN_REWARD_EVIDENCE_SCAN_BLOCKS`, chunked archive reads) |
 | `GET /transactions/commit/{commit_id}/status` | `http` | `native-chain/src/bin/launch_api/routes/transactions.rs:transactions::get_commit_status` | `public` | no | no | global-read |
@@ -171,6 +175,7 @@ that exploitation is currently demonstrated.
 | `POST /bridge/safety/scan-stuck` | `http` | `native-chain/src/bin/launch_api/routes/bridge.rs:bridge::scan_bridge_stuck` | `admin` | yes | no | global-write |
 | `POST /nft/mint` | `http` | `native-chain/src/bin/launch_api/routes/nft.rs:nft::mint_nft` | `admin` | yes | no | global-write |
 | `GET /nft/list` | `http` | `native-chain/src/bin/launch_api/routes/nft.rs:nft::list_nfts` | `authenticated` | no | no | global-read |
+| `POST /nft/action` | `http` | `native-chain/src/bin/launch_api/routes/nft.rs:nft::submit_nft_action` | `authenticated` | yes | no | global-write + legacy-submit (failed authorization) |
 | `GET /nft/{id}` | `http` | `native-chain/src/bin/launch_api/routes/nft.rs:nft::get_nft` | `authenticated` | no | no | global-read |
 | `POST /nft/{id}/verify` | `http` | `native-chain/src/bin/launch_api/routes/nft.rs:nft::verify_nft` | `authenticated` | yes | no | global-write |
 | `POST /nft/{id}/transfer` | `http` | `native-chain/src/bin/launch_api/routes/nft.rs:nft::transfer_nft` | `admin` | yes | no | global-write |
@@ -227,8 +232,9 @@ within that cell keeps the old DEM elevation. Note that
 `GET /transactions/station/registrations/{station_id}` does **not** return
 location, so this is the first dedicated HTTP read of it. That is why it is
 coarsened rather than echoed. (`elevation_meters`, added to the same entries by
-#3285 for the sea-level pressure recompute, is vertical only and carries no
-horizontal position.) The field is unsigned and
+#3285 for the sea-level pressure recompute, is served exactly only to the
+Operator and Oracle tokens; every other token gets `null`, because exact
+elevation inside a known 0.1° cell narrows a station to one contour line.) The field is unsigned and
 read-only, and it is derived from existing state. It is not part of any
 transaction, signing preimage or state root, and the method/path/handler triple
 is unchanged.
@@ -484,3 +490,15 @@ failed attempts charge the caller's legacy-submit budget). It answers 503 `FEATU
 governance sink already handle, and consensus re-checks it at the inclusion height. The read
 `GET /accounts/{address}/security-key` is in the table above. `/transactions/submit` and `/session-keys/submit`
 also accept an optional `security_key_auth` assertion (no new route).
+
+## Post-quantum hybrid account upgrade route (`pq_hybrid_sig_v1`)
+
+`POST /accounts/tagged-key/upgrade` (`routes/tagged_key.rs:tagged_key::submit_tagged_key_upgrade`) is
+registered through a `web::resource(..)` (32 KiB JSON limit), which the table scanner (`.route(` only) does not
+see. Classification: `authenticated` (Contributor token), mutates state (mempool admission of a
+`TaggedKeyUpgrade`), bounded work (dual authorization Ed25519 + ML-DSA-65/87 verification in a State dry-run at
+tip+1; failed attempts charge the caller's legacy-submit budget). It answers 503 `FEATURE_NOT_ACTIVE` until
+`crypto_agility_v1`, `pq_hybrid_sig_v1`, and `account_authorization_dispatch` are active at the next block.
+Non-forking: consensus (`tagged_key::apply_upgrade`) re-checks every upgrade at inclusion height. The public read
+`GET /accounts/{address}/tagged-key` is in the table above. `/transactions/submit` also accepts an optional
+`tagged_key_auth` spend proof (no new route).

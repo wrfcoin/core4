@@ -1,22 +1,47 @@
 # WRFCoin Platform Overview
 
-**Last updated:** 2026-04-27 (testnet 2 launch day)
-**Status:** Living document — single-page entry point for the WRFCoin platform.
+**Last updated:** 2026-12-02
+**Status:** Living document — single-page entry point for the WRFCoin platform. Sections say what
+runs on the public testnet (chain 888) today; anything else is marked as roadmap.
 
 ---
 
 ## 1. What is WRFCoin?
 
 WRFCoin is a weather-forecasting blockchain that pays contributors for environmental data
-collection and climate computation, anchors carbon-credit provenance on-chain, and ships a full
-DeFi suite (AMM, staking, governance) on top of the same ledger. By combining sensor incentives,
-verifiable forecasting, and tokenized carbon, WRFCoin becomes a decentralized substrate for
-climate intelligence — owned and operated by the people who feed it data.
+collection. The long-term goal is a decentralized substrate for climate intelligence — owned and
+operated by the people who feed it data. Carbon-credit provenance, DeFi (AMM, lending) and other
+items in this document are goals on the roadmap, not features of the running testnet.
 
-The platform is a Rust-based Layer 1 (`core4`) with a Layer 2 scaling tier, surrounded by 25+
-TypeScript microservices, 348+ Solidity contracts, a React frontend, mobile clients, and an
-operations toolchain. See [`README.md`](../README.md) for the workspace entry point and
-[`docs/README.md`](README.md) for the deeper feature index.
+The platform is a Rust Layer 1 (`core4`) surrounded by TypeScript backend services, a React
+frontend, a mobile app, and an operations toolchain. A separate Solidity contracts repo exists but
+its contracts are not deployed on testnet 888. See [`README.md`](../README.md) for the workspace
+entry point and [`docs/README.md`](README.md) for the older feature index.
+
+### Status on testnet 888 (as of 2026-12)
+
+The node image for chain 888 is built with the `native-chain` Cargo features
+`full-mining,p2p,hsm,upgrade-notice-fetch`. Code behind any other feature is not running there.
+
+| Area | Status | Notes |
+|------|--------|-------|
+| Weather data submission and rewards | **Live** | Commit/reveal submissions, rewards in WRF |
+| Consensus: proof-of-participation, three producers | **Live** | `pop_adapter` in `native-chain` |
+| Ed25519 signing (transactions, blocks, producer and node keys) | **Live** | |
+| HSM signing via PKCS#11 (EdDSA) | **Live** | `hsm` feature; operator opt-in |
+| WebAuthn passkeys (ECDSA P-256) | **Live** | |
+| P2P networking (libp2p) | **Live** | `p2p` feature |
+| BFT finality gadget | Built but not enabled | Code and tests in `consensus-engines`; not attached to the node |
+| ZK proofs (ark-groth16, BN254), confidential transfers | Built but not enabled | `zk` feature not in the 888 build; the default verifier rejects all proofs |
+| Privacy, execution engine, EVM compatibility | Built but not enabled | `privacy`, `execution`, `evm_compatibility` features not in the 888 build |
+| NFT mutation API | Built but not enabled | Off by default (`WRFCOIN_ENABLE_NFT_MUTATION_API`) |
+| Layer 2 rollups | Roadmap | Types only in `shared-protocol/src/layer2`; batch submission is rejected without `zk` |
+| Cross-chain bridges | Roadmap | Message types only; `/cross_chain` reports disabled; no bridge protocol integrations |
+| Solidity contracts | Roadmap | In `wrfcoin/smart-contracts`; not deployed on 888 |
+| DeFi (AMM, lending, derivatives, insurance) | Roadmap | Separate `defi-protocols` repo, not wired to the chain |
+| Carbon credits | Roadmap | No carbon-credit logic in `core4` |
+| Post-quantum cryptography | Roadmap | Not implemented; see [Roadmap](#7-roadmap) |
+| Security certifications, third-party audit | Roadmap | No certifications held; audit planned before mainnet |
 
 ---
 
@@ -38,9 +63,9 @@ Weather and climate data has three structural problems that WRFCoin addresses si
   ledger that ties a credit to its measurement, its issuance, its trade history, and its
   retirement, the market cannot scale beyond voluntary buyers.
 
-WRFCoin makes contribution _incentivizable_ (contributors are paid in WRF), models _verifiable_
-(every forecast logs its inputs and computational proof on-chain), and credits _cryptographically
-tracked_ (every credit is a token with a full provenance trail from sensor reading to retirement).
+Today WRFCoin makes contribution _incentivizable_: contributors are paid in WRF on testnet 888.
+Verifiable models (forecast inputs and computation proofs on-chain) and cryptographically tracked
+carbon credits are roadmap goals, not running features.
 
 ---
 
@@ -48,21 +73,23 @@ tracked_ (every credit is a token with a full provenance trail from sensor readi
 
 ### 3.1 Four-tier model
 
-WRFCoin layers concerns from raw sensor input up to user-facing applications. See
-[`docs/architecture-overview.md`](architecture-overview.md) lines 13–34 for the canonical diagram.
+WRFCoin layers concerns from raw sensor input up to user-facing applications. This is the target
+design; see the status table in section 1 for what runs today. See
+[`docs/architecture-overview.md`](architecture-overview.md) lines 13–34 for the design diagram.
 
 | Tier | Responsibility | Components |
 |------|----------------|------------|
 | **Application** | Climate dApps, weather APIs, carbon markets, parametric insurance | Frontend, mobile, dApp ecosystem |
 | **Node OS** | Container orchestration, AI/ML inference, ETL pipelines | Backend microservices, compute agent |
-| **Layer 2** | Sequencer, fraud proofs, state manager, bridge protocol | `core4/layer2/`, smart contracts |
+| **Layer 2** (roadmap) | Sequencer, fraud proofs, state manager, bridge protocol | Types only in `shared-protocol/src/layer2`; not running |
 | **Layer 1** | Consensus, data-aware blocks, computational blocks, climate oracles | `core4/native-chain/`, `core4/shared-protocol/` |
 
-### 3.2 Proof of Climate Computation (PoCC)
+### 3.2 Proof of Climate Computation (PoCC) — roadmap
 
-The signature consensus mechanism. Validators perform real environmental computations (NWP runs,
-risk assessments, air-quality forecasts) and earn rewards proportional to **data quality** and
-**computational accuracy**, not raw hash rate. PoCC produces two specialized block shapes:
+A planned consensus design, not the consensus running on testnet 888 (see 3.3). Validators would
+perform real environmental computations (NWP runs, risk assessments, air-quality forecasts) and
+earn rewards proportional to **data quality** and **computational accuracy**, not raw hash rate.
+PoCC is designed around two specialized block shapes:
 
 - **Data-aware blocks** carry classified climate observations with quality scores and adaptive
   routing decisions.
@@ -74,14 +101,17 @@ definitions and supported computation types (WRF, ICON, GFS, carbon, sea-level, 
 
 ### 3.3 Consensus engines
 
-`core4/consensus-engines/` ships pluggable engines selectable per network. PoCC is the headline,
-but the engine factory also supports PoW, PoS, PoI (Proof of Importance), PoP (Proof of
-Participation), PoU (Proof of Uniqueness) and DPoS for hybrid deployments. See
-[`core4/CLAUDE.md`](../CLAUDE.md) for crate-level details.
+Testnet 888 runs **proof of participation** (`pop_adapter` in `native-chain`) with three block
+producers. A BFT finality gadget exists in `consensus-engines/src/selection/bft_finality.rs` and is
+tested, but it is not attached to the node, so there is no BFT finality on 888 today.
+
+`core4/consensus-engines/` also contains other engines (PoW, PoS, PoI, PoU, DPoS). They are not
+used on testnet 888. See [`core4/CLAUDE.md`](../CLAUDE.md) for crate-level details.
 
 ### 3.4 Microservices and port map
 
-The Node.js backend is organized as 25+ services using the Strangler Fig pattern. Port map (see
+The Node.js backend is organized as multiple services using the Strangler Fig pattern. This is the
+design port map; not every service runs on testnet 888 (see
 [`backend/README.md`](https://github.com/wrfcoin/backend) lines 20–31 and
 [`docs/README.md`](README.md) lines 123–134):
 
@@ -89,7 +119,7 @@ The Node.js backend is organized as 25+ services using the Strangler Fig pattern
 |------|---------|---------|
 | 4000 | API Gateway | Primary entry point and request router |
 | 4001 | Main API | Core blockchain, governance, mining logic |
-| 3000 | Cross-Chain Bridge | Axelar / LayerZero / Wormhole protocols |
+| 3000 | Cross-Chain Bridge | Roadmap; no bridge runs on testnet 888 |
 | 3002 | IoT Data Collector | Meshtastic and environmental sensor ingestion |
 | 6000 | Compute Service | Decentralized compute contribution |
 | 6001 | AI/ML Service | Forecasting and AI verification |
@@ -100,22 +130,23 @@ The Node.js backend is organized as 25+ services using the Strangler Fig pattern
 
 PostgreSQL (5432) and Redis (6379) back the services with a consolidated 26-table schema.
 
-### 3.5 Cross-chain bridges
+### 3.5 Cross-chain bridges — roadmap
 
-WRFCoin bridges to 13+ networks (EVM: Ethereum, Polygon, BSC, Avalanche, Arbitrum, Optimism, Base,
-Fantom; non-EVM: Cosmos, Polkadot, Solana, Near, Harmony) over 7+ protocols (Axelar, LayerZero,
-Wormhole, Stargate, Synapse, IBC, XCMP). See [`core4/CLAUDE.md`](../CLAUDE.md) for the canonical
-list.
+There is no bridge to any other chain today. `shared-protocol/src/cross_chain` holds message types
+only, and the node's `/cross_chain` endpoint reports the feature as disabled. There is no Axelar,
+LayerZero, Wormhole or IBC integration in `core4`. A bridge safety manager (`/bridge/safety/*`)
+exists ahead of any bridge.
 
 ### 3.6 Repository layout
 
 The platform is split across nine sibling repositories — see the workspace
 [`CLAUDE.md`](../CONTRIBUTING.md) lines 22–37 for the canonical table. Headlines:
 
-- **`core4/`** — Rust workspace (this repo): blockchain runtime, consensus, P2P, privacy
-- **`frontend/`** — React 19 + TypeScript dashboard (450+ components)
-- **`backend/`** — 25+ Node.js microservices
-- **`smart-contracts/`** — 348+ Solidity contracts (DeFi, governance, carbon, NFT, bridge)
+- **`core4/`** — Rust workspace (this repo): blockchain runtime, consensus, P2P (privacy and ZK
+  code exist but are not in the testnet 888 build)
+- **`frontend/`** — React 19 + TypeScript dashboard
+- **`backend/`** — Node.js services
+- **`smart-contracts/`** — Solidity contracts (DeFi, governance, NFT); not deployed on testnet 888
 - **`infra/`** — Docker, Kubernetes, Terraform, monitoring, deployment scripts
 - **`security-testing/`** — Rust attack-simulation and stress-testing suite
 - **`mobile/`** — Flutter app (barometer, GPS, wallet)
@@ -127,17 +158,20 @@ The platform is split across nine sibling repositories — see the workspace
 
 ## 4. Security model
 
-WRFCoin is engineered for institutional deployment from day one.
+WRFCoin is a public testnet. It holds **no security or compliance certifications** and has **not
+yet had a third-party security audit**; one is planned before mainnet (see
+[`docs/security/AUDIT_RFP.md`](security/AUDIT_RFP.md)).
 
 | Surface | Control |
 |---------|---------|
-| **Validator signing** | HSM-backed. SoftHSM2 by default; YubiKey via PKCS#11; AWS CloudHSM, Azure Key Vault, Google Cloud HSM, HashiCorp Vault, Thales Luna, and Utimaco supported. See [`security/HSM-SECURITY-GUIDE.md`](../security/HSM-SECURITY-GUIDE.md). |
+| **Producer signing** | Ed25519. Optional PKCS#11 HSM signer (EdDSA) via the `hsm` feature, which is in the 888 build; operators opt in once a token (for example SoftHSM2 or a YubiKey) is provisioned. See [`security/HSM-SECURITY-GUIDE.md`](../security/HSM-SECURITY-GUIDE.md) and [`docs/operator/hsm-migration.md`](operator/hsm-migration.md). |
 | **WebSocket access** | Identity-bound ACLs — the token store carries identity and not just role, so a compromised role token cannot impersonate another validator. |
 | **Slashing** | On-chain slashing for double-sign and for sustained low-quality contribution streaks (issues #1393, #1425). |
 | **Fast-sync trust** | Trusted snapshot signer allow-list for fast-sync clients (issues #1390, #1413) — clients only accept snapshots signed by a known producer. |
-| **Cryptography** | ed25519 + Blake3 in the canonical runtime. ZK proofs use ark-groth16 over BN254. Post-quantum stack (KYBER, DILITHIUM, FALCON, SPHINCS+, XMSS) is archived in `blockchain-core/` for future re-integration. |
-| **Compliance** | SOC2 Type II, ISO 27001, NIST CSF, GDPR, CCPA, PCI-DSS, ISO 20022, ISO 14064. |
-| **L2 arithmetic** | Overflow-safe checked math throughout; supply-chain dep hygiene via SBOM, sigstore, dependabot, and supply-chain-security workflow. |
+| **Cryptography (live on 888)** | Ed25519 for transactions, blocks, and producer and node keys; ECDSA P-256 for WebAuthn passkeys; a secp256k1 path; Blake3, SHA-256 and SHA-3 hashes; optional node storage encryption (ChaCha20-Poly1305); libp2p transport security. |
+| **Cryptography (not on 888)** | ZK proofs (ark-groth16 over BN254) exist in `zk-circuits/` and `native-chain/src/zk_service.rs` but the `zk` feature is not in the 888 build. There is no post-quantum cryptography in `core4`; it is on the roadmap. |
+| **Compliance** | No certifications (no SOC 2, ISO 27001, PCI-DSS or ISO 14064). A third-party security audit is planned before mainnet. |
+| **Arithmetic and dependencies** | Overflow-safe checked math throughout; supply-chain dep hygiene via SBOM, sigstore, dependabot, and supply-chain-security workflow. |
 | **Network** | TLS 1.3, DDoS mitigation, rate limiting, helmet middleware, JWT + MFA. |
 
 For the comprehensive security model and HSM provider matrix, read
@@ -155,12 +189,12 @@ WRFCoin has five distinct user roles, all served by the same protocol.
   RTL-SDR captures of consumer weather-station broadcasts. Contributions follow a commit/reveal
   protocol so submissions cannot be front-run, and rewards land in the user's wallet on every
   block. See [`infra/testnet/GETTING_STARTED.md`](https://github.com/wrfcoin/infra/blob/main/testnet/GETTING_STARTED.md).
-- **Validators** — run a `wrfcoin-native-chain` node, stake WRF, and sign blocks with an
-  HSM-backed key. PoCC pays for both presence (block production) and quality (forecast accuracy
-  scored against ground truth).
-- **DeFi users** — open the frontend, connect a wallet (Ethers v6), and access the AMM, yield
-  farms, and carbon-credit marketplace. Cross-chain bridges expose WRF to 13+ external networks.
-  See [`frontend/README.md`](https://github.com/wrfcoin/frontend) lines 24–33.
+- **Block producers and node operators** — testnet 888 has three block producers running
+  `wrfcoin-native-chain` with Ed25519 keys (HSM-backed via PKCS#11 where provisioned). Anyone can
+  run a sync node: see
+  [`infra/testnet/JOIN_TESTNET.md`](https://github.com/wrfcoin/infra/blob/main/testnet/JOIN_TESTNET.md).
+- **DeFi users (roadmap)** — an AMM, yield farms, a carbon-credit marketplace and cross-chain
+  bridges are planned. None of them run on testnet 888 today.
 - **Governance participants** — DAO proposals and quadratic voting are fully on-chain. The
   governance service (port 8000) handles proposal lifecycle; the frontend handles voting UX.
 - **Enterprises and developers** — climate APIs, GraphQL endpoints, multi-language SDKs (TS,
@@ -177,38 +211,42 @@ A direct **financial incentive for high-quality environmental data** produces da
 agency-funded networks cannot match. NOAA's Cooperative Observer Program is ~8,700 stations
 worldwide; a network that pays per quality-scored observation can plausibly grow an order of
 magnitude larger and refresh an order of magnitude faster, especially in under-instrumented
-regions of the global south. **On-chain provenance for carbon credits** ends the double-counting
-fraud that has dogged voluntary carbon markets: every credit is minted from a measured event,
-traded with full history, and burned on retirement, all visible to any verifier.
+regions of the global south.
 
-**Decentralized weather forecasts** are politically tamper-resistant in a way agency forecasts
-are not — when the inputs and computation are on-chain, no government can quietly suppress an
-inconvenient hurricane track or tweak a drought outlook. And the **AMM and tokenomics** turn
-sensor data and computation into liquid assets, so contributors can monetize their work
-immediately without going through institutional intermediaries. Together, these primitives make
-WRFCoin the substrate for a decentralized $100T climate economy — see
-[`docs/wvm_18_month_roadmap.md`](wvm_18_month_roadmap.md) for the strategic framing.
+The rest of this section describes goals, not running features. **On-chain provenance for carbon
+credits** could address the double-counting fraud that has dogged voluntary carbon markets.
+**Decentralized weather forecasts** with on-chain inputs and computation would be harder to
+quietly alter than agency forecasts. And an **AMM** could let contributors turn their work into
+liquid assets without institutional intermediaries. See
+[`docs/wvm_18_month_roadmap.md`](wvm_18_month_roadmap.md) for the longer-term framing.
 
 ---
 
 ## 7. Roadmap
 
-**Now (April 2026)** — testnet 2 launches today from clean genesis on the node host reference node.
-Testnet 1 has been archived to `wrfcoin/blockchain-core/testnet-1-archive/` for historical
-record. All code-level launch blockers are resolved; only human gates remain (key ceremony,
-final audit pass, hardware provisioning).
+**Now (December 2026)** — the public testnet runs as chain 888 with three block producers and
+proof-of-participation consensus. See the status table in section 1. Testnet 1 is archived in
+`wrfcoin/blockchain-core/testnet-1-archive/` for historical record.
 
-**Next** — mainnet candidate, gated on testnet 2 stability, third-party security audit, and the
-post-quantum re-integration from the `blockchain-core/` archive.
+**Before mainnet (planned, not implemented yet)**
+
+- Third-party security audit (see [`docs/security/AUDIT_RFP.md`](security/AUDIT_RFP.md)).
+- Post-quantum signatures (NIST FIPS 203/204/205: ML-KEM, ML-DSA, SLH-DSA) and crypto-agility.
+  These are planned before mainnet and are not implemented yet.
+- BFT finality: attach the existing finality gadget to the node.
+
+**Later (roadmap)** — ZK confidential transfers, Layer 2 rollups, cross-chain bridges, EVM
+contracts on chain, DeFi (AMM, lending), and carbon-credit provenance. None of these run on
+testnet 888 today.
 
 **Hardware integration** — see [`docs/hardware-integration-roadmap.md`](hardware-integration-roadmap.md).
 Tier 1 (RTL-SDR USB passthrough, testnet-ready today) is live; Tier 2 (LoRaWAN gateway + Zigbee
 mesh) and Tier 3 (LTE failover, WiFi mesh, AP mode) are post-launch.
 
 **18-month WVM (WRFCoin Virtual Machine)** — see [`docs/wvm_18_month_roadmap.md`](wvm_18_month_roadmap.md).
-Phase 1 (foundation, testnet) is complete; phase 2 (enterprise partnerships, L2 scaling to
-100k+ TPS, formal verification) and phase 3 (institutional adoption, $100B-cap target) are the
-forward agenda.
+Phase 1 (foundation, testnet) is the current stage. Later phases (enterprise partnerships, L2
+scaling, formal verification, institutional adoption) are aspirational; throughput targets in that
+document are goals, not measured results.
 
 **New repos in flight** — `defi-protocols/` (account abstraction, liquid staking, lending —
 issue #370) and `storage-providers/` (IPFS, Filecoin, Arweave — issue #371) are scaffolded and
@@ -223,10 +261,10 @@ short version.
 
 | Repo | Role |
 |------|------|
-| `wrfcoin/core4` | Rust blockchain (this repo) — runtime, consensus, P2P, privacy |
+| `wrfcoin/core4` | Rust blockchain (this repo) — runtime, consensus, P2P |
 | `wrfcoin/frontend` | React/TypeScript dashboard |
-| `wrfcoin/backend` | 25+ Node.js microservices |
-| `wrfcoin/smart-contracts` | 348+ Solidity contracts |
+| `wrfcoin/backend` | Node.js services |
+| `wrfcoin/smart-contracts` | Solidity contracts (not deployed on testnet 888) |
 | `wrfcoin/infra` | Docker / k8s / Terraform / monitoring |
 | `wrfcoin/security-testing` | Attack simulation and stress tests |
 | `wrfcoin/mobile` | Flutter mobile app |
@@ -242,6 +280,6 @@ short version.
 - [`docs/README.md`](README.md) — feature-level documentation index
 - [`docs/architecture-overview.md`](architecture-overview.md) — full architecture deep-dive
 - [`security/HSM-SECURITY-GUIDE.md`](../security/HSM-SECURITY-GUIDE.md) — HSM model
-- [`docs/wvm_18_month_roadmap.md`](wvm_18_month_roadmap.md) — strategic roadmap
+- [`docs/wvm_18_month_roadmap.md`](wvm_18_month_roadmap.md) — longer-term roadmap (aspirational)
 - [`docs/hardware-integration-roadmap.md`](hardware-integration-roadmap.md) — contributor hardware
 - [Workspace `CLAUDE.md`](../CONTRIBUTING.md) — multi-repo development guide

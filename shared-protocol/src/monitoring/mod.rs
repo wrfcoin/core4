@@ -144,6 +144,14 @@ pub struct CoreMetrics {
     /// replays a WAL — fresh node or clean checkpoint — reads as healthy, and
     /// only a genuine replay failure drives it to 0.
     pub wal_replay_status: IntGauge,
+    /// Checkpoints this node declined to write because the state did not
+    /// survive a checkpoint encode and read-back. The node keeps its previous
+    /// checkpoint and its write-ahead log; any increase needs an operator.
+    pub checkpoints_skipped_total: IntCounter,
+    /// Write-ahead log entries retained on disk, sampled whenever a checkpoint
+    /// is written or skipped. It returns to a small number after every
+    /// successful checkpoint and grows without bound while they are skipped.
+    pub wal_entries_retained: IntGauge,
     /// Duration of WAL replay at node startup in seconds (#1620). Has at least
     /// one observation after every startup that reaches the replay stage.
     pub wal_replay_duration_seconds: Histogram,
@@ -292,6 +300,8 @@ pub struct CoreMetrics {
     /// version-skew signature; sporadic single counts are line noise or a
     /// hostile peer. Alert on `rate(...[5m]) > 0` sustained.
     pub p2p_payload_decode_failed_total: IntCounterVec,
+    /// Local close requests accepted by the swarm after ping failure.
+    pub p2p_ping_closes_total: IntCounter,
     /// Transaction-gossip commands that could not be queued, labelled by the
     /// bounded failure set `serialize`, `full`, or `closed` (#3225).
     pub tx_gossip_enqueue_failures_total: IntCounterVec,
@@ -387,6 +397,14 @@ impl CoreMetrics {
         // Healthy by default: a node that performs no replay (fresh node, or a
         // clean checkpoint with an empty WAL window) is not in an error state.
         wal_replay_status.set(1);
+        let checkpoints_skipped_total = IntCounter::new(
+            "wrfcoin_checkpoints_skipped_total",
+            "Checkpoints not written because the state did not read back; the previous checkpoint and the write-ahead log are kept",
+        ).expect("metric creation failed");
+        let wal_entries_retained = IntGauge::new(
+            "wrfcoin_wal_entries_retained",
+            "Write-ahead log entries retained on disk, sampled when a checkpoint is written or skipped",
+        ).expect("metric creation failed");
         let wal_replay_duration_seconds = Histogram::with_opts(
             HistogramOpts::new(
                 "wrfcoin_wal_replay_duration_seconds",
@@ -585,6 +603,11 @@ impl CoreMetrics {
             &["reason"],
         )
         .expect("metric creation failed");
+        let p2p_ping_closes_total = IntCounter::new(
+            "wrfcoin_p2p_ping_closes_total",
+            "Connection closes initiated locally after a libp2p ping failure.",
+        )
+        .expect("metric creation failed");
         let p2p_payload_decode_failed_total = IntCounterVec::new(
             prometheus::Opts::new(
                 "wrfcoin_p2p_payload_decode_failed_total",
@@ -661,6 +684,7 @@ impl CoreMetrics {
         registry.register(Box::new(peers_graylisted_total.clone())).unwrap();
         registry.register(Box::new(sync_serve_rejected_total.clone())).unwrap();
         registry.register(Box::new(p2p_payload_decode_failed_total.clone())).unwrap();
+        registry.register(Box::new(p2p_ping_closes_total.clone())).unwrap();
         registry.register(Box::new(tx_gossip_enqueue_failures_total.clone())).unwrap();
         registry.register(Box::new(tx_gossip_backpressure_streak.clone())).unwrap();
         registry.register(Box::new(slashing_applied_total.clone())).unwrap();
@@ -677,6 +701,8 @@ impl CoreMetrics {
         registry.register(Box::new(block_production_duration_seconds.clone())).unwrap();
         registry.register(Box::new(pop_liveness_path_total.clone())).unwrap();
         registry.register(Box::new(wal_replay_status.clone())).unwrap();
+        registry.register(Box::new(checkpoints_skipped_total.clone())).unwrap();
+        registry.register(Box::new(wal_entries_retained.clone())).unwrap();
         registry.register(Box::new(wal_replay_duration_seconds.clone())).unwrap();
         registry.register(Box::new(wal_entries_replayed_total.clone())).unwrap();
 
@@ -775,6 +801,7 @@ impl CoreMetrics {
             peers_graylisted_total,
             sync_serve_rejected_total,
             p2p_payload_decode_failed_total,
+            p2p_ping_closes_total,
             tx_gossip_enqueue_failures_total,
             tx_gossip_backpressure_streak,
             slashing_applied_total,
@@ -791,6 +818,8 @@ impl CoreMetrics {
             block_production_duration_seconds,
             pop_liveness_path_total,
             wal_replay_status,
+            checkpoints_skipped_total,
+            wal_entries_retained,
             wal_replay_duration_seconds,
             wal_entries_replayed_total,
             last_transactions_processed_total: AtomicU64::new(0),
@@ -2031,6 +2060,20 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(metrics.tx_pool_size.get(), 0);
+    }
+
+    #[test]
+    fn checkpoint_skip_metrics_are_exported_and_move() {
+        let metrics = CoreMetrics::new();
+        assert_eq!(metrics.checkpoints_skipped_total.get(), 0);
+        metrics.checkpoints_skipped_total.inc();
+        metrics.wal_entries_retained.set(1_234);
+        let exported: Vec<String> =
+            metrics.registry.gather().iter().map(|family| family.name().to_string()).collect();
+        assert!(exported.contains(&"wrfcoin_checkpoints_skipped_total".to_string()), "{exported:?}");
+        assert!(exported.contains(&"wrfcoin_wal_entries_retained".to_string()), "{exported:?}");
+        assert_eq!(metrics.checkpoints_skipped_total.get(), 1);
+        assert_eq!(metrics.wal_entries_retained.get(), 1_234);
     }
 
     #[test]

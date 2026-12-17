@@ -5,10 +5,12 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use wrfcoin_cli::{ApiClient, ApiConfig};
+use wrfcoin_shared_protocol::common::types::Address;
+use wrfcoin_shared_protocol::crypto::chain_binding::{
+    ConsensusFeature, LegacyFaucetBinding, refresh_feature_schedule_extensions,
+};
 use wrfcoin_shared_protocol::crypto::domain_signing::oracle_governance_pubkeys;
 use wrfcoin_shared_protocol::crypto::signature::PrivateKey;
-use wrfcoin_shared_protocol::common::types::Address;
-use wrfcoin_shared_protocol::crypto::chain_binding::LegacyFaucetBinding;
 use wrfcoin_shared_protocol::governance::faucet_sink_pop::{
     FaucetSinkPossession, FaucetSinkPossessionProof,
 };
@@ -109,6 +111,11 @@ pub enum GovernanceCommands {
     /// fully offline
     #[command(subcommand)]
     FaucetPop(FaucetPopCommands),
+
+    /// Owner-signed producer-set change (`producer_set_change_v1`), fully
+    /// offline: sign a full replacement set, or check a signed one
+    #[command(subcommand)]
+    ProducerSet(ProducerSetCommands),
 }
 
 /// `wrfcoin governance faucet-pop sign` — run by whoever holds the faucet
@@ -168,6 +175,16 @@ pub enum ScheduleExtensionCommands {
         #[clap(long)]
         carrying_height: Option<u64>,
 
+        /// Confirmed station_submitter_key activation height on the extension's chain.
+        /// Offline admission context for a standalone device_submission_limit extension.
+        #[clap(long)]
+        station_submitter_key_activation_height: Option<u64>,
+
+        /// Confirmed device_submission_limit activation height on the extension's chain.
+        /// Offline admission context for a standalone late_data_pay extension.
+        #[clap(long)]
+        device_submission_limit_activation_height: Option<u64>,
+
         /// Faucet-key proof of possession (`wrfcoin governance faucet-pop
         /// sign`). Required to sign a `faucet_sink_binding*` extension
         /// (#3361 F3); refused for any other.
@@ -205,6 +222,42 @@ pub enum ScheduleExtensionCommands {
         /// Also check the activation window as if carried at this height
         #[clap(long)]
         carrying_height: Option<u64>,
+    },
+}
+
+/// `wrfcoin governance producer-set sign|verify` — both offline.
+#[derive(Subcommand)]
+pub enum ProducerSetCommands {
+    /// Sign a `ProducerSetChange` (JSON: epoch, effective_height, members)
+    /// with the governance key file, in the chain-bound frame for
+    /// `chain_id`/`network_id`. Writes the `ProducerSetChangePayload` the
+    /// node's `POST /transactions/governance/producer-set-changes` takes.
+    Sign {
+        /// Change JSON
+        #[clap(long)]
+        change: PathBuf,
+        /// File holding the governance private key hex
+        #[clap(long)]
+        governance_key: PathBuf,
+        /// Chain id the change is for (e.g. 888)
+        #[clap(long)]
+        chain_id: String,
+        /// Network id the change is for
+        #[clap(long, default_value = "testnet")]
+        network_id: String,
+        /// Signed payload output path
+        #[clap(long)]
+        out: PathBuf,
+    },
+    /// Verify a signed payload's signature for `chain_id`/`network_id` and
+    /// print the signer key. Refusal is a non-zero exit.
+    Verify {
+        #[clap(long)]
+        signed: PathBuf,
+        #[clap(long)]
+        chain_id: String,
+        #[clap(long, default_value = "testnet")]
+        network_id: String,
     },
 }
 
@@ -275,6 +328,9 @@ pub async fn handle_governance_command(command: &GovernanceCommands) -> Result<V
     }
     if let GovernanceCommands::FaucetPop(action) = command {
         return handle_faucet_pop(action);
+    }
+    if let GovernanceCommands::ProducerSet(action) = command {
+        return handle_producer_set(action);
     }
     let client = ApiClient::new(ApiConfig::default())?;
     match command {
@@ -347,8 +403,48 @@ pub async fn handle_governance_command(command: &GovernanceCommands) -> Result<V
         GovernanceCommands::UpgradeNotice(_)
         | GovernanceCommands::Advisory(_)
         | GovernanceCommands::ScheduleExtension(_)
-        | GovernanceCommands::FaucetPop(_) => {
+        | GovernanceCommands::FaucetPop(_)
+        | GovernanceCommands::ProducerSet(_) => {
             unreachable!("handled before the API client")
+        },
+    }
+}
+
+fn handle_producer_set(command: &ProducerSetCommands) -> Result<Value> {
+    use wrfcoin_shared_protocol::consensus::producer_set::{ProducerSetChange, ProducerSetChangeEnvelope};
+    use wrfcoin_shared_protocol::consensus::producer_set_tx::{
+        PRODUCER_SET_SIGNING_VERSION, ProducerSetChangePayload,
+    };
+    use wrfcoin_shared_protocol::crypto::chain_binding::ChainIdentity;
+    match command {
+        ProducerSetCommands::Sign { change, governance_key, chain_id, network_id, out } => {
+            let change: ProducerSetChange = read_json(change, "producer-set change")?;
+            let key = read_governance_key(governance_key)?;
+            let identity = ChainIdentity::new(chain_id.clone(), network_id.clone());
+            let envelope = ProducerSetChangeEnvelope::sign(change, &key, &identity, PRODUCER_SET_SIGNING_VERSION);
+            let payload = ProducerSetChangePayload { envelope };
+            write_pretty_json(out, &payload)?;
+            Ok(json!({
+                "summary": "Producer-set change signed",
+                "out": out.display().to_string(),
+                "epoch": payload.envelope.change.epoch,
+                "effective_height": payload.envelope.change.effective_height,
+                "members": payload.envelope.change.members.len(),
+                "authorizer": hex::encode(payload.envelope.authorizer_pubkey),
+            }))
+        },
+        ProducerSetCommands::Verify { signed, chain_id, network_id } => {
+            let payload: ProducerSetChangePayload = read_json(signed, "signed producer-set change")?;
+            let identity = ChainIdentity::new(chain_id.clone(), network_id.clone());
+            let key = payload
+                .envelope
+                .verify(&identity, PRODUCER_SET_SIGNING_VERSION)
+                .map_err(|e| anyhow!("signature does not verify for {chain_id}/{network_id}: {e:?}"))?;
+            Ok(json!({
+                "summary": "Producer-set change signature verifies",
+                "authorizer": key.to_hex(),
+                "change": payload.envelope.change,
+            }))
         },
     }
 }
@@ -579,6 +675,8 @@ fn handle_schedule_extension_with_bindings(
             governance_key,
             out,
             carrying_height,
+            station_submitter_key_activation_height,
+            device_submission_limit_activation_height,
             faucet_pop,
         } => {
             let mut signed = read_extension_input(extension)?;
@@ -603,11 +701,55 @@ fn handle_schedule_extension_with_bindings(
             // Offline, "this node's block 1" is the chain instance the
             // extension names: a faucet binding passes only when a row binds
             // exactly that instance (#3361 F3).
-            wrfcoin_shared_protocol::governance::schedule_extension::check_admission_policy(
-                &signed.extension,
-                Some(&signed.extension.genesis_hash),
-            )
-            .map_err(|err| anyhow!("refusing to sign: {err}"))?;
+            let check_admission = || {
+                wrfcoin_shared_protocol::governance::schedule_extension::check_admission_policy(
+                    &signed.extension,
+                    Some(&signed.extension.genesis_hash),
+                )
+            };
+            // A prior activation the offline tool cannot read from a node:
+            // (the feature it names, its height, the one feature a standalone
+            // extension must then schedule).
+            let prior = match (
+                station_submitter_key_activation_height,
+                device_submission_limit_activation_height,
+            ) {
+                (Some(_), Some(_)) => bail!(
+                    "give at most one prior activation height \
+                     (station_submitter_key or device_submission_limit)"
+                ),
+                (Some(height), None) => Some((
+                    ConsensusFeature::StationSubmitterKey,
+                    *height,
+                    ConsensusFeature::DeviceSubmissionLimit,
+                )),
+                (None, Some(height)) => Some((
+                    ConsensusFeature::DeviceSubmissionLimit,
+                    *height,
+                    ConsensusFeature::LateDataPay,
+                )),
+                (None, None) => None,
+            };
+            let admission = if let Some((prior_feature, height, standalone)) = prior {
+                if !matches!(signed.extension.entries.as_slice(), [entry]
+                    if entry.feature == standalone.name())
+                {
+                    bail!(
+                        "prior {} height requires a standalone {} extension",
+                        prior_feature.name(),
+                        standalone.name()
+                    );
+                }
+                // The offline CLI runs one command per process with an empty overlay.
+                // Supply the prior entry only during admission, including on refusal.
+                refresh_feature_schedule_extensions(vec![(prior_feature.name().into(), height)]);
+                let result = check_admission();
+                refresh_feature_schedule_extensions(Vec::new());
+                result
+            } else {
+                check_admission()
+            };
+            admission.map_err(|err| anyhow!("refusing to sign: {err}"))?;
             check_scheduling_held(&signed.extension, SCHEDULING_HELD)?;
             if let Some(height) = carrying_height {
                 signed
@@ -1031,6 +1173,8 @@ mod tests {
             governance_key: key_a.clone(),
             out: signed.clone(),
             carrying_height: Some(21_300),
+            station_submitter_key_activation_height: None,
+            device_submission_limit_activation_height: None,
             faucet_pop: None,
         })
         .expect("sign");
@@ -1042,6 +1186,8 @@ mod tests {
             governance_key: key_b,
             out: signed.clone(),
             carrying_height: None,
+            station_submitter_key_activation_height: None,
+            device_submission_limit_activation_height: None,
             faucet_pop: None,
         })
         .expect("second signature");
@@ -1051,6 +1197,8 @@ mod tests {
             governance_key: key_a,
             out: signed.clone(),
             carrying_height: None,
+            station_submitter_key_activation_height: None,
+            device_submission_limit_activation_height: None,
             faucet_pop: None,
         })
         .expect_err("same signer twice");
@@ -1070,6 +1218,122 @@ mod tests {
         assert_eq!(verdict["signers"].as_array().map(|s| s.len()), Some(2));
     }
 
+    #[test]
+    fn prior_submitter_activation_is_only_used_for_offline_admission() {
+        let _overlay = PRIOR_OVERLAY.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("prior-submitter-activation");
+        let (key, public_key) = write_key(&dir, 21);
+        let signed = dir.join("signed.json");
+        let sign = |height, prior| {
+            let path = write_extension(&dir, &[("device_submission_limit", height)]);
+            let mut extension: FeatureScheduleExtension = read_json(&path, "extension").unwrap();
+            extension.sequence = 6;
+            fs::write(&path, serde_json::to_vec(&extension).unwrap()).unwrap();
+            handle_schedule_extension(&ScheduleExtensionCommands::Sign {
+                extension: path,
+                governance_key: key.clone(),
+                out: signed.clone(),
+                carrying_height: Some(height - 3_000),
+                station_submitter_key_activation_height: prior,
+                device_submission_limit_activation_height: None,
+                faucet_pop: None,
+            })
+            .map(|_| extension)
+        };
+
+        let err = sign(39_999, Some(38_000)).unwrap_err().to_string();
+        assert!(
+            err.contains("at least 2000 blocks after station_submitter_key (activates at 38000)"),
+            "{err}"
+        );
+        assert!(!signed.exists());
+        let err = sign(45_000, None).unwrap_err().to_string();
+        assert!(
+            err.contains("station_submitter_key (not scheduled)"),
+            "{err}"
+        );
+        assert!(!signed.exists());
+
+        let expected = sign(45_000, Some(38_000)).unwrap();
+        let artifact: SignedFeatureScheduleExtension = read_json(&signed, "signed").unwrap();
+        assert_eq!(artifact.extension.preimage(), expected.preimage());
+        let verdict = handle_schedule_extension(&ScheduleExtensionCommands::Verify {
+            signed,
+            genesis_hash: S1_GENESIS.into(),
+            chain_id: Some(expected.chain_id),
+            network_id: Some(expected.network_id),
+            allowlist: Some(public_key),
+            carrying_height: Some(42_000),
+        })
+        .unwrap();
+        assert_eq!(verdict["verdict"], json!("valid"));
+    }
+
+    /// The prior-activation tests each install the process-wide schedule
+    /// overlay for one admission check; run them one at a time.
+    static PRIOR_OVERLAY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn prior_device_limit_activation_is_only_used_for_offline_admission() {
+        let _overlay = PRIOR_OVERLAY.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("prior-device-limit-activation");
+        let (key, public_key) = write_key(&dir, 22);
+        let signed = dir.join("signed.json");
+        let sign = |features: &[(&str, u64)], prior_keys: Option<u64>, prior_limit: Option<u64>| {
+            let height = features[0].1;
+            let path = write_extension(&dir, features);
+            let mut extension: FeatureScheduleExtension = read_json(&path, "extension").unwrap();
+            extension.sequence = 7;
+            fs::write(&path, serde_json::to_vec(&extension).unwrap()).unwrap();
+            handle_schedule_extension(&ScheduleExtensionCommands::Sign {
+                extension: path,
+                governance_key: key.clone(),
+                out: signed.clone(),
+                carrying_height: Some(height - 3_000),
+                station_submitter_key_activation_height: prior_keys,
+                device_submission_limit_activation_height: prior_limit,
+                faucet_pop: None,
+            })
+            .map(|_| extension)
+        };
+
+        let err = sign(&[("late_data_pay", 46_999)], None, Some(45_000)).unwrap_err().to_string();
+        assert!(
+            err.contains("at least 2000 blocks after device_submission_limit (activates at 45000)"),
+            "{err}"
+        );
+        assert!(!signed.exists());
+        let err = sign(&[("late_data_pay", 50_000)], None, None).unwrap_err().to_string();
+        assert!(err.contains("device_submission_limit (not scheduled)"), "{err}");
+        assert!(!signed.exists());
+        // The prior height is only for a standalone late_data_pay extension.
+        let err = sign(&[("transfer_fee_burn", 50_000)], None, Some(45_000)).unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "prior device_submission_limit height requires a standalone late_data_pay extension"
+            ),
+            "{err}"
+        );
+        let err =
+            sign(&[("late_data_pay", 50_000)], Some(38_000), Some(45_000)).unwrap_err().to_string();
+        assert!(err.contains("at most one prior activation height"), "{err}");
+        assert!(!signed.exists());
+
+        let expected = sign(&[("late_data_pay", 47_000)], None, Some(45_000)).unwrap();
+        let artifact: SignedFeatureScheduleExtension = read_json(&signed, "signed").unwrap();
+        assert_eq!(artifact.extension.preimage(), expected.preimage());
+        let verdict = handle_schedule_extension(&ScheduleExtensionCommands::Verify {
+            signed,
+            genesis_hash: S1_GENESIS.into(),
+            chain_id: Some(expected.chain_id),
+            network_id: Some(expected.network_id),
+            allowlist: Some(public_key),
+            carrying_height: Some(44_000),
+        })
+        .unwrap();
+        assert_eq!(verdict["verdict"], json!("valid"));
+    }
+
     /// The signing tool refuses unknown features, malformed extensions and
     /// an out-of-window height — admission policy, before any key is read.
     #[test]
@@ -1082,6 +1346,8 @@ mod tests {
                 governance_key: key.clone(),
                 out: dir.join("out.json"),
                 carrying_height: carrying,
+                station_submitter_key_activation_height: None,
+                device_submission_limit_activation_height: None,
                 faucet_pop: None,
             })
             .expect_err("must refuse")
@@ -1139,6 +1405,8 @@ mod tests {
             governance_key: key.clone(),
             out: dir.join("out.json"),
             carrying_height: None,
+            station_submitter_key_activation_height: None,
+            device_submission_limit_activation_height: None,
             faucet_pop: None,
         })
         .expect_err("version step")
@@ -1157,6 +1425,8 @@ mod tests {
             governance_key: key,
             out: dir.join("out.json"),
             carrying_height: None,
+            station_submitter_key_activation_height: None,
+            device_submission_limit_activation_height: None,
             faucet_pop: None,
         })
         .expect("an unheld schedulable feature still signs");
@@ -1184,6 +1454,8 @@ mod tests {
             governance_key: key,
             out: signed.clone(),
             carrying_height: None,
+            station_submitter_key_activation_height: None,
+            device_submission_limit_activation_height: None,
             faucet_pop: None,
         })
         .expect("sign");
@@ -1302,6 +1574,8 @@ mod tests {
                 governance_key,
                 out: dir.join("e0f-signed.json"),
                 carrying_height: Some(37_000),
+                station_submitter_key_activation_height: None,
+                device_submission_limit_activation_height: None,
                 faucet_pop: pop,
             },
             rows,
@@ -1433,6 +1707,8 @@ mod tests {
             governance_key,
             out: dir.join("out.json"),
             carrying_height: None,
+            station_submitter_key_activation_height: None,
+            device_submission_limit_activation_height: None,
             faucet_pop: None,
         })
         .expect_err("no proof")

@@ -3,7 +3,7 @@
 //! `station_submitter_key`, the window in which owners approve their
 //! collector and phone keys. ADMISSION POLICY (`check_admission_policy`), the
 //! same shape as `forecast_late_score`'s key-binding lead. `late_data_pay`
-//! stays held.
+//! follows the limit under its own lead (`late_data_pay_lead_rule.rs`).
 //!
 //! Own test binary: nothing here installs a schedule, so the node's effective
 //! schedule names neither feature.
@@ -60,7 +60,7 @@ fn schedulable_flags() {
     for node in [None, Some("ab".repeat(32))] {
         assert!(ConsensusFeature::DeviceSubmissionLimit.schedulable(node.as_deref()));
         assert!(ConsensusFeature::StationSubmitterKey.schedulable(node.as_deref()));
-        assert!(!ConsensusFeature::LateDataPay.schedulable(node.as_deref()), "late-data pay stays held");
+        assert!(ConsensusFeature::LateDataPay.schedulable(node.as_deref()), "late-data pay follows the limit");
     }
 }
 
@@ -129,10 +129,10 @@ fn admission_policy_runs_the_dependency_check() {
     )
     .is_ok());
     assert!(check_admission_policy(&extension(&[("station_submitter_key", 28_000)]), None).is_ok());
-    // late_data_pay is refused by name (held).
+    // late_data_pay without the limit scheduled: refused by its lead rule.
     assert!(matches!(
         check_admission_policy(&extension(&[("late_data_pay", 30_000)]), None),
-        Err(ScheduleExtensionError::FeatureNotSchedulable { .. })
+        Err(ScheduleExtensionError::LateDataPayTooEarly { .. })
     ));
     // The message names both features.
     let err = check_admission_policy(&extension(&[("device_submission_limit", 30_000)]), None).unwrap_err();

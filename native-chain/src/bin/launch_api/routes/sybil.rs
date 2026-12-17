@@ -85,7 +85,7 @@ pub fn sybil_limiter() -> &'static Mutex<SybilLimiter> {
 /// at `max_stations_per_identity` (#2148 review F3).
 pub fn contribution_identity(req: &HttpRequest, state: &AppState, contributor: &str) -> String {
     bearer_token_from_request(req)
-        .and_then(|token| state.token_store.get(token))
+        .and_then(|token| crate::helpers::principal_for_token(&state.token_store, token))
         .filter(|principal| principal.role != ApiRole::Operator)
         .and_then(|principal| principal.identity.as_ref())
         .and_then(|identity| identity.wallet_address.as_deref())

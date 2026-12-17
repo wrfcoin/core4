@@ -120,6 +120,7 @@ fn test_state(snapshot_signing_key: Option<PrivateKey>) -> actix_web::web::Data<
         state_diverged: Arc::new(AtomicBool::new(false)),
         event_tx: websocket::new_event_channel().0,
         finality_signal_tx,
+        bft_participation_bps: Arc::new(AtomicU64::new(0)),
         #[cfg(feature = "p2p")]
         p2p: None,
         #[cfg(feature = "p2p")]

@@ -30,10 +30,14 @@ exclude = [
     "src-tauri",
     "fuzz",
     "shared-protocol/fuzz",
+    "vendor/cryptoki",
 ]
 
 [workspace.package]
 version = "0.1.0"
+# The repository LICENSE (Apache-2.0). Crates that already declare
+# "MIT OR Apache-2.0" or "MIT" keep their own field.
+license = "Apache-2.0"
 
 # Workspace-wide dependency versions
 [workspace.dependencies]
@@ -56,6 +60,10 @@ k256 = { version = "0.13", features = ["ecdsa", "sha2"] }
 # curve from k256; never conflated. `pem`/`pkcs8` deliberately off.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+# Stage 2 post-quantum signatures (FIPS 204 ML-DSA-65 / ML-DSA-87): exact
+# version pin with SIMD features disabled so x86_64, aarch64, Windows, WASM
+# and Android execute the identical formally-verified portable implementation.
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65", "mldsa87"] }
 rustc-hash = "2.0"
 wrf-primitives = { path = "primitives" }
 ark-bn254     = "=0.6.0"
@@ -107,3 +115,11 @@ debug = true
 [profile.release-checked]
 inherits = "release"
 overflow-checks = true
+
+# cryptoki 0.7.0 as published, plus one constructor (`Pkcs11::new_from_loaded`,
+# marked WRFCOIN-PATCH) so the PKCS#11 signer opens its module exactly once and a
+# library that is not a PKCS#11 module is an error instead of a panic. See
+# vendor/cryptoki/Cargo.toml. No released cryptoki (through 0.12) has such a
+# constructor.
+[patch.crates-io]
+cryptoki = { path = "vendor/cryptoki" }

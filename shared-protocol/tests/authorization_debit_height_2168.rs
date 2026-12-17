@@ -84,6 +84,13 @@ fn pre_block_empty_view_agrees_with_state_view_for_every_storable_rule() {
                 pending_escape: None,
             },
         },
+        // `crypto_agility_v1`: refused by generic `check_declaration` until
+        // Stage 2's dedicated upgrade action lands; classical downgrade lock
+        // is pinned in `crypto_agility_v1.rs`.
+        AuthorizationRule::TaggedKey {
+            suite: wrfcoin_shared_protocol::crypto::agility::CryptoSuiteId::HybridEd25519MlDsa65,
+            key_id: wrfcoin_shared_protocol::crypto::agility::KeyId([5; 32]),
+        },
     ];
     for rule in rules {
         // Deliberately exhaustive: adding an enum variant fails compilation
@@ -93,6 +100,7 @@ fn pre_block_empty_view_agrees_with_state_view_for_every_storable_rule() {
             AuthorizationRule::SmartAccount { .. } => {},
             AuthorizationRule::Delegated { .. } => {},
             AuthorizationRule::SignerPlusSecurityKey { .. } => {},
+            AuthorizationRule::TaggedKey { .. } => {},
         }
         let declaration = AccountAuthorization::declaring(rule.clone());
         let declaration_check = wrfcoin_shared_protocol::accounts::authorization::check_declaration(

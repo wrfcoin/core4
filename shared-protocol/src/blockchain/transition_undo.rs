@@ -10,7 +10,7 @@ use super::{State, StateTransition};
 
 type Undo = Box<dyn FnOnce(&mut State)>;
 pub(super) struct TransitionUndo {
-    records: [Option<Undo>; 82],
+    records: [Option<Undo>; 84],
 }
 
 impl TransitionUndo {
@@ -99,6 +99,8 @@ impl TransitionUndo {
             forecast_late_score: _,
             station_submitters: _,
             attester_payout_bonds: _,
+            weather_nft_ids: _,
+            producer_discipline: _,
         } = state;
         let fields = write_fields(transition);
         macro_rules! capture {
@@ -194,6 +196,8 @@ impl TransitionUndo {
             capture!(forecast_late_score),
             capture!(station_submitters),
             capture!(attester_payout_bonds),
+            capture!(weather_nft_ids),
+            capture!(producer_discipline),
         ];
         Self { records }
     }
@@ -205,6 +209,8 @@ impl TransitionUndo {
 }
 
 const COMMON: &[&str] = &[
+    "genesis_emission_config",
+    "supply_baseline_initialized",
     "accounts",
     "state_root",
     "emission_ledger",
@@ -369,7 +375,7 @@ fn write_fields(transition: &StateTransition) -> &'static [&'static str] {
         SetOracleConfig { .. }
         | ApplyOracleRegistration { .. }
         | ApplyOracleRegistrationWithPayoutBond { .. } => ORACLE_CONFIG,
-        ApplyProducerSetChange { .. } => &["producer_set_history"],
+        ApplyProducerSetChange { .. } | ApplyProducerSetChangeTx { .. } => &["producer_set_history", "producer_discipline"],
         RegisterSigningKeyEpoch { .. } | RevokeSigningKeyEpoch { .. } => &["signing_keys"],
         CreateGovernanceProposal { .. }
         | VoteGovernanceProposal { .. }
@@ -392,6 +398,7 @@ fn write_fields(transition: &StateTransition) -> &'static [&'static str] {
         RecordGenesisEmissionConfig { .. } => &["genesis_emission_config"],
         ApplyAccountRecovery { .. } => &["account_recovery", "send_allowlists"],
         ApplySessionKeyAction { .. } => &["session_keys"],
+        ApplyNftAction { .. } => &["nfts", "weather_nft_ids"],
         DeclareAuthorization { .. } => &["authorization_declarations"],
         ApplyPaymasterAction { .. } => &["paymasters"],
         ApplyFeatureScheduleExtension { .. } => &["feature_schedule_extensions"],
@@ -409,6 +416,8 @@ fn write_fields(transition: &StateTransition) -> &'static [&'static str] {
         | ApplyNodeBondLifecycle { .. }
         | ApplyNodeServiceBatch { .. }
         | ApplyNodeFraudReport { .. } => NODE,
+        // A producer removal rewrites the not-yet-effective tail of the history.
+        ApplyEquivocationEvidence { .. } => &["producer_set_history", "producer_discipline"],
         // Writes the record; the deposit refund is a balance (COMMON).
         FinalizeAdvisoryProposal { .. } => &["advisory_proposals"],
         // Scores and bucket closes write only the lane's own state; the
@@ -473,6 +482,8 @@ fn transition_name(t: &StateTransition) -> &'static str {
         StateTransition::RecordOracleAttestation { .. } => "RecordOracleAttestation",
         StateTransition::SetOracleConfig { .. } => "SetOracleConfig",
         StateTransition::ApplyProducerSetChange { .. } => "ApplyProducerSetChange",
+        StateTransition::ApplyProducerSetChangeTx { .. } => "ApplyProducerSetChangeTx",
+        StateTransition::ApplyEquivocationEvidence { .. } => "ApplyEquivocationEvidence",
         StateTransition::ApplyOracleRegistration { .. } => "ApplyOracleRegistration",
         StateTransition::ApplyStationRegistration { .. } => "ApplyStationRegistration",
         StateTransition::RegisterSigningKeyEpoch { .. } => "RegisterSigningKeyEpoch",
@@ -500,6 +511,7 @@ fn transition_name(t: &StateTransition) -> &'static str {
         StateTransition::ApplyProducerSettlement { .. } => "ApplyProducerSettlement",
         StateTransition::ApplyAccountRecovery { .. } => "ApplyAccountRecovery",
         StateTransition::ApplySessionKeyAction { .. } => "ApplySessionKeyAction",
+        StateTransition::ApplyNftAction { .. } => "ApplyNftAction",
         StateTransition::DeclareAuthorization { .. } => "DeclareAuthorization",
         StateTransition::ApplyPaymasterAction { .. } => "ApplyPaymasterAction",
         StateTransition::ApplyFeatureScheduleExtension { .. } => "ApplyFeatureScheduleExtension",

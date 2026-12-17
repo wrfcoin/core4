@@ -768,6 +768,43 @@ function getTerminalOutcomesPath(options = {}) {
     return path.join(path.dirname(getPendingRevealsPath(options)), 'terminal-outcomes.json');
 }
 
+function getCollectorHealthPath(options = {}) {
+    if (options.healthFilePath) return options.healthFilePath;
+    if (process.env.COLLECTOR_HEALTH_FILE) return process.env.COLLECTOR_HEALTH_FILE;
+    return path.join(path.dirname(getPendingRevealsPath(options)), 'collector-health.json');
+}
+
+function loadCollectorHealth(options = {}) {
+    try {
+        const parsed = JSON.parse(fs.readFileSync(getCollectorHealthPath(options), 'utf8'));
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch (_) {
+        return {};
+    }
+}
+
+function recordCollectorHealth(update = {}, options = {}) {
+    try {
+        const outputPath = getCollectorHealthPath(options);
+        fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+        const existing = loadCollectorHealth({ ...options, healthFilePath: outputPath });
+        const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+        const next = {
+            ...existing,
+            updated_at_ms: nowMs,
+        };
+        for (const [k, v] of Object.entries(update || {})) {
+            if (v !== undefined) next[k] = v;
+        }
+        const tmpPath = `${outputPath}.${process.pid}.tmp`;
+        fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2));
+        fs.renameSync(tmpPath, outputPath);
+        return next;
+    } catch (_) {
+        return null;
+    }
+}
+
 function loadTerminalOutcomes(options = {}) {
     try {
         const parsed = JSON.parse(fs.readFileSync(getTerminalOutcomesPath(options), 'utf8'));
@@ -2480,6 +2517,35 @@ async function fetchRegisteredElevation(stationId, options = {}) {
 // Per-station fetch + normalize + (optional) submit loop
 // ---------------------------------------------------------------------------
 
+async function stationMetadata(station, lookupRegisteredElevation) {
+    const stationMeta = {
+        mac: station.mac || null,
+        device_model: station.model || station.device_model || 'unknown',
+        location: station.location || null,
+        lat: station.latitude ?? null,
+        lon: station.longitude ?? null,
+        // #3285: no default elevation. A roster value is kept for the accuracy
+        // report only; the registry lookup below replaces it when available.
+        elevation_m: Number.isFinite(station.elevation_m) ? station.elevation_m : null,
+        elevation_source: Number.isFinite(station.elevation_m) ? 'roster' : null,
+    };
+
+    if (typeof lookupRegisteredElevation === 'function') {
+        let registered = null;
+        try {
+            registered = await lookupRegisteredElevation(station.stationId);
+        } catch (_) {
+            registered = null;
+        }
+        if (registered && Number.isFinite(registered.elevation_m)) {
+            stationMeta.elevation_m = registered.elevation_m;
+            stationMeta.elevation_source = 'registry';
+        }
+    }
+
+    return stationMeta;
+}
+
 /**
  * Fetch and normalize Ambient Weather readings for a single station.
  *
@@ -2511,31 +2577,8 @@ async function fetchStationReadings(station, opts = {}) {
         return { ok: false, reason: 'invalid_config', detail: 'Missing appKey/apiKey for station' };
     }
 
-    let stationMeta = {
-        mac: station.mac || null,
-        device_model: station.model || station.device_model || 'unknown',
-        location: station.location || null,
-        lat: station.latitude ?? null,
-        lon: station.longitude ?? null,
-        // #3285: no default elevation. A roster value is kept for the accuracy
-        // report only; the registry lookup below replaces it when available.
-        elevation_m: Number.isFinite(station.elevation_m) ? station.elevation_m : null,
-        elevation_source: Number.isFinite(station.elevation_m) ? 'roster' : null,
-    };
+    let stationMeta = await stationMetadata(station, opts.lookupRegisteredElevation);
     let stationName = station.name || station.stationId;
-
-    if (typeof opts.lookupRegisteredElevation === 'function') {
-        let registered = null;
-        try {
-            registered = await opts.lookupRegisteredElevation(station.stationId);
-        } catch (_) {
-            registered = null;
-        }
-        if (registered && Number.isFinite(registered.elevation_m)) {
-            stationMeta.elevation_m = registered.elevation_m;
-            stationMeta.elevation_source = 'registry';
-        }
-    }
 
     await sleep(sleepMs); // respect 1 req/sec rate limit
     const devicesRes = await fetchDevicesFn(station.appKey, station.apiKey);
@@ -2802,6 +2845,10 @@ async function submitStationReadings(normalized, stationId, contributor, options
         });
         if (result.ok) {
             committed++;
+            recordCollectorHealth(
+                { last_commit_ok_at_ms: Date.now() },
+                { stateFilePath },
+            );
             const dateStr = reading.recorded_at ? new Date(reading.recorded_at).toLocaleTimeString() : 'now';
             console.log(`  COMMIT OK [${stationId} / ${contributor.slice(0, 10)}…]: ${reading.temperature_c}°C @ ${dateStr} [quality_tier=${qualityTier}]`);
         } else {
@@ -2822,6 +2869,11 @@ async function submitStationReadings(normalized, stationId, contributor, options
             console.error(`  REJECTED [${stationId}]: ${settlement.excluded} reveal(s) not included in mined block ${settlement.height} (${REVEAL_NOT_INCLUDED})`);
         }
         if (settlement.mined) {
+            const nowMs = Date.now();
+            recordCollectorHealth(
+                { last_commit_ok_at_ms: nowMs, last_mined_at_ms: nowMs },
+                { stateFilePath },
+            );
             const revealed = Number.isInteger(settlement.revealed) ? settlement.revealed : committed;
             console.log(`  MINED quorum-qualified reveal block ${settlement.height} (${revealed} readings for ${stationId})\n`);
         } else if (settlement.reason === REVEAL_NOT_INCLUDED) {
@@ -2928,6 +2980,9 @@ module.exports = {
     getTerminalOutcomesPath,
     loadTerminalOutcomes,
     recordTerminalOutcomes,
+    getCollectorHealthPath,
+    loadCollectorHealth,
+    recordCollectorHealth,
     upsertPendingRevealEntry,
     removePendingRevealEntry,
     createPendingRevealEntry,
@@ -2961,6 +3016,7 @@ module.exports = {
     waitForHeartbeatCommits,
     // station loop
     fetchStationReadings,
+    stationMetadata,
     fetchRegisteredElevation,
     stationCycleOutcomeFromSubmission,
     submitStationReadings,

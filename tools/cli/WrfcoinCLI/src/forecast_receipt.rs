@@ -438,6 +438,18 @@ mod tests {
     }
 
     #[test]
+    fn opaque_chain_id_receipt_keeps_leading_zeroes() {
+        let exact = check_chain_binding("001", "mainnet", Some("001"), Some("mainnet")).unwrap();
+        let receipt = sign_receipt(
+            &manifest(), COMMIT, metrics(0.5), 1_700_000_100, "n-1", &key(), &exact,
+        ).unwrap();
+        let wire = serde_json::to_vec(&receipt).unwrap();
+        let decoded: ForecastVerificationReceipt = serde_json::from_slice(&wire).unwrap();
+        assert!(decoded.has_valid_signature_with(&exact));
+        assert!(!decoded.has_valid_signature_with(&ChainBinding::new("1", "mainnet").unwrap()));
+    }
+
+    #[test]
     fn receipt_cannot_verify_on_another_chain() {
         let receipt = signed(0.5);
         assert!(!receipt.has_valid_signature_with(&ChainBinding::new("778", "testnet").unwrap()));

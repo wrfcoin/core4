@@ -70,6 +70,11 @@ pub struct MonitoringInputs {
     pub chain_finalized_height: u64,
     /// Height at which state pruning last ran (#1202).
     pub state_pruning_last_height: u64,
+    /// Fraction of active BFT finality committee members participating in the
+    /// latest accepted certificate (`0.0..=1.0`, truthfully `0.0` before any
+    /// certificate). Populates `wrfcoin_consensus_validator_participation_rate`.
+    // determinism-ok: Prometheus telemetry gauge; never enters consensus state, blocks, or signatures.
+    pub validator_participation_rate: f64,
     pub network: Option<NetworkTelemetry>,
 }
 
@@ -186,6 +191,7 @@ fn build_snapshot_with_registry(
         state_diverged: inputs.state_diverged,
         chain_finalized_height: inputs.chain_finalized_height,
         state_pruning_last_height: inputs.state_pruning_last_height,
+        validator_participation_rate: inputs.validator_participation_rate,
         ..Default::default()
     });
 
@@ -413,6 +419,7 @@ mod tests {
             state_diverged: false,
             chain_finalized_height: 0,
             state_pruning_last_height: 0,
+            validator_participation_rate: 0.0,
             network: Some(NetworkTelemetry {
                 connected_peers: 3,
                 txs_published: 4,
