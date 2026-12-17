@@ -287,10 +287,7 @@ class WorkflowOrchestrator {
    * Check Node.js dependencies
    */
   checkNodeDependencies() {
-    const requiredPackages = [
-      '@pact-foundation/pact',
-      '@pact-foundation/pact-node',
-    ];
+    const requiredPackages = ['@pact-foundation/pact'];
 
     for (const pkg of requiredPackages) {
       try {
