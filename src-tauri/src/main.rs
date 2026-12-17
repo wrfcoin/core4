@@ -7,6 +7,7 @@ mod blockchain;
 mod mining;
 mod network;
 mod storage;
+#[path = "commands/mod.rs"]
 mod commands;
 
 use std::sync::Arc;
