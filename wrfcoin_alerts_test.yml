@@ -1,0 +1,30 @@
+rule_files:
+  - wrfcoin_alerts.yml
+
+evaluation_interval: 30s
+tests:
+  - interval: 30s
+    input_series:
+      - series: 'wrfcoin_p2p_ping_closes_total{instance="affected"}'
+        values: '0+0x9 1+0x10'
+      - series: 'wrfcoin_p2p_ping_closes_total{instance="quiet"}'
+        values: '4+0x20'
+      - series: 'wrfcoin_p2p_ping_closes_total{instance="restart"}'
+        values: '4+0x9 0+0x10'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: WrfcoinP2pPingClose
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: WrfcoinP2pPingClose
+        exp_alerts:
+          - exp_labels:
+              instance: affected
+              severity: warning
+              category: network
+            exp_annotations:
+              summary: 'P2P ping failure triggered a connection close on affected'
+              description: 'Check peer recovery and runtime stalls. A close request does not confirm a redial.'
+      - eval_time: 10m
+        alertname: WrfcoinP2pPingClose
+        exp_alerts: []

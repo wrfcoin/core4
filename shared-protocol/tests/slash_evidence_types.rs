@@ -38,7 +38,11 @@ fn appended_evidence_transaction_discriminant_is_36() {
     assert_eq!(bincode::deserialize::<TransactionType>(&45u32.to_le_bytes()).unwrap(), TransactionType::TaggedKeyUpgrade);
     // Weather NFT actions (`nft_mutation_v1`) append 46.
     assert_eq!(bincode::deserialize::<TransactionType>(&46u32.to_le_bytes()).unwrap(), TransactionType::NftAction);
-    assert!(bincode::deserialize::<TransactionType>(&47u32.to_le_bytes()).is_err());
+    // Producer-set changes (`producer_set_change_v1`) append 47.
+    assert_eq!(bincode::deserialize::<TransactionType>(&47u32.to_le_bytes()).unwrap(), TransactionType::ProducerSetChange);
+    // Equivocation evidence (`producer_equivocation_v1` / `attester_equivocation_v1`) appends 48.
+    assert_eq!(bincode::deserialize::<TransactionType>(&48u32.to_le_bytes()).unwrap(), TransactionType::EquivocationEvidence);
+    assert!(bincode::deserialize::<TransactionType>(&49u32.to_le_bytes()).is_err());
 }
 
 #[test]

@@ -469,6 +469,21 @@ impl NodeBondRegistry {
             },
         );
     }
+    /// Whether `account` is the owner of a node bond this registry still
+    /// tracks: a registration (current or pending binding) or a frozen epoch
+    /// whose receipts the owner may still file. Every one of those steps is
+    /// signed by the owner's classical key (`apply_lifecycle`, receipts), so
+    /// the account must not upgrade to a tagged key while any is live.
+    /// Order-independent (`any`), so deterministic.
+    pub fn has_owner(&self, account: &Address) -> bool {
+        self.registrations.values().any(|r| {
+            r.binding.owner_account == *account
+                || r.pending_binding.as_ref().is_some_and(|p| p.owner_account == *account)
+        }) || self
+            .frozen_epochs
+            .values()
+            .any(|e| e.bindings.values().any(|b| b.owner_account == *account))
+    }
     pub fn is_escrow(&self, address: &Address) -> bool {
         self.registrations
             .values()

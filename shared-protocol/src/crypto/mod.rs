@@ -1,6 +1,7 @@
 pub mod agility;
 pub mod canonical;
 pub mod chain_binding;
+pub mod mainnet;
 pub mod protocol_support;
 pub mod domain_impls;
 pub mod domain_registry;

@@ -111,6 +111,11 @@ pub enum GovernanceCommands {
     /// fully offline
     #[command(subcommand)]
     FaucetPop(FaucetPopCommands),
+
+    /// Owner-signed producer-set change (`producer_set_change_v1`), fully
+    /// offline: sign a full replacement set, or check a signed one
+    #[command(subcommand)]
+    ProducerSet(ProducerSetCommands),
 }
 
 /// `wrfcoin governance faucet-pop sign` — run by whoever holds the faucet
@@ -220,6 +225,42 @@ pub enum ScheduleExtensionCommands {
     },
 }
 
+/// `wrfcoin governance producer-set sign|verify` — both offline.
+#[derive(Subcommand)]
+pub enum ProducerSetCommands {
+    /// Sign a `ProducerSetChange` (JSON: epoch, effective_height, members)
+    /// with the governance key file, in the chain-bound frame for
+    /// `chain_id`/`network_id`. Writes the `ProducerSetChangePayload` the
+    /// node's `POST /transactions/governance/producer-set-changes` takes.
+    Sign {
+        /// Change JSON
+        #[clap(long)]
+        change: PathBuf,
+        /// File holding the governance private key hex
+        #[clap(long)]
+        governance_key: PathBuf,
+        /// Chain id the change is for (e.g. 888)
+        #[clap(long)]
+        chain_id: String,
+        /// Network id the change is for
+        #[clap(long, default_value = "testnet")]
+        network_id: String,
+        /// Signed payload output path
+        #[clap(long)]
+        out: PathBuf,
+    },
+    /// Verify a signed payload's signature for `chain_id`/`network_id` and
+    /// print the signer key. Refusal is a non-zero exit.
+    Verify {
+        #[clap(long)]
+        signed: PathBuf,
+        #[clap(long)]
+        chain_id: String,
+        #[clap(long, default_value = "testnet")]
+        network_id: String,
+    },
+}
+
 /// `wrfcoin governance upgrade-notice sign|verify` — both usable offline.
 #[derive(Subcommand)]
 pub enum UpgradeNoticeCommands {
@@ -287,6 +328,9 @@ pub async fn handle_governance_command(command: &GovernanceCommands) -> Result<V
     }
     if let GovernanceCommands::FaucetPop(action) = command {
         return handle_faucet_pop(action);
+    }
+    if let GovernanceCommands::ProducerSet(action) = command {
+        return handle_producer_set(action);
     }
     let client = ApiClient::new(ApiConfig::default())?;
     match command {
@@ -359,8 +403,48 @@ pub async fn handle_governance_command(command: &GovernanceCommands) -> Result<V
         GovernanceCommands::UpgradeNotice(_)
         | GovernanceCommands::Advisory(_)
         | GovernanceCommands::ScheduleExtension(_)
-        | GovernanceCommands::FaucetPop(_) => {
+        | GovernanceCommands::FaucetPop(_)
+        | GovernanceCommands::ProducerSet(_) => {
             unreachable!("handled before the API client")
+        },
+    }
+}
+
+fn handle_producer_set(command: &ProducerSetCommands) -> Result<Value> {
+    use wrfcoin_shared_protocol::consensus::producer_set::{ProducerSetChange, ProducerSetChangeEnvelope};
+    use wrfcoin_shared_protocol::consensus::producer_set_tx::{
+        PRODUCER_SET_SIGNING_VERSION, ProducerSetChangePayload,
+    };
+    use wrfcoin_shared_protocol::crypto::chain_binding::ChainIdentity;
+    match command {
+        ProducerSetCommands::Sign { change, governance_key, chain_id, network_id, out } => {
+            let change: ProducerSetChange = read_json(change, "producer-set change")?;
+            let key = read_governance_key(governance_key)?;
+            let identity = ChainIdentity::new(chain_id.clone(), network_id.clone());
+            let envelope = ProducerSetChangeEnvelope::sign(change, &key, &identity, PRODUCER_SET_SIGNING_VERSION);
+            let payload = ProducerSetChangePayload { envelope };
+            write_pretty_json(out, &payload)?;
+            Ok(json!({
+                "summary": "Producer-set change signed",
+                "out": out.display().to_string(),
+                "epoch": payload.envelope.change.epoch,
+                "effective_height": payload.envelope.change.effective_height,
+                "members": payload.envelope.change.members.len(),
+                "authorizer": hex::encode(payload.envelope.authorizer_pubkey),
+            }))
+        },
+        ProducerSetCommands::Verify { signed, chain_id, network_id } => {
+            let payload: ProducerSetChangePayload = read_json(signed, "signed producer-set change")?;
+            let identity = ChainIdentity::new(chain_id.clone(), network_id.clone());
+            let key = payload
+                .envelope
+                .verify(&identity, PRODUCER_SET_SIGNING_VERSION)
+                .map_err(|e| anyhow!("signature does not verify for {chain_id}/{network_id}: {e:?}"))?;
+            Ok(json!({
+                "summary": "Producer-set change signature verifies",
+                "authorizer": key.to_hex(),
+                "change": payload.envelope.change,
+            }))
         },
     }
 }

@@ -35,7 +35,8 @@ fn owner_ledger_checkpoint_allocation_preserves_deployed_weather_format() {
     // Format 19 appends the station submitter state (written only when non-empty).
     // Format 20 appends the attester payout bond map (written only when non-empty).
     // Format 21 appends the weather NFT id set (written only when non-empty).
-    assert_eq!(CHECKPOINT_FORMAT_VERSION, 21);
+    // Format 22 adds producer authorization heights and consumed offences.
+    assert_eq!(CHECKPOINT_FORMAT_VERSION, 22);
     let bonded = fixture("checkpoint_state_v12_golden.bin");
     assert_eq!(u32::from_le_bytes(bonded[8..12].try_into().unwrap()), 12);
     assert!(migrations::has_path(12));

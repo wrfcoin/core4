@@ -177,8 +177,8 @@ mod tests {
                 "a sponsor must be able to sign a fee that covers every step"
             );
             assert!(
-                !step.feature.schedulable(None),
-                "scheduling is the owner's step"
+                step.feature.schedulable(None),
+                "fee steps require the paired extension gate"
             );
             assert!(step.feature.has_behaviour());
         }
@@ -200,7 +200,7 @@ mod tests {
             .unwrap();
         assert_eq!(known[k - 1], "station_coordinates_fixed_point");
         assert_eq!(bincode::serialize(&f).unwrap(), 26u32.to_le_bytes());
-        assert!(!f.schedulable(None));
+        assert!(f.schedulable(None));
         assert!(f.has_behaviour());
     }
 

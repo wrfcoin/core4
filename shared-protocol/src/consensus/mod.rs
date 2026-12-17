@@ -12,6 +12,12 @@ pub mod node_bond_registry;
 pub mod node_receipt_registry;
 pub mod producer_authority;
 pub mod producer_set;
+/// On-chain producer-set changes (`producer_set_change_v1`).
+pub mod producer_set_tx;
+/// Producer turn order (`producer_turn_order_v1`).
+pub mod producer_turns;
+/// Producer and attester equivocation evidence.
+pub mod equivocation;
 pub mod proof_of_publishing;
 pub mod task_orchestrator;
 pub mod validator_set;
@@ -22,6 +28,7 @@ pub mod zk_verification;
 pub mod verify_cost;
 
 pub mod node_settlement;
+pub mod mainnet_supply;
 pub mod node_fraud;
 /// Burned transfer fee (`transfer_fee_burn`, owner GO 2026-11-01).
 pub mod transfer_fee;

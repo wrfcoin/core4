@@ -258,6 +258,9 @@ pub(crate) async fn mine_block_with_persist_control(
             // refusal reaches operators as 409 or 500 depending on which guard
             // happened to see it first.
             let is_producer_unauthorized = msg.contains("SP_CONS_PRODUCER_UNAUTHORIZED");
+            // `producer_turn_order_v1`: not this producer's turn yet. A retry
+            // after the reported timestamp succeeds; 409 like a stale tip.
+            let is_not_your_turn = msg.contains("SP_CONS_NOT_YOUR_TURN");
             // #2523: a block-1 cut that would install no oracle set is an
             // operator/ceremony error, not a node fault. It must not reach the
             // operator as 500 — that reads as "our bug, retry", and a retry
@@ -278,6 +281,8 @@ pub(crate) async fn mine_block_with_persist_control(
                 (StatusCode::SERVICE_UNAVAILABLE, "PARTITION_READ_ONLY")
             } else if is_producer_unauthorized {
                 (StatusCode::CONFLICT, "PRODUCER_NOT_AUTHORIZED")
+            } else if is_not_your_turn {
+                (StatusCode::CONFLICT, "NOT_YOUR_TURN")
             } else if is_block_one_no_oracle_set {
                 (StatusCode::UNPROCESSABLE_ENTITY, "BLOCK_ONE_NO_ORACLE_SET")
             } else if is_block_one_no_faucet_address {

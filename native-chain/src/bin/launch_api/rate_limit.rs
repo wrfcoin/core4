@@ -549,7 +549,11 @@ mod tests {
         assert!(earns("reg", "GET", "/transactions/station/registrations/PWS-A/owner-ledger"));
         assert!(earns("reg", "GET", "/transactions/oracle/pending"));
         assert!(!earns("reg", "GET", "/network/audit-log"));
-        assert!(!earns("reg", "GET", "/network/info"));
+        // Budget only: the registrar reads the chain head here on every tick.
+        assert!(earns("reg", "GET", "/network/info"));
+        assert!(!earns("reg", "POST", "/network/info"));
+        assert!(!earns("reg", "GET", "/network/info/x"));
+        assert!(!crate::helpers::registrar_path_allowed("GET", "/network/info"));
         assert!(!earns("reg", "POST", "/transactions/oracle/pending"));
         assert!(!earns("reg", "GET", "/transactions/station/registrations/"));
         assert!(!earns("reg", "GET", "/transactions/station/registrations/a/b"));

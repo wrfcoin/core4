@@ -379,8 +379,19 @@ async fn real_http_cycle_covers_auth_retry_restart_prompt_and_deferred_lanes() {
         .expect("prompt pending JSON");
     assert_eq!(prompt_pending["observations"][0]["source"], "mempool");
     // #3285: the station's registered elevation rides along for the
-    // attester's sea-level pressure recompute.
-    assert_eq!(prompt_pending["observations"][0]["elevation_meters"], 210.0);
+    // attester's sea-level pressure recompute, to the Oracle role (and the
+    // operator) only; a Reader token gets null.
+    assert!(prompt_pending["observations"][0]["elevation_meters"].is_null());
+    let oracle_pending: serde_json::Value = client
+        .get(format!("{base_url}/transactions/oracle/pending"))
+        .bearer_auth(TEST_ORACLE_TOKEN)
+        .send()
+        .await
+        .expect("prompt pending GET (oracle)")
+        .json()
+        .await
+        .expect("prompt pending JSON (oracle)");
+    assert_eq!(oracle_pending["observations"][0]["elevation_meters"], 210.0);
 
     let mut failed_cycle_cache: HashMap<String, Instant> = HashMap::new();
     assert_eq!(

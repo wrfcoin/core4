@@ -34,6 +34,7 @@ pub mod rewards;
 pub mod scarcity;
 pub mod session_keys;
 pub mod schedule_extension;
+pub mod producer_set;
 pub mod signing_keys;
 pub mod snapshot;
 pub mod sybil;
@@ -291,6 +292,18 @@ pub fn configure_launch_routes(cfg: &mut web::ServiceConfig) {
         .route(
             "/transactions/governance/schedule-extensions",
             web::post().to(schedule_extension::submit_schedule_extension),
+        )
+        // Internal cursor read for the backend daily-release materializer only
+        // (gated by ApiRole::Reader; never public or admitted on the edge because
+        // it pairs station ids, owner addresses and 0.1-degree cells). Keep this
+        // literal path registered BEFORE `/transactions/contributions/{station_id}/observations`.
+        .route(
+            "/transactions/contributions/observations",
+            web::get().to(transactions::get_all_contribution_observations),
+        )
+        .route(
+            "/transactions/governance/producer-set-changes",
+            web::post().to(producer_set::submit_producer_set_change),
         )
         .route(
             "/transactions/contributions/{station_id}/observations",
@@ -596,58 +609,29 @@ pub fn configure_launch_routes(cfg: &mut web::ServiceConfig) {
     #[cfg(feature = "privacy")]
     let scope = {
         use privacy::privacy_handlers;
-        scope.route(
-            "/privacy/keys/register",
-            web::post().to(privacy_handlers::register_key),
-        )
-        .route(
-            "/privacy/stealth-keys/generate",
-            web::post().to(privacy_handlers::generate_stealth_keys),
-        )
-        .route(
-            "/privacy/stealth-address/create",
-            web::post().to(privacy_handlers::create_stealth_address),
-        )
-        .route(
-            "/privacy/stealth-address/check",
-            web::post().to(privacy_handlers::check_stealth_address),
-        )
-        .route(
-            "/privacy/commitment/create",
-            web::post().to(privacy_handlers::create_commitment),
-        )
-        .route(
-            "/privacy/commitment/verify",
-            web::post().to(privacy_handlers::verify_commitment),
-        )
-        .route(
-            "/privacy/range-proof/create",
-            web::post().to(privacy_handlers::create_range_proof),
-        )
-        .route(
-            "/privacy/range-proof/verify",
-            web::post().to(privacy_handlers::verify_range_proof),
-        )
-        .route(
-            "/privacy/ring-signature/create",
-            web::post().to(privacy_handlers::create_ring_signature),
-        )
-        .route(
-            "/privacy/ring-signature/verify",
-            web::post().to(privacy_handlers::verify_ring_signature),
-        )
-        .route(
-            "/privacy/payload/encrypt",
-            web::post().to(privacy_handlers::encrypt_payload),
-        )
-        .route(
-            "/privacy/payload/decrypt",
-            web::post().to(privacy_handlers::decrypt_payload),
-        )
-        .route(
-            "/privacy/key-images",
-            web::get().to(privacy_handlers::get_key_images),
-        )
+        scope
+        .route("/privacy/stealth-address/check", web::post().to(privacy_handlers::check_stealth_address))
+        .route("/privacy/commitment/create", web::post().to(privacy_handlers::create_commitment))
+        .route("/privacy/commitment/verify", web::post().to(privacy_handlers::verify_commitment))
+        .route("/privacy/range-proof/create", web::post().to(privacy_handlers::create_range_proof))
+        .route("/privacy/range-proof/verify", web::post().to(privacy_handlers::verify_range_proof))
+        .route("/privacy/ring-signature/verify", web::post().to(privacy_handlers::verify_ring_signature))
+        .route("/privacy/payload/encrypt", web::post().to(privacy_handlers::encrypt_payload))
+        .route("/privacy/key-images", web::get().to(privacy_handlers::get_key_images))
+    };
+    // Routes that generate, accept or use PRIVATE keys on the node. Key
+    // generation and signing belong in the wallet, so these are compiled only
+    // with the explicit `privacy-server-keys` feature, which no release,
+    // image or testnet build enables.
+    #[cfg(all(feature = "privacy", feature = "privacy-server-keys"))]
+    let scope = {
+        use privacy::privacy_handlers;
+        scope
+        .route("/privacy/keys/register", web::post().to(privacy_handlers::register_key))
+        .route("/privacy/stealth-keys/generate", web::post().to(privacy_handlers::generate_stealth_keys))
+        .route("/privacy/stealth-address/create", web::post().to(privacy_handlers::create_stealth_address))
+        .route("/privacy/ring-signature/create", web::post().to(privacy_handlers::create_ring_signature))
+        .route("/privacy/payload/decrypt", web::post().to(privacy_handlers::decrypt_payload))
     };
 
     cfg.service(scope);

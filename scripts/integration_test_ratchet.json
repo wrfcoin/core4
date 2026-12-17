@@ -536,6 +536,14 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "pq_hybrid_sig_v1_admission_binding"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "pq_upgrade_downgrade_lock_paths"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "privacy_legacy_3413"
     },
     {
@@ -761,6 +769,14 @@
     {
       "package": "wrfcoin-shared-protocol",
       "target": "genesis_testnet_888"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "mainnet_emission"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "mainnet_genesis"
     },
     {
       "package": "wrfcoin-shared-protocol",
@@ -991,6 +1007,14 @@
     },
     {
       "package": "wrfcoin_cli",
+      "target": "mainnet_hsm_signer_roundtrip"
+    },
+    {
+      "package": "wrfcoin_cli",
+      "target": "service_cli_clap_contract"
+    },
+    {
+      "package": "wrfcoin_cli",
       "target": "service_target_integration"
     },
     {
@@ -1115,6 +1139,10 @@
     {
       "package": "wrfcoin-shared-protocol",
       "target": "passkey_station_owner"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "station_owner_tagged_key_upgrade"
     },
     {
       "package": "wrfcoin-shared-protocol",
@@ -1262,7 +1290,43 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "producer_drops_unapplied_governance_txs"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "producer_reprune_guard"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "state_root_check_v1"
+    },
+    {
+      "package": "wrfcoin-native-chain",
+      "target": "state_root_check_v1_parity"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "producer_set_change_v1"
+    },
+    {
+      "package": "wrfcoin-native-chain",
+      "target": "producer_set_change_v1_parity"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "producer_turn_order_v1"
+    },
+    {
+      "package": "wrfcoin-native-chain",
+      "target": "producer_turn_order_v1_parity"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "equivocation_v1"
+    },
+    {
+      "package": "wrfcoin-native-chain",
+      "target": "producer_equivocation_v1_parity"
     }
   ],
   "external_coverage": [

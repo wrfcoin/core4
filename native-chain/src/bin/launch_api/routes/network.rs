@@ -197,6 +197,14 @@ pub async fn get_network_info(state: web::Data<AppState>) -> impl Responder {
     };
 
     let height = blockchain.height;
+    let supply = blockchain.state.mainnet_supply().map(|s| serde_json::json!({
+        "total_minted": s.minted.to_string(),
+        "total_burned": s.burned.to_string(),
+        "in_existence": s.in_existence.to_string(),
+        "reissuable_reserve": s.reissuable.to_string(),
+        "never_issued": s.never_issued.to_string(),
+        "node_reserves": blockchain.state.outstanding_node_reserves().to_string(),
+    }));
     drop(blockchain);
     let transfer_fee = transfer_fee_info(height.saturating_add(1));
 
@@ -244,7 +252,7 @@ pub async fn get_network_info(state: web::Data<AppState>) -> impl Responder {
     #[cfg(not(feature = "p2p"))]
     let local_peer_id: Option<String> = None;
 
-    HttpResponse::Ok().json(serde_json::json!({
+    let mut response = serde_json::json!({
         "network_id": std::env::var("WRFCOIN_NETWORK_ID").unwrap_or_else(|_| "unknown".into()),
         "chain_id": std::env::var("WRFCOIN_CHAIN_ID").unwrap_or_else(|_| "777".into()),
         "disclaimer_url": "https://wrfcoin.com/testnet-disclaimer.html",
@@ -258,7 +266,11 @@ pub async fn get_network_info(state: web::Data<AppState>) -> impl Responder {
         "chain_height": height,
         "local_peer_id": local_peer_id,
         "transfer_fee": transfer_fee,
-    }))
+    });
+    if let Some(supply) = supply {
+        response["supply_base_units"] = supply;
+    }
+    HttpResponse::Ok().json(response)
 }
 
 /// The burned transfer fee (`transfer_fee_burn`) for a transfer mined at

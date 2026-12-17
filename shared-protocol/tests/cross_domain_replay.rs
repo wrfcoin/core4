@@ -167,6 +167,42 @@ fn full_replay_matrix_rejects_every_cross_context_verification() {
     let (sk, pk) = signing_key();
     let pairs = all_pairs();
 
+    // Exercise the actual signing frame and the producer digest as well
+    // as the deliberately equal-body registry matrix below.
+    use wrfcoin_shared_protocol::{
+        blockchain::block::Block,
+        consensus::block_producer_auth::{sign_block_producer, verify_block_producer},
+        crypto::{
+            chain_binding::{domain_preimage_bound, ChainIdentity, SigningProtocolVersion::{V1, V2}},
+            hash::Hash,
+        },
+    };
+    let block = Block::new(3, Hash::default(), Vec::new(), 1, 1);
+    let native = ChainIdentity::new("111", "mainnet");
+    for other in [ChainIdentity::new("888", "testnet"), ChainIdentity::new("wrfcoin-main", "mainnet")] {
+        for version in [V1, V2] {
+            for (src, v, dst, w) in [(&native, V2, &other, version), (&other, version, &native, V2)] {
+                let mut vote = a_governance_vote();
+                vote.signer_public_key = Some(pk.to_hex());
+                let message = if v == V1 { vote.canonical_signing_message().into_bytes() }
+                    else { vote.signing_preimage_for(src, v) };
+                vote.signature = Some(sk.sign(&message).to_hex());
+                assert!(vote.verify_vote_signature_for(v, src));
+                assert!(!vote.verify_vote_signature_for(w, dst));
+                let attestation = sign_block_producer(&block, &sk, src, v);
+                assert!(verify_block_producer(&block, &attestation, src, v).is_ok());
+                assert!(verify_block_producer(&block, &attestation, dst, w).is_err());
+                for object in SIGNED_OBJECT_REGISTRY {
+                    let msg = domain_preimage_bound(object.tag, src, v, SHARED_BODY);
+                    let sig = sk.sign(&msg);
+                    assert!(pk.verify(&msg, &sig));
+                    assert!(!pk.verify(&domain_preimage_bound(object.tag, dst, w, SHARED_BODY), &sig),
+                        "{:?}", object.kind);
+                }
+            }
+        }
+    }
+
     let mut checked = 0usize;
     let mut cross_context = 0usize;
 

@@ -93,6 +93,9 @@ pub struct CanonicalStationRegistrationResponse {
     /// station was registered without one. Collectors read it to compute
     /// `pressure_sea_level_hpa` from the same elevation the oracle attester
     /// recomputes against; a station with none submits no sea-level key.
+    /// Only the node operator's token gets it: exact elevation plus the public
+    /// 0.1 degree cell narrows a station to one contour line, so every other
+    /// role (Reader, Registrar, ...) gets `None`, as on the station list.
     #[serde(default)]
     // determinism-ok: read-only API echo of the registry's Option<f64> elevation; nothing here is consensus arithmetic
     pub elevation_meters: Option<f64>,
@@ -414,9 +417,11 @@ pub async fn get_station_registration(
     state: web::Data<AppState>,
     station_id: web::Path<String>,
 ) -> impl Responder {
-    if let Err(resp) = require_role(&req, &state, ApiRole::Reader) {
-        return resp;
-    }
+    let caller = match require_role(&req, &state, ApiRole::Reader) {
+        Ok(role) => role,
+        Err(resp) => return resp,
+    };
+    let exact_elevation = caller == ApiRole::Operator;
 
     let station_id = station_id.into_inner();
     if let Err(error) = validate_station_id(&station_id) {
@@ -449,7 +454,7 @@ pub async fn get_station_registration(
         owner_address: station.owner_address.clone(),
         provenance_class: station.provenance_class.as_str().to_string(),
         is_active: station.is_active,
-        elevation_meters: station.location.elevation_meters,
+        elevation_meters: if exact_elevation { station.location.elevation_meters } else { None },
         observed_at_height: blockchain.height,
         settled_height,
         state_root_hex: hex::encode(blockchain.state.state_root.0),

@@ -2087,3 +2087,191 @@ pub async fn get_station_observations(
         "state_tip": chain.tip.to_string(), "scanned_transactions": scanned,
     }))
 }
+
+/// Internal all-stations observation cursor query (backend daily-release
+/// materializer only; gated by `ApiRole::Reader`, never public or edge-exposed).
+/// `after` is the last fully scanned height; `offset` resumes within `after + 1`.
+#[derive(Debug, Deserialize)]
+pub struct AllObservationsQuery {
+    pub after: Option<u64>,
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+    /// When `true` (default), caps the scan at `settled_height`
+    /// (`max(chain.height - MAX_REORG_DEPTH, chain.finalized_height())`) so
+    /// callers only consume irreversible finalized blocks.
+    pub finalized_only: Option<bool>,
+}
+
+/// Internal, Reader-gated all-stations observation cursor for the backend
+/// daily-release materializer.
+///
+/// NOT public and must never be admitted on the edge or public route ledger:
+/// each item pairs `station_id`, `owner_address` and the public 0.1-degree
+/// grid cell (`lat_e1`, `lon_e1`, never fine coordinates) so the materializer
+/// can enforce the 5-distinct-owner k-anonymity rule per 0.1-degree cell
+/// without holding an Operator token or storing raw observations.
+///
+/// Read-only and non-consensus. Bounded to `<= 64` heights, `<= 1000` scanned
+/// transactions and `<= 100` returned items per call.
+pub async fn get_all_contribution_observations(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    query: web::Query<AllObservationsQuery>,
+) -> impl Responder {
+    if let Err(resp) = require_role(&req, &state, ApiRole::Reader) {
+        return resp;
+    }
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let finalized_only = query.finalized_only.unwrap_or(true);
+    let mut after = query.after.unwrap_or(0);
+    let mut offset = query.offset.unwrap_or(0);
+    let chain = state.blockchain.read().await;
+    let probabilistic_floor = chain
+        .height
+        .saturating_sub(wrfcoin_shared_protocol::blockchain::chain::MAX_REORG_DEPTH);
+    let settled_height = probabilistic_floor.max(chain.finalized_height());
+    let scan_ceiling = if finalized_only { settled_height } else { chain.height };
+
+    let settled_block_timestamp = if settled_height == 0 {
+        None
+    } else if let Some(block) = chain.block_at_height(settled_height) {
+        Some(block.timestamp.to_rfc3339())
+    } else {
+        let storage = state.storage.read().await;
+        match storage.load_blocks_range(settled_height, settled_height) {
+            Ok(mut blocks) if blocks.len() == 1 => Some(blocks.remove(0).timestamp.to_rfc3339()),
+            _ => None,
+        }
+    };
+
+    let mut items = Vec::new();
+    let mut scanned = 0usize;
+    let mut heights = 0usize;
+    while after < scan_ceiling && items.len() < limit && scanned < 1000 && heights < 64 {
+        let height = after + 1;
+        let block = match chain.block_at_height(height) {
+            Some(block) => block.clone(),
+            None => {
+                let storage = state.storage.read().await;
+                match storage.load_blocks_range(height, height) {
+                    Ok(mut blocks) if blocks.len() == 1 => blocks.remove(0),
+                    _ => {
+                        return envelope_error(
+                            &req,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "OBSERVATION_HISTORY_UNAVAILABLE",
+                            "requested block history is unavailable",
+                        );
+                    },
+                }
+            },
+        };
+        if offset > block.transactions.len() {
+            return envelope_error(
+                &req,
+                StatusCode::BAD_REQUEST,
+                "INVALID_CURSOR",
+                "offset exceeds the next block's transaction count",
+            );
+        }
+        heights += 1;
+        let block_timestamp = block.timestamp.to_rfc3339();
+        while offset < block.transactions.len() && items.len() < limit && scanned < 1000 {
+            let Some(tx) = block.transactions.get(offset) else {
+                break;
+            };
+            offset += 1;
+            scanned += 1;
+            if tx.tx_type != TransactionType::ContributionReveal {
+                continue;
+            }
+            let Some(reveal) = tx.parse_reveal_payload() else {
+                continue;
+            };
+            if reveal.contribution_type != "contribution" {
+                continue;
+            }
+            let Ok(Some(parsed)) =
+                wrfcoin_shared_protocol::weather::schema::parse_weather_payload(&reveal.data)
+            else {
+                continue;
+            };
+            let Some(temperature_c) = parsed.observation.temperature_c else {
+                continue;
+            };
+            if !temperature_c.is_finite() {
+                continue;
+            }
+            let Some(station) = chain.state.station_registry.get(&reveal.station_id) else {
+                continue;
+            };
+            // determinism-ok: read-only API projection on the public 0.1 degree grid; never consensus arithmetic
+            let Some(lat_e1) =
+                wrfcoin_native_chain::weather::public_location::tenth_degree_cell(
+                    station.location.latitude,
+                )
+            else {
+                continue;
+            };
+            // determinism-ok: read-only API projection on the public 0.1 degree grid; never consensus arithmetic
+            let Some(lon_e1) =
+                wrfcoin_native_chain::weather::public_location::tenth_degree_cell(
+                    station.location.longitude,
+                )
+            else {
+                continue;
+            };
+            let provenance = chain
+                .state
+                .pending_reveals
+                .get(&reveal.commit_id)
+                .map(|record| record.provenance_class)
+                .or_else(|| {
+                    chain
+                        .state
+                        .contribution_reward_records
+                        .get(&reveal.commit_id)
+                        .map(|record| record.provenance_class)
+                });
+            let has_quorum = chain
+                .state
+                .attestations
+                .get(&reveal.commit_id)
+                .is_some_and(|summary| summary.has_quorum(chain.state.oracle_quorum));
+            items.push(serde_json::json!({
+                "commit_id": reveal.commit_id,
+                "station_id": reveal.station_id,
+                "owner_address": station.owner_address,
+                "lat_e1": lat_e1,
+                "lon_e1": lon_e1,
+                "height": height,
+                "block_timestamp": block_timestamp,
+                "observed_at": reveal.timestamp,
+                "temperature_c": temperature_c,
+                "provenance_class": provenance.map(|p| p.as_str()),
+                "has_quorum": has_quorum,
+            }));
+        }
+        if offset == block.transactions.len() {
+            after = height;
+            offset = 0;
+        }
+    }
+
+    envelope_success(
+        &req,
+        StatusCode::OK,
+        serde_json::json!({
+            "items": items,
+            "limit": limit,
+            "next_after": after,
+            "next_offset": offset,
+            "has_more": after < scan_ceiling,
+            "chain_height": chain.height,
+            "settled_height": settled_height,
+            "settled_block_timestamp": settled_block_timestamp,
+            "state_tip": chain.tip.to_string(),
+            "scanned_transactions": scanned,
+        }),
+    )
+}

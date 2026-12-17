@@ -185,6 +185,19 @@ impl SigningKeyRegistry {
             .flat_map(|lifecycle| lifecycle.epochs.iter().map(|epoch| epoch.public_key.clone()))
             .collect()
     }
+    /// The earliest `activated_at` (unix seconds) of any key epoch `identity`
+    /// holds in `role`, revoked or not; `None` when it holds none. The
+    /// producer entry rule reads it as the start of an attester's tenure.
+    pub fn earliest_activation(&self, identity: &str, role: SigningRole) -> Option<i64> {
+        self.entries
+            .get(identity)?
+            .get(&role)?
+            .epochs()
+            .iter()
+            .map(|e| e.activated_at)
+            .min()
+    }
+
     /// Seed legacy mode where identity string is also the first signing key.
     pub fn ensure_legacy_identity_key(
         &mut self,

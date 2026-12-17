@@ -2106,7 +2106,15 @@ async fn event_loop(
                         publish_message(&mut swarm, &tm, &metrics, &mut pending_broadcasts, WrfcoinMessage::NewBlock { block_bytes }, inline_data_max, Instant::now());
                     }
                     Some(P2pCommand::BroadcastTransactions(tx_bytes)) => {
-                        publish_message(&mut swarm, &tm, &metrics, &mut pending_broadcasts, WrfcoinMessage::NewTransactions { tx_bytes }, inline_data_max, Instant::now());
+                        let message = WrfcoinMessage::NewTransactions { tx_bytes };
+                        // A feature-gated kind is not published before its
+                        // first eligible height (the same rule ingress applies).
+                        if contains_inactive_gated_transaction(&message, sync_manager.local_height().saturating_add(1)) {
+                            metrics.messages_rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            debug!("Refused publishing a feature-gated transaction before its activation height");
+                        } else {
+                            publish_message(&mut swarm, &tm, &metrics, &mut pending_broadcasts, message, inline_data_max, Instant::now());
+                        }
                     }
                     Some(P2pCommand::BroadcastChainStatus { height, tip_hash, state_root }) => {
                         publish_message(&mut swarm, &tm, &metrics, &mut pending_broadcasts, WrfcoinMessage::ChainStatus { height, tip_hash, state_root }, inline_data_max, Instant::now());
@@ -2732,6 +2740,7 @@ mod tests {
     mod privacy_admission_tests;
     mod inbound_budget_verdict_tests;
     mod raw_peer_net;
+    mod keepalive;
     mod weather_forwarding_tests;
 
     // --- Branches newly reachable via the harness ------------------------
@@ -4972,6 +4981,15 @@ mod tests {
             WrfcoinMessage::NewTransactions { tx_bytes: txs.iter().map(enc).collect() }
         }
         let matches = |m: &WrfcoinMessage| super::contains_disabled_transaction_admission(m);
+        // With no feature scheduled in this process, a producer-set change is
+        // gated at every height; an ordinary transfer never is.
+        let mut gated = tx(TransactionType::ProducerSetChange, "{}");
+        gated.set_id();
+        for next in [1, 64_000, u64::MAX] {
+            assert!(super::contains_inactive_gated_transaction(&msg(&[gated.clone()]), next), "{next}");
+            assert!(!super::contains_inactive_gated_transaction(&msg(&[tx(TransactionType::Transfer, "{}")]), next));
+        }
+        assert!(!super::contains_inactive_gated_transaction(&WrfcoinMessage::NewTransactions { tx_bytes: vec![] }, 1));
 
         // Real, in-range traffic → NOT matched (keeps flowing).
         let real_reveal = reveal(r#"{"temperature_c":21.5,"humidity":44.0}"#);
@@ -5333,6 +5351,23 @@ async fn handle_behaviour_event(
     announce_policy: &crate::announce::AnnouncePolicy,
 ) {
     match event {
+        WrfcoinBehaviourEvent::Ping(event) => match event.result {
+            // Older nodes do not negotiate ping. Neither this nor a pong
+            // counts as chain proof or gossip activity.
+            Ok(_) | Err(libp2p::ping::Failure::Unsupported) => {},
+            Err(error) => {
+                // libp2p tolerates the first transient failure. Close only
+                // the reported link, preserving any parallel TCP/QUIC path.
+                // ConnectionClosed handles cleanup and bootstrap redial.
+                if swarm.close_connection(event.connection) {
+                    wrfcoin_shared_protocol::monitoring::CORE_METRICS.p2p_ping_closes_total.inc();
+                    warn!(
+                        "Closing connection {} to {} after ping failure: {error}",
+                        event.connection, event.peer
+                    );
+                }
+            },
+        },
         WrfcoinBehaviourEvent::Gossipsub(gossipsub::Event::Message {
             propagation_source,
             message_id,
@@ -5451,8 +5486,12 @@ async fn handle_behaviour_event(
             }
 
             // Local admission/relay policy, never a block validity rule. Ignore
-            // avoids penalizing an unpatched peer for a locally disabled type.
-            if contains_disabled_transaction_admission(&message) {
+            // avoids penalizing an unpatched peer for a locally disabled type,
+            // or for a feature-gated kind that is not in force yet at this
+            // node's next height.
+            if contains_disabled_transaction_admission(&message)
+                || contains_inactive_gated_transaction(&message, sync_manager.local_height().saturating_add(1))
+            {
                 metrics
                     .messages_rejected
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6862,6 +6901,28 @@ fn contains_disabled_transaction_admission(message: &WrfcoinMessage) -> bool {
             .is_ok_and(|tx| {
                 local_admission_disabled(tx.tx_type) || scoring_value_out_of_range(&tx).is_some()
             })
+    })
+}
+
+/// `true` when a `NewTransactions` batch carries a transaction of a
+/// feature-gated kind whose feature is not in force at `next_height`
+/// (`mempool::feature_gated_kind_inactive`). Same bounded decode as
+/// [`contains_disabled_transaction_admission`].
+fn contains_inactive_gated_transaction(message: &WrfcoinMessage, next_height: u64) -> bool {
+    use bincode::Options as _;
+    use wrfcoin_shared_protocol::{
+        blockchain::transaction::Transaction, mempool::feature_gated_kind_inactive,
+    };
+    let WrfcoinMessage::NewTransactions { tx_bytes } = message else {
+        return false;
+    };
+    tx_bytes.iter().any(|bytes| {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(bytes.len() as u64)
+            .deserialize::<Transaction>(bytes)
+            .is_ok_and(|tx| feature_gated_kind_inactive(&tx, next_height))
     })
 }
 

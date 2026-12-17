@@ -457,6 +457,105 @@ $cli = "$env:LOCALAPPDATA\Programs\WRFCoin Node\wrfcoin.exe"
 A server key file is accepted for the grant request only when the node reports
 network `testnet`.
 
+## YubiKey (PKCS#11) signing
+
+`launch_api.exe` and `wrfcoin.exe` can sign with a key that lives on a YubiKey,
+the same way the Linux producers do. Today that is for **reading the key and
+the CLI's signing commands** (`ceremony`, the bond signer). The node the app
+starts is sync-only: it never loads the module or asks the YubiKey for anything
+(it only refuses to start when `WRFCOIN_HSM_MODULE_PATH` is set together with a
+`server.key`). If you made a `server.key`, that software key still signs
+the snapshots and bonded tickets the node serves, exactly as before. Producing
+blocks from a Windows PC needs a later release.
+
+You need:
+
+- A **YubiKey 5 with firmware 5.7 or later** (the first with Ed25519 in PIV).
+- **YubiKey Manager** (`ykman`) and **Yubico PIV Tool 2.6.1 or later** for
+  Windows (64-bit), from Yubico's download pages. The PIV Tool installs
+  `libykcs11.dll`, Yubico's PKCS#11 module, together with the DLLs it needs, in
+  `C:\Program Files\Yubico\Yubico PIV Tool\bin`.
+
+### Step 1: find the right YubiKey and check slot 9c
+
+```powershell
+ykman list                                # one line per YubiKey: model, firmware, serial
+ykman --device <serial> info              # firmware must be 5.7 or later
+ykman --device <serial> piv info          # PIV status, including any certificate in each slot
+ykman --device <serial> piv keys info 9c  # what key slot 9c holds, if any
+```
+
+Use `--device <serial>` on every command so they all go to the YubiKey you
+mean, even with two plugged in. These commands only read.
+
+- **Slot 9c already holds a key** (`piv keys info 9c` shows an algorithm, or
+  `piv info` lists a certificate for slot 9c): **do not generate.** If it is an
+  Ed25519 key you want to use, go straight to step 3. If it is anything else,
+  stop and ask before touching that YubiKey.
+- **Slot 9c is empty** (`piv keys info 9c` reports no key, and `piv info` lists
+  no certificate for slot 9c): go to step 2.
+
+### Step 2: make the key (only on an empty slot 9c)
+
+> **Warning:** generating a key in a slot that already holds one **replaces it
+> for good**. The old private key cannot be recovered, and anything registered
+> to it (a producer seat, a bond) is lost with it. Check step 1 first, every
+> time.
+
+```powershell
+ykman --device <serial> piv keys generate --algorithm ED25519 9c pub.pem
+ykman --device <serial> piv certificates generate --subject "CN=wrfcoin" 9c pub.pem
+```
+
+The private key is made on the YubiKey and never leaves it. See
+[docs/hsm/yubikey.md](../hsm/yubikey.md) for the PIN and management key.
+
+### Step 3: point the CLI at the module and read the public key
+
+On Windows the module path must be the **full path** to the DLL; a relative
+path is refused. The DLLs the module needs are loaded only from the module's
+own folder and from System32, never from `PATH` or the current folder, so
+nothing has to be added to `PATH`. Set it in the PowerShell window you use, not
+as a permanent Windows setting: a node started with `WRFCOIN_HSM_MODULE_PATH`
+and a `server.key` refuses to start (two signers for one role).
+
+```powershell
+$env:WRFCOIN_HSM_MODULE_PATH = 'C:\Program Files\Yubico\Yubico PIV Tool\bin\libykcs11.dll'
+```
+
+To see the public keys on the YubiKey (read-only: no PIN asked, nothing
+signed or changed):
+
+```powershell
+$cli = "$env:LOCALAPPDATA\Programs\WRFCoin Node\wrfcoin.exe"
+Set-Content "$env:TEMP\custody.json" '{"version":1,"entries":[]}' -Encoding ascii
+& $cli --output json ceremony custody --check --manifest "$env:TEMP\custody.json"
+```
+
+`observed` lists every Ed25519 key on the token: its serial, label (slot 9c is
+`Public key for Digital Signature`), `cka_id` and the 64-hex `public_key`. That
+hex is what a producer or bond registration asks for.
+
+Which module each command uses:
+
+- `ceremony custody --check` (read-only listing): `--module <full path>` if you
+  give it, else `WRFCOIN_HSM_MODULE_PATH`, else Yubico's default
+  `C:\Program Files\Yubico\Yubico PIV Tool\bin\libykcs11.dll`.
+- Everything that signs (`ceremony sign`, the bond signer, and on Linux the
+  node): only `WRFCOIN_HSM_MODULE_PATH`. With it unset they use no token, only
+  their key-file options, as on Linux.
+  The CLI's signing commands (`ceremony sign`, the bond signer) ask for the PIN
+  at a hidden prompt and refuse to run if a PIN is in the environment. (A Linux
+  producer node is different: it reads its PIN from the environment variable
+  that `WRFCOIN_HSM_PIN_ENV` names.) Token and key labels are set the Linux way:
+  `WRFCOIN_HSM_TOKEN_LABEL` (e.g. `YubiKey PIV #12345678`) and the role's key
+  label variables, see [hsm-migration.md](hsm-migration.md).
+
+If the module path is wrong you get `PKCS#11 module not found: <path> is not a
+file`. A relative path gives `... is not absolute`. If the file is there but will
+not load, you get `failed to load PKCS#11 module at <path>`; check that the
+module's DLLs are still next to it (reinstall the Yubico PIV Tool).
+
 ## Which version am I running? Updating
 
 The status page shows the version under **Node version**, for example
@@ -591,8 +690,10 @@ the auto-start check logs which setting is missing and does not start.
 ## For maintainers: how the package is built
 
 `packaging/windows/` holds everything; `.github/workflows/windows-node-build.yml`
-builds `launch_api.exe` (`--features full-mining,p2p`) and `wrfcoin.exe` (the
-`wrfcoin_cli` crate, plain build), packages them with Inno
+builds `launch_api.exe` (`--features full-mining,p2p,hsm`) and `wrfcoin.exe` (the
+`wrfcoin_cli` crate, `--features hsm`; both checked to carry the PKCS#11 signer, and
+the installed CLI checked to name the missing Yubico module), runs the PKCS#11 signer
+unit tests on Windows (`hsm-signer` job), packages them with Inno
 Setup 6, installs it silently on the runner, starts it through its Start-menu
 shortcut (checking it has no visible window), checks `/network/info` reports
 chain 888 with the pinned genesis hash and that `/dashboard` carries the Stop

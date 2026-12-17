@@ -38,6 +38,7 @@ pub fn check_pins() {
     };
     let (sk, pk) = crate::common::keypair(900_145);
     let identity = crate::common::identity();
+    crate::common::assert_native_domains(&subject, "NodeReceiptSubmissionAuthorization");
     let expected = reference(&subject);
     assert_eq!(
         expected,

@@ -107,6 +107,7 @@ that exploitation is currently demonstrated.
 | `POST /transactions/oracle/attestation` | `http` | `native-chain/src/bin/launch_api/routes/oracle.rs:oracle::submit_oracle_attestation` | `authenticated` | yes | no | global-write |
 | `POST /transactions/oracle/registrations` | `http` | `native-chain/src/bin/launch_api/routes/oracle.rs:oracle::submit_oracle_registrations` | `admin` | yes | no | global-write |
 | `POST /transactions/governance/schedule-extensions` | `http` | `native-chain/src/bin/launch_api/routes/schedule_extension.rs:schedule_extension::submit_schedule_extension` | `admin` | yes | no | global-write |
+| `POST /transactions/governance/producer-set-changes` | `http` | `native-chain/src/bin/launch_api/routes/producer_set.rs:producer_set::submit_producer_set_change` | `admin` | yes | no | global-write |
 | `POST /transactions/oracle/operators` | `http` | `native-chain/src/bin/launch_api/routes/oracle.rs:oracle::register_oracle_operator` | `admin` | yes | no | global-write |
 | `POST /transactions/station/registrations` | `http` | `native-chain/src/bin/launch_api/routes/station.rs:station::submit_station_registrations` | `admin` | yes | no | global-write |
 | `GET /transactions/station/registrations` | `http` | `native-chain/src/bin/launch_api/routes/station.rs:station::list_station_registrations` | `admin` | no | no (O(1) registry ceiling, bounded page selection) | global-read |
@@ -115,6 +116,7 @@ that exploitation is currently demonstrated.
 | `GET /accounts/{address}/send-allowlist` | `http` | `native-chain/src/bin/launch_api/routes/send_allowlist.rs:send_allowlist::show` | `authenticated` | no | no | global-read |
 | `POST /transactions/station/owner-actions` | `http` | `native-chain/src/bin/launch_api/routes/station.rs:station::submit_station_owner_transactions` | `authenticated` | yes | no | global-write |
 | `GET /transactions/contributions/status` | `http` | `native-chain/src/bin/launch_api/routes/transactions.rs:transactions::get_contribution_statuses` | `authenticated` | no | no | global-read |
+| `GET /transactions/contributions/observations` | `http` | `native-chain/src/bin/launch_api/routes/transactions.rs:transactions::get_all_contribution_observations` | `authenticated` | no | yes | global-read (internal: backend daily-release materializer only; Reader token required; bounded to 64 heights / 1000 txs / 100 items; never public or edge-admitted) |
 | `GET /transactions/contributions/{station_id}/observations` | `http` | `native-chain/src/bin/launch_api/routes/transactions.rs:transactions::get_station_observations` | `authenticated` | no | yes | global-read |
 | `GET /transactions/contributions/{commit_id}/reward-evidence` | `http` | `native-chain/src/bin/launch_api/routes/transactions.rs:transactions::get_contribution_reward_evidence` | `authenticated` | no | no | global-read (block search bounded by `WRFCOIN_REWARD_EVIDENCE_SCAN_BLOCKS`, chunked archive reads) |
 | `GET /transactions/commit/{commit_id}/status` | `http` | `native-chain/src/bin/launch_api/routes/transactions.rs:transactions::get_commit_status` | `public` | no | no | global-read |
@@ -230,8 +232,9 @@ within that cell keeps the old DEM elevation. Note that
 `GET /transactions/station/registrations/{station_id}` does **not** return
 location, so this is the first dedicated HTTP read of it. That is why it is
 coarsened rather than echoed. (`elevation_meters`, added to the same entries by
-#3285 for the sea-level pressure recompute, is vertical only and carries no
-horizontal position.) The field is unsigned and
+#3285 for the sea-level pressure recompute, is served exactly only to the
+Operator and Oracle tokens; every other token gets `null`, because exact
+elevation inside a known 0.1° cell narrows a station to one contour line.) The field is unsigned and
 read-only, and it is derived from existing state. It is not part of any
 transaction, signing preimage or state root, and the method/path/handler triple
 is unchanged.

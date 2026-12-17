@@ -103,6 +103,11 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "passkey_station_owner",
     "weather_contract_v1",
     "nft_mutation_v1",
+    "state_root_check_v1",
+    "producer_set_change_v1",
+    "producer_turn_order_v1",
+    "producer_equivocation_v1",
+    "attester_equivocation_v1",
 ];
 
 /// One entry of the known-vulnerable registry: a version that must never be
@@ -382,7 +387,12 @@ mod tests {
                 "station_registrar_web_v1",
                 "passkey_station_owner",
                 "weather_contract_v1",
-                "nft_mutation_v1"
+                "nft_mutation_v1",
+                "state_root_check_v1",
+                "producer_set_change_v1",
+                "producer_turn_order_v1",
+                "producer_equivocation_v1",
+                "attester_equivocation_v1"
             ]
         );
     }
