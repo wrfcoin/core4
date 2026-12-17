@@ -787,6 +787,7 @@ mod tests {
     /// over a stale epoch must be refused before any owner key is needed.
     #[test]
     fn deposit_on_a_512_block_chain_past_epoch_zero_uses_the_nodes_epoch() {
+        let mut server = mockito::Server::new();
         let key = |n: u8| OperatorKey::from_seed(&[n; 32]).unwrap();
         let hexpk = |n: u8| hex::encode(key(n).public_key().as_bytes());
         let owner = key(11).address();
@@ -804,16 +805,16 @@ mod tests {
         let envelope = |data: Value| {
             json!({"ok":true,"data":data,"error":null,"meta":{"request_id":"r"}}).to_string()
         };
-        let _n = mockito::mock("GET", "/network/info")
+        let _n = server.mock("GET", "/network/info")
             .with_body(json!({"network_id":"testnet","chain_id":"888","genesis_hash":format!("0x{genesis}"),
                 "peer_count":0,"sync_status":"synced","chain_height":12321}).to_string())
             .create();
-        let _b = mockito::mock("GET", "/blockchain")
+        let _b = server.mock("GET", "/blockchain")
             .with_body(envelope(
                 json!({"height":12321,"tip":"x","accounts":1,"nfts":0,"pending_transactions":0}),
             ))
             .create();
-        let _a = mockito::mock("GET", format!("/addresses/{owner}").as_str())
+        let _a = server.mock("GET", format!("/addresses/{owner}").as_str())
             .with_body(envelope(
                 json!({"address":owner.to_string(),"balance":"1","nonce":"0"}),
             ))
@@ -834,7 +835,7 @@ mod tests {
             chain_id: "888".into(),
             network_id: "testnet".into(),
             activation_height: 2,
-            api_url: mockito::server_url(),
+            api_url: server.url(),
             operator_token_file: token,
             key_file: None,
             approvals_file: None,
@@ -848,7 +849,7 @@ mod tests {
                 .block_on(handle(args))
         };
         let plan = {
-            let _r = mockito::mock("GET", bonds.as_str())
+            let _r = server.mock("GET", bonds.as_str())
                 .with_body(bond_view(&deployment, 12_321, 2, 24))
                 .create();
             run(&args).unwrap()
@@ -866,7 +867,7 @@ mod tests {
 
         // The epoch the default length would compute is not what a node says here.
         {
-            let _r = mockito::mock("GET", bonds.as_str())
+            let _r = server.mock("GET", bonds.as_str())
                 .with_body(bond_view(&deployment, 12_321, 2, 13))
                 .create();
             let error = run(&args).unwrap_err().to_string();
@@ -874,7 +875,7 @@ mod tests {
         }
         // Too close to the end of the epoch.
         {
-            let _r = mockito::mock("GET", bonds.as_str())
+            let _r = server.mock("GET", bonds.as_str())
                 .with_body(bond_view(&deployment, 12_799, 2, 24))
                 .create();
             let error = run(&args).unwrap_err().to_string();
@@ -891,7 +892,7 @@ mod tests {
         args.approvals_file = Some(approvals);
         args.out = Some(dir.join("signed.json"));
         {
-            let _r = mockito::mock("GET", bonds.as_str())
+            let _r = server.mock("GET", bonds.as_str())
                 .with_body(bond_view(&deployment, 12_900, 2, 25))
                 .create();
             let error = run(&args).unwrap_err().to_string();
@@ -909,6 +910,7 @@ mod tests {
     /// with string heights and `status:"UNKNOWN"` (routes/node_bonds.rs inspect).
     #[test]
     fn dry_run_accepts_real_launch_api_shapes() {
+        let mut server = mockito::Server::new();
         let key = |n: u8| OperatorKey::from_seed(&[n; 32]).unwrap();
         let hexpk = |n: u8| hex::encode(key(n).public_key().as_bytes());
         let owner = key(1).address();
@@ -926,20 +928,20 @@ mod tests {
         let envelope = |data: Value| {
             json!({"ok":true,"data":data,"error":null,"meta":{"request_id":"r"}}).to_string()
         };
-        let _n = mockito::mock("GET", "/network/info")
+        let _n = server.mock("GET", "/network/info")
             .with_body(json!({"network_id":"testnet","chain_id":"777","genesis_hash":format!("0x{genesis}"),
                 "peer_count":0,"sync_status":"synced","chain_height":48001}).to_string())
             .create();
-        let _b = mockito::mock("GET", "/blockchain")
+        let _b = server.mock("GET", "/blockchain")
             .with_body(envelope(
                 json!({"height":48001,"tip":"x","accounts":1,"nfts":0,"pending_transactions":0}),
             ))
             .create();
-        let _r = mockito::mock("GET", format!("/node/bonds/{deployment}").as_str())
+        let _r = server.mock("GET", format!("/node/bonds/{deployment}").as_str())
             .with_body(json!({"height":"48001","activation_height":"48000","epoch":"0","deployment_id":deployment,
                 "status":"UNKNOWN","principal_base_units":null,"jailed":null,"registration":null}).to_string())
             .create();
-        let _a = mockito::mock("GET", format!("/addresses/{owner}").as_str())
+        let _a = server.mock("GET", format!("/addresses/{owner}").as_str())
             .with_body(envelope(
                 json!({"address":owner.to_string(),"balance":"1","nonce":"3"}),
             ))
@@ -959,7 +961,7 @@ mod tests {
             chain_id: "777".into(),
             network_id: "testnet".into(),
             activation_height: 48000,
-            api_url: mockito::server_url(),
+            api_url: server.url(),
             operator_token_file: token,
             key_file: None,
             approvals_file: None,

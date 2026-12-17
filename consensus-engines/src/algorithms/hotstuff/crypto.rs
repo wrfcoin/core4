@@ -67,7 +67,9 @@ impl HotStuffSigningKey {
 
     /// Generate a new random signing key
     pub fn generate(node_id: NodeId) -> Self {
-        let signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let mut seed = zeroize::Zeroizing::new([0u8; ed25519_dalek::SECRET_KEY_LENGTH]);
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut *seed);
+        let signing_key = SigningKey::from_bytes(&seed);
         let verifying_key = signing_key.verifying_key();
 
         Self {

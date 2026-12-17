@@ -1008,6 +1008,7 @@ mod tests {
 
     #[test]
     fn receipt_cli_fetches_nonce_submits_and_reads_back_id() {
+        let mut server = mockito::Server::new();
         let _guard = LOCK.lock().unwrap();
         let batch = batch();
         let root = std::env::temp_dir().join(format!("receipt-cli-http-{}", uuid::Uuid::new_v4()));
@@ -1041,7 +1042,7 @@ mod tests {
             1_000_000,
         )
         .unwrap();
-        let network = mockito::mock("GET", "/network/info")
+        let network = server.mock("GET", "/network/info")
             .with_body(
                 // Real launch_api shape: routes/network.rs get_network_info emits
                 // `"genesis_hash": format!("0x{}", hash.to_hex())` (0x + 64 hex).
@@ -1049,16 +1050,16 @@ mod tests {
                     .to_string(),
             )
             .create();
-        let registration = mockito::mock(
+        let registration = server.mock(
             "GET",
             format!("/node/bonds/{}", hex::encode([1; 32])).as_str(),
         )
         .with_body(json!({"registration":{"binding":{"owner_account":sender,"server_key":id(&fixture::claim(&fixture::state(),1).manifest.signer_id).unwrap()}}}).to_string())
         .create();
-        let consumer = mockito::mock("GET", format!("/node/bonds/{}", hex::encode(fixture::claim(&fixture::state(),1).ticket.consumer_id)).as_str())
+        let consumer = server.mock("GET", format!("/node/bonds/{}", hex::encode(fixture::claim(&fixture::state(),1).ticket.consumer_id)).as_str())
             .with_body(json!({"registration":{"binding":{"consumer_key":fixture::claim(&fixture::state(),1).receipt.receipt.consumer_pubkey}}}).to_string()).create();
-        let account = mockito::mock("GET", format!("/addresses/{sender}").as_str()).with_body(json!({"address":sender.to_string(),"balance":"100000000000","spendable_balance":"100000000000","stake_locked":"0","earned_balance_total":"0","nonce":"1"}).to_string()).create();
-        let post = mockito::mock("POST", "/node/receipts/submit")
+        let account = server.mock("GET", format!("/addresses/{sender}").as_str()).with_body(json!({"address":sender.to_string(),"balance":"100000000000","spendable_balance":"100000000000","stake_locked":"0","earned_balance_total":"0","nonce":"1"}).to_string()).create();
+        let post = server.mock("POST", "/node/receipts/submit")
             .match_body(mockito::Matcher::PartialJson(
                 json!({"sender_address":sender,"nonce":1,"fee":1000000,"data":expected.data}),
             ))
@@ -1074,7 +1075,7 @@ mod tests {
                     .into_bytes()
             })
             .create();
-        let readback = mockito::mock("GET", format!("/node/receipts/{receipt_id}").as_str())
+        let readback = server.mock("GET", format!("/node/receipts/{receipt_id}").as_str())
             .with_body(
                 json!({"receipt_id":receipt_id,"included":null,"status":"UNKNOWN"}).to_string(),
             )
@@ -1087,7 +1088,7 @@ mod tests {
             genesis_hash: hex::encode([7; 32]),
             chain_id: "777".into(),
             network_id: "testnet".into(),
-            api_url: mockito::server_url(),
+            api_url: server.url(),
             key_file: Some(key_file),
             mnemonic_stdin: false,
             operator_token_file: Some(token_file),
@@ -1122,7 +1123,7 @@ mod tests {
         sender: Address,
     }
 
-    fn auto_fixture(tag: &str) -> AutoFixture {
+    fn auto_fixture(server: &mockito::Server, tag: &str) -> AutoFixture {
         let claim = fixture::claim(&fixture::state(), 1);
         let root = std::env::temp_dir().join(format!("receipt-auto-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -1141,14 +1142,14 @@ mod tests {
         AutoFixture {
             command: ReceiptCommands::Auto {
                 state_dir: root.join("state"),
-                mailbox_url: Some(format!("{}/mailbox", mockito::server_url())),
+                mailbox_url: Some(format!("{}/mailbox", server.url())),
                 claims_dir: None,
                 deployment_id: hex::encode([1; 32]),
                 sender: sender.to_string(),
                 genesis_hash: hex::encode([7; 32]),
                 chain_id: "777".into(),
                 network_id: "testnet".into(),
-                api_url: mockito::server_url(),
+                api_url: server.url(),
                 key_file,
                 operator_token_file: token_file,
                 fee: 1_000_000,
@@ -1162,54 +1163,55 @@ mod tests {
 
     /// The node reads every pass makes: chain, this bond (epoch 1 at `height`,
     /// closing at `close`), the consumer's bond and the owner account.
-    fn auto_node_mocks(f: &AutoFixture, height: u64, close: u64, nonce: u64, balance: &str) -> Vec<mockito::Mock> {
+    fn auto_node_mocks(server: &mut mockito::Server, f: &AutoFixture, height: u64, close: u64, nonce: u64, balance: &str) -> Vec<mockito::Mock> {
         let claim = fixture::claim(&fixture::state(), 1);
         vec![
-            mockito::mock("GET", "/network/info")
+            server.mock("GET", "/network/info")
                 .with_body(json!({"chain_id":"777","network_id":"testnet","genesis_hash":format!("0x{}",hex::encode([7;32]))}).to_string())
                 .create(),
-            mockito::mock("GET", format!("/node/bonds/{}", hex::encode([1; 32])).as_str())
+            server.mock("GET", format!("/node/bonds/{}", hex::encode([1; 32])).as_str())
                 .with_body(json!({"height":height.to_string(),"epoch":"1","epoch_close_height":close.to_string(),
                     "registration":{"binding":{"owner_account":f.sender,"server_key":id(&claim.manifest.signer_id).unwrap()}}}).to_string())
                 .create(),
-            mockito::mock("GET", format!("/node/bonds/{}", hex::encode(claim.ticket.consumer_id)).as_str())
+            server.mock("GET", format!("/node/bonds/{}", hex::encode(claim.ticket.consumer_id)).as_str())
                 .with_body(json!({"registration":{"binding":{"consumer_key":claim.receipt.receipt.consumer_pubkey}}}).to_string())
                 .create(),
-            mockito::mock("GET", format!("/addresses/{}", f.sender).as_str())
+            server.mock("GET", format!("/addresses/{}", f.sender).as_str())
                 .with_body(json!({"balance":balance,"spendable_balance":balance,"nonce":nonce.to_string()}).to_string())
                 .create(),
         ]
     }
 
-    fn auto_mailbox(f: &AutoFixture) -> mockito::Mock {
-        mockito::mock("GET", format!("/mailbox/{}/1", hex::encode([1; 32])).as_str())
+    fn auto_mailbox(server: &mut mockito::Server, f: &AutoFixture) -> mockito::Mock {
+        server.mock("GET", format!("/mailbox/{}/1", hex::encode([1; 32])).as_str())
             // A public read: the local node's bearer must never reach the mailbox.
             .match_header("authorization", mockito::Matcher::Missing)
             .with_body(json!({"claims":[{"claim_hex":f.claim_hex,"receipt_id":f.receipt_id}]}).to_string())
     }
 
-    fn auto_readback(f: &AutoFixture, included: bool) -> mockito::Mock {
+    fn auto_readback(server: &mut mockito::Server, f: &AutoFixture, included: bool) -> mockito::Mock {
         let body = if included {
             json!({"receipt_id":f.receipt_id,"included":true,"status":"INCLUDED"})
         } else {
             json!({"receipt_id":f.receipt_id,"included":null,"status":"UNKNOWN"})
         };
-        mockito::mock("GET", format!("/node/receipts/{}", f.receipt_id).as_str())
+        server.mock("GET", format!("/node/receipts/{}", f.receipt_id).as_str())
             .with_body(body.to_string())
             .create()
     }
 
     #[test]
     fn receipt_auto_signs_once_reposts_the_same_packet_then_reports_included() {
+        let mut server = mockito::Server::new();
         let _guard = LOCK.lock().unwrap();
-        let f = auto_fixture("cycle");
+        let f = auto_fixture(&server, "cycle");
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let packet = f.root.join("state").join("epoch-1.packet.json");
 
         // Pass 1: claim in the mailbox, signed, kept, posted; not yet included: exit 2.
-        let node = auto_node_mocks(&f, 100, 1_000, 1, "100000000000");
-        let mailbox = auto_mailbox(&f).expect(1).create();
-        let post = mockito::mock("POST", "/node/receipts/submit")
+        let node = auto_node_mocks(&mut server, &f, 100, 1_000, 1, "100000000000");
+        let mailbox = auto_mailbox(&mut server, &f).expect(1).create();
+        let post = server.mock("POST", "/node/receipts/submit")
             .with_status(202)
             .with_body_from_request(|request| {
                 let tx: Transaction = serde_json::from_slice(request.body().unwrap()).unwrap();
@@ -1221,7 +1223,7 @@ mod tests {
             })
             .expect(1)
             .create();
-        let readback = auto_readback(&f, false);
+        let readback = auto_readback(&mut server, &f, false);
         let err = runtime.block_on(handle(&f.command)).unwrap_err();
         assert_eq!(crate::commands::emit::classify_exit_code(&err), 2, "{err}");
         assert!(err.to_string().starts_with("RETRY_LATER"), "{err}");
@@ -1233,15 +1235,15 @@ mod tests {
         drop((post, readback, mailbox));
 
         // Pass 2: still pending. No new signature, no mailbox read: the SAME bytes are posted again.
-        let mailbox = auto_mailbox(&f).expect(0).create();
+        let mailbox = auto_mailbox(&mut server, &f).expect(0).create();
         let same: Value = serde_json::from_slice(&first).unwrap();
-        let post = mockito::mock("POST", "/node/receipts/submit")
+        let post = server.mock("POST", "/node/receipts/submit")
             .match_body(mockito::Matcher::Json(same))
             .with_status(202)
             .with_body(json!({"tx_id":tx.id.unwrap().to_hex(),"admitted":true,"included":false}).to_string())
             .expect(1)
             .create();
-        let readback = auto_readback(&f, false);
+        let readback = auto_readback(&mut server, &f, false);
         let err = runtime.block_on(handle(&f.command)).unwrap_err();
         assert_eq!(crate::commands::emit::classify_exit_code(&err), 2);
         post.assert();
@@ -1250,9 +1252,9 @@ mod tests {
         drop((post, readback, mailbox, node));
 
         // Pass 3: included (nonce moved on). Nothing is posted; exit 0.
-        let node = auto_node_mocks(&f, 200, 1_000, 2, "100000000000");
-        let post = mockito::mock("POST", "/node/receipts/submit").expect(0).create();
-        let readback = auto_readback(&f, true);
+        let node = auto_node_mocks(&mut server, &f, 200, 1_000, 2, "100000000000");
+        let post = server.mock("POST", "/node/receipts/submit").expect(0).create();
+        let readback = auto_readback(&mut server, &f, true);
         let done = runtime.block_on(handle(&f.command)).unwrap();
         assert_eq!(done["status"], "INCLUDED");
         assert_eq!(done["submitted"], false);
@@ -1264,14 +1266,15 @@ mod tests {
 
     #[test]
     fn receipt_auto_no_claim_too_late_and_low_balance_exit_zero_without_posting() {
+        let mut server = mockito::Server::new();
         let _guard = LOCK.lock().unwrap();
-        let f = auto_fixture("idle");
+        let f = auto_fixture(&server, "idle");
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let post = mockito::mock("POST", "/node/receipts/submit").expect(0).create();
+        let post = server.mock("POST", "/node/receipts/submit").expect(0).create();
 
         // No claim yet (mailbox 404): nothing to do, exit 0, no packet. Low balance is flagged.
-        let node = auto_node_mocks(&f, 100, 1_000, 1, "4999999");
-        let mailbox = mockito::mock("GET", format!("/mailbox/{}/1", hex::encode([1; 32])).as_str())
+        let node = auto_node_mocks(&mut server, &f, 100, 1_000, 1, "4999999");
+        let mailbox = server.mock("GET", format!("/mailbox/{}/1", hex::encode([1; 32])).as_str())
             .with_status(404)
             .expect(1)
             .create();
@@ -1283,8 +1286,8 @@ mod tests {
         drop((mailbox, node));
 
         // Within 60 blocks of the close: stop, and do not even read the mailbox.
-        let node = auto_node_mocks(&f, 1_000 - AUTO_CLOSE_MARGIN_BLOCKS, 1_000, 1, "100000000000");
-        let mailbox = auto_mailbox(&f).expect(0).create();
+        let node = auto_node_mocks(&mut server, &f, 1_000 - AUTO_CLOSE_MARGIN_BLOCKS, 1_000, 1, "100000000000");
+        let mailbox = auto_mailbox(&mut server, &f).expect(0).create();
         let out = runtime.block_on(handle(&f.command)).unwrap();
         assert_eq!(out["status"], "TOO_LATE");
         assert_eq!(out["cutoff_height"], (1_000 - AUTO_CLOSE_MARGIN_BLOCKS).to_string());
@@ -1297,8 +1300,9 @@ mod tests {
 
     #[test]
     fn receipt_auto_resigns_when_another_transaction_used_the_packet_nonce() {
+        let mut server = mockito::Server::new();
         let _guard = LOCK.lock().unwrap();
-        let f = auto_fixture("stale");
+        let f = auto_fixture(&server, "stale");
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let state = f.root.join("state");
         let packet = state.join("epoch-1.packet.json");
@@ -1316,15 +1320,15 @@ mod tests {
         owner_only_dir(&state).unwrap();
         durable_packet(&packet, &old).unwrap();
         // The owner account is now at nonce 2: that packet can never land.
-        let node = auto_node_mocks(&f, 100, 1_000, 2, "100000000000");
-        let mailbox = auto_mailbox(&f).expect(1).create();
-        let post = mockito::mock("POST", "/node/receipts/submit")
+        let node = auto_node_mocks(&mut server, &f, 100, 1_000, 2, "100000000000");
+        let mailbox = auto_mailbox(&mut server, &f).expect(1).create();
+        let post = server.mock("POST", "/node/receipts/submit")
             .match_body(mockito::Matcher::PartialJson(json!({"nonce":2})))
             .with_status(202)
             .with_body(json!({"admitted":true}).to_string())
             .expect(1)
             .create();
-        let readback = auto_readback(&f, false);
+        let readback = auto_readback(&mut server, &f, false);
         let err = runtime.block_on(handle(&f.command)).unwrap_err();
         assert_eq!(crate::commands::emit::classify_exit_code(&err), 2);
         post.assert();
@@ -1338,12 +1342,13 @@ mod tests {
 
     #[test]
     fn receipt_auto_refuses_a_kept_packet_for_another_bond_and_a_bad_mailbox_id() {
+        let mut server = mockito::Server::new();
         let _guard = LOCK.lock().unwrap();
-        let f = auto_fixture("refuse");
+        let f = auto_fixture(&server, "refuse");
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let node = auto_node_mocks(&f, 100, 1_000, 1, "100000000000");
+        let node = auto_node_mocks(&mut server, &f, 100, 1_000, 1, "100000000000");
         // A mailbox entry whose id would escape the staging folder is refused.
-        let mailbox = mockito::mock("GET", format!("/mailbox/{}/1", hex::encode([1; 32])).as_str())
+        let mailbox = server.mock("GET", format!("/mailbox/{}/1", hex::encode([1; 32])).as_str())
             .with_body(json!({"claims":[{"claim_hex":f.claim_hex,"receipt_id":"../../escape"}]}).to_string())
             .create();
         let err = runtime.block_on(handle(&f.command)).unwrap_err();
@@ -1363,7 +1368,7 @@ mod tests {
         .unwrap();
         owner_only_dir(&state).unwrap();
         durable_packet(&state.join("epoch-1.packet.json"), &other).unwrap();
-        let post = mockito::mock("POST", "/node/receipts/submit").expect(0).create();
+        let post = server.mock("POST", "/node/receipts/submit").expect(0).create();
         let err = runtime.block_on(handle(&f.command)).unwrap_err();
         assert!(err.to_string().contains("another bond or epoch"), "{err}");
         post.assert();

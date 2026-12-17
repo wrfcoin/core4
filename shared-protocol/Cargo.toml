@@ -144,7 +144,7 @@ wrfcoin-build-provenance = { path = "../build-provenance" }
 # the benchmark that produces the ratio must measure the real verifier.
 # `wrfcoin-privacy` is already a normal dependency above; only the curve is
 # needed here, to build ring decoys the privacy verifier will accept.
-curve25519-dalek = { version = "4", features = ["rand_core"] }
+curve25519-dalek = { version = "5.1", features = ["rand_core"] }
 
 [[bench]]
 name = "zk_bench"

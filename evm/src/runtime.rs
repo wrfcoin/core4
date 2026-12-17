@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use ethers_core::types::{H160, H256, U256};
+use ethereum_types::{H160, H256, U256};
 use sha3::{Digest, Keccak256};
 
 use crate::{EvmState, EvmTransaction};
@@ -194,8 +194,7 @@ fn rlp_encode_u256(val: U256) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::EvmState;
-    use ethers_core::types::{H160, U256};
-    use ethers_core::utils::hex;
+    use ethereum_types::{H160, U256};
 
     fn deployer() -> H160 {
         H160::from_low_u64_be(0xA1)

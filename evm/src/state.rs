@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use ethers_core::types::{H160, H256, U256};
+use ethereum_types::{H160, H256, U256};
 
 #[derive(Debug, Clone, Default)]
 pub struct EvmState {

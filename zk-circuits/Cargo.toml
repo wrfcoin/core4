@@ -14,7 +14,7 @@ ark-std       = "=0.6.0"
 ark-snark     = { workspace = true }
 ark-ff        = { workspace = true }
 ark-ec        = "=0.6.0"
-ark-crypto-primitives = { version = "=0.6.0", features = ["crh", "sponge", "constraints"] }
+ark-crypto-primitives = { version = "=0.6.1", features = ["crh", "sponge", "constraints"] }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
