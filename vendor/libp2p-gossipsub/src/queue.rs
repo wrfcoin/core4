@@ -121,6 +121,19 @@ impl Queue {
         Poll::Pending
     }
 
+    /// Register an idle connection for future pushes without taking a message.
+    /// Each lane checks readiness under the same lock used by try_push.
+    pub(crate) fn poll_nonempty(&self, cx: &mut Context<'_>) -> Poll<()> {
+        for lane in [&self.priority, &self.control, &self.non_priority] {
+            let mut guard = lane.inner.lock().expect("lock to not be poisoned");
+            if !guard.queue.is_empty() {
+                return Poll::Ready(());
+            }
+            guard.pending_pops.insert(lane.id, cx.waker().clone());
+        }
+        Poll::Pending
+    }
+
     /// Check if the queue is empty.
     pub(crate) fn is_empty(&self) -> bool {
         if !self.priority.is_empty() {

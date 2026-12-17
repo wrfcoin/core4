@@ -242,9 +242,9 @@ impl EnabledHandler {
         }
 
         // determine if we need to create the outbound stream
-        if !self.message_queue.is_empty()
-            && self.outbound_substream.is_none()
+        if self.outbound_substream.is_none()
             && !self.outbound_substream_establishing
+            && self.message_queue.poll_nonempty(cx).is_ready()
         {
             self.outbound_substream_establishing = true;
             return Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest {

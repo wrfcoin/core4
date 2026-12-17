@@ -117,6 +117,11 @@ const MIN_PRODUCTION_RUST_SOURCE_FILES: usize = 400;
 ///   the issue named in the reason rather than silently dropped.
 const UNREGISTERED: &[(&str, &str)] = &[
     (
+        "RawMessage",
+        "the vendored libp2p GossipSub envelope uses its own libp2p-pubsub: signing domain, \
+         independent of the WRFCoin payload inside it. See gossipsub_envelope_is_vendor_only.",
+    ),
+    (
         "StationSubmitterKeyPayload",
         "the `set_submitter_key` shape of `station_owner_action_v1`: signed under the SAME tag as \
          StationOwnerActionPayload (registered), with action discriminant 5 then the key and class in \
@@ -1144,6 +1149,20 @@ fn exclusions_all_carry_a_reason() {
             "exclusion for {name} has no meaningful reason: {reason:?}"
         );
     }
+}
+
+#[test]
+fn gossipsub_envelope_is_vendor_only() {
+    // The name-based inventory must never exempt a WRFCoin type of the same name.
+    let found = discover_signed_types();
+    let paths: Vec<_> = found
+        .iter()
+        .filter(|t| t.name == "RawMessage")
+        .map(|t| t.file.as_str())
+        .collect();
+    assert_eq!(paths, ["vendor/libp2p-gossipsub/src/types.rs"]);
+    let protocol = include_str!("../../vendor/libp2p-gossipsub/src/protocol.rs");
+    assert!(protocol.contains(r#"const SIGNING_PREFIX: &[u8] = b"libp2p-pubsub:";"#));
 }
 
 #[test]
