@@ -2,10 +2,10 @@
   "version": 2,
   "generated_by": "scripts/check_determinism.py --update-baseline",
   "totals": {
-    "fingerprints": 1768,
-    "occurrences": 2041
+    "fingerprints": 1767,
+    "occurrences": 2040
   },
-  "digest": "sha256:39a03bcaf0484d324ccfb520a3b01294e2169ec56c5e09f12a6f3a0fca93385d",
+  "digest": "sha256:5d86a5acfadf1f848422b1ebe4ec91fe0c77f66dd8f7580bf0664b8901e675d7",
   "authorizations": [
     {
       "bootstrap_fingerprints": 1876,
@@ -68,7 +68,6 @@
     "consensus-engines/src/algorithms/dpos.rs|unordered-iteration|for d in delegations {": 1,
     "consensus-engines/src/algorithms/dpos.rs|unordered-iteration|if let Some(existing) = delegations.iter_mut().find(|d| d.delegator == delegator) {": 1,
     "consensus-engines/src/algorithms/dpos.rs|wall-clock|std::time::SystemTime::now()": 1,
-    "consensus-engines/src/algorithms/hotstuff/crypto.rs|unseeded-rng|let signing_key = SigningKey::generate(&mut rand::thread_rng());": 1,
     "consensus-engines/src/algorithms/hotstuff/mod.rs|wall-clock|std::time::SystemTime::now()": 1,
     "consensus-engines/src/algorithms/hotstuff/pipelined_voting.rs|float-literal|fast_path_threshold: 0.9, // 90% of votes needed for fast path": 1,
     "consensus-engines/src/algorithms/hotstuff/pipelined_voting.rs|float-literal|let alpha = 0.1;": 1,
