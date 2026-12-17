@@ -5,6 +5,7 @@ use tokio::sync::Mutex;
 use tokio::time::sleep;
 use log::{info, warn, error, debug};
 use serde::{Serialize, Deserialize};
+use futures::StreamExt;
 use libp2p::{
     kad::{self, store::MemoryStore},
     identify,
@@ -136,7 +137,7 @@ impl Node {
                         debug!("Kademlia event: {:?}", event);
                     }
                     SwarmEvent::Behaviour(NodeBehaviourEvent::Identify(
-                        identify::Event::Received { peer_id, info },
+                        identify::Event::Received { peer_id, info, .. },
                     )) => {
                         debug!("Identify event from {}", peer_id);
                         // Cache discovered listen addresses for get_status diagnostics.

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use rusqlite::{params, Connection, Result, NO_PARAMS};
+use rusqlite::{params, Connection, Result};
 use log::{info, warn, error};
 use serde_json;
 
@@ -22,7 +22,7 @@ impl Database {
         let conn = Connection::open(db_path)?;
         
         // Enable foreign keys
-        conn.execute("PRAGMA foreign_keys = ON", NO_PARAMS)?;
+        conn.execute("PRAGMA foreign_keys = ON", [])?;
         
         // Create tables if they don't exist
         Self::create_tables(&conn)?;
@@ -47,7 +47,7 @@ impl Database {
                 index_num INTEGER NOT NULL,
                 data TEXT NOT NULL
             )",
-            NO_PARAMS,
+            [],
         )?;
         
         // Transactions table
@@ -60,7 +60,7 @@ impl Database {
                 data TEXT NOT NULL,
                 FOREIGN KEY (block_hash) REFERENCES blocks(hash)
             )",
-            NO_PARAMS,
+            [],
         )?;
         
         // Wallets table — private keys are encrypted with ChaCha20-Poly1305
@@ -72,7 +72,7 @@ impl Database {
                 encrypted_private_key TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             )",
-            NO_PARAMS,
+            [],
         )?;
 
         // Migrate legacy plaintext private_key column if it exists
@@ -93,7 +93,7 @@ impl Database {
                 FOREIGN KEY (creator) REFERENCES wallets(address),
                 FOREIGN KEY (owner) REFERENCES wallets(address)
             )",
-            NO_PARAMS,
+            [],
         )?;
         
         // Peers table
@@ -105,7 +105,7 @@ impl Database {
                 last_seen INTEGER NOT NULL,
                 user_agent TEXT
             )",
-            NO_PARAMS,
+            [],
         )?;
         
         // Mining stats table
@@ -120,7 +120,7 @@ impl Database {
                 mined_at INTEGER NOT NULL,
                 FOREIGN KEY (block_hash) REFERENCES blocks(hash)
             )",
-            NO_PARAMS,
+            [],
         )?;
         
         // Settings table
@@ -130,7 +130,7 @@ impl Database {
                 key TEXT NOT NULL UNIQUE,
                 value TEXT NOT NULL
             )",
-            NO_PARAMS,
+            [],
         )?;
         
         info!("Database tables created successfully");
@@ -148,7 +148,7 @@ impl Database {
         let mut has_legacy = false;
         let mut has_encrypted = false;
         let mut stmt = conn.prepare("PRAGMA table_info(wallets)")?;
-        let rows = stmt.query_map(NO_PARAMS, |row| {
+        let rows = stmt.query_map([], |row| {
             let name: String = row.get(1)?;
             Ok(name)
         })?;
@@ -164,7 +164,7 @@ impl Database {
 
         if has_legacy && !has_encrypted {
             warn!("Migrating wallets table: renaming private_key to encrypted_private_key");
-            conn.execute("ALTER TABLE wallets RENAME COLUMN private_key TO encrypted_private_key", NO_PARAMS)?;
+            conn.execute("ALTER TABLE wallets RENAME COLUMN private_key TO encrypted_private_key", [])?;
             info!("Wallets table migration complete");
         }
 
@@ -392,7 +392,7 @@ impl Database {
     
     pub fn get_all_blocks(&self) -> Result<Vec<Block>, Box<dyn std::error::Error>> {
         let mut stmt = self.conn.prepare("SELECT data FROM blocks ORDER BY index_num ASC")?;
-        let rows = stmt.query_map(NO_PARAMS, |row| {
+        let rows = stmt.query_map([], |row| {
             let block_data: String = row.get(0)?;
             let block: Block = serde_json::from_str(&block_data)
                 .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
@@ -483,7 +483,7 @@ impl Database {
     /// Returns public info (address, public key) for all wallets. Private keys are NOT returned.
     pub fn get_all_wallet_public_info(&self) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
         let mut stmt = self.conn.prepare("SELECT address, public_key FROM wallets")?;
-        let rows = stmt.query_map(NO_PARAMS, |row| {
+        let rows = stmt.query_map([], |row| {
             let address: String = row.get(0)?;
             let public_key: String = row.get(1)?;
             Ok((address, public_key))
