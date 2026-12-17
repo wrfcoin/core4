@@ -459,7 +459,7 @@
     "typedoc": "^0.28.7",
     "typedoc-plugin-markdown": "^4.7.0",
     "typescript": "^5.8.3",
-    "vite": "^7.3.6"
+    "vite": "^7.3.8"
   },
   "directories": {
     "doc": "docs",
