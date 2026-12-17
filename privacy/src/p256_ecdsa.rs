@@ -93,7 +93,7 @@ impl P256PublicKey {
 
     /// The uncompressed SEC1 encoding (`0x04 || X || Y`, 65 bytes).
     pub fn to_sec1_uncompressed(&self) -> [u8; SEC1_UNCOMPRESSED_LEN] {
-        let point = self.0.to_encoded_point(false);
+        let point = self.0.to_sec1_point(false);
         let mut out = [0u8; SEC1_UNCOMPRESSED_LEN];
         out.copy_from_slice(point.as_bytes());
         out
@@ -145,12 +145,12 @@ impl P256Signature {
 
     /// Whether `s <= n/2` (the non-malleable form).
     pub fn is_low_s(&self) -> bool {
-        self.0.normalize_s().is_none()
+        self.0.normalize_s() == self.0
     }
 
     /// The low-`s` form of this signature (itself, if already low-`s`).
     pub fn normalized(&self) -> Self {
-        Self(self.0.normalize_s().unwrap_or(self.0))
+        Self(self.0.normalize_s())
     }
 
     /// The high-`s` twin `(r, n - s)`; used by tests to prove the low-`s`

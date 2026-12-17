@@ -14,7 +14,6 @@
  * - Detailed compatibility reports
  */
 
-const { CanDeploy } = require('@pact-foundation/pact-node');
 const { execSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -259,21 +258,7 @@ class DeploymentValidator {
       );
 
       try {
-        // Configure can-i-deploy parameters
-        const canDeployOptions = {
-          consumer: this.config.consumerName,
-          consumerVersion: this.consumerVersion,
-          provider: providerName,
-          providerVersion: versionInfo.resolved,
-          pactBroker: this.config.pactBrokerUrl,
-          pactBrokerUsername: this.config.pactBrokerUsername,
-          pactBrokerPassword: this.config.pactBrokerPassword,
-          output: 'json',
-          verbose: this.config.publishing.verbose,
-        };
-
-        // For this implementation, we'll simulate the result
-        // In production, you would use: const result = await new CanDeploy(canDeployOptions).canIDeploy();
+        // This local simulation does not contact the Pact Broker.
         const result = this.simulateCanDeployResult(providerName, versionInfo);
 
         compatibilityResults.push({

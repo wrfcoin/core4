@@ -7,7 +7,7 @@ pub use state::EvmState;
 pub use transaction::EvmTransaction;
 
 use anyhow::Result;
-use ethers_core::types::{H160, H256, U256};
+use ethereum_types::{H160, H256, U256};
 
 #[derive(Debug, Default)]
 pub struct EvmCompatibility {
@@ -82,7 +82,7 @@ pub fn init_evm_compatibility() -> EvmCompatibility {
 #[cfg(test)]
 mod tests {
     use super::{EvmCompatibility, init_evm_compatibility};
-    use ethers_core::types::{H160, U256};
+    use ethereum_types::{H160, U256};
 
     fn alice() -> H160 {
         H160::from_low_u64_be(0xA1)

@@ -1,4 +1,4 @@
-use ethers_core::types::{H160, H256, U256};
+use ethereum_types::{H160, H256, U256};
 use sha3::{Digest, Keccak256};
 
 #[derive(Debug, Clone)]
@@ -100,7 +100,7 @@ impl EvmTransaction {
 #[cfg(test)]
 mod tests {
     use super::EvmTransaction;
-    use ethers_core::types::{H160, U256};
+    use ethereum_types::{H160, U256};
 
     #[test]
     fn hash_is_deterministic() {

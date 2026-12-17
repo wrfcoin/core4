@@ -161,8 +161,10 @@ impl PublicKey {
 impl PrivateKey {
     /// Creates a new random private key
     pub fn generate<R: rand::CryptoRng + rand::RngCore>(csprng: &mut R) -> Self {
-        let signing_key = ed25519_dalek::SigningKey::generate(csprng);
-        Self(signing_key)
+        // Keep the caller's CryptoRng even though Dalek 3 uses a newer rand_core.
+        let mut seed = zeroize::Zeroizing::new([0u8; ed25519_dalek::SECRET_KEY_LENGTH]);
+        csprng.fill_bytes(&mut *seed);
+        Self(ed25519_dalek::SigningKey::from_bytes(&seed))
     }
 
     /// Creates a private key from raw bytes

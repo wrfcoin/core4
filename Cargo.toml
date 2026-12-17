@@ -31,6 +31,7 @@ exclude = [
     "fuzz",
     "shared-protocol/fuzz",
     "vendor/cryptoki",
+    "vendor/libp2p-gossipsub",
 ]
 
 [workspace.package]
@@ -58,8 +59,8 @@ rand = "0.8"
 k256 = { version = "0.13", features = ["ecdsa", "sha2"] }
 # #2169: P-256 (secp256r1) ECDSA for WebAuthn passkey verification. A distinct
 # curve from k256; never conflated. `pem`/`pkcs8` deliberately off.
-p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+ed25519-dalek = "3.0"
 # Stage 2 post-quantum signatures (FIPS 204 ML-DSA-65 / ML-DSA-87): exact
 # version pin with SIMD features disabled so x86_64, aarch64, Windows, WASM
 # and Android execute the identical formally-verified portable implementation.
@@ -80,7 +81,7 @@ rayon = "1.10"
 memmap2 = "0.9"
 dashmap = "6"
 im = { version = "15", features = ["serde"] }
-ethers-core = "2.0"
+ethereum-types = "0.14.1"
 ts-rs = "10"
 
 # Shared optimization profiles
@@ -123,3 +124,5 @@ overflow-checks = true
 # constructor.
 [patch.crates-io]
 cryptoki = { path = "vendor/cryptoki" }
+# Retain wakeups when a second connection survives. See vendor/GOSSIPSUB.md.
+libp2p-gossipsub = { path = "vendor/libp2p-gossipsub" }
