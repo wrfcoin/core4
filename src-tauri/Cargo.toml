@@ -20,7 +20,7 @@ log = "0.4.17"
 env_logger = "0.10.0"
 sha2 = "0.10.6"
 hex = "0.4.3"
-rand = "0.8.5"
+rand = "0.9.4"
 chrono = { version = "0.4.24", features = ["serde"] }
 rusqlite = { version = "0.29.0", features = ["bundled"] }
 libp2p = { version = "0.56", default-features = false, features = ["tcp", "websocket", "noise", "yamux", "ping", "identify", "kad", "relay", "dcutr", "quic", "tokio"] }
