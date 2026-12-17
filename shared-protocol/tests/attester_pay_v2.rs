@@ -163,6 +163,81 @@ fn paid(record: &AttesterSettlementRecord) -> Vec<&str> {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn mainnet_practice_forecast_preserves_held_station_reject_votes() {
+    use wrfcoin_shared_protocol::{
+        blockchain::{block::Block, state::ContributionRewardRecord, transaction::CommitPayload},
+        common::types::Balance,
+        crypto::{chain_binding::GenesisEmissionConfig, hash::Hash},
+        station_registry::{ContributionProvenanceClass, DataQualityTier, StationLocation, WeatherStation},
+    };
+
+    let _guard = install();
+    let mut state = plain(3, 2);
+    let mut genesis = Block::new(3, Hash::default(), vec![], 1, 1);
+    genesis.metadata.insert("chain_id".into(), "111".into());
+    genesis.metadata.insert("network_id".into(), "mainnet".into());
+    let config = GenesisEmissionConfig::from_block(&genesis).unwrap();
+    state.apply_transitions_batch_at_height(1, [
+        StateTransition::RecordGenesisEmissionConfig { config },
+    ]).unwrap();
+    state.register_weather_station(WeatherStation {
+        station_id: "station".into(), owner_address: address(10).to_string(),
+        location: StationLocation { latitude: 0.0, longitude: 0.0, elevation_meters: None },
+        hardware_model: "fixture".into(), calibration_date: None, is_active: true,
+        reputation_score: 0, data_quality_tier: DataQualityTier::Unverified,
+        provenance_class: ContributionProvenanceClass::Real, ring_public_key: None,
+    }).unwrap();
+
+    // At the real-reveal quorum fence the producer holds the rejected
+    // observation but mines the votes. The commitment is still open.
+    let h = 3_000;
+    for (id, kind, station, at) in [
+        ("expired", "contribution", "station", h - 4),
+        ("held", "contribution", "station", h - 3),
+        ("early", "weather", "station", h - 1),
+        ("model", "forecast", "station", h - 1),
+        ("unclassified", "contribution", "unknown", h - 1),
+    ] {
+        let mut payload = CommitPayload {
+            commit_id: id.into(), station_id: station.into(), timestamp: T0,
+            contribution_type: kind.into(), auth_pubkey: None, auth_signature: None,
+        };
+        payload.sign_authorization(&key(10));
+        state.apply_transition(StateTransition::RegisterCommit { payload, block_height: at }).unwrap();
+    }
+    assert_eq!(state.pending_commits["held"].reveal_expires_at, h);
+    assert!(state.pending_commits["expired"].reveal_expires_at < h);
+    // A previously revealed decision remains eligible even after its
+    // commitment is gone. Its late approval funds the crossing block.
+    let record = ContributionRewardRecord {
+        address: address(10), amount: Balance::new(700_000), reason: "contribution:late".into(),
+        station_id: "station".into(), provenance_class: ContributionProvenanceClass::Real,
+    };
+    state.apply_transitions_batch_at_height(h - 1, [
+        StateTransition::ApplyContributionRewardDecision { current_block: h - 1, record: record.clone() },
+    ]).unwrap();
+    assert!(!state.finalized_contribution_rewards.contains("late"));
+    state.open_emission_block(h);
+    votes(&mut state, h, "late", &[1, 2], true);
+    votes(&mut state, h, "early", &[1, 2], true);
+    votes(&mut state, h, "held", &[2, 3], false);
+    for id in ["model", "expired", "unclassified", "unknown"] {
+        votes(&mut state, h, id, &[1, 3], false);
+        assert_eq!(due(&state, id), Some((h, oracles(&[1, 3]))));
+    }
+    state.apply_transition(StateTransition::ApplyContributionRewardDecision { current_block: h, record }).unwrap();
+    let records = state.derive_due_attester_settlements(h).unwrap();
+    let ids: Vec<_> = records.iter().map(|r| r.decision_id.as_str()).collect();
+    assert_eq!(ids, ["early", "held", "late"]);
+    assert_eq!(paid(&records[1]), oracles(&[2, 3]));
+    assert!(records.iter().all(|r| r.total_amount() == 50_000));
+    state.apply_transition(StateTransition::ApplyAttesterSettlements { records }).unwrap();
+    assert_eq!(balance(&state, &own_address(1)), 50_000);
+    assert_eq!(balance(&state, &own_address(2)), 75_000);
+    assert_eq!(balance(&state, &own_address(3)), 25_000);
+}
+
+#[test]
 fn the_reject_threshold_opens_a_debt_only_from_the_activation() {
     let _guard = install();
 

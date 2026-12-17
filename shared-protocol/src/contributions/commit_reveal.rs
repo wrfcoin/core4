@@ -250,6 +250,22 @@ impl CommitRevealState {
         elevation_m: Option<f64>,
         block_time: Option<BlockTimeSkewContext>,
     ) -> Result<AppliedReveal, CommitRevealError> {
+        self.apply_reveal_with_weather_history(
+            payload, current_block_height, elevation_m, block_time, true,
+        )
+    }
+
+    /// Keep validation and the reveal's own quality score independent of
+    /// whether this observation can advance the station's weather history.
+    pub(crate) fn apply_reveal_with_weather_history(
+        &mut self,
+        payload: &RevealPayload,
+        current_block_height: u64,
+        // determinism-ok: same elevation passthrough as apply_reveal_with_block_time
+        elevation_m: Option<f64>,
+        block_time: Option<BlockTimeSkewContext>,
+        record_weather: bool,
+    ) -> Result<AppliedReveal, CommitRevealError> {
         let computed_commit = Self::compute_commit_id(payload)?;
 
         if computed_commit != payload.commit_id {
@@ -373,8 +389,8 @@ impl CommitRevealState {
         self.pending_commits.remove(&payload.commit_id);
         self.replay_keys.insert(reveal_id.clone());
         let quality_score = weather_point.as_ref().map(|(score, _)| *score);
-        let weather_point_recorded = weather_point.is_some();
-        if let Some((_, point)) = weather_point {
+        let weather_point_recorded = record_weather && weather_point.is_some();
+        if let Some((_, point)) = weather_point.filter(|_| record_weather) {
             self.station_last_weather
                 .insert(payload.station_id.clone(), point);
         }
