@@ -580,7 +580,7 @@ function fmtInt(n) {
   if (typeof n !== 'number' || !isFinite(n)) return null;
   return Math.round(n).toLocaleString('en-US');
 }
-// "v0.11.0 (68f6d291)": the build commit is only known for release builds.
+// "v0.12.0 (68f6d291)": the build commit is only known for release builds.
 function versionLabel(version, info) {
   const build = info && typeof info.node_build === 'string' && /^[0-9a-f]{7,40}$/.test(info.node_build) ? info.node_build : null;
   return 'v' + version + (build ? ' (' + build + ')' : '');
@@ -655,6 +655,8 @@ function barClass(pct) { return pct >= 90 ? 'bar bad' : pct >= 75 ? 'bar warn' :
 function recordHeight(h) {
   if (typeof h !== 'number' || !isFinite(h)) return;
   const now = Date.now();
+  const prev = samples[samples.length - 1];
+  if (prev && (h < prev.h || now < prev.t || now - prev.t > 60000)) samples.length = 0;
   samples.push({ t: now, h });
   while (samples.length > 2 && now - samples[0].t > SAMPLE_WINDOW_MS) samples.shift();
 }
@@ -708,7 +710,11 @@ function renderChain() {
   const ageSecs = sync && typeof sync.block_age_secs === 'number' ? sync.block_age_secs : null;
   setStat($('st-age'), ageSecs === null ? null : humanDuration(ageSecs), { unit: ageSecs === null ? '' : 'ago' });
 
-  if (status === 'synced') setPill($('chain-pill'), 'synced', 'ok');
+  if (unreachable || 'sync' in failed || 'stats' in failed) setPill($('chain-pill'), 'unavailable', 'warn');
+  else if (sync?.p2p_sync?.state === 'validation_halted') setPill($('chain-pill'), 'halted', 'bad');
+  else if (peers === 0) setPill($('chain-pill'), 'offline', 'warn');
+  else if (sync?.p2p_sync?.target_height > height) setPill($('chain-pill'), 'catching up', 'warn');
+  else if (status === 'synced') setPill($('chain-pill'), 'synced', 'ok');
   else if (status === 'syncing') setPill($('chain-pill'), 'syncing', 'warn');
   else if (status === 'genesis') setPill($('chain-pill'), 'genesis', 'info');
   else if (status) setPill($('chain-pill'), status, '');
@@ -1006,7 +1012,7 @@ function setSyncBar(pct, cls) {
   const bar = $('sync-bar'), fill = $('sync-fill');
   bar.className = 'bar big' + (cls ? ' ' + cls : '');
   if (pct === null) { fill.style.width = '0'; bar.removeAttribute('aria-valuenow'); $('sync-pct').textContent = ''; return; }
-  const p = Math.max(0, Math.min(100, pct));
+  const p = pct >= 100 ? 100 : Math.max(0, Math.min(99.9, pct));
   fill.style.width = p + '%';
   bar.setAttribute('aria-valuenow', String(Math.floor(p)));
   $('sync-pct').textContent = (p >= 100 ? '100' : p.toFixed(1)) + '%';
@@ -1033,6 +1039,10 @@ function renderHero() {
   } else if (unreachable) {
     text = "Can't reach your node";
     detail = 'The node program did not answer. It may have stopped: start it again, and this page reconnects by itself.';
+  } else if ('sync' in failed || 'stats' in failed) {
+    text = 'Checking sync status';
+    detail = 'The latest sync or peer check failed. Previous readings may be stale.';
+    cls = 'warn';
   } else if (typeof height !== 'number') {
     text = 'Connecting to your node…';
     detail = 'Waiting for the first answer from the node.';
@@ -1041,12 +1051,37 @@ function renderHero() {
     detail = 'A block received from the network failed this node\'s checks, so it stopped syncing to stay safe. The node\'s log says which block.';
     cls = 'bad';
     pct = target ? height / target * 100 : null;
+  } else if (peers === 0) {
+    text = 'Reconnecting at block ' + fmtInt(height);
+    cls = 'warn';
+    const retry = stats?.bootstrap_retry_after_secs;
+    detail = 'No peers connected. '
+      + (Number.isFinite(retry) && retry > 0 ? 'Next seed retry in about ' + humanDuration(retry) + '. ' : '')
+      + (target > height ? 'Last known target ' + fmtInt(target) + '. ' : '')
+      + 'Leave the node running while it reconnects.';
+  } else if (state === 'stalled') {
+    text = 'Waiting for a missing block';
+    detail = 'The node is retrying the missing data before it can continue.';
+    cls = 'warn';
   } else if (target && target > height) {
-    text = 'Syncing: block ' + fmtInt(height) + ' of ' + fmtInt(target);
+    const gap = target - height;
+    const applying = p2p.local_height > height;
+    const downloading = stats?.sync_in_flight_ranges > 0;
+    const moving = applying || downloading;
+    text = applying ? 'Checking blocks at ' + fmtInt(height)
+      : downloading ? 'Syncing: block ' + fmtInt(height) + ' of ' + fmtInt(target)
+      : 'Waiting for blocks at ' + fmtInt(height);
     pct = height / target * 100;
-    detail = 'The node is downloading and checking the chain from other nodes. ' + (peersText || '')
-      + (state === 'stalled' ? ' No node is sending blocks right now; it keeps retrying.' : '');
-    if (state === 'stalled') cls = 'warn';
+    detail = fmtInt(gap) + (gap === 1 ? ' block' : ' blocks')
+      + ' to the current target of ' + fmtInt(target) + '. The target can change.';
+    if (!moving) {
+      cls = 'warn';
+      detail += ' No download in flight.';
+    }
+    const rate = blocksPerMinute();
+    if (moving && rate > 0 && samples.length > 1 && Date.now() - samples[0].t >= 30000) {
+      detail += ' At this speed, about ' + humanDuration(Math.ceil(60 * gap / rate)) + ' to this target.';
+    }
   } else if (status === 'synced') {
     text = 'Up to date';
     pct = 100; cls = 'ok';
@@ -1060,6 +1095,23 @@ function renderHero() {
     detail = 'The node has block ' + fmtInt(height)
       + (ageSecs !== null ? ', made ' + humanDuration(ageSecs) + ' ago' : '')
       + ', and is waiting for the network to share newer ones. ' + (peersText || '');
+  }
+  if (stats && !unreachable && !('stats' in failed) && !('sync' in failed)
+      && stopState === null && state !== 'validation_halted' && (peers === 0 || target > height)) {
+    const queued = stats.sync_pending_ranges;
+    if (Number.isFinite(queued)) detail += ' ' + fmtInt(queued) + (queued === 1 ? ' range queued.' : ' ranges queued.');
+    const failures = stats.sync_transport_failures;
+    if (Number.isFinite(failures)) detail += ' ' + fmtInt(failures) + (failures === 1 ? ' transfer failure' : ' transfer failures') + ' since startup.';
+    const advanced = samples.find(sample => sample.h === height);
+    if (advanced && samples.length > 1 && samples[0].h < height) {
+      detail += ' Last observed progress ' + humanDuration((Date.now() - advanced.t) / 1000) + ' ago.';
+    }
+  }
+  if (!unreachable && !('stats' in failed) && !('sync' in failed) && stopState === null
+      && peers > 0 && stats?.sync_stale_advertisements > 0) {
+    const stale = stats.sync_stale_advertisements;
+    detail += ' ' + fmtInt(stale) + (stale === 1 ? ' peer has' : ' peers have')
+      + ' not updated their height in five minutes.';
   }
   $('sync-text').textContent = text;
   $('sync-detail').textContent = detail.trim();
@@ -1172,7 +1224,16 @@ function attesterView(a) {
   }
   if (st !== 'attesting' && st !== 'seated_quiet' && st !== 'seated_idle') return null;
   v.seated = true;
-  v.title = "You're an attester";
+  const sync = last.sync;
+  const current = !unreachable && !('sync' in failed) && !('stats' in failed)
+    && !('attester' in failed) && sync?.sync_status === 'synced'
+    && last.stats?.connected_peers > 0 && sync.p2p_sync
+    && sync.p2p_sync.target_height <= sync.chain_height
+    && !['validation_halted', 'stalled'].includes(sync.p2p_sync.state);
+  v.title = !current ? 'Waiting for sync or fresh status'
+    : !a.attester_polling ? 'Attester polling not detected'
+    : count > 0 ? 'Attestations included' : 'Attester ready · waiting for inclusion';
+  if (!current || !a.attester_polling) v.cls = 'warn';
   v.detail = "This node's oracle key is in the current seated oracle set ("
     + fmtInt(a.oracle_set_size) + ' oracle' + (a.oracle_set_size === 1 ? '' : 's') + ', ' + fmtInt(a.oracle_quorum) + ' needed to agree).';
   v.since = typeof a.seated_since_height === 'number' ? 'Block ' + fmtInt(a.seated_since_height)
@@ -1187,7 +1248,7 @@ function attesterView(a) {
     v.proc = ago !== null ? 'Not seen for ' + humanDuration(ago) : 'Not seen since the node started';
     v.warn = 'No attestations by this oracle in the last ' + fmtInt(n) + ' blocks, and the attester program has not asked the node for work. ' + ATTESTER_START_HINT;
   } else if (st === 'seated_quiet') {
-    v.warn = 'The attester is running. No reading needed its attestation in the last ' + fmtInt(n) + ' blocks.';
+    v.warn = 'The attester is polling. No attestations from it were included in the last ' + fmtInt(n) + ' local blocks.';
     v.warnInfo = true;
   }
   return v;
@@ -1320,7 +1381,7 @@ async function tick() {
   if (anyOk) lastOkAt = Date.now();
   unreachable = results.every((r) => r.status === 0);
   const h = (last.sync && last.sync.chain_height) ?? (last.info && last.info.chain_height);
-  if (typeof h === 'number') recordHeight(h);
+  if (typeof h === 'number' && !('sync' in failed) && !unreachable) recordHeight(h);
   // Back off while the node's per-IP read limiter is refusing us; recover on a clean tick.
   intervalMs = any429 ? SLOW_TICK_MS : (Object.values(failed).includes(429) ? SLOW_TICK_MS : TICK_MS);
   $('refresh-every').textContent = String(Math.round(intervalMs / 1000));

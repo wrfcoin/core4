@@ -508,6 +508,12 @@ pub async fn get_network_stats(state: web::Data<AppState>) -> impl Responder {
             "sync_local_height": stats.sync_local_height,
             "sync_target_height": stats.sync_target_height,
             "sync_state": stats.sync_state,
+            "sync_stale_advertisements": client.sync_peers.stale_advertisements(),
+            "bootstrap_retry_after_secs": (if stats.connected_peers == 0 {
+                client.sync_peers.seed_retry_secs()
+            } else {
+                None
+            }),
             "sync_pending_ranges": stats.sync_pending_ranges,
             "sync_in_flight_ranges": stats.sync_in_flight_ranges,
             "sync_outstanding_ranges": stats.sync_outstanding_ranges,

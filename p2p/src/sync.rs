@@ -660,6 +660,12 @@ pub struct SyncManager {
     fork_passes: HashSet<(PeerId, u64, Hash)>,
     fork_peers: ForkPeerMemory,
     liveness_metrics: SyncLivenessMetrics,
+    // Replacing both connections after a correlated timeout leaves no source
+    // during bootstrap backoff. Share this budget across peers.
+    refresh_after: Option<Instant>,
+    // At most one small recovery request per idle window across all peers.
+    idle_probe: Option<(u64, Instant)>,
+    last_probe_peer: Option<PeerId>,
     /// Latched #2807 validation halt; terminal until local height reaches
     /// the halted height through a non-sync path.
     validation_halt: Option<ValidationHalt>,
@@ -691,9 +697,20 @@ impl SyncManager {
             fork_passes: HashSet::new(),
             fork_peers: ForkPeerMemory::default(),
             liveness_metrics: SyncLivenessMetrics::default(),
+            refresh_after: None,
+            idle_probe: None,
+            last_probe_peer: None,
             validation_halt: None,
             rule_rejection_watch: None,
         }
+    }
+
+    pub(crate) fn claim_transport_refresh(&mut self, now: Instant) -> bool {
+        if self.refresh_after.is_some_and(|deadline| now < deadline) {
+            return false;
+        }
+        self.refresh_after = Some(now + Duration::from_secs(90));
+        true
     }
 
     pub fn state(&self) -> &SyncState {
@@ -1368,10 +1385,49 @@ impl SyncManager {
                 break;
             };
 
-            let Some(peer_id) = self.select_best_peer_for_range(range, &busy_peers, now) else {
-                self.pending_ranges.push_front(range);
-                break;
+            let (peer_id, probe) =
+                if let Some(peer) = self.select_best_peer_for_range(range, &busy_peers, now) {
+                    self.idle_probe = None;
+                    (peer, false)
+                } else {
+                    let candidate = busy_peers
+                        .is_empty()
+                        .then(|| self.idle_probe_candidate(range, now))
+                        .flatten();
+                    let Some(peer) = candidate else {
+                        self.pending_ranges.push_front(range);
+                        break;
+                    };
+                    (peer, true)
+                };
+
+            // Split only ordinary forward work after selection, preserving
+            // the failed-range fallback and fork backtrack identity. Keep the
+            // suffix at the head so no height is lost or downloaded twice.
+            let mut range = range;
+            let failures = self.peer_chains[&peer_id]
+                .health
+                .consecutive_transport_failures;
+            let limit = match (probe, failures) {
+                (true, _) => 1,
+                (_, 0 | 1) => MAX_BLOCKS_PER_REQUEST,
+                (_, 2) => 50,
+                (_, 3) => 25,
+                _ => 10,
             };
+            if range.len() > limit
+                && range.start > self.local_height
+                && self.fork_backtrack.is_none()
+                && self.pending_ranges.len() + planned.len() + self.in_flight.len() + 2
+                    <= MAX_PENDING_SYNC_RANGES
+            {
+                let split = range.start + u64::from(limit);
+                self.pending_ranges.push_front(HeightRange {
+                    start: split,
+                    end: range.end,
+                });
+                range.end = split - 1;
+            }
 
             busy_peers.push(peer_id);
             planned.push(PlannedRequest {
@@ -1388,6 +1444,53 @@ impl SyncManager {
         }
 
         planned
+    }
+
+    /// A stale target can outlive the last peer advertising it. Another
+    /// connection may still deliver gossip, so global silence is insufficient.
+    /// Ask a known peer for only the next block via the normal validation path.
+    fn idle_probe_candidate(&mut self, range: HeightRange, now: Instant) -> Option<PeerId> {
+        if range.start != self.local_height.saturating_add(1)
+            || self.target_height <= self.local_height
+            || self.fork_backtrack.is_some()
+            || self.rule_rejection_watch.is_some()
+            || !self.deferred_ranges.is_empty()
+            || self.pending_ranges.len() + 2 > MAX_PENDING_SYNC_RANGES
+            || self.peer_chains.is_empty()
+        {
+            self.idle_probe = None;
+            return None;
+        }
+        let (height, since) = self.idle_probe.get_or_insert((self.local_height, now));
+        if *height != self.local_height {
+            *height = self.local_height;
+            *since = now;
+        }
+        if now.saturating_duration_since(*since) < Duration::from_secs(90) {
+            return None;
+        }
+        let (&id, _) = self
+            .peer_chains
+            .iter()
+            .filter(|(_, info)| {
+                !info.health.score.is_banned()
+                    && info.height < range.end
+                    && info
+                        .health
+                        .retry_not_before
+                        .is_none_or(|deadline| now >= deadline)
+                    && info.health.last_failed_range != Some(range)
+            })
+            .max_by_key(|(peer, info)| {
+                (
+                    Some(**peer) != self.last_probe_peer,
+                    info.height,
+                    info.health.score.priority(),
+                )
+            })?;
+        *since = now;
+        self.last_probe_peer = Some(id);
+        Some(id)
     }
 
     /// While latched on a missing genesis parent (#2036), plan a single
@@ -3055,6 +3158,212 @@ mod tests {
         }
 
         Ok((chain, blocks))
+    }
+
+    #[test]
+    fn preview12_timeout_reduces_batch_and_preserves_every_block() {
+        let mut mgr = SyncManager::new(0);
+        let peer = fake_peer();
+        let mut now = Instant::now();
+        mgr.record_peer_status_at(peer, 100, now);
+        let mut behaviour = RequestResponseBehaviour::with_codec(
+            BlockSyncCodec,
+            [(
+                StreamProtocol::new(BLOCK_SYNC_PROTOCOL),
+                ProtocolSupport::Full,
+            )],
+            Config::default(),
+        );
+        for count in [100, 100, 50, 25, 10] {
+            let first = mgr.plan_requests(now).remove(0);
+            assert_eq!(
+                first.request,
+                BlockRequest {
+                    start_height: 1,
+                    count
+                }
+            );
+            let id = behaviour.send_request(&peer, first.request.clone());
+            mgr.register_request(id, peer, &first.request, now);
+            mgr.note_request_failure_at(id, now);
+            assert!(mgr.plan_requests(now).is_empty());
+            now += Duration::from_secs(65);
+        }
+        let mut applied = 0;
+        while applied < 100 {
+            let req = mgr.plan_requests(now).remove(0).request;
+            assert_eq!(req.start_height, applied + 1);
+            assert!(req.count > 0 && req.count <= 10);
+            applied += u64::from(req.count);
+            mgr.set_local_height(applied);
+        }
+        assert_eq!(applied, 100);
+        assert!(mgr.plan_requests(now).is_empty());
+    }
+
+    #[test]
+    fn preview12_refresh_budget_reopens_after_a_bounded_delay() {
+        let mut mgr = SyncManager::default();
+        let now = Instant::now();
+        assert!(mgr.claim_transport_refresh(now));
+        assert!(!mgr.claim_transport_refresh(now + Duration::from_secs(89)));
+        assert!(mgr.claim_transport_refresh(now + Duration::from_secs(90)));
+    }
+
+    #[test]
+    fn preview12_probes_the_missing_block_after_stale_advertisements() {
+        let mut mgr = SyncManager::new(644);
+        let peer = fake_peer();
+        let now = Instant::now();
+        mgr.record_peer_status_at(peer, 709, now);
+        mgr.record_peer_status_at(peer, 644, now);
+        assert_eq!(mgr.state(), &SyncState::Idle);
+        assert!(mgr.plan_requests(now).is_empty());
+        assert!(mgr.plan_requests(now + Duration::from_secs(89)).is_empty());
+        let later = now + Duration::from_secs(90);
+        let plans = mgr.plan_requests(later);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(
+            plans[0].request,
+            BlockRequest {
+                start_height: 645,
+                count: 1
+            }
+        );
+        assert!(mgr.plan_requests(later).is_empty());
+        mgr.set_local_height(645);
+        mgr.record_peer_status_at(peer, 709, later);
+        let resumed = mgr.plan_requests(later);
+        assert_eq!(
+            resumed[0].request,
+            BlockRequest {
+                start_height: 646,
+                count: 64
+            }
+        );
+    }
+
+    #[test]
+    fn preview12_idle_probe_respects_bans_cooldown_and_validation_halts() {
+        let peer = fake_peer();
+        let start = Instant::now();
+        let mut mgr = SyncManager::new(10);
+        mgr.record_peer_status_at(peer, 50, start);
+        mgr.record_peer_status_at(peer, 10, start);
+        assert!(mgr.plan_requests(start).is_empty());
+        let later = start + Duration::from_secs(100);
+        mgr.peer_chains
+            .get_mut(&peer)
+            .unwrap()
+            .health
+            .retry_not_before = Some(later + Duration::from_secs(1));
+        assert!(mgr.plan_requests(later).is_empty());
+        mgr.missing_genesis_parent = Some(hash_bytes(b"parent"));
+        assert!(mgr.plan_requests(later + Duration::from_secs(5)).is_empty());
+        mgr.missing_genesis_parent = None;
+        mgr.validation_halt = Some(ValidationHalt { height: 11, distinct_peers: 2 });
+        assert!(mgr.plan_requests(later + Duration::from_secs(30)).is_empty());
+        mgr.validation_halt = None;
+        for _ in 0..100 {
+            mgr.penalize_peer(&peer);
+        }
+        assert!(mgr.peer_metrics(&peer).unwrap().banned);
+        assert!(
+            mgr.plan_requests(later + Duration::from_secs(200))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn preview12_a_success_restores_the_full_batch_without_losing_the_suffix() {
+        let mut mgr = SyncManager::new(0);
+        let peer = fake_peer();
+        let now = Instant::now();
+        mgr.record_peer_status_at(peer, 200, now);
+        mgr.peer_chains.get_mut(&peer).unwrap().health.consecutive_transport_failures = 2;
+        let mut behaviour = RequestResponseBehaviour::with_codec(
+            BlockSyncCodec,
+            [(StreamProtocol::new(BLOCK_SYNC_PROTOCOL), ProtocolSupport::Full)],
+            Config::default(),
+        );
+        let mut chain = Blockchain::default();
+        let mut tip = hash_bytes(b"genesis");
+        let blocks: Vec<_> = (1..=100)
+            .map(|height| {
+                let block = make_block(height, tip, Utc::now() - chrono::Duration::seconds(10));
+                tip = block.hash.unwrap();
+                block
+            })
+            .collect();
+        for start in [1, 51] {
+            let req = mgr.plan_requests(now).remove(0).request;
+            assert_eq!(req.start_height, start);
+            assert_eq!(req.count, 50);
+            let id = behaviour.send_request(&peer, req.clone());
+            mgr.register_request(id, peer, &req, now);
+            let offset = start as usize - 1;
+            let response = BlockResponse {
+                blocks: blocks[offset..offset + 50].to_vec(),
+                retry_after_ms: None,
+            };
+            mgr.handle_response(id, response, now, &mut chain).unwrap();
+        }
+        let req = mgr.plan_requests(now).remove(0).request;
+        assert_eq!(req.start_height, 101);
+        assert_eq!(req.count, 100);
+    }
+
+    #[test]
+    fn preview12_replays_a_thousand_blocks_with_loss_and_seed_restarts() {
+        let mut mgr = SyncManager::new(0);
+        let mut chain = Blockchain::default();
+        let mut now = Instant::now();
+        let peer = fake_peer();
+        let base = Utc::now() - chrono::Duration::seconds(2000);
+        let mut blocks = Vec::new();
+        let mut tip = hash_bytes(b"genesis");
+        for height in 1..=1000 {
+            let block = make_block(height, tip, base + chrono::Duration::seconds(height as i64));
+            tip = block.hash.unwrap();
+            blocks.push(block);
+        }
+        let mut behaviour = RequestResponseBehaviour::with_codec(
+            BlockSyncCodec,
+            [(
+                StreamProtocol::new(BLOCK_SYNC_PROTOCOL),
+                ProtocolSupport::Full,
+            )],
+            Config::default(),
+        );
+        mgr.record_peer_status_at(peer, 1000, now);
+        for step in 0..60 {
+            if mgr.local_height() == 1000 {
+                break;
+            }
+            let plan = mgr.plan_requests(now).remove(0);
+            let req = plan.request;
+            assert_eq!(req.start_height, mgr.local_height() + 1);
+            let id = behaviour.send_request(&peer, req.clone());
+            mgr.register_request(id, peer, &req, now);
+            if step == 0 || step == 1 || step == 7 {
+                mgr.remove_peer_at(&peer, now);
+                assert!(mgr.plan_requests(now).is_empty());
+                now += Duration::from_secs(3600);
+                mgr.record_peer_status_at(peer, 1000, now);
+            } else {
+                let start = (req.start_height - 1) as usize;
+                let response = BlockResponse {
+                    blocks: blocks[start..start + req.count as usize].to_vec(),
+                    retry_after_ms: None,
+                };
+                mgr.handle_response(id, response, now, &mut chain).unwrap();
+            }
+            now += Duration::from_secs(65);
+        }
+        assert_eq!(mgr.state(), &SyncState::Complete);
+        assert_eq!(chain.height, 1000);
+        assert_eq!(chain.tip, tip);
+        assert_eq!(mgr.liveness_metrics().transport_failures, 3);
     }
 
     #[test]

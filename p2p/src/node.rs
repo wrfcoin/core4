@@ -1079,15 +1079,13 @@ fn redial_disconnected_bootstrap_peers(
                 let delay =
                     compute_backoff(state.consecutive_failures, base_interval, max_backoff);
                 state.next_attempt = now + delay;
+                state.pending_dial = Some(connection_id);
             },
             Err(e) => {
                 warn!("Failed to redial bootstrap peer {}: {e}", state.addr);
                 // The dial never left the swarm; hand the budget back.
                 outbound_peers.release_reservation(&connection_id);
-                state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-                let delay =
-                    compute_backoff(state.consecutive_failures, base_interval, max_backoff);
-                state.next_attempt = now + delay;
+                state.schedule_after_failure(now, base_interval, max_backoff);
                 metrics
                     .bootstrap_redial_attempts_fail
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1556,6 +1554,8 @@ async fn event_loop(
     // bootstrap_peers vector; we hold the multiaddr inside the state so we
     // can dial without re-parsing.
     let bootstrap_redial_check_interval = Duration::from_secs(5);
+    // determinism-ok: wall time is used only to detect a paused network loop.
+    let mut last_redial_check = std::time::SystemTime::now();
     let mut bootstrap_redial_tick =
         tokio::time::interval(bootstrap_redial_check_interval);
     bootstrap_redial_tick
@@ -1869,27 +1869,20 @@ async fn event_loop(
                             );
                         } else if let Some(peer_id) = peer_id {
                             debug!("Outgoing connection error for {peer_id}: {error}");
-                            // #1668: when an outgoing dial to a configured
-                            // bootstrap peer fails (peer not yet back up,
-                            // network blip, etc.), bump the failure counter
-                            // and increment that peer's consecutive_failures
-                            // so the next redial waits longer.
-                            if bootstrap_peer_ids.contains(&peer_id) {
-                                for state in bootstrap_redial_states.iter_mut() {
-                                    if state.peer_id == Some(peer_id)
-                                        && !peer_manager.contains(&peer_id)
-                                    {
-                                        state.schedule_after_failure(
-                                            Instant::now(),
-                                            bootstrap_redial_interval,
-                                            bootstrap_redial_max_backoff,
-                                        );
-                                    }
-                                }
-                                metrics
-                                    .bootstrap_redial_attempts_fail
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
+                        }
+                        // Discovery and bootstrap can dial the same identity
+                        // via different addresses. Only the submitted dial owns
+                        // its retry deadline, even if negotiation found no ID.
+                        if let Some(state) = bootstrap_redial_states.iter_mut()
+                            .find(|s| s.owns_failure(connection_id))
+                        {
+                            state.schedule_after_failure(
+                                Instant::now(),
+                                bootstrap_redial_interval,
+                                bootstrap_redial_max_backoff,
+                            );
+                            metrics.bootstrap_redial_attempts_fail
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
                     SwarmEvent::NewListenAddr { address, .. } => {
@@ -1985,6 +1978,15 @@ async fn event_loop(
             }
 
             _ = bootstrap_redial_tick.tick() => {
+                // determinism-ok: wall time affects peer retry timing only.
+                let wall = std::time::SystemTime::now();
+                crate::bootstrap_redial::resume_disconnected(
+                    &mut bootstrap_redial_states,
+                    peer_manager.connected_count() == 0,
+                    wall.duration_since(last_redial_check).unwrap_or_default(),
+                    Instant::now(),
+                );
+                last_redial_check = wall;
                 redial_disconnected_bootstrap_peers(
                     &mut bootstrap_redial_states,
                     &peer_manager,
@@ -1993,6 +1995,12 @@ async fn event_loop(
                     bootstrap_redial_interval,
                     bootstrap_redial_max_backoff,
                     &mut outbound_peers,
+                );
+                sync_peers_surface.set_seed_retry(
+                    bootstrap_redial_states.iter()
+                        .filter(|seed| seed.peer_id.is_none_or(|id| !peer_manager.contains(&id)))
+                        .map(|seed| seed.next_attempt)
+                        .min(),
                 );
             }
 
@@ -2835,6 +2843,40 @@ mod tests {
             matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)),
             "connection refresh must remain sync-local and emit no external penalty"
         );
+    }
+
+    #[tokio::test]
+    async fn preview12_staggers_refreshes_during_simultaneous_peer_timeouts() {
+        let (mut h, _rx) = BehaviourHarness::new();
+        let peers = [PeerId::random(), PeerId::random()];
+        for peer in peers {
+            h.sync_manager.record_peer_status(peer, 100);
+        }
+        for _ in 0..3 {
+            for peer in peers {
+                let req = crate::sync::BlockRequest {
+                    start_height: 1,
+                    count: 100,
+                };
+                let request_id = h
+                    .swarm
+                    .behaviour_mut()
+                    .block_sync
+                    .send_request(&peer, req.clone());
+                h.sync_manager
+                    .register_request(request_id, peer, &req, std::time::Instant::now());
+                h.dispatch(WrfcoinBehaviourEvent::BlockSync(
+                    request_response::Event::OutboundFailure {
+                        peer,
+                        request_id,
+                        error: request_response::OutboundFailure::Timeout,
+                        connection_id: ConnectionId::new_unchecked(0),
+                    },
+                ))
+                .await;
+            }
+        }
+        assert_eq!(h.metrics.snapshot(0).sync_connection_refresh_attempts, 1);
     }
 
     /// Repeated request/response timeouts on an otherwise connected peer can
@@ -6378,7 +6420,9 @@ async fn handle_behaviour_event(
                 sync_manager.target_height()
             );
             outbound_sync_requests.remove(&request_id);
-            if should_refresh_sync_connection(peer_health.as_ref()) {
+            if should_refresh_sync_connection(peer_health.as_ref())
+                && sync_manager.claim_transport_refresh(Instant::now())
+            {
                 warn!(
                     "Refreshing block-sync connection to {mapped_peer} after {} consecutive \
                      transport failures; sync-local cooldown is retained",

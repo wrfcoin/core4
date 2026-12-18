@@ -43,6 +43,7 @@ pub struct SyncPeerSurfaceEntry {
 #[derive(Debug, Clone, Default)]
 pub struct SyncPeersSurface {
     inner: Arc<RwLock<Vec<SyncPeerSurfaceEntry>>>,
+    seed_retry: Arc<RwLock<Option<std::time::Instant>>>,
 }
 
 impl SyncPeersSurface {
@@ -57,6 +58,31 @@ impl SyncPeersSurface {
         if let Ok(mut guard) = self.inner.write() {
             *guard = entries;
         }
+    }
+
+    pub(crate) fn set_seed_retry(&self, deadline: Option<std::time::Instant>) {
+        if let Ok(mut guard) = self.seed_retry.write() {
+            *guard = deadline;
+        }
+    }
+
+    /// Earliest planned bootstrap retry. No peer identity or address is exposed.
+    pub fn seed_retry_secs(&self) -> Option<u64> {
+        self.seed_retry.read().ok()?.map(|deadline| {
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs()
+        })
+    }
+
+    /// Aggregate only. The per-peer breakdown remains on the reader route.
+    pub fn stale_advertisements(&self) -> usize {
+        self.inner.read().map_or(0, |entries| {
+            entries
+                .iter()
+                .filter(|entry| entry.advertisement_age_secs.is_some_and(|age| age >= 300))
+                .count()
+        })
     }
 
     /// Current snapshot (clone-out; the vector is bounded by connected-peer

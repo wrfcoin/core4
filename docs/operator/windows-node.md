@@ -556,12 +556,44 @@ file`. A relative path gives `... is not absolute`. If the file is there but wil
 not load, you get `failed to load PKCS#11 module at <path>`; check that the
 module's DLLs are still next to it (reinstall the Yubico PIV Tool).
 
+## Keeping a laptop in sync
+
+Windows can turn off the display while the node keeps running. Windows sleep and
+hibernation pause the node and attester. The installer leaves your power plan alone.
+
+If the laptop supports operating with the lid closed, open **Control Panel →
+Power Options → Choose what closing the lid does**. Select **Do nothing** for
+**Plugged in** and keep **Sleep** for battery use. In **Settings → System →
+Power & battery**, set a short display timeout and choose **Never** for automatic
+sleep on AC power if you want continuous operation. Check for a separate
+hibernate timer. Save work and put the device to sleep before carrying it.
+See Microsoft's [lid actions](https://learn.microsoft.com/en-us/windows-hardware/customize/power-settings/power-button-and-lid-settings-lid-switch-close-action)
+and [screen and sleep settings](https://support.microsoft.com/en-gb/windows/experience/power-battery/power-settings-in-windows-11).
+
+After waking or reconnecting, open **WRFCoin Node Status**. The current target
+comes from peers and can move during catch-up. A zero peer count means there
+is no active source. The next seed retry is an estimate. The download rate
+and estimated time to the current target use recent observations in this tab.
+A long gap between samples clears the old rate. A transfer failure count is
+cumulative since startup. Check for new progress before intervening.
+
+[Reconnecting on a narrow screen](preview12-mobile.png) · [Downloading on a wide screen](preview12-desktop.png)
+(both examples use simulated data).
+
+Check the applied height before and after a few block intervals. If it stays
+flat, inspect `/node/sync/status` and `/network/stats` locally. A validation
+halt requires investigation. Preserve the node data and avoid repeated restarts.
+A running attester can still be waiting for sync. The attester card reports
+polling and inclusion in the local block window separately. To verify recovery,
+compare the same block hash with a synced node and check for a new attestation
+in a block produced after the catch-up.
+
 ## Which version am I running? Updating
 
 The status page shows the version under **Node version**, for example
-`v0.11.0 (68f6d291)`: the version number, then the commit the installer was built
+`v0.12.0 (68f6d291)`: the version number, then the commit the installer was built
 from. The same pair is in the installer's file name
-(`wrfcoin-node-0.11.0-g68f6d291-windows-x86_64-setup.exe`) and in Settings → Apps →
+(`wrfcoin-node-0.12.0-g68f6d291-windows-x86_64-setup.exe`) and in Settings → Apps →
 **WRFCoin Node**. Each Windows preview raises the version: preview N is 0.N.0. What
 is new in each one is in its notes on the
 [releases page](https://github.com/wrfcoin/core4/releases).

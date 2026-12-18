@@ -145,7 +145,7 @@ jobs:
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         # The node reports this short commit as node_build (/network/info, dashboard
-        # "v0.11.0 (68f6d291)"), matching the installer's <VERSION>-g<commit> name.
+        # "v0.12.0 (68f6d291)"), matching the installer's <VERSION>-g<commit> name.
         run: WRFCOIN_BUILD_COMMIT="${HEAD_SHA:0:8}" cargo build --release --locked --bin launch_api --features full-mining,p2p,hsm
       # The operator CLI (bond, receipts, grant request), shipped as wrfcoin.exe.
       # On Windows its key files are checked for an owner-only DACL instead of Unix
@@ -195,6 +195,8 @@ jobs:
           retention-days: 14
 
       # ---- Windows package (packaging/windows) --------------------------------
+      - name: Dashboard recovery tests
+        run: node --test packaging/windows/test_sync_status.cjs
       - name: Package config and launcher tests
         shell: bash
         run: python -m unittest discover -s packaging/windows -p 'test_*.py' -v
