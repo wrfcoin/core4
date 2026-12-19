@@ -829,6 +829,64 @@ fn paid_credit_summary(
     })
 }
 
+/// This response describes a retained block, never execution success or
+/// the account's balance. The caller selects the transaction while holding
+/// this same chain guard. Never use the depth-based finalized height.
+pub(crate) fn retained_block_evidence(
+    chain: &Blockchain,
+    block: &Block,
+    tx_id: Hash,
+    cache: Option<String>,
+    diverged: bool,
+) -> Option<serde_json::Value> {
+    use wrfcoin_shared_protocol::blockchain::block::STATE_ROOT_METADATA_KEY;
+    let config = chain.state.genesis_emission_config.as_ref()?;
+    let policy = config.policy.as_ref()?;
+    if diverged
+        || block.height == 0
+        || block.height > chain.height
+        || chain.finalized_height() > chain.height
+        || !block.has_well_formed_state_root_commitment()
+        || !matches!(
+            (config.chain_id.as_str(), policy.network_id.as_str()),
+            ("111", "mainnet") | ("888", "testnet")
+        )
+    {
+        return None;
+    }
+    let first = chain.block_at_height(1).and_then(|b| {
+        (b.height == 1 && b.prev_block_hash == Hash::default())
+            .then(|| b.hash.unwrap_or_else(|| b.calculate_hash()).to_hex())
+    });
+    let cached = cache
+        .as_deref()
+        .map(|v| v.strip_prefix("0x").unwrap_or(v).to_ascii_lowercase());
+    if let (Some(one), Some(two)) = (&first, &cached) {
+        if one != two {
+            return None;
+        }
+    }
+    let genesis = first.or(cached)?;
+    if genesis.len() != 64
+        || !genesis.bytes().all(|b| b.is_ascii_hexdigit())
+        || genesis == "0".repeat(64)
+    {
+        return None;
+    }
+    Some(json!({
+        "chain_id": config.chain_id,
+        "network_id": policy.network_id,
+        "genesis_hash": genesis,
+        "tx_id": tx_id.to_hex(),
+        "height": block.height,
+        "hash": block.hash?.to_hex(),
+        "state_root": block.metadata.get(STATE_ROOT_METADATA_KEY)?,
+        "timestamp": block.timestamp.to_rfc3339(),
+        "tip": chain.height,
+        "raw_bft": chain.finalized_height(),
+    }))
+}
+
 /// GET /transactions/{tx_id}/status — status within the node's bounded window.
 pub async fn get_transaction_status(
     req: HttpRequest,
@@ -866,22 +924,42 @@ pub async fn get_transaction_status(
 
     let included = {
         let blockchain = state.blockchain.read().await;
-        blockchain.blocks().iter().find_map(|(height, block)| {
-            block
-                .transactions
-                .iter()
-                .find(|tx| tx.hash() == tx_id)
-                .map(|tx| (*height, format!("{:?}", tx.tx_type)))
+        // Never arbitrarily choose the first of two retained matches. The
+        // search remains bounded by the same in-memory window as a miss.
+        let mut hits = blockchain.blocks().iter().flat_map(|(height, block)| {
+            block.transactions.iter().filter_map(move |tx| {
+                (tx.hash() == tx_id).then_some((*height, block, tx))
+            })
+        });
+        let first = hits.next();
+        if hits.next().is_some() {
+            return envelope_error(
+                &req,
+                StatusCode::CONFLICT,
+                "AMBIGUOUS_TRANSACTION",
+                "transaction appears more than once in the retained window",
+            );
+        }
+        first.map(|(height, block, tx)| {
+            let evidence = retained_block_evidence(
+                &blockchain,
+                block,
+                tx_id,
+                state.genesis_hash.get(),
+                state.state_diverged.load(Ordering::SeqCst),
+            );
+            (height, format!("{:?}", tx.tx_type), evidence)
         })
     };
     match included {
-        Some((height, tx_type)) => envelope_success(
+        Some((height, tx_type, evidence)) => envelope_success(
             &req,
             StatusCode::OK,
             json!({
                 "tx_id": tx_id.to_string(),
                 "status": "included",
                 "block_height": height,
+                "block_evidence": evidence,
                 "tx_type": tx_type,
                 "window_limited": true,
             }),

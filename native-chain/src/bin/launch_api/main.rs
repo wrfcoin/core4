@@ -2245,6 +2245,26 @@ async fn main() -> std::io::Result<()> {
             },
         )?;
 
+    // Before opening a data volume or accepting any role, reject a crossed
+    // Mainnet identity or the testnet-only compute floor override.
+    {
+        use wrfcoin_shared_protocol::{
+            common::constants::MIN_COMPUTE_WORK_FACTOR,
+            consensus::proof_of_publishing::min_work_factor_floor,
+            crypto::mainnet,
+        };
+        let identity = &declared_identity;
+        let invalid_pair = mainnet::validate_identity(&identity.chain_id, &identity.network_id).is_err();
+        if invalid_pair
+            || (mainnet::matches(&identity.chain_id, &identity.network_id)
+                && min_work_factor_floor() != MIN_COMPUTE_WORK_FACTOR)
+        {
+            let message = "REFUSING TO START: Mainnet requires 111/mainnet and the standard positive compute floor";
+            log::error!("{message}");
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message));
+        }
+    }
+
     // Run pre-flight diagnostics.
     let preflight_config = helpers::PreflightConfig::from_env();
     helpers::print_startup_banner(&preflight_config);
@@ -3452,13 +3472,20 @@ async fn main() -> std::io::Result<()> {
     // unscheduled (`finalized_height() == 0`).
     let restored_finalized_height = blockchain.finalized_height();
     if restored_finalized_height > 0 {
-        wrfcoin_shared_protocol::monitoring::CORE_METRICS.mark_bft_finality_active();
         wrfcoin_shared_protocol::monitoring::CORE_METRICS
-            .record_bft_advance(restored_finalized_height);
+            .restore_bft_height(restored_finalized_height);
         log::info!(
-            "Restored BFT finalized height from storage: height={restored_finalized_height} \
-             (bft_finality_active latched to 1)"
+            "Restored raw BFT height {restored_finalized_height} from storage. \
+             Awaiting the first fresh advance since restart."
         );
+    } else {
+        use wrfcoin_shared_protocol::crypto::chain_binding::{ConsensusFeature, feature_active};
+        let tip = blockchain.height;
+        if feature_active(ConsensusFeature::BftFinalityV1, tip) {
+            log::warn!("BFT is enabled at height {tip}. Awaiting the first raw finalized height.");
+        } else {
+            log::info!("BFT is inactive at height {tip}. Only depth-based finality is available.");
+        }
     }
 
     // BFT finality gadget binding for inbound p2p vote/cert fan-out (#1388).
@@ -3669,24 +3696,11 @@ async fn main() -> std::io::Result<()> {
     // forwards the height into `Blockchain::set_finalized_height`,
     // which arms the BFT finality guard in `plan_reorg`.
     //
-    // Until a BFT source (HotStuff commit path, BftFinalityGadget)
-    // actually emits on the sender half, this loop simply blocks on
-    // `recv` — zero cost, zero effect. As soon as *any* source starts
-    // emitting, the guard becomes live without further wiring.
-    //
-    // #1388: no in-tree code path attaches a sink to a BftFinalityGadget or
-    // HotStuff instance yet (testnet runs PoP, which has no BFT). Log a
-    // loud warning so operators do not mistake the silently-inert guard
-    // for an active BFT check. The companion
-    // `wrfcoin_chain_bft_finality_active` Prometheus gauge stays at 0
-    // until the consumer latches it on the first real signal.
-    log::warn!(
-        "BFT finality guard is INERT at boot: no BFT source is attached to \
-         the finality channel in this build. `plan_reorg` falls back to the \
-         probabilistic `tip - MAX_REORG_DEPTH` depth cap. Monitor \
-         `wrfcoin_chain_bft_finality_active` — it will stay at 0 until a \
-         BftFinalityGadget or HotStuff commit path calls emit_finality_signal \
-         (#1388)."
+    // The tagged voter and the inbound peer handler below share this
+    // channel. Only a new, accepted advance proves fresh raw finality.
+    log::info!(
+        "Track raw finality with wrfcoin_chain_bft_finalized_height. \
+         The combined finalized height also includes the depth fallback."
     );
     {
         let bc_for_finality = state.blockchain.clone();
@@ -14474,6 +14488,84 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn tx_status_rejects_ambiguous_retained_results() {
+        let state = test_state(None);
+        let tx = test_mempool_tx(4141);
+        let id = tx.hash();
+        // A projection consistency fixture only. A retained-window lookup
+        // must never silently pick whichever occurrence it iterates first.
+        seal_block_2787(&state, vec![tx.clone()]).await;
+        seal_block_2787(&state, vec![tx]).await;
+        let service = test::init_service(test_app(state)).await;
+        let response = test::call_service(
+            &service, test::TestRequest::get()
+                .uri(&format!("/transactions/{id}/status"))
+                .insert_header(("Authorization", format!("Bearer {TEST_READER_TOKEN}")))
+                .to_request(),
+        ).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = test::read_body_json(response).await;
+        assert_eq!(body["error"]["code"], "AMBIGUOUS_TRANSACTION");
+        assert!(body.get("data").is_none() || body["data"].is_null());
+    }
+
+    #[actix_web::test]
+    async fn tx_status_does_not_promote_a_depth_floor_to_bft() {
+        use wrfcoin_shared_protocol::blockchain::block::STATE_ROOT_METADATA_KEY;
+        use wrfcoin_shared_protocol::blockchain::chain::MAX_REORG_DEPTH;
+        use wrfcoin_shared_protocol::crypto::chain_binding::GenesisEmissionConfig;
+        let state = test_state(None);
+        let tx = test_mempool_tx(4142);
+        let id = tx.hash();
+        let mut first = None;
+        let tip = MAX_REORG_DEPTH + 30;
+        {
+            let mut chain = state.blockchain.write().await;
+            *chain = wrfcoin_shared_protocol::blockchain::chain::Blockchain::default();
+            for height in 1..=tip {
+                let transactions = if height == 20 { vec![tx.clone()] } else { vec![] };
+                let mut b = Block::new(3, chain.tip, transactions, 1, height);
+                b.metadata.insert(STATE_ROOT_METADATA_KEY.into(), "ab".repeat(32));
+                if height == 1 {
+                    for (name, value) in [
+                        ("chain_id","888"), ("network_id","testnet"),
+                        ("testnet_flat_reward_seconds","600"),
+                        ("testnet_flat_reward_base_units","2222222222"),
+                        ("testnet_faucet_allocation_base_units","0"),
+                    ] {
+                        b.metadata.insert(name.into(),value.into());
+                    }
+                    chain.state.genesis_emission_config = GenesisEmissionConfig::from_block(&b);
+                    first = Some(b.calculate_hash().to_hex());
+                }
+                b.set_hash(b.calculate_hash());
+                chain.add_block(b).unwrap();
+            }
+            // Intentionally construct a lagging observation. No vote or
+            // schedule is inferred from this synthetic 888 state.
+            chain.set_finalized_height(8);
+        }
+        let service = test::init_service(test_app(state)).await;
+        let response = test::call_service(
+            &service, test::TestRequest::get()
+                .uri(&format!("/transactions/{id}/status"))
+                .insert_header(("Authorization", format!("Bearer {TEST_READER_TOKEN}")))
+                .to_request(),
+        ).await;
+        assert_eq!(response.status(),StatusCode::OK);
+        let body:serde_json::Value = test::read_body_json(response).await;
+        let ev = &body["data"]["block_evidence"];
+        assert_eq!(ev["tx_id"],id.to_hex());
+        assert_eq!(ev["genesis_hash"],first.unwrap());
+        assert_eq!(ev["chain_id"],"888");
+        assert_eq!(ev["network_id"],"testnet");
+        assert_eq!(ev["height"],20);
+        assert_eq!(ev["tip"],tip);
+        assert_eq!(ev["raw_bft"],8);
+        assert!(tip - MAX_REORG_DEPTH > 20);
+    }
+
+    #[actix_web::test]
     async fn tx_status_unknown_for_random_id() {
         let state = test_state(None);
         let app = test::init_service(test_app(state)).await;
@@ -15693,7 +15785,7 @@ mod tests {
             &app,
             test::TestRequest::post()
                 .uri("/blocks/mine")
-                .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}")))
+                .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}"))) // secret-leak-ok: fixed test bearer, never a deployed credential.
                 .set_json(json!({ "miner_address": "0x1111111111111111111111111111111111111111" }))
                 .to_request(),
         )
@@ -16060,7 +16152,7 @@ mod tests {
             &app,
             test::TestRequest::get()
                 .uri("/oracle/leaderboard")
-                .insert_header(("Authorization", format!("Bearer {TEST_READER_TOKEN}")))
+                .insert_header(("Authorization", format!("Bearer {TEST_READER_TOKEN}"))) // secret-leak-ok: fixed test bearer, never a deployed credential.
                 .to_request(),
         )
         .await;

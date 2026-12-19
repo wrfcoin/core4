@@ -277,3 +277,26 @@ fn legacy_settlement_replay_bytes_888() {
     // Captured on 620ab347 before changing settlement logic.
     assert_eq!(Hash::hash_bytes(&bytes).to_hex(), "a0ed8479b1f070e643560b2fc9d68b0378c1b3506b19f3320dcb02851584d736");
 }
+
+
+#[test]
+fn recorded_888_cut_policy_never_selects_native_work_at_genesis_or_restore() {
+    // Use the public cut policy with synthetic addresses, governance and time.
+    let mut b = genesis();
+    b.metadata.insert(GENESIS_ACTIVATION_SCHEDULE_KEY.into(),
+        "0:v1,2:schedule_extension,2:reward_gross_outlier_guard,2:weather_skew_block_time_allowance,2:station_active_reward_gate,2:station_owner_actions,2:station_owner_consent,2:station_registration_nonce,2:node_share_settlement".into());
+    b.metadata.insert(GENESIS_FAUCET_ALLOCATION_KEY.into(), "10000000000000".into());
+    validate_testnet_genesis(&b).unwrap();
+    let config = GenesisEmissionConfig::from_block(&b).unwrap();
+    assert!(!config.uses_headroom());
+    let bytes = bincode::serialize(&config).unwrap();
+    let restored: GenesisEmissionConfig = bincode::deserialize(&bytes).unwrap();
+    for config in [config, restored] {
+        let mut state = State::new();
+        state.apply_transitions_batch_at_height(1, vec![
+            StateTransition::RecordGenesisEmissionConfig { config },
+        ]).unwrap();
+        assert!(!state.station_scaled_settlement());
+        assert!(state.mainnet_supply().is_none());
+    }
+}

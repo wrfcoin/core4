@@ -136,3 +136,73 @@ mod tests {
         assert!(book.supply(MAX_SUPPLY + 1, 0, 0).is_none());
     }
 }
+
+// Cross-implementation comparison of an offline policy proposal. No change
+// to block validation, voting, activation, payout, or the order of issuance.
+#[cfg(test)]
+mod forecast_capacity_comparison {
+    use super::*;
+    use crate::consensus::proof_of_publishing::{EmissionPartition, EmissionRole};
+
+    #[derive(Deserialize)]
+    struct Case {
+        height: u64,
+        before: [u128; 7],
+        share: u128,
+        capacity: [u128; 2],
+        split: [u128; 5],
+        paid: [u128; 5],
+        unused: u128,
+        hold: u128,
+        redeem: u128,
+        release: u128,
+        burn: u128,
+        after: [u128; 7],
+    }
+
+    #[test]
+    fn two_forecast_products_fit_one_contribution_slice_and_recycling_ledger() {
+        let cases: Vec<Case> = serde_json::from_str(include_str!(
+            "../../tests/common/forecast-capacity.json"
+        )).unwrap();
+        assert_eq!(cases.len(), 27);
+        for c in cases {
+            let [old, burns, held, reissued, held_tail, first, reserve] = c.before;
+            let mut book = Recycling { reissued, held_tail, tail_left: 0 };
+            let parent = book.supply(old, burns, held).unwrap();
+            assert_eq!((parent.never_issued, parent.reissuable), (first, reserve));
+            let (base, tail) = budgets(c.height, first, reserve);
+            assert_eq!(c.capacity, [base, tail]);
+            let cap = base + tail;
+            let p = EmissionPartition::from_emission(cap, None);
+            let denominator = p.slice(EmissionRole::Contribution);
+            let a = p.slice(EmissionRole::Attester);
+            let producer = p.slice(EmissionRole::Producer);
+            let n = p.slice(EmissionRole::Node);
+            assert_eq!(p.slice(EmissionRole::Faucet), 0);
+            assert!((500..=6000).contains(&c.share));
+            let f = (cap * c.share / 10_000).min(denominator);
+            let station = denominator - f;
+            assert_eq!(c.split, [station, f, a, producer, n]);
+            let [observations, local, airports, attesters, producers] = c.paid;
+            assert!(observations <= station && local + airports <= f && c.hold <= n);
+            // B2 compares only observations to the ORIGINAL apportioned
+            // contribution slice. Each case includes eligible attestations.
+            assert_eq!(attesters, (a * observations).checked_div(denominator).unwrap_or(0));
+            assert_eq!(producers, (producer * observations).checked_div(denominator).unwrap_or(0));
+            let minted = c.paid.iter().sum::<u128>();
+            assert_eq!(minted + c.hold + c.unused, cap);
+            assert!(c.redeem + c.release <= held);
+            let outstanding = held + c.hold - c.redeem - c.release;
+            book.tail_left = tail;
+            for amount in c.paid {
+                book.pay(amount).unwrap();
+            }
+            book.settle(c.hold, c.redeem, outstanding).unwrap();
+            let now = book.supply(old + minted + c.redeem, burns + c.burn, outstanding).unwrap();
+            assert_eq!(c.after, [now.minted, now.burned, outstanding, book.reissued,
+                book.held_tail, now.never_issued, now.reissuable], "height {}", c.height);
+            assert_eq!(now.in_existence + outstanding + now.never_issued + now.reissuable, MAX_SUPPLY);
+        }
+    }
+}

@@ -151,6 +151,10 @@ pub struct ContributionStatusResponse {
     pub commit_expires_at: Option<u64>,
     pub reveal_expires_at: Option<u64>,
     pub revealed_at: Option<u64>,
+    /// Only the single-commit lookup on 111 can include this. The result
+    /// belongs to the exact included observation, regardless of payment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_receipt: Option<ComputeReceipt>,
     pub provenance_class: Option<ContributionProvenanceClass>,
     #[serde(serialize_with = "crate::routes::decimal::option_u128")]
     pub reward_amount: Option<u128>,
@@ -1144,6 +1148,19 @@ pub async fn submit_contribution_reveal(
         );
     }
 
+    let (mainnet, next) = {
+        let chain = state.blockchain.read().await;
+        (chain.state.station_scaled_settlement(), chain.height.saturating_add(1))
+    };
+    if mainnet && !wrfcoin_shared_protocol::weather::pressure_profile::valid(&reveal, next) {
+        return envelope_error(
+            &req,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "PRESSURE_RECEIPT_REQUIRED",
+            "A matching signed pressure profile is required for this observation",
+        );
+    }
+
     let payload_value = serde_json::to_value(reveal).unwrap_or(serde_json::Value::Null);
     submit_protocol_transaction(
         &req,
@@ -1578,6 +1595,7 @@ pub fn contribution_status(
         commit_expires_at: commit.map(|c| c.commit_expires_at),
         reveal_expires_at: commit.map(|c| c.reveal_expires_at),
         revealed_at: reveal.map(|r| r.revealed_at),
+        compute_receipt: None,
         provenance_class: commit
             .map(|c| c.provenance_class)
             .or_else(|| reveal.map(|r| r.provenance_class))
@@ -1949,13 +1967,46 @@ pub async fn get_contribution_reward_evidence(
     })
 }
 
+pub(crate) fn receipt_in_block(
+    block: &wrfcoin_native_chain::blockchain::block::Block,
+    commit_id: &str,
+) -> Option<ComputeReceipt> {
+    block.transactions.iter()
+        .filter(|tx| tx.tx_type == TransactionType::ContributionReveal)
+        .filter_map(Transaction::parse_reveal_payload)
+        .find(|payload| payload.commit_id == commit_id)
+        .and_then(|payload| payload.compute_receipt)
+}
+
 pub async fn get_commit_status(state: web::Data<AppState>, path: web::Path<String>) -> impl Responder {
     let commit_id = path.into_inner();
     let blockchain = state.blockchain.read().await;
-    let status = contribution_status(&blockchain.state, &commit_id);
-
+    let mut status = contribution_status(&blockchain.state, &commit_id);
     if status.status == "not_found" {
         return HttpResponse::NotFound().json(status);
+    }
+    if let Some(h) = status.revealed_at.filter(|_| blockchain.state.station_scaled_settlement()) {
+        if let Some(block) = blockchain.block_at_height(h) {
+            status.compute_receipt = receipt_in_block(block, &commit_id);
+        } else {
+            // Never scan the archive for untrusted input. Only the retained
+            // canonical reveal height can authorize one bounded point read.
+            drop(blockchain);
+            let storage = state.storage.read().await.clone();
+            let read = tokio::task::spawn_blocking(move || {
+                storage.load_blocks_range_bounded(h, h, REWARD_EVIDENCE_ARCHIVE_CHUNK_BYTES)
+            }).await;
+            if let Ok(Ok((blocks, _))) = read {
+                let chain = state.blockchain.read().await;
+                let fresh = contribution_status(&chain.state, &commit_id);
+                if fresh.revealed_at != Some(h) || !chain.state.station_scaled_settlement() {
+                    return HttpResponse::ServiceUnavailable().finish();
+                }
+                status = fresh;
+                status.compute_receipt = blocks.iter().find(|b| b.height == h)
+                    .and_then(|block| receipt_in_block(block, &commit_id));
+            }
+        }
     }
     HttpResponse::Ok().json(status)
 }

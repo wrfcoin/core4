@@ -18,7 +18,7 @@ pub fn pin_cut_governance(key: String) -> Result<(), String> {
 
 pub(crate) fn cut_governance() -> Option<&'static String> { CUT_GOVERNANCE.get() }
 
-fn valid_key(value: &str) -> bool {
+pub(crate) fn valid_key(value: &str) -> bool {
     let Some(bytes): Option<[u8; 32]> = hex::decode(value).ok().and_then(|v| v.try_into().ok()) else {
         return false;
     };

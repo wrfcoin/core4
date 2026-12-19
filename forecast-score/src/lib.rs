@@ -15,6 +15,7 @@
 //! [`ForecastArtifactManifest`] and [`ForecastVerificationReceipt`] encode the
 //! consensus-critical structures used by the WRFCoin Proof-of-Publishing protocol.
 
+pub mod airport_pilot;
 pub mod anti_gaming;
 pub mod blockchain;
 pub mod categorical;
