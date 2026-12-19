@@ -34,7 +34,12 @@ class RustSecPolicy(unittest.TestCase):
         self.assertIn("require a reviewed", result.stderr)
 
     def test_retired_package_alongside_supported_one(self):
-        for name, version in [("hickory-proto", "0.25.2"), ("tracing-subscriber", "0.2.25")]:
+        for name, version in [
+            ("hickory-proto", "0.25.2"),
+            ("tracing-subscriber", "0.2.25"),
+            ("yamux", "0.12.1"),
+            ("core2", "0.4.0"),
+        ]:
             with self.subTest(name=name):
                 with self.lock.open("a") as lock:
                     lock.write(f'[[package]]\nname = "{name}"\nversion = "{version}"\n')
