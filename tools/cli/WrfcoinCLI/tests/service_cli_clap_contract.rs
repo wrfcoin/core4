@@ -408,3 +408,26 @@ fn station_registrar_sign_help_and_clap_rules_match_service_contract() {
         out_file,
     ]);
 }
+
+#[test]
+fn physical_mainnet_registration_requires_hardware_and_verified_genesis() {
+    let help = run_raw(&["station", "build-registration", "--help"]);
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(help.status.success());
+    for flag in ["--pkcs11-module", "--token-label", "--key-label", "--governance-key"] {
+        assert!(text.contains(flag), "missing {flag}");
+    }
+    let args = ["station", "build-registration", "--chain-id", "111",
+                "--network-id", "mainnet", "--batch", "absent.json", "--out", "unused.json"];
+    let hardware = ["--pkcs11-module", "unavailable", "--token-label", "fixture", "--key-label", "fixture"];
+    let refused = |extra: &[&str], reason: &str| {
+        let out = run_raw(&[&args[..], extra].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(reason), "expected {reason}, got {err}");
+        assert!(!err.contains("cannot read batch"));
+    };
+    refused(&hardware, "--mainnet-block-one");
+    refused(&["--governance-key", "absent.key"], "requires PKCS#11");
+    assert_clap_rejects(&[&args[..], &hardware, &["--governance-key", "absent.key"]].concat(),
+                        "--governance-key");
+}

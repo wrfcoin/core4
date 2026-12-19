@@ -101,6 +101,7 @@ fn reward_claim(sk: &[u8; 32], decoys: &[RingMember], height: u64, key_image_hex
 
 fn ctx_at(height: u64, empty: &FxHashSet<String>) -> BlockTxValidationCtx<'_> {
     BlockTxValidationCtx {
+        native_mainnet: false,
         height,
         block_time: chrono::Utc::now().timestamp() as u64, // determinism-ok: test fixture block time, not consensus input
         check_quality: false,

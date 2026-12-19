@@ -188,6 +188,31 @@ impl AttesterSettlementRecord {
     }
 }
 
+/// A historical height alone always uses the original Testnet schedule.
+/// Native weather rewards select the integer rule from the first block.
+#[derive(Debug, Clone, Copy)]
+pub enum ConfidenceRule {
+    Legacy,
+    Quantized,
+}
+
+impl ConfidenceRule {
+    pub(crate) fn for_policy(height: u64, native_mainnet: bool) -> Self {
+        use crate::consensus::proof_of_publishing::STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT;
+        if native_mainnet || height >= STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT {
+            Self::Quantized
+        } else {
+            Self::Legacy
+        }
+    }
+}
+
+impl From<u64> for ConfidenceRule {
+    fn from(height: u64) -> Self {
+        Self::for_policy(height, false)
+    }
+}
+
 impl AttestationSet {
     pub fn add(&mut self, record: AttestationRecord) -> Option<AttestationRecord> {
         self.by_oracle.insert(record.oracle_id.clone(), record)
@@ -236,7 +261,8 @@ impl AttestationSet {
         approvals.iter().sum::<f64>() / approvals.len() as f64
     }
 
-    /// Height-gated average confidence — the consensus entry point.
+    /// Use ConfidenceRule::for_policy for settlement with a recorded genesis.
+    /// Plain heights preserve Testnet compatibility for existing callers.
     ///
     /// From `STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT` the average is
     /// computed **in the mu domain**: each confidence is clamped to `[0, 1]`
@@ -261,11 +287,9 @@ impl AttestationSet {
     /// unchanged — the branch that keeps blocks 674/716/851 replaying to the
     /// same state root.
     // determinism-ok: f64 only at the edges — mu-quantized inputs and one exact integer→f64 conversion at the named point below; every accumulation step is integer arithmetic
-    pub fn average_confidence_at_height(&self, block_height: u64) -> f64 {
-        use crate::consensus::proof_of_publishing::{
-            SCORE_PRECISION, STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT, quantize_score_mu,
-        };
-        if block_height < STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT {
+    pub fn average_confidence_at_height(&self, at: impl Into<ConfidenceRule>) -> f64 {
+        use crate::consensus::proof_of_publishing::{SCORE_PRECISION, quantize_score_mu};
+        if matches!(at.into(), ConfidenceRule::Legacy) {
             return self.average_confidence();
         }
         let (sum_mu, count) = self
@@ -1557,6 +1581,10 @@ mod tests {
         );
 
         let hardened = set.average_confidence_at_height(GATE);
+        for h in [2, 20, GATE - 1] {
+            assert_eq!(set.average_confidence_at_height(super::ConfidenceRule::for_policy(h, true)).to_bits(), hardened.to_bits());
+            assert_eq!(set.average_confidence_at_height(super::ConfidenceRule::for_policy(h, false)).to_bits(), legacy.to_bits());
+        }
         assert_eq!(
             hardened.to_bits(),
             0.1_f64.to_bits(),

@@ -32,6 +32,8 @@ use wrfcoin_shared_protocol::{
 };
 #[path = "practice_forecast.rs"]
 mod practice_forecast;
+#[path = "weather_gap.rs"]
+mod weather_gap;
 use practice_forecast::Work;
 
 const CHAIN_ID: &str = "111";
@@ -89,6 +91,7 @@ mod observations {
         sender: Address,
         tag: &str,
         work: Work,
+        reveal_height: u64,
     ) -> (Transaction, Transaction, String) {
         let mut payload = serde_json::json!({
             "quality": quality,
@@ -101,6 +104,29 @@ mod observations {
             "precipitation_mm": 0.0,
             "dewpoint_c": 13.5
         });
+        let continuous = std::env::var_os("WRFCOIN_READING_CADENCE_CHILD").is_some();
+        if continuous {
+            let example: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+                "../../../../../shared-protocol/tests/common/observation-wire.json"
+            )).unwrap();
+            let channel = match signer {
+                40 => 0,
+                43 => 1,
+                14 => 2,
+                _ => panic!("unrecognized synthetic contributor"),
+            };
+            payload = example[channel]["reveal"]["data"].clone();
+            if channel != 2 {
+                payload["recorded_at"] = serde_json::json!(
+                    chrono::DateTime::from_timestamp(timestamp, 0).unwrap()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                );
+            }
+            // Each channel reports every three blocks. Advance by 3 Pa
+            // over that interval, with no discontinuity at height 17.
+            let pa = 100_000 + reveal_height;
+            payload["pressure_hpa"] = serde_json::json!(pa as f64 / 100.0);
+        }
         let kind = if work == Work::Reading {
             "contribution"
         } else {
@@ -133,11 +159,21 @@ mod observations {
             nonce: nonce.clone(),
             signature: None,
         };
-        receipt.signature = Some(
-            commit_key
-                .sign(receipt.signing_message().as_bytes())
-                .to_hex(),
-        );
+        if work == Work::Reading && std::env::var_os("WRFCOIN_UNBOUND_PROFILE_CHILD").is_none() {
+            use wrfcoin_shared_protocol::weather::pressure_profile as profile;
+            receipt.task_id = profile::TASK.into();
+            receipt.nonce = commit_id.clone();
+            receipt.work_factor = profile::required_factor(reveal_height);
+            receipt.work_hash = profile::profile_hash(
+                &commit_id, profile::pressure_pa(&payload).unwrap(), receipt.work_factor,
+            ).unwrap();
+        }
+        if continuous {
+            receipt.worker_id = test_public(54);
+            receipt.signature = Some(key(54).sign(receipt.signing_message().as_bytes()).to_hex());
+        } else {
+            receipt.signature = Some(commit_key.sign(receipt.signing_message().as_bytes()).to_hex());
+        }
         let (manifest, verification_receipt) =
             work.evidence(timestamp, &commit_id, &receipt.work_hash);
         let reveal_payload = RevealPayload {
@@ -266,6 +302,152 @@ async fn station_earnings_drive_both_settlements() {
     run_chain(None, std::env::var("WRFCOIN_STATION_TEST_CHILD").unwrap() == "on").await;
 }
 
+fn approve_relay(id: &str, owner: u8, relay: u8) -> Transaction {
+    use wrfcoin_shared_protocol::blockchain::{
+        station_owner::StationSubmitterKeyPayload,
+        transaction::SubmitterClass,
+    };
+    let mut payload = StationSubmitterKeyPayload::new(
+        id, addr(owner).to_hex(), test_public(owner), Some((test_public(relay), SubmitterClass::Relay)), 1, 100,
+    );
+    payload.sign_with_domain(CHAIN_ID, NETWORK_ID, &key(owner));
+    let mut tx = build_tx(TransactionType::StationRegistration, "approve-relay");
+    tx.data = Some(serde_json::to_string(&payload).unwrap());
+    tx.set_id();
+    tx
+}
+
+fn spend_earned(owner: u8, receiver: u8) -> Transaction {
+    use wrfcoin_shared_protocol::blockchain::transaction::TransparentTransferPayload;
+    let mut payload = TransparentTransferPayload {
+        from: addr(owner).to_hex(), to: addr(receiver).to_hex(), amount: 1_000, transparent_opt_out: true,
+        opt_out_audit_tag: None, auth_pubkey: None, auth_signature: None,
+        authority: None, authority_signature: None, passkey_auth: None, session_key_auth: None,
+        sponsorship: None,
+    };
+    payload.sign_authorization(&key(owner), 0);
+    let mut tx = build_tx(TransactionType::Transfer, &format!("earned-spend-{owner}"));
+    tx.sender_address = addr(owner);
+    tx.outputs[0].address = addr(owner).to_hex();
+    tx.outputs[0].amount = 0;
+    tx.fee = 5_000;
+    tx.data = Some(serde_json::to_string(&payload).unwrap());
+    tx.set_id();
+    tx
+}
+
+/// A physical station enters through the governance route. The collector
+/// supplies a separate sender label. Use a process-local disposable chain.
+#[tokio::test]
+async fn mainnet_physical_station_owner_replay() {
+    if std::env::var_os("WRFCOIN_PHYSICAL_OWNER_CHILD").is_none() {
+        // Even an obsolete local Testnet override cannot lower the 111 requirement.
+        for floor in ["0", "1000"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::mainnet_station_settlement::mainnet_physical_station_owner_replay", "--nocapture"])
+                .env("WRFCOIN_PHYSICAL_OWNER_CHILD", floor)
+                .env("WRFCOIN_MIN_WORK_FACTOR", floor)
+                .env("WRFCOIN_CHAIN_ID", CHAIN_ID)
+                .env("WRFCOIN_NETWORK_ID", NETWORK_ID)
+                .output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "floor {floor}: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        return;
+    }
+    run_chain(None, true).await;
+}
+
+/// Cross-runtime transport fixture: two distinct physical providers and a
+/// canonical phone submission use the same dedicated worker. Synthetic only.
+#[tokio::test]
+async fn mainnet_three_wire_observations() {
+    if std::env::var_os("WRFCOIN_OBSERVATION_WIRE_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::mainnet_station_settlement::mainnet_three_wire_observations", "--nocapture"])
+            .env("WRFCOIN_PHYSICAL_OWNER_CHILD", "1000")
+            .env("WRFCOIN_OBSERVATION_WIRE_CHILD", "1")
+            .env_remove("WRFCOIN_LONG_PHYSICAL_TEST")
+            .env("WRFCOIN_MIN_WORK_FACTOR", "1000")
+            .env("WRFCOIN_CHAIN_ID", CHAIN_ID)
+            .env("WRFCOIN_NETWORK_ID", NETWORK_ID)
+            .output().unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    run_chain(None, true).await;
+}
+
+/// Use a 77-second heartbeat and rotate through three eligible reporters
+/// on a fresh mock roster. Start each after registration and authorization.
+#[tokio::test]
+async fn mainnet_one_hundred_blocks_at_operational_cadence() {
+    if std::env::var_os("WRFCOIN_READING_CADENCE_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::mainnet_station_settlement::mainnet_one_hundred_blocks_at_operational_cadence", "--nocapture"])
+            .env("WRFCOIN_PHYSICAL_OWNER_CHILD", "1000")
+            .env("WRFCOIN_OBSERVATION_WIRE_CHILD", "1")
+            .env("WRFCOIN_READING_CADENCE_CHILD", "1")
+            .env_remove("WRFCOIN_LONG_PHYSICAL_TEST")
+            .env("WRFCOIN_MIN_WORK_FACTOR", "1000")
+            .env("WRFCOIN_CHAIN_ID", CHAIN_ID)
+            .env("WRFCOIN_NETWORK_ID", NETWORK_ID)
+            .output().unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    run_chain(None, true).await;
+}
+
+fn wire_pair(index: usize, station: &str, now: i64, owner: u8) -> (Transaction,Transaction,String) {
+    let examples: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../../../shared-protocol/tests/common/observation-wire.json"
+    )).unwrap();
+    let sample = &examples[index];
+    let commit: CommitPayload = serde_json::from_value(sample["commit"].clone()).unwrap();
+    let reveal: RevealPayload = serde_json::from_value(sample["reveal"].clone()).unwrap();
+    assert_eq!(sample["lane"], ["ambient","ecowitt","phone"][index]);
+    assert_eq!(commit.timestamp,now);
+    assert_eq!(commit.station_id,station);
+    assert_eq!(commit.commit_id,reveal.commit_id);
+    assert_eq!(commit.auth_pubkey,Some(test_public([40,43,14][index])));
+    assert_ne!(commit.auth_pubkey,Some(reveal.compute_receipt.as_ref().unwrap().worker_id.clone()));
+    assert!(reveal.data.get("quality").is_none());
+    assert!(wrfcoin_shared_protocol::weather::pressure_profile::valid(&reveal,20));
+    let mut tx=build_tx(TransactionType::ContributionCommit,&format!("wire-commit-{index}"));
+    tx.data=Some(serde_json::to_string(&commit).unwrap());
+    tx.sender_address=addr(owner);
+    tx.set_id();
+    assert!(tx.verify_commit_authorization_at_height(19));
+    let mut opening=build_tx(TransactionType::ContributionReveal,&format!("wire-reveal-{index}"));
+    opening.data=Some(serde_json::to_string(&reveal).unwrap());
+    opening.fee=0;
+    opening.sender_address=addr(owner);
+    opening.set_id();
+    (tx,opening,commit.commit_id)
+}
+
+/// A positive declared work factor and a valid signature alone cannot
+/// substitute for a reproducible result tied to this observation.
+#[tokio::test]
+async fn mainnet_rejects_unbound_pressure_work() {
+    if std::env::var_os("WRFCOIN_UNBOUND_PROFILE_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::mainnet_station_settlement::mainnet_rejects_unbound_pressure_work", "--nocapture"])
+            .env("WRFCOIN_UNBOUND_PROFILE_CHILD", "1")
+            .env("WRFCOIN_MIN_WORK_FACTOR", "1000")
+            .env("WRFCOIN_CHAIN_ID", CHAIN_ID)
+            .env("WRFCOIN_NETWORK_ID", NETWORK_ID)
+            .output().unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    run_chain(None, true).await;
+}
+
 #[tokio::test]
 async fn practice_forecast_issuance() {
     practice_forecast::compare().await;
@@ -290,6 +472,11 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
         station_registry::ContributionProvenanceClass,
     };
 
+    let physical = std::env::var_os("WRFCOIN_PHYSICAL_OWNER_CHILD").is_some();
+    let continuous = std::env::var_os("WRFCOIN_READING_CADENCE_CHILD").is_some();
+    let weather_gap = continuous && std::env::var_os("WRFCOIN_TEST_WEATHER_GAP").is_some();
+    let wire = physical && std::env::var_os("WRFCOIN_OBSERVATION_WIRE_CHILD").is_some();
+    let extended = physical && std::env::var_os("WRFCOIN_LONG_PHYSICAL_TEST").is_some();
     let mut b = genesis();
     if fees {
         b.metadata
@@ -367,8 +554,12 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
     let directory = tempfile::tempdir().unwrap();
     let db = directory.path().join("station.redb");
     // Exercise a real checkpoint in the short CI run too.
-    let long = practice.is_none() && std::env::var_os("WRFCOIN_LONG_STATION_TEST").is_some();
-    let interval = if practice.is_some() {
+    let long = !physical && practice.is_none() && std::env::var_os("WRFCOIN_LONG_STATION_TEST").is_some();
+    let interval = if wire {
+        // A fresh verifier must recover block one's policy before the
+        // collector commitments and before their mixed-type reveals.
+        10
+    } else if practice.is_some() {
         // Reload the reveal from the persisted WAL before the next checkpoint.
         21
     } else if long {
@@ -377,20 +568,37 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
         20
     };
     let mut storage = Storage::open(&db, interval).unwrap();
+    let mut votes = weather_gap.then(|| {
+        let signers = (4..=6).map(|id| {
+            Arc::new(TestSigner(SignerProvenance::EnvKey { var_name: "fixture".into() }, id))
+                as Arc<dyn BlockSigner>
+        }).collect();
+        weather_gap::Trial::new(signers, directory.path())
+    });
     let mut wal = follower.state.clone();
+    let mut reopened: Option<(Blockchain,ProofOfPublishing)> = None;
     let mut queue = vec![];
     let mut accounts = vec![Address([4; 20]), sponsor, Address([6; 20])];
     accounts.extend((12..=26).chain([30, 31, 32]).map(addr));
+    if physical {
+        accounts.push(addr(42));
+        if wire { accounts.extend([addr(44), addr(45)]); }
+    }
     let last_height = match practice {
         Some(_) => {
             accounts.push(addr(practice_forecast::AUTHOR));
             27 // include the next emission window
         }
+        None if continuous => 100,
+        None if extended => 3_002,
         None if long => 360,
         None => 22,
     };
+    let cadence = if continuous { 77 } else { 14_400 };
+    let mut paid = std::collections::BTreeSet::new();
+    let mut outage_opening = None;
     for h in 1..=last_height {
-        let now = 1800000000 + ((h - 1) * 14400) as i64;
+        let now = 1800000000 + (h as i64 - 1) * cadence;
         clock.seconds.store(now, Ordering::SeqCst);
         let i = (h % 3) as usize;
         pop.set_producer_signer(Arc::new(TestSigner(
@@ -400,33 +608,76 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
             4 + i as u8,
         )));
         let mut txs = std::mem::take(&mut queue);
+        if weather_gap {
+            if let Some((sender, receiver)) = weather_gap::spend(h) {
+                txs.push(spend_earned(sender, receiver));
+            }
+        }
         if h == 1 {
             txs = registration_batch(&key(1), &ids, 2, 1, now, now);
         }
         for owner in 12..=26 {
             let pk = PublicKey::from_private_key(&key(owner));
-            let id = mobile_station_id(&pk.to_address(), 0).unwrap();
+            let hosted = physical && (owner == 12 || (wire && owner == 13));
+            let relay = if owner == 13 { 43 } else { 40 };
+            let id = if hosted { format!("pws-{:016x}", owner + 30) }
+                else { mobile_station_id(&pk.to_address(), 0).unwrap() };
             if h == u64::from(owner) - 10 {
                 let mut reg = StationRegistrationPayload::new(
                     id.clone(),
                     pk.to_address(),
                     0.,
                     0.,
-                    PHONE_HARDWARE_MODEL,
+                    if hosted { "personal-weather-station" } else { PHONE_HARDWARE_MODEL },
                     DataQualityTier::Unverified,
                     ContributionProvenanceClass::Real,
                 )
                 .with_expected_nonce(0);
                 reg.sign_ownership(&key(owner));
-                reg.sign(&key(2));
+                reg.sign(&key(if hosted { 1 } else { 2 }));
                 let mut t = build_tx(TransactionType::StationRegistration, &id);
                 t.data = Some(serde_json::to_string(&reg).unwrap());
+                if hosted {
+                    assert!(t.station_registration_step(h).is_some(), "valid physical enrollment");
+                    let mut other = t.clone();
+                    reg.sign_ownership(&key(40));
+                    reg.sign(&key(1));
+                    other.data = Some(serde_json::to_string(&reg).unwrap());
+                    other.set_id();
+                    assert!(other.station_registration_step(h).is_none(), "unbound owner at h{h}");
+                }
                 txs.push(t);
             }
-            if practice.is_none() && h >= 19 && h % 2 == 1 && (h % 4 == 3 || owner < 15) {
+            if hosted && h == u64::from(owner) - 9 {
+                txs.push(approve_relay(&id,owner,relay));
+            }
+            if !continuous && h == 21 && (hosted || (wire && owner == 14)) {
+                txs.push(spend_earned(owner,if owner==12 {42} else {owner+31}));
+            }
+            let due = if continuous {
+                (4..100).contains(&h)
+                    && !(weather_gap && (20..50).contains(&h))
+                    && owner == 12 + ((h - 4) % 3) as u8
+            } else if extended && h > 22 {
+                hosted && matches!(h, 2_000 | 2_002 | 2_998 | 3_000)
+            } else {
+                h >= 19 && h % 2 == 1 && (h % 4 == 3 || owner < 15)
+            };
+            if practice.is_none() && due {
                 let tag = format!("{h}-{owner}");
-                let (c, r, cid) =
-                    commit_and_reveal(now, 1., &id, owner, addr(owner), &tag, Work::Reading);
+                let (c, mut r, cid) = if !continuous && wire && h==19 && owner<=14 {
+                    wire_pair(usize::from(owner-12), &id, now, owner)
+                } else {
+                    commit_and_reveal(now, 1., &id, if hosted { relay } else { owner }, addr(owner), &tag, Work::Reading, h + 1)
+                };
+                if hosted {
+                    r.sender_address = addr(relay);
+                    r.outputs[0].address = addr(41).to_hex();
+                    r.set_id();
+                    assert!(wrfcoin_shared_protocol::weather::pressure_profile::valid(
+                        &r.parse_reveal_payload().unwrap(), h + 1,
+                    ));
+                }
                 txs.push(c);
                 queue.push(r);
                 for j in [30, 31, 32]
@@ -436,7 +687,7 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
                     queue.push(attestation(
                         &cid,
                         &(key(j), test_public(j)),
-                        now + 14400,
+                        now + cadence,
                         &format!("{tag}-{j}"),
                     ));
                 }
@@ -475,10 +726,121 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
             .collect::<Vec<_>>();
         let station = l.spent(EmissionRole::Contribution);
         let ceiling = l.partition().slice(EmissionRole::Contribution);
+        if std::env::var_os("WRFCOIN_UNBOUND_PROFILE_CHILD").is_some() && h == 20 {
+            assert_eq!(station, 0, "unbound signed work paid a station");
+            assert!(!block.transactions.iter().any(|tx| tx.tx_type == TransactionType::ContributionReveal));
+            assert_eq!(s.in_existence, 0);
+            return;
+        }
+        if physical && h >= 3 {
+            let relay = state.station_submitter(&format!("pws-{:016x}", 42)).unwrap();
+            assert_eq!(relay.pubkey, test_public(40));
+        }
+        if physical && !continuous && h == 20 {
+            let mut seen = 0;
+            for reveal in block.transactions.iter().filter_map(Transaction::parse_reveal_payload) {
+                let actual = crate::routes::transactions::receipt_in_block(&block, &reveal.commit_id);
+                assert!(actual.is_some());
+                assert_eq!(actual, reveal.compute_receipt);
+                seen += 1;
+            }
+            assert_eq!(seen, 15);
+            if wire {
+                let examples: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+                    "../../../../../shared-protocol/tests/common/observation-wire.json"
+                )).unwrap();
+                ProofOfPublishing::verify_launch_state_invariants(&follower, &block)
+                    .expect("wire observations with quorum must replay");
+                for (item,owner) in examples.iter().zip([12,13,14]) {
+                    let cid=item["commit"]["commit_id"].as_str().unwrap();
+                    let mut without_votes = block.clone();
+                    let count = without_votes.transactions.len();
+                    without_votes.transactions.retain(|tx| {
+                        !tx.parse_oracle_attestation_payload().is_some_and(|a| a.commit_id == cid)
+                    });
+                    assert_eq!(without_votes.transactions.len() + 2, count);
+                    let error = ProofOfPublishing::verify_launch_state_invariants(&follower, &without_votes)
+                        .expect_err("no native payment when its votes are absent");
+                    assert!(error.to_string().contains("SP_CONS_INV_REAL_REVEAL_NO_QUORUM"));
+                    let earned=state.contribution_reward_records.get(cid).expect("wire credit");
+                    assert!(state.finalized_contribution_rewards.contains(cid),"unfinalized wire {owner}");
+                    assert_eq!(earned.address,addr(owner));
+                    assert!(earned.amount.0>=6000,"no spendable wire payment for {owner}");
+                    println!("SYNTHETIC_WIRE_CREDIT {} {}", item["lane"], earned.amount.0);
+                    assert_eq!(state.get_account(&addr(owner)).unwrap().spendable_balance.0, earned.amount.0);
+                }
+            }
+            assert!(crate::routes::transactions::receipt_in_block(&block, "unrelated").is_none());
+        }
+        if physical && h >= 20 {
+            assert!(bal[3] > 0, "registered physical owner must earn");
+            for other in [addr(40), addr(41)] {
+                assert_eq!(state.get_account(&other).map_or(0, |a| a.balance.0), 0);
+            }
+        }
         assert_eq!(s.in_existence, bal.iter().sum::<u128>());
-        assert_eq!(s.burned, 0);
-        if let Some(work) = practice {
+        if physical && !continuous && h >= 21 {
+            assert_eq!(s.burned, if wire {15_000} else {5_000});
+            if wire {
+                for (owner, receiver) in [(13,44),(14,45)] {
+                    let balance = |state: &wrfcoin_shared_protocol::blockchain::state::State, n|
+                        state.get_account(&addr(n)).map_or(0, |a| a.spendable_balance.0);
+                    assert_eq!(balance(state, receiver), 1000);
+                    if h==21 {
+                        assert_eq!(balance(state, owner)+6000,balance(&follower.state,owner));
+                    }
+                }
+                assert_eq!(state.get_account(&addr(43)).map_or(0, |a| a.balance.0),0);
+            }
+            assert_eq!(state.get_account(&addr(42)).unwrap().spendable_balance.0, 1_000);
+            if h == 21 {
+                let opening = follower.state.get_account(&addr(12)).unwrap().spendable_balance.0;
+                assert_eq!(state.get_account(&addr(12)).unwrap().spendable_balance.0 + 6_000, opening);
+            }
+        } else if weather_gap {
+            let spends = [21, 31, 41].into_iter().filter(|&n| n<=h).count() as u128;
+            assert_eq!(s.burned, 5_000 * spends);
+            if let Some((sender, receiver)) = weather_gap::spend(h) {
+                let opening = follower.state.get_account(&addr(sender)).unwrap().spendable_balance.0;
+                assert_eq!(state.get_account(&addr(sender)).unwrap().spendable_balance.0 + 6_000, opening);
+                assert_eq!(state.get_account(&addr(receiver)).unwrap().spendable_balance.0, 1_000);
+            }
+            if h==20 { outage_opening = Some(s.minted); }
+        } else {
+            assert_eq!(s.burned, 0);
+        }
+        if continuous {
+            if h<5 {
+                assert_eq!(s.minted,0);
+            } else if weather_gap && (21..=50).contains(&h) {
+                assert_eq!(s.minted, outage_opening.unwrap());
+                assert_eq!(station,0);
+                assert!(block.transactions.iter().all(|t| t.parse_reveal_payload().is_none()));
+            } else {
+                let openings: Vec<_> = block.transactions.iter()
+                    .filter_map(Transaction::parse_reveal_payload).collect();
+                assert_eq!(openings.len(),1,"height {h}");
+                let commit_id = &openings[0].commit_id;
+                let owner = addr(12 + ((h - 5) % 3) as u8);
+                let record = state.contribution_reward_records.get(commit_id).expect("credit for current reading");
+                assert!(state.finalized_contribution_rewards.contains(commit_id), "quorum missing at {h}");
+                assert_eq!(record.address,owner);
+                assert!(record.amount.0 > 0, "zero credit at {h}");
+                assert_eq!(station,record.amount.0);
+                let before = follower.state.get_account(&owner).map_or(0,|a|a.earned_balance_total.0);
+                let after = state.get_account(&owner).unwrap().earned_balance_total.0;
+                assert_eq!(after - before,record.amount.0);
+                assert!(paid.insert(commit_id.clone()));
+            }
+        } else if let Some(work) = practice {
             work.check_block(&pop, state, &block, &follower, &accounts);
+        } else if extended && h > 22 {
+            let paid = matches!(h, 2_001 | 2_003 | 2_999 | 3_001);
+            assert_eq!(station > 0, paid, "physical observation at {h}");
+            if paid {
+                let before = follower.state.get_account(&addr(12)).unwrap().spendable_balance.0;
+                assert_eq!(state.get_account(&addr(12)).unwrap().spendable_balance.0, before + station);
+            }
         } else if h < 20 || h % 2 == 1 {
             assert_eq!(station, 0);
         } else if h % 4 == 0 {
@@ -493,10 +855,10 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
                 "height {h}"
             );
         }
-        if h < 20 {
+        if !continuous && h < 20 {
             assert_eq!(s.minted, 0);
         }
-        if h == 20 && practice.is_none() {
+        if !continuous && h == 20 && practice.is_none() {
             assert!(bal[3..18].iter().all(|b| *b > 0));
         }
         println!(
@@ -512,7 +874,7 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
             state.outstanding_node_reserves(),
             bal
         );
-        if h == 17 || h == 18 {
+        if !continuous && (h == 17 || h == 18) {
             assert_eq!(
                 block.metadata["useful_work_liveness_fallback"],
                 "empty_liveness"
@@ -562,6 +924,8 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
         }
         assert_eq!(wal.state_root, state.state_root);
         assert_eq!(wal.mainnet_supply(), state.mainnet_supply());
+        assert!(wal.station_scaled_settlement() && state.station_scaled_settlement());
+        assert_eq!(wal.genesis_emission_chain_id(), Some("111"));
         if practice.is_some() && h >= 19 {
             assert!(verify.producer_metadata_mismatches(&follower.state, &block).is_empty());
         }
@@ -574,6 +938,25 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
             .take(11)
             .map(|b| b.timestamp.timestamp())
             .collect::<Vec<_>>();
+        if wire && h > 10 {
+            let (restored, fresh) = reopened.as_mut().expect("checkpoint ten was reopened");
+            assert_eq!(restored.tip, follower.tip);
+            assert_eq!(restored.state.state_root, follower.state.state_root);
+            assert!(restored.state.station_scaled_settlement());
+            fresh.sync_engine_from_state(&restored.state).unwrap();
+            fresh.set_verification_parent(&restored.state);
+            assert!(fresh.producer_metadata_mismatches(&restored.state, &block).is_empty(),
+                    "restored metadata at {h}");
+            assert!(fresh.verify_block_chained(
+                &block, &restored.tip, restored.state.oracle_registry().oracle_set(),
+                restored.state.oracle_quorum, &recent,
+            ).await.unwrap(), "restored full verification at {h}");
+            let mut copy = block.clone();
+            fresh.replay_received_block_for_test_support(restored, &mut copy).unwrap();
+            assert_eq!(state.state_root, restored.state.state_root);
+            assert_eq!(copy.calculate_hash(), block.calculate_hash());
+            assert_eq!(state.mainnet_supply(), restored.state.mainnet_supply());
+        }
         assert!(
             verify
                 .verify_block_chained(
@@ -597,8 +980,52 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
             .unwrap();
         }
         assert_eq!(state.state_root, follower.state.state_root);
+        assert!(follower.state.station_scaled_settlement());
+        if wire && h == 10 {
+            assert!(due);
+            let mut restored = follower.clone();
+            restored.state = storage.load_checkpoint_at(10).unwrap().expect("checkpoint bytes");
+            restored.state.recalculate_state_root();
+            assert_eq!(restored.state.state_root, follower.state.state_root);
+            let mut fresh = ProofOfPublishing::new(1, 10, 600_000, 1000);
+            fresh.set_clock(clock.clone());
+            reopened = Some((restored,fresh));
+        }
+        if physical && h == 1 {
+            let mut lost = wal.clone();
+            lost.genesis_emission_config = None;
+            assert!(lost.begin_node_service_block(2, *block.calculate_hash().as_bytes()).is_err());
+            lost.genesis_emission_config = wal.genesis_emission_config.clone();
+            lost.genesis_emission_config.as_mut().unwrap().policy = None;
+            assert!(lost.begin_node_service_block(2, *block.calculate_hash().as_bytes()).is_err());
+        }
+        if physical && h >= 20 {
+            for address in [addr(12), addr(40), addr(41), addr(42)] {
+                let spendable = |s: &wrfcoin_shared_protocol::blockchain::state::State|
+                    s.get_account(&address).map_or(0, |a| a.spendable_balance.0);
+                assert_eq!(spendable(state), spendable(&wal));
+                assert_eq!(spendable(state), spendable(&follower.state));
+            }
+        }
+        if let Some(trial) = votes.as_mut() {
+            storage = trial.verify(&follower, storage).await;
+            if matches!(h, 30|40|50|70|80|90|100) {
+                drop(storage);
+                storage = Storage::open(&db, interval).unwrap();
+                let persisted = storage.load_state().unwrap().expect("checkpoint and raw finality");
+                assert_eq!(persisted.height, h);
+                assert_eq!(persisted.finalized_height(), h);
+                assert_eq!(persisted.state.state_root, state.state_root);
+            }
+        }
         if practice.is_some() && h >= 19 {
             practice_forecast::check_replay(state, &follower.state, &wal, &accounts);
         }
+    }
+    if let Some(trial) = votes {
+        trial.finish();
+        assert_eq!(paid.len(),66,"30 silent heights, one credit at every other eligible height");
+    } else if continuous {
+        assert_eq!(paid.len(),96,"one distinct closing from 5 through 100");
     }
 }

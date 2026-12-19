@@ -171,6 +171,7 @@ fn direct_block_classifier_node_receipt_inactive_and_cap() {
     let pop = ProofOfPublishing::new(1, 60, 0, 100);
     let empty = FxHashSet::default();
     let ctx = BlockTxValidationCtx {
+        native_mainnet: false,
         height: f::bonds::A - 1,
         block_time: tx.timestamp.timestamp() as u64,
         check_quality: false,

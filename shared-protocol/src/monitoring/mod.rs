@@ -230,14 +230,8 @@ pub struct CoreMetrics {
     pub chain_reorg_depth: IntGauge,
     pub chain_reorg_total: IntCounter,
     pub chain_finalized_height: IntGauge,
-    /// 0/1 gauge indicating whether *any* BFT source has emitted a
-    /// [`FinalitySignal`](crate::consensus::finality::FinalitySignal) on this
-    /// node since boot (#1388). `wrfcoin_chain_finalized_height` falls back to
-    /// the probabilistic floor `tip - MAX_REORG_DEPTH` when the BFT guard is
-    /// inert, so on its own it cannot distinguish "BFT fired and advanced
-    /// finality" from "BFT never fired and we're just showing a rolling
-    /// window." This gauge exposes the distinction so alert rules can detect
-    /// nodes where BFT has silently never activated.
+    /// A raw BFT position has been established, either by restoration
+    /// or by accepting a new certificate. This latch cannot prove progress.
     pub bft_finality_active: IntGauge,
     /// Raw BFT-only finalized height — never clamped to the probabilistic
     /// floor (#1399). Zero until the first FinalitySignal arrives. Unlike
@@ -245,7 +239,7 @@ pub struct CoreMetrics {
     /// has actually advanced finality, not just the probabilistic fallback.
     pub bft_finalized_height: IntGauge,
     /// Unix timestamp (seconds) of the most recent BFT-finalized height
-    /// advance (#1399). Zero until the first FinalitySignal arrives. Pair
+    /// advance in this process. A restored position leaves this zero. Pair
     /// with `time() - wrfcoin_chain_bft_last_advance_timestamp_seconds > 600`
     /// to page on stalled BFT finality even when the gauge has a non-zero
     /// value (e.g. BFT fired once then went silent).
@@ -550,24 +544,21 @@ impl CoreMetrics {
 
         let bft_finality_active = IntGauge::new(
             "wrfcoin_chain_bft_finality_active",
-            "1 if a BFT finality source has emitted at least one FinalitySignal \
-             on this node since boot; 0 otherwise. Distinguishes a live BFT \
-             guard from the probabilistic (tip - MAX_REORG_DEPTH) fallback \
-             shown by wrfcoin_chain_finalized_height (#1388).",
+            "1 after restoring a raw BFT height or accepting a fresh advance. \
+             Check the raw height over time for progress.",
         )
         .expect("metric creation failed");
         let bft_finalized_height = IntGauge::new(
             "wrfcoin_chain_bft_finalized_height",
             "BFT-only finalized block height — never clamped to the probabilistic \
-             floor (tip - MAX_REORG_DEPTH). Zero until the first FinalitySignal \
-             arrives. Use alongside wrfcoin_chain_finalized_height to distinguish \
-             a live BFT gadget from the probabilistic fallback (#1399).",
+             floor (tip - MAX_REORG_DEPTH). Includes a restored position. \
+             Zero when no position is available.",
         )
         .expect("metric creation failed");
         let bft_last_advance_timestamp = IntGauge::new(
             "wrfcoin_chain_bft_last_advance_timestamp_seconds",
             "Unix timestamp (seconds) of the last time the BFT-finalized height \
-             advanced. Zero until the first FinalitySignal arrives. Alert via \
+             advanced in this process. Zero on restore until a fresh advance. Alert via \
              `time() - wrfcoin_chain_bft_last_advance_timestamp_seconds > 600` \
              to detect stalled BFT even when the height gauge has a value (#1399).",
         )
@@ -867,6 +858,15 @@ impl CoreMetrics {
     /// Latches at 1; subsequent calls are no-ops.
     pub fn mark_bft_finality_active(&self) {
         self.bft_finality_active.set(1);
+    }
+
+    /// Use only during startup before the signal consumer is started.
+    /// A persisted guard does not reveal when finality last advanced.
+    pub fn restore_bft_height(&self, height: u64) {
+        if height > 0 {
+            self.bft_finalized_height.set(height as i64);
+            self.mark_bft_finality_active();
+        }
     }
 
     /// Record a BFT-finalized height advance (#1399). Updates the raw BFT
@@ -1425,6 +1425,22 @@ mod tests {
             1,
             "mark_bft_finality_active must latch idempotently at 1"
         );
+    }
+
+    #[test]
+    fn restored_bft_height_is_not_a_live_advance() {
+        let metrics = CoreMetrics::new();
+        metrics.restore_bft_height(0);
+        assert_eq!(metrics.bft_finality_active.get(), 0);
+        assert_eq!(metrics.bft_finalized_height.get(), 0);
+        assert_eq!(metrics.bft_last_advance_timestamp.get(), 0);
+        metrics.restore_bft_height(503);
+        assert_eq!(metrics.bft_finality_active.get(), 1);
+        assert_eq!(metrics.bft_finalized_height.get(), 503);
+        assert_eq!(metrics.bft_last_advance_timestamp.get(), 0);
+        metrics.record_bft_advance(504);
+        assert_eq!(metrics.bft_finalized_height.get(), 504);
+        assert!(metrics.bft_last_advance_timestamp.get() > 0);
     }
 
     #[test]

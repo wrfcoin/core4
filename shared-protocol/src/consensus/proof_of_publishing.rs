@@ -1,7 +1,7 @@
 use crate::blockchain::block::{Block, STATE_ROOT_METADATA_KEY};
 use crate::blockchain::chain::Blockchain;
 use crate::crypto::chain_binding::{ConsensusFeature, SigningProtocolVersion, feature_active, protocol_version_at};
-use crate::oracle::attestation::{AttesterAllocation, AttesterSettlementRecord};
+use crate::oracle::attestation::{AttesterAllocation, AttesterSettlementRecord, ConfidenceRule};
 use crate::blockchain::state::{
     AuditEventKind, AuditEventRecord, ContributionRewardRecord, ContributorClass,
     MultidomainRewardPolicy, PopLivenessPolicy, QualityPolicyEventRecord, QualityPolicyEventType,
@@ -587,6 +587,13 @@ pub const STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT: u64 = 3_000;
 /// `FxHashMap<String, f64>` parser remains byte-for-byte authoritative for
 /// replay of the existing testnet history.
 pub const RICH_AMBIENT_REWARD_ACTIVATION_HEIGHT: u64 = STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT;
+
+/// The persisted native policy selects the registered owner from block one.
+/// Keep the mixed-data parser and oracle quorum fence coupled to that policy.
+/// All existing networks retain their historical height and block bytes.
+fn rich_observation_rules(height: u64, native_mainnet: bool) -> bool {
+    native_mainnet || height >= RICH_AMBIENT_REWARD_ACTIVATION_HEIGHT
+}
 
 /// Empty-liveness blocks earn 1/10 of the normal coinbase (10%).
 /// Keeps the chain advancing but makes empty blocks economically inferior to real work.
@@ -2332,6 +2339,8 @@ fn selective_disclosure_is_valid(
 /// [`ProofOfPublishing::classify_block_transaction`] identical inputs, so a
 /// produced block can never trip a gate a syncing peer enforces (#1730).
 struct BlockTxValidationCtx<'a> {
+    /// Derived from the immutable 111/mainnet genesis policy, including on replay.
+    native_mainnet: bool,
     /// Height of the block being validated.
     height: u64,
     /// Block timestamp (unix seconds) used for the submission-timing window.
@@ -3842,6 +3851,7 @@ impl ProofOfPublishing {
         } else {
             chain.state.genesis_emission_config.clone()
         };
+        let native_mainnet = genesis_emission_config.as_ref().is_some_and(|c| c.uses_headroom());
         // Clamp the coinbase to the remaining supply headroom (#2485).
         //
         // The contributor-reward path already does this (`reward_budget ...
@@ -4135,6 +4145,7 @@ impl ProofOfPublishing {
                 Vec::new()
             };
             let ctx = BlockTxValidationCtx {
+                native_mainnet,
                 height: next_height,
                 block_time: block_creation_secs,
                 check_quality,
@@ -4217,7 +4228,7 @@ impl ProofOfPublishing {
         // filter so an attestation dropped by the shared verifier cannot be
         // counted optimistically.
         let deferred_real_reveal_count =
-            if next_height >= RICH_AMBIENT_REWARD_ACTIVATION_HEIGHT {
+            if rich_observation_rules(next_height, native_mainnet) {
                 self.defer_real_contribution_groups_without_quorum(
                     &chain.state,
                     next_height,
@@ -4326,7 +4337,7 @@ impl ProofOfPublishing {
 
         // Calculate the publishing score for this block after stale/invalid entries have been
         // removed so the metadata matches the final candidate block.
-        let publishing_score = self.calculate_block_publishing_score(&transactions, next_height);
+        let publishing_score = self.calculate_publishing_score_for_policy(&transactions, next_height, native_mainnet);
 
         // Create a new block, then override the timestamp with the value captured above so
         // that the filter reference time and the block header agree exactly.
@@ -4376,7 +4387,7 @@ impl ProofOfPublishing {
         // hash-bearing, so writing a zero before the activation height would make an
         // upgraded producer build a different block from the legacy binary
         // even though the fence itself is intentionally inactive.
-        if next_height >= RICH_AMBIENT_REWARD_ACTIVATION_HEIGHT {
+        if rich_observation_rules(next_height, native_mainnet) {
             block.metadata.insert(
                 "pop_deferred_real_contribution_reveals".to_string(),
                 deferred_real_reveal_count.to_string(),
@@ -4841,6 +4852,18 @@ impl ProofOfPublishing {
         transactions: &[Transaction],
         height: u64,
     ) -> u64 {
+        self.calculate_publishing_score_for_policy(transactions, height, false)
+    }
+
+    /// The native path must derive its policy from the canonical block-one
+    /// configuration on both block assembly and full verification.
+    #[allow(clippy::excessive_nesting)]
+    pub fn calculate_publishing_score_for_policy(
+        &self,
+        transactions: &[Transaction],
+        height: u64,
+        native_mainnet: bool,
+    ) -> u64 {
         let mut min_score: Option<u64> = None;
 
         let reveal_quality_scores = self.collect_reveal_quality_scores(transactions);
@@ -4894,7 +4917,7 @@ impl ProofOfPublishing {
                                 .and_then(|s| s.as_ref()),
                         );
                         let quality_eval = self.evaluate_data_quality(quality_score.as_ref(), None);
-                        let raw = self.score_data_collection(tx, height);
+                        let raw = self.score_collection_for_policy(tx, height, native_mainnet);
                         let mult = Self::quantize_f64(quality_eval.scoring_multiplier);
                         // Saturating: `raw` is a (now-saturating) score output,
                         // so this product stays bounded even if a future
@@ -5444,6 +5467,7 @@ impl ProofOfPublishing {
         // quorum on an attestation-only block. Mainnet must see actual
         // credits first. Unpaid crossings expire at finalization.
         let proportional = state.station_scaled_settlement();
+        let confidence_rule = ConfidenceRule::for_policy(block.height, proportional);
         let attester_settlement_transitions = if proportional {
             Vec::new()
         } else {
@@ -5702,7 +5726,7 @@ impl ProofOfPublishing {
                     continue;
                 },
             };
-            let contribution_score_mu = self.score_data_collection(tx, block.height);
+            let contribution_score_mu = self.score_collection_for_policy(tx, block.height, proportional);
             let contribution_score = contribution_score_mu as f64 / SCORE_PRECISION as f64;
             // Height-gated (owner ruling on the average_confidence finding):
             // integer/mu-domain averaging from the ownership-binding height,
@@ -5710,7 +5734,7 @@ impl ProofOfPublishing {
             let oracle_quality = reward_state
                 .attestations
                 .get(&commit_id)
-                .map(|s| s.average_confidence_at_height(block.height))
+                .map(|s| s.average_confidence_at_height(confidence_rule))
                 .unwrap_or(1.0);
             let contributor_class = reward_state.contributor_class_for_reveal(&reveal_payload);
             match contributor_class {
@@ -6089,7 +6113,7 @@ impl ProofOfPublishing {
             let oracle_quality = reward_state
                 .attestations
                 .get(&commit_id)
-                .map(|s| s.average_confidence_at_height(block.height))
+                .map(|s| s.average_confidence_at_height(confidence_rule))
                 .unwrap_or(1.0);
 
             let (forecast_skill, has_valid_receipt, receipt_oracle_id, receipt_score_bps) =
@@ -7445,7 +7469,7 @@ impl ProofOfPublishing {
         // replay-safe activation boundary with real Ambient rewards. Applying
         // it to historical blocks would make upgraded IBD nodes reject the
         // already-finalized pre-fence chain.
-        if block.height < RICH_AMBIENT_REWARD_ACTIVATION_HEIGHT {
+        if !rich_observation_rules(block.height, replay_state.station_scaled_settlement()) {
             return Ok(());
         }
 
@@ -7551,7 +7575,8 @@ impl ProofOfPublishing {
     /// Who a `ContributionReveal`'s decision applies to, in the producer's
     /// order: #2460 provenance eligibility (read from `state.pending_reveals`),
     /// then the #3347 inactive-station refusal, then the #2743 payee (the
-    /// registered owner from `STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT`,
+    /// registered owner throughout native Mainnet and from
+    /// `STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT` on legacy networks,
     /// `0x`/`wrf` prefixes accepted; the legacy first-output/sender rule
     /// below it). `state` is the producer's pre-reward state for the block.
     pub fn reveal_recipient(
@@ -7642,8 +7667,9 @@ impl ProofOfPublishing {
     /// the same height, so the field this routes money by is verified, not
     /// merely attested.
     ///
-    /// Below the activation height the legacy first-output/sender resolution
-    /// applies unchanged — that branch is what keeps the already-paid reward
+    /// Native Mainnet uses the registered owner from genesis, identified by
+    /// its persisted block-one policy. Below the activation height on older
+    /// chains the legacy first-output/sender resolution applies unchanged — that branch is what keeps the already-paid reward
     /// records (blocks 716, 851) replaying byte-identically.
     ///
     /// `Err` carries a refusal reason: a Real station whose registered
@@ -7667,7 +7693,9 @@ impl ProofOfPublishing {
         station_id: &str,
         tx: &Transaction,
     ) -> std::result::Result<Address, String> {
-        if block_height < STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT {
+        if block_height < STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT
+            && !reward_state.station_scaled_settlement()
+        {
             let legacy = tx
                 .outputs
                 .first()
@@ -7828,8 +7856,13 @@ impl ProofOfPublishing {
 
     /// Score a data collection transaction at its containing block height
     /// (returns fixed-point u64).
+    #[cfg(test)]
     fn score_data_collection(&self, tx: &Transaction, block_height: u64) -> u64 {
-        let Some(metrics) = self.extract_collection_metrics(tx, block_height) else {
+        self.score_collection_for_policy(tx, block_height, false)
+    }
+
+    fn score_collection_for_policy(&self, tx: &Transaction, block_height: u64, native_mainnet: bool) -> u64 {
+        let Some(metrics) = self.extract_collection_metrics(tx, block_height, native_mainnet) else {
             return 0;
         };
 
@@ -8177,8 +8210,9 @@ impl ProofOfPublishing {
         &self,
         tx: &Transaction,
         block_height: u64,
+        native_mainnet: bool,
     ) -> Option<FxHashMap<String, f64>> { // determinism-ok: score factors are quantized; region uses Rust's deterministic saturating float-to-u32 cast before integer-only consensus arithmetic
-        if block_height < RICH_AMBIENT_REWARD_ACTIVATION_HEIGHT {
+        if !rich_observation_rules(block_height, native_mainnet) {
             return self.extract_metrics(tx);
         }
 
@@ -9116,7 +9150,10 @@ impl ProofOfPublishing {
         // This must happen BEFORE the liveness decision so the liveness
         // branch uses the calculated (trustworthy) score, not the claimed one.
         let calculated_score =
-            self.calculate_block_publishing_score(&block.transactions, block.height);
+            self.calculate_publishing_score_for_policy(
+                &block.transactions, block.height,
+                verification_config.as_ref().is_some_and(|c| c.uses_headroom()),
+            );
 
         if calculated_score != publishing_score {
             warn!(
@@ -9426,6 +9463,12 @@ impl ProofOfPublishing {
         // identical per-tx verdict — closing the producer/sync validation
         // asymmetry class (#1730).
         let ctx = BlockTxValidationCtx {
+            native_mainnet: if block.height == 1 {
+                crate::crypto::chain_binding::GenesisEmissionConfig::from_block(block)
+                    .is_some_and(|c| c.uses_headroom())
+            } else {
+                self.verification_genesis.as_ref().is_some_and(|c| c.uses_headroom())
+            },
             height: block.height,
             block_time,
             check_quality,
@@ -10398,6 +10441,15 @@ impl ProofOfPublishing {
             }
         }
 
+        // The same guard runs on producer selection and full block verification.
+        // A fee cannot substitute for an observation-specific result on 111.
+        if ctx.native_mainnet && tx.tx_type == TransactionType::ContributionReveal
+            && !tx.parse_reveal_payload().is_some_and(|p|
+                crate::weather::pressure_profile::valid(&p, ctx.height))
+        {
+            return Some("invalid Mainnet pressure profile receipt".into());
+        }
+
         // ── 4. Compute fee / receipt validation ───────────────────────────
         if ctx.check_compute_fee
             && matches!(
@@ -10412,7 +10464,9 @@ impl ProofOfPublishing {
             // Dynamic work_factor: scales inversely with block time (#821).
             // The genesis-time floor is the env-overridable `min_work_factor_floor`
             // so producer + validator stay symmetric (#1487).
-            let min_wf = if ctx.height >= DYNAMIC_WORK_FACTOR_ACTIVATION_HEIGHT {
+            let min_wf = if ctx.native_mainnet {
+                crate::weather::pressure_profile::required_factor(ctx.height)
+            } else if ctx.height >= DYNAMIC_WORK_FACTOR_ACTIVATION_HEIGHT {
                 effective_min_work_factor(ctx.height)
             } else {
                 min_work_factor_floor()
@@ -11759,6 +11813,12 @@ mod tests {
         );
         assert_eq!(pop.score_data_collection(&reveal, 2_999), 0, "h2999 keeps the legacy rule");
         assert_eq!(pop.score_data_collection(&reveal, 3_000), 3 * SCORE_PRECISION, "h3000 activates");
+        for height in [2, 20, 2_999, 3_000] {
+            assert_eq!(pop.score_collection_for_policy(&reveal, height, true),
+                       3 * SCORE_PRECISION, "111 scores the unchanged weather payload");
+            assert_eq!(pop.score_collection_for_policy(&reveal, height, false),
+                       if height < 3000 { 0 } else { 3 * SCORE_PRECISION });
+        }
     }
 
     #[test]
@@ -12233,6 +12293,38 @@ mod tests {
         let hashed = ProofOfPublishing::resolve_legacy_recipient_address(&tx.outputs[0].address, &tx.sender_address);
         assert_ne!(hashed, Address([0; 20]));
         assert_eq!(ProofOfPublishing::streak_recipient_for_reveal(&chain.state, 10, &tx, &payload), Some(hashed));
+    }
+
+    /// The collector, transaction output and owner are distinct. Only the
+    /// historical chains may select the output before the binding height.
+    #[test]
+    fn mainnet_station_owner_from_first_payment_through_binding_boundary() {
+        for height in [2, 20, 2_001, 2_002, 2_999, 3_000, 3_001] {
+            for (chain_id, network) in [("777", "testnet"), ("888", "testnet"), ("111", "mainnet")] {
+                let (mut chain, block) = streak_recipient_fixture(height, 0.95);
+                reward_policy_fixture(&mut chain.state, chain_id, network);
+                ProofOfPublishing::apply_launch_state_transitions_on_state(&mut chain.state, &block).unwrap();
+                let mut tx = block.transactions.iter()
+                    .find(|t| t.tx_type == TransactionType::ContributionReveal).unwrap().clone();
+                let payload = tx.parse_reveal_payload().unwrap();
+                tx.sender_address = addr(0x60);
+                tx.set_id();
+                let bound = chain_id == "111" || height >= 3_000;
+                let want = if bound { addr(0x51) } else { addr(0x5e) };
+                let decide = |state: &State| ProofOfPublishing::streak_recipient_for_reveal(
+                    state, height, &tx, &payload,
+                );
+                assert_eq!(decide(&chain.state), Some(want), "{chain_id} h{height}");
+                let station = &payload.station_id;
+                let mut updated = chain.state.station_registry.get(station).unwrap().clone();
+                updated.owner_address = addr(0x52).to_string();
+                chain.state.station_registry.upsert(updated.clone()).unwrap();
+                assert_eq!(decide(&chain.state), Some(if bound { addr(0x52) } else { want }));
+                updated.owner_address = "invalid".into();
+                chain.state.station_registry.upsert(updated).unwrap();
+                assert_eq!(decide(&chain.state), (!bound).then_some(want));
+            }
+        }
     }
 
     /// Producer regression: the reward decisions, streak entries and state root
@@ -19266,6 +19358,7 @@ mod tests {
 
         let empty_ids: FxHashSet<String> = FxHashSet::default();
         let ctx = BlockTxValidationCtx {
+            native_mainnet: false,
             height,
             block_time: clean.timestamp.timestamp() as u64,
             check_quality: false,
@@ -20242,6 +20335,7 @@ mod tests {
         //    the coinbase — using the SAME shared per-tx validator.
         let empty_ids: FxHashSet<String> = FxHashSet::default();
         let ctx = BlockTxValidationCtx {
+            native_mainnet: false,
             height,
             block_time: block.timestamp.timestamp() as u64,
             check_quality: height
@@ -26178,6 +26272,7 @@ mod tests {
         let pop = ProofOfPublishing::new(1, 60, 0, 10);
         let empty_ids: FxHashSet<String> = FxHashSet::default();
         let ctx = BlockTxValidationCtx {
+            native_mainnet: false,
             height: 1,
             block_time: txs[0].timestamp.timestamp() as u64,
             check_quality: false,
@@ -28513,7 +28608,7 @@ pub fn transaction(
         let mut block = Block::new(1, Hash::default(), vec![tx.clone()], 1, 2);
         assert!(!pop.verify_block_transactions_fused(&block, 1).unwrap(), "SP_NODE_BOND_INACTIVE must reject a carried lifecycle tx");
         let empty = FxHashSet::default();
-        let ctx = BlockTxValidationCtx { height:2, block_time:tx.timestamp.timestamp() as u64, check_quality:false, check_privacy:false, check_compute_fee:false, check_disclosure:false, check_tx_signatures:false, low_quality_quorum_commit_ids:&empty, selective_disclosure_verifier_keys:&[] };
+        let ctx = BlockTxValidationCtx { native_mainnet:false, height:2, block_time:tx.timestamp.timestamp() as u64, check_quality:false, check_privacy:false, check_compute_fee:false, check_disclosure:false, check_tx_signatures:false, low_quality_quorum_commit_ids:&empty, selective_disclosure_verifier_keys:&[] };
         assert_eq!(pop.classify_block_transaction(&ctx, &tx, 0, &mut BlockTxValidationAccumulators::default()).as_deref(), Some("SP_NODE_BOND_INACTIVE"));
         block.height = 3;
         block.transactions = vec![tx.clone(); MAX_NODE_BOND_LIFECYCLE_TXS_PER_BLOCK];
@@ -28584,6 +28679,7 @@ mod device_submission_limit_3565 {
     fn refusals(pop: &ProofOfPublishing, height: u64, txs: &[Transaction]) -> Vec<Option<String>> {
         let empty = FxHashSet::default();
         let ctx = BlockTxValidationCtx {
+            native_mainnet: false,
             height,
             block_time: chrono::Utc::now().timestamp() as u64,
             check_quality: false,
@@ -28596,6 +28692,50 @@ mod device_submission_limit_3565 {
         };
         let mut acc = BlockTxValidationAccumulators::default();
         txs.iter().enumerate().map(|(i, tx)| pop.classify_block_transaction(&ctx, tx, i + 1, &mut acc)).collect()
+    }
+
+    #[test]
+    fn native_pressure_guard_follows_block_one_and_restored_policy_only() {
+        use crate::crypto::chain_binding::GenesisEmissionConfig;
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/common/pressure-profile.json"
+        )).unwrap();
+        let mut payload: RevealPayload = serde_json::from_value(fixture["reveal"].clone()).unwrap();
+        let tx_at = |p: &RevealPayload| {
+            let mut tx = reveal(&p.station_id, &p.nonce, TransactionType::ContributionReveal);
+            tx.timestamp = chrono::DateTime::from_timestamp(p.timestamp, 0).unwrap();
+            tx.data = Some(serde_json::to_string(p).unwrap());
+            tx.set_id();
+            tx
+        };
+        let signed = tx_at(&payload);
+        payload.compute_receipt = None;
+        let missing = tx_at(&payload);
+        // The same positive fee and opening are presented to each state.
+        assert!(missing.fee > 0);
+        for (chain, network, native) in [
+            ("111", "mainnet", true), ("888", "testnet", false), ("777", "testnet", false)
+        ] {
+            let mut genesis = Block::new(3, Hash::default(), vec![], 1, 1);
+            genesis.metadata.insert("chain_id".into(), chain.into());
+            genesis.metadata.insert("network_id".into(), network.into());
+            let config = GenesisEmissionConfig::from_block(&genesis).unwrap();
+            let restored = bincode::deserialize(&bincode::serialize(&config).unwrap()).unwrap();
+            for recorded in [config, restored] {
+                let mut state = State::new();
+                state.genesis_emission_config = Some(recorded);
+                state.supply_baseline_initialized = true;
+                assert_eq!(state.station_scaled_settlement(), native);
+                let mut engine = ProofOfPublishing::new(1, 60, 0, 10);
+                engine.set_verification_parent(&state);
+                for (tx, accepted) in [(&signed, true), (&missing, !native)] {
+                    let mut b = Block::new(3, Hash::default(), vec![tx.clone()], 1, 2);
+                    b.timestamp = tx.timestamp;
+                    b.height = 2;
+                    assert_eq!(engine.verify_block_transactions_fused(&b, 1).unwrap(), accepted, "{chain}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -29263,6 +29403,7 @@ mod forecast_late_score_block_guards {
     fn classify(pop: &ProofOfPublishing, height: u64, txs: &[Transaction]) -> Vec<Option<String>> {
         let empty = FxHashSet::default();
         let ctx = BlockTxValidationCtx {
+            native_mainnet: false,
             height,
             block_time: txs.first().map_or(0, |tx| tx.timestamp.timestamp() as u64),
             check_quality: false,

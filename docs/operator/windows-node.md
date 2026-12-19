@@ -10,14 +10,15 @@ and an internet connection. No administrator rights are needed.
 
 ## Install
 
+**Windows downloads paused pending release review.** Do not install or upgrade while this notice is in force. Keep your existing data and backups private.
+
 1. Download `wrfcoin-node-<version>-windows-x86_64-setup.exe` and its `SHA256SUMS`
    into the same folder, from [wrfcoin.com/downloads](https://wrfcoin.com/downloads)
    or the [releases page](https://github.com/wrfcoin/core4/releases). Check the file
    before you run it: open PowerShell in that folder and paste
    [the download check](#check-the-download).
-2. Run the installer. **It is not code-signed yet**, so Windows SmartScreen may show
-   "Windows protected your PC". If the hash matched, click **More info**, then
-   **Run anyway**. See [If Windows warns you](#if-windows-warns-you).
+2. Only proceed with a cleared release. Stop on any Windows protection warning and follow
+   [the safety guidance](#if-windows-warns-you).
 3. Click through the wizard. You can tick "Start the WRFCoin node when I sign in to
    Windows" (off by default). On the last page, leave "Start the WRFCoin node now"
    ticked.
@@ -47,22 +48,13 @@ its output with `SHA256SUMS` by eye.
 
 ### If Windows warns you
 
-The installer is not code-signed yet, so SmartScreen may warn and Microsoft
-Defender may flag it. Defender has flagged previews as
-`Trojan:Win32/Bearfoos.A!ml`, an automated detection that we believe is a false
-alarm. A matching SHA-256 proves you have the exact file we published. It does
-not prove the file is harmless, so whether to run it is your call.
+A matching SHA-256 establishes file identity only. Stop if protection software
+flags the download or blocks checking the file. Leave quarantined items in place.
+Keep protection enabled. Do not add exclusions or restore the file.
 
-If Defender quarantines or removes the installer:
-
-1. Leave it in quarantine. **Do not add an antivirus exclusion and do not turn
-   Defender off.**
-2. Update Defender (Windows Security → Virus & threat protection → Protection
-   updates → **Check for updates**), download the installer again and check its
-   hash.
-3. If Defender still flags it, stop and wait for a newer build. You can tell us
-   at [testnet support](https://github.com/wrfcoin/testnet-support/issues), with
-   the detection name and the file's SHA-256.
+Check [Windows Security protection history](https://support.microsoft.com/en-us/windows/security/windows-security/protection-history-in-the-windows-security-app).
+If a threat remains active, use the recommended protection actions and seek help
+from a trusted security professional. Keep backups, keys and personal details private.
 
 ## Start and stop
 
@@ -708,8 +700,7 @@ the auto-start check logs which setting is missing and does not start.
 - **Update notice.** The node does not yet tell you when a newer version exists;
   use **Check for updates**. A later version can learn the newest version from
   the seed over P2P.
-- **Code signing.** The installer and `launch_api.exe` are unsigned, hence the
-  SmartScreen warning and the Defender flag (see
+- **Code signing.** The installer and `launch_api.exe` are unsigned (see
   [If Windows warns you](#if-windows-warns-you)).
 - **Windows Service / tray icon.** The node runs in the background only while you
   are signed in, and there is no tray icon. A service would run it without a window and before sign-in; it needs

@@ -1,0 +1,40 @@
+{
+  "reveal": {
+    "station_id": "synthetic-pressure",
+    "nonce": "public-fixture",
+    "timestamp": 1800000000,
+    "contribution_type": "contribution",
+    "data": {
+      "humidity_pct": 0,
+      "pressure_hpa": 1013.25,
+      "rainfall_mm": 0,
+      "temperature_c": 0,
+      "wind_mps": 0
+    },
+    "commit_id": "790a30758a1bb8a33eebe67f2be1491560dcbfef276fdaed774fcc19ca4289fe",
+    "compute_receipt": {
+      "task_id": "pressure-profile-v1",
+      "worker_id": "117a363ce33be3d716c649f9fb782c245b8a00953fc3b4e70fb914f982357a93",
+      "work_hash": "1c7a97823868ddc6f5ebf4f5cf5c09fc6247be9a97bf408000e1bad7c04fb1e5",
+      "work_factor": 1000,
+      "completed_at": 1800000001,
+      "nonce": "790a30758a1bb8a33eebe67f2be1491560dcbfef276fdaed774fcc19ca4289fe",
+      "signature": "de2b2dd20127f580780f68983454e8cd2ceb32b7f73e4cb077ae8911abd56f6903e4349a388a2e032fb20e7d2435f308b2f02d8bdbaae1a654ab8d0fdbfb9001"
+    }
+  },
+  "job": {
+    "task": "pressure-profile-v1",
+    "commit": "790a30758a1bb8a33eebe67f2be1491560dcbfef276fdaed774fcc19ca4289fe",
+    "pa": 101325,
+    "height": 100,
+    "factor": 1000
+  },
+  "result": {
+    "hash": "1c7a97823868ddc6f5ebf4f5cf5c09fc6247be9a97bf408000e1bad7c04fb1e5",
+    "microPa": [
+      100130766851,
+      95492939342,
+      89996560220
+    ]
+  }
+}

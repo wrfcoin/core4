@@ -267,10 +267,60 @@ pub async fn get_network_info(state: web::Data<AppState>) -> impl Responder {
         "local_peer_id": local_peer_id,
         "transfer_fee": transfer_fee,
     });
+    include_native_policy(&mut response, height, supply);
+    HttpResponse::Ok().json(response)
+}
+
+fn include_native_policy(
+    response: &mut serde_json::Value,
+    height: u64,
+    supply: Option<serde_json::Value>,
+) {
+    // The supply comes only from an initialized native genesis policy.
+    // Check the advertised identity as well before adding native claims.
+    if !wrfcoin_shared_protocol::crypto::mainnet::matches(
+        response["chain_id"].as_str().unwrap_or_default(),
+        response["network_id"].as_str().unwrap_or_default(),
+    ) {
+        return;
+    }
     if let Some(supply) = supply {
+        use wrfcoin_shared_protocol::weather::pressure_profile;
+        response["weather_work"] = serde_json::json!({
+            "task": pressure_profile::TASK,
+            "required": true,
+            "work_factor": pressure_profile::prepared_factor(height.saturating_add(1)),
+        });
+        response["disclaimer_url"] = serde_json::json!("https://mainnet.wrfcoin.com/terms");
         response["supply_base_units"] = supply;
     }
-    HttpResponse::Ok().json(response)
+}
+
+#[cfg(test)]
+mod native_work_tests {
+    use super::include_native_policy;
+    use serde_json::json;
+
+    #[test]
+    fn native_terms_require_both_identity_and_genesis_supply() {
+        for (chain, network, funded, published) in [
+            ("888","testnet",false,false),
+            ("888","testnet",true,false),
+            ("888","mainnet",true,false),
+            ("111","testnet",true,false),
+            ("111","mainnet",false,false),
+            ("111","mainnet",true,true),
+        ] {
+            let mut data = json!({"chain_id":chain,"network_id":network});
+            include_native_policy(&mut data, 993, funded.then(|| json!({"in_existence":"0"})));
+            for field in ["weather_work", "disclaimer_url", "supply_base_units"] {
+                assert_eq!(data.get(field).is_some(), published, "{chain}/{network}/{field}");
+            }
+            if published {
+                assert_eq!(data["weather_work"]["work_factor"], 2000);
+            }
+        }
+    }
 }
 
 /// The burned transfer fee (`transfer_fee_burn`) for a transfer mined at

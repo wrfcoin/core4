@@ -39,6 +39,8 @@ use wrfcoin_shared_protocol::crypto::domain_signing::{
     signing_network_id,
 };
 use wrfcoin_shared_protocol::crypto::hash::hash_bytes;
+use wrfcoin_shared_protocol::crypto::{mainnet, signer::BlockSigner};
+use super::hsm_args::Pkcs11SignerArgs;
 use wrfcoin_shared_protocol::crypto::signature::{PrivateKey, PublicKey, Signature};
 use wrfcoin_shared_protocol::station_registry::{
     ContributionProvenanceClass, DataQualityTier, validate_station_id,
@@ -100,11 +102,14 @@ pub enum StationCommands {
             "provenance_class", "data_quality_tier"])]
         batch: Option<PathBuf>,
 
-        /// Oracle-governance private key file. Must correspond to a pubkey in
-        /// the node's `WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS` allowlist. This is the
-        /// reward-authorising signature.
-        #[clap(long)]
-        governance_key: PathBuf,
+        /// Testnet governance key file. Mainnet requires PKCS#11, verified
+        /// block one and a pre-signed owner proof. No file fallback.
+        #[clap(long, required_unless_present = "pkcs11_module",
+            conflicts_with_all = ["pkcs11_module", "token_label", "key_label", "pin_env"])]
+        governance_key: Option<PathBuf>,
+
+        #[clap(flatten)]
+        hsm: Pkcs11SignerArgs,
 
         /// Chain id the registration is signed for. Required, never inferred:
         /// it is folded into the signature preimage but not stored in the
@@ -620,6 +625,95 @@ pub(crate) fn atomic_artifact_write(
     Ok(())
 }
 
+enum RegistrationSigner<'a> {
+    Legacy(PrivateKey),
+    Mainnet { signer: Box<dyn BlockSigner>, pinned: &'a str },
+}
+
+impl RegistrationSigner<'_> {
+    fn build(
+        &self,
+        chain: &str,
+        network: &str,
+        payload: StationRegistrationPayload,
+        submitted_at: i64,
+    ) -> Result<Transaction> {
+        let at = DateTime::from_timestamp(submitted_at, 0)
+            .ok_or_else(|| anyhow!("submitted_at is outside the supported timestamp range"))?;
+        let mut tx = match self {
+            Self::Legacy(key) => {
+                Transaction::new_station_registration_with_domain(chain, network, payload, key)
+            },
+            Self::Mainnet { signer, pinned } => {
+                if !mainnet::matches(chain, network) || signer.public_key().to_hex() != *pinned {
+                    return Err(anyhow!("expected the verified Mainnet governance signer"));
+                }
+                Transaction::new_station_registration_with_signer(
+                    chain, network, payload, signer.as_ref(),
+                )?
+            },
+        };
+        // Pin the wall-clock field and rederive the id BEFORE self-checking
+        // the final artifact in the same domain as the owner proof (#2744).
+        tx.timestamp = at;
+        tx.set_id();
+        match self {
+            Self::Legacy(gov_sk) => {
+                if !tx.verify_station_registration_authorization_with_domain(chain, network) {
+                    // With the domain unified, a chain-identity mismatch can no
+                    // longer cause this. Name the check that actually failed
+                    // instead of guessing (#2744, same hazard family as #2713).
+                    if !is_authorized_oracle_governance(
+                        &PublicKey::from_private_key(gov_sk).to_hex(),
+                    ) {
+                        return Err(anyhow!(
+                            "self-verification failed: the governance key is not in the \
+                         WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS allowlist. Export the allowlist \
+                         containing this key's PUBLIC hex and rebuild. (This is an offline \
+                         check — no API server is involved.)"
+                        ));
+                    }
+                    return Err(CliError::new(
+                        CliErrorCode::InternalError,
+                        INTERNAL_SELF_VERIFY_DEFECT_MSG,
+                    )
+                    .into());
+                }
+            },
+            Self::Mainnet { pinned, .. } => {
+                if !tx.verify_mainnet_station_registration_with_governance_key(pinned) {
+                    return Err(anyhow!("Mainnet registration self-check failed"));
+                }
+            },
+        }
+        Ok(tx)
+    }
+}
+
+fn registration_pin(
+    chain: &str,
+    network: &str,
+    owner_file: bool,
+    governance_file: bool,
+    hsm: &Pkcs11SignerArgs,
+) -> Result<Option<&'static str>> {
+    mainnet::validate_identity(chain, network).map_err(anyhow::Error::msg)?;
+    if mainnet::matches(chain, network) {
+        if governance_file || !hsm.any_specified() {
+            return Err(anyhow!("Mainnet registration requires PKCS#11 governance signing"));
+        }
+        if owner_file {
+            return Err(anyhow!("provide an owner proof, never an owner key file on Mainnet"));
+        }
+        hsm.validate_complete()?;
+        return super::mainnet_keys::station_governance().map(Some);
+    }
+    if !governance_file || hsm.any_specified() {
+        return Err(anyhow!("Testnet registration requires only --governance-key"));
+    }
+    Ok(None)
+}
+
 pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
     match action {
         StationCommands::Owner(command) => {
@@ -633,6 +727,7 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
             owner_signature,
             batch,
             governance_key,
+            hsm,
             chain_id,
             network_id,
             latitude,
@@ -645,6 +740,7 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
             expected_nonce,
             out,
         } => {
+            let pin = registration_pin(chain_id, network_id, owner_key.is_some(), governance_key.is_some(), hsm)?;
             let prepared_rows = if let Some(path) = batch {
                 prepare_batch(path, chain_id, network_id)?
             } else {
@@ -674,7 +770,22 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
                 )?]
             };
             // No governance key is read and no artifact is touched until every row passes.
-            let gov_sk = read_key(governance_key)?;
+            let signer = match pin {
+                Some(pinned) => {
+                    // Maintain the existing neutral identifier and coarse-site
+                    // policy. This does not activate automated web registration.
+                    for row in &prepared_rows {
+                        if let Some(reason) = wrfcoin_shared_protocol::consensus::station_registrar::web_shape_refusal(
+                            &row.payload, false,
+                        ) {
+                            return Err(anyhow!("physical station enrollment refused: {reason}"));
+                        }
+                    }
+                    RegistrationSigner::Mainnet { signer: hsm.build_signer()?, pinned }
+                },
+                None => RegistrationSigner::Legacy(read_key(governance_key.as_ref()
+                    .ok_or_else(|| anyhow!("missing --governance-key"))?)?),
+            };
             let mut transactions = Vec::new();
             let mut summaries = Vec::new();
             for prepared in prepared_rows {
@@ -685,48 +796,7 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
                     "provenance_class": payload.provenance_class.as_str(),
                     "coordinates_wire_adjusted": prepared.coordinates_wire_adjusted,
                 });
-                let mut tx = Transaction::new_station_registration_with_domain(
-                    chain_id,
-                    network_id,
-                    prepared.payload,
-                    &gov_sk,
-                );
-                // `Transaction::new` stamps `timestamp` from the wall clock, which
-                // would make the artifact irreproducible and the txid unstable.
-                // Pin it to the declared `submitted_at` and re-derive the id.
-                tx.timestamp =
-                    DateTime::from_timestamp(prepared.submitted_at, 0).ok_or_else(|| {
-                        anyhow!("submitted_at is outside the supported timestamp range")
-                    })?;
-                tx.set_id();
-
-                // #2744: verify against the SAME chain identity the signatures
-                // folded in. Before this, signing used the flags while
-                // self-verification resolved WRFCOIN_CHAIN_ID/WRFCOIN_NETWORK_ID
-                // from the environment — two sources of truth for one value — so
-                // correct flags with an unset env failed here, and the error
-                // blamed the governance key and hinted at the API server.
-                if !tx.verify_station_registration_authorization_with_domain(chain_id, network_id) {
-                    // With the domain unified, a chain-identity mismatch can no
-                    // longer cause this. Name the check that actually failed
-                    // instead of guessing (#2744, same hazard family as #2713).
-                    if !is_authorized_oracle_governance(
-                        &PublicKey::from_private_key(&gov_sk).to_hex(),
-                    ) {
-                        return Err(anyhow!(
-                            "self-verification failed: the governance key is not in the \
-                         WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS allowlist. Export the allowlist \
-                         containing this key's PUBLIC hex and rebuild. (This is an offline \
-                         check — no API server is involved.)"
-                        ));
-                    }
-                    return Err(CliError::new(
-                        CliErrorCode::InternalError,
-                        INTERNAL_SELF_VERIFY_DEFECT_MSG,
-                    )
-                    .into());
-                }
-
+                let tx = signer.build(chain_id, network_id, prepared.payload, prepared.submitted_at)?;
                 summary["transaction_id"] = json!(tx.id.map(|id| id.to_hex()));
                 summaries.push(summary);
                 transactions.push(tx);
@@ -965,6 +1035,65 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
 }
 
 #[cfg(test)]
+mod physical_station {
+    use super::*;
+    use wrfcoin_shared_protocol::crypto::signer::SignerProvenance;
+    use wrfcoin_shared_protocol::consensus::station_registrar::{WEB_HARDWARE_MODEL, web_shape_refusal};
+
+    #[derive(Debug)]
+    struct FixtureSigner(SignerProvenance);
+    fn key(n: u8) -> PrivateKey {
+        PrivateKey::from_bytes(&[n; 32]).unwrap()
+    }
+    impl BlockSigner for FixtureSigner {
+        fn sign(&self, message: &[u8]) -> Result<Signature> {
+            Ok(key(1).sign(message))
+        }
+        fn public_key(&self) -> PublicKey {
+            PublicKey::from_private_key(&key(1))
+        }
+        fn provenance(&self) -> &SignerProvenance {
+            &self.0
+        }
+    }
+
+    #[test]
+    fn mainnet_physical_station_checks_owner_domain_and_governance() {
+        let pk = PublicKey::from_private_key(&key(12));
+        let mut row = StationRegistrationPayload::new(
+            format!("pws-{:016x}", 42), pk.to_address(), 0., 0., WEB_HARDWARE_MODEL,
+            DataQualityTier::Unverified, ContributionProvenanceClass::Real,
+        ).with_expected_nonce(0);
+        row.sign_ownership_with_domain("111", "mainnet", &key(12));
+        assert_eq!(web_shape_refusal(&row, false), None);
+        let signer = |pin| RegistrationSigner::Mainnet {
+            pinned: pin,
+            signer: Box::new(FixtureSigner(SignerProvenance::Pkcs11 {
+                module_path: "fixture".into(), token_label: "fixture".into(), key_label: "fixture".into(),
+            })),
+        };
+        let pin = PublicKey::from_private_key(&key(1)).to_hex();
+        let other = PublicKey::from_private_key(&key(2)).to_hex();
+        let tx = signer(&pin).build("111", "mainnet", row.clone(), 1_800_000_000).unwrap();
+        let bytes = serde_json::to_vec(&tx).unwrap();
+        let mut tx: Transaction = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(tx.timestamp.timestamp(), 1_800_000_000);
+        let id = tx.id;
+        tx.set_id();
+        assert_eq!(tx.id, id);
+        assert!(tx.verify_mainnet_station_registration_with_governance_key(&pin));
+        assert!(!tx.verify_mainnet_station_registration_with_governance_key(&other));
+        assert!(signer(&other).build("111", "mainnet", row.clone(), 1_800_000_000).is_err());
+        assert!(signer(&pin).build("888", "testnet", row.clone(), 1_800_000_000).is_err());
+        let mut fine = row.clone();
+        fine.latitude = 0.01;
+        assert!(web_shape_refusal(&fine, false).is_some());
+        row.sign_ownership_with_domain("888", "testnet", &key(12));
+        assert!(signer(&pin).build("111", "mainnet", row, 1_800_000_000).is_err());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::INTERNAL_SELF_VERIFY_DEFECT_MSG;
     use wrfcoin_cli::errors::{CliError, CliErrorCode, INTERNAL_ERROR_SENTINEL};
@@ -1132,7 +1261,8 @@ mod tests {
                     owner_pubkey: None,
                     owner_signature: None,
                     batch: None,
-                    governance_key: governance_key.clone(),
+                    governance_key: Some(governance_key.clone()),
+                    hsm: Default::default(),
                     chain_id: CHAIN.to_string(),
                     network_id: NETWORK.to_string(),
                     latitude: Some(latitude),

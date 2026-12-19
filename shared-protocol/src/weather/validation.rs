@@ -1610,6 +1610,28 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_cadence_discontinuity_is_refused_even_with_quorum() {
+        // A first test trace reset pressure to 1000 hPa every 17 blocks.
+        // Repeated station observations are 3 * 77 seconds apart.
+        let previous = WeatherObservationPoint {
+            observed_at_unix: 1_800_000_000,
+            observed_at_block: 14,
+            observation: WeatherObservation { pressure_hpa: Some(1014.0), ..Default::default() },
+        };
+        for (pa, allowed) in [(1000.0, false), (1014.03, true)] {
+            let current = WeatherObservation { pressure_hpa: Some(pa), ..Default::default() };
+            let result = validate_weather_observation_with_temporal_context(
+                &current, previous.observed_at_unix + 231, 17, Some(&previous),
+                &WeatherValidationPolicy::default(),
+            );
+            assert_eq!(result.valid, allowed);
+            if !allowed {
+                assert!(result.errors.iter().any(|e| e.starts_with("pressure changed too quickly")));
+            }
+        }
+    }
+
+    #[test]
     fn synthetic_collector_pressure_trace_reaches_production_rate_guard_2737() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/security/fixtures/pressure-rate-trace-2737.json"
