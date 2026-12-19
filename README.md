@@ -82,11 +82,9 @@ Contributions follow the [Code of Conduct](CODE_OF_CONDUCT.md). Report vulnerabi
 ## Forecast scoring implementations
 
 The node uses the local [`wrfcoin-forecast-score` crate](forecast-score/), through
-shared-protocol. The separate [standalone forecast-score repository](https://github.com/wrfcoin/forecast-score)
-is reference tooling and is not substituted into that dependency path. Both
-packages are version 0.1.0, but their APIs and receipt wire behavior need separate
-validation. See the standalone repository's README for the reconciliation note
-and migration options; no package migration or feature activation is implied.
+shared-protocol. This directory is the maintained copy. The old standalone
+[forecast-score repository](https://github.com/wrfcoin/forecast-score) was archived in
+December 2026 and is read-only. The same applies to [`meteo-types`](meteo-types/).
 
 ## License
 
