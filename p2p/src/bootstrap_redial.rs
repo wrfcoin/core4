@@ -16,6 +16,28 @@ use std::time::{Duration, Instant};
 
 use libp2p::{Multiaddr, PeerId};
 
+/// Windows may pause the monotonic clock during suspend. If the event loop
+/// was absent for two minutes or more and the node has no connections, make
+/// one bootstrap retry eligible at the next normal admission check.
+/// Keep failure history, dial limits and any in-progress attempt intact.
+pub(crate) fn resume_disconnected(
+    bootstrap_peers: &mut [BootstrapPeerRedial],
+    offline: bool,
+    elapsed: Duration,
+    now: Instant,
+) {
+    if !offline || elapsed < Duration::from_secs(120) {
+        return;
+    }
+    if let Some(bootstrap) = bootstrap_peers
+        .iter_mut()
+        .filter(|bootstrap| bootstrap.pending_dial.is_none())
+        .min_by_key(|bootstrap| bootstrap.next_attempt)
+    {
+        bootstrap.next_attempt = bootstrap.next_attempt.min(now);
+    }
+}
+
 /// Per-bootstrap-peer redial state.
 #[derive(Debug)]
 pub(crate) struct BootstrapPeerRedial {
@@ -30,6 +52,8 @@ pub(crate) struct BootstrapPeerRedial {
     /// startup uses zero delay so its first dial reaches the same policy gate
     /// as every retry.
     pub next_attempt: Instant,
+    /// Only a failure of this specific dial can extend the backoff.
+    pub pending_dial: Option<libp2p::swarm::ConnectionId>,
     /// Number of consecutive failed redials. Reset to 0 on
     /// `ConnectionEstablished`.
     pub consecutive_failures: u32,
@@ -41,16 +65,22 @@ impl BootstrapPeerRedial {
             addr,
             peer_id,
             next_attempt: now + initial_delay,
+            pending_dial: None,
             consecutive_failures: 0,
         }
     }
 
+    pub fn owns_failure(&self, id: libp2p::swarm::ConnectionId) -> bool {
+        self.pending_dial == Some(id)
+    }
+
     pub fn mark_connected(&mut self) {
+        self.pending_dial = None;
         self.consecutive_failures = 0;
     }
 
     pub fn schedule_after_disconnect(&mut self, now: Instant, base_interval: Duration) {
-        self.consecutive_failures = 0;
+        self.mark_connected();
         self.next_attempt = now + base_interval;
     }
 
@@ -60,6 +90,7 @@ impl BootstrapPeerRedial {
         base_interval: Duration,
         max_backoff: Duration,
     ) {
+        self.pending_dial = None;
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         let delay = compute_backoff(self.consecutive_failures, base_interval, max_backoff);
         self.next_attempt = now + delay;
@@ -158,6 +189,51 @@ mod tests {
     fn peer_id_from_multiaddr_missing_returns_none() {
         let addr: Multiaddr = "/ip4/127.0.0.1/tcp/8555".parse().unwrap();
         assert_eq!(peer_id_from_multiaddr(&addr), None);
+    }
+
+    #[test]
+    fn preview12_wake_with_paused_clock_retries_one_seed_only_when_offline() {
+        let now = Instant::now();
+        let delay = Duration::from_secs(300);
+        let mut bootstrap_peers = [1, 2, 3].map(|port| {
+            BootstrapPeerRedial::new(
+                format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap(),
+                None,
+                now,
+                delay,
+            )
+        });
+        bootstrap_peers[0].pending_dial = Some(libp2p::swarm::ConnectionId::new_unchecked(1));
+        bootstrap_peers[1].consecutive_failures = 4;
+        resume_disconnected(&mut bootstrap_peers, false, Duration::from_secs(3600), now);
+        resume_disconnected(&mut bootstrap_peers, true, Duration::from_secs(5), now);
+        assert!(bootstrap_peers.iter().all(|bootstrap| bootstrap.next_attempt > now));
+        resume_disconnected(&mut bootstrap_peers, true, Duration::from_secs(3600), now);
+        assert_eq!(bootstrap_peers[1].next_attempt, now);
+        assert_eq!(bootstrap_peers[1].consecutive_failures, 4);
+        assert!(bootstrap_peers[0].next_attempt > now && bootstrap_peers[2].next_attempt > now);
+    }
+
+    #[test]
+    fn preview12_unrelated_discovery_failures_do_not_postpone_seed_redial() {
+        use libp2p::swarm::ConnectionId;
+        let now = Instant::now();
+        let mut state = BootstrapPeerRedial::new(
+            "/ip4/127.0.0.1/tcp/9000".parse().unwrap(),
+            None,
+            now,
+            Duration::ZERO,
+        );
+        let dial = ConnectionId::new_unchecked(1);
+        state.pending_dial = Some(dial);
+        assert!(!state.owns_failure(ConnectionId::new_unchecked(2)));
+        assert!(state.owns_failure(dial));
+        state.mark_connected();
+        assert!(!state.owns_failure(dial));
+        state.pending_dial = Some(dial);
+        state.schedule_after_failure(now, Duration::from_secs(30), Duration::from_secs(300));
+        assert!(!state.owns_failure(dial));
+        assert_eq!(state.consecutive_failures, 1);
     }
 
     #[test]

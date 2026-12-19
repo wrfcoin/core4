@@ -10720,6 +10720,8 @@ mod tests {
         assert_eq!(body["sync_local_height"], 11_016);
         assert_eq!(body["sync_target_height"], 12_801);
         assert_eq!(body["sync_state"], "downloading");
+        assert_eq!(body["sync_stale_advertisements"], 0);
+        assert_eq!(body["bootstrap_retry_after_secs"], serde_json::Value::Null);
         assert_eq!(body["sync_pending_ranges"], 2);
         assert_eq!(body["sync_in_flight_ranges"], 3);
         assert_eq!(body["sync_outstanding_ranges"], 5);
