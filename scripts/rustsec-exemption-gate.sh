@@ -17,7 +17,15 @@ if config["advisories"]["ignore"] != []:
 packages = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))["package"]
 if not packages:
     sys.exit("::error::empty Cargo.lock")
-retired = {("hickory-proto", "0.25.2"), ("tracing-subscriber", "0.2.25")}
+retired = {
+    ("hickory-proto", "0.25.2"),
+    ("tracing-subscriber", "0.2.25"),
+    # Left with libp2p 0.57: yamux 0.12.1 (GHSA-vxx9-2994-q338) and the yanked
+    # core2 0.4.0 (RUSTSEC-2026-0105). cargo audit reports yanked crates only as
+    # informational warnings, so core2 needs this guard to stay out.
+    ("yamux", "0.12.1"),
+    ("core2", "0.4.0"),
+}
 for package in packages:
     dep = package["name"], package["version"]
     if dep in retired:
