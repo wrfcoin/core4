@@ -1066,30 +1066,30 @@ mod physical_station {
         ).with_expected_nonce(0);
         row.sign_ownership_with_domain("111", "mainnet", &key(12));
         assert_eq!(web_shape_refusal(&row, false), None);
-        let signer = |pin| RegistrationSigner::Mainnet {
-            pinned: pin,
+        let signer = |governance_public_key| RegistrationSigner::Mainnet {
+            pinned: governance_public_key,
             signer: Box::new(FixtureSigner(SignerProvenance::Pkcs11 {
                 module_path: "fixture".into(), token_label: "fixture".into(), key_label: "fixture".into(),
             })),
         };
-        let pin = PublicKey::from_private_key(&key(1)).to_hex();
+        let governance_public_key = PublicKey::from_private_key(&key(1)).to_hex();
         let other = PublicKey::from_private_key(&key(2)).to_hex();
-        let tx = signer(&pin).build("111", "mainnet", row.clone(), 1_800_000_000).unwrap();
+        let tx = signer(&governance_public_key).build("111", "mainnet", row.clone(), 1_800_000_000).unwrap();
         let bytes = serde_json::to_vec(&tx).unwrap();
         let mut tx: Transaction = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(tx.timestamp.timestamp(), 1_800_000_000);
         let id = tx.id;
         tx.set_id();
         assert_eq!(tx.id, id);
-        assert!(tx.verify_mainnet_station_registration_with_governance_key(&pin));
+        assert!(tx.verify_mainnet_station_registration_with_governance_key(&governance_public_key));
         assert!(!tx.verify_mainnet_station_registration_with_governance_key(&other));
         assert!(signer(&other).build("111", "mainnet", row.clone(), 1_800_000_000).is_err());
-        assert!(signer(&pin).build("888", "testnet", row.clone(), 1_800_000_000).is_err());
+        assert!(signer(&governance_public_key).build("888", "testnet", row.clone(), 1_800_000_000).is_err());
         let mut fine = row.clone();
         fine.latitude = 0.01;
         assert!(web_shape_refusal(&fine, false).is_some());
         row.sign_ownership_with_domain("888", "testnet", &key(12));
-        assert!(signer(&pin).build("111", "mainnet", row, 1_800_000_000).is_err());
+        assert!(signer(&governance_public_key).build("111", "mainnet", row, 1_800_000_000).is_err());
     }
 }
 

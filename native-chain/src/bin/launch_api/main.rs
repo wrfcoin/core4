@@ -15785,7 +15785,7 @@ mod tests {
             &app,
             test::TestRequest::post()
                 .uri("/blocks/mine")
-                .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}")))
+                .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}"))) // secret-leak-ok: fixed test bearer, never a deployed credential.
                 .set_json(json!({ "miner_address": "0x1111111111111111111111111111111111111111" }))
                 .to_request(),
         )
@@ -16152,7 +16152,7 @@ mod tests {
             &app,
             test::TestRequest::get()
                 .uri("/oracle/leaderboard")
-                .insert_header(("Authorization", format!("Bearer {TEST_READER_TOKEN}")))
+                .insert_header(("Authorization", format!("Bearer {TEST_READER_TOKEN}"))) // secret-leak-ok: fixed test bearer, never a deployed credential.
                 .to_request(),
         )
         .await;
