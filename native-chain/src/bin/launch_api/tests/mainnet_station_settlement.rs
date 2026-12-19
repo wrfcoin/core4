@@ -1012,7 +1012,18 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
             if matches!(h, 30|40|50|70|80|90|100) {
                 drop(storage);
                 storage = Storage::open(&db, interval).unwrap();
-                let persisted = storage.load_state().unwrap().expect("checkpoint and raw finality");
+                // Use the startup path after every reopen. Resolve the durable
+                // block-one schedule before replaying any remaining WAL entries.
+                let (version, restored) = wrfcoin_native_chain::storage::gate_then_load_state(&storage, |db| {
+                    wrfcoin_native_chain::upgrade::arm_block1_protocol_at_boot(
+                        db,
+                        Some(SigningProtocolVersion::V2),
+                        &ChainIdentity::new("111", "mainnet"),
+                    )
+                })
+                .expect("install the recorded protocol before replay");
+                assert_eq!(version, SigningProtocolVersion::V2);
+                let persisted = restored.expect("checkpoint and raw finality");
                 assert_eq!(persisted.height, h);
                 assert_eq!(persisted.finalized_height(), h);
                 assert_eq!(persisted.state.state_root, state.state_root);
