@@ -18,10 +18,10 @@ use libp2p::{Multiaddr, PeerId};
 
 /// Windows may pause the monotonic clock during suspend. If the event loop
 /// was absent for two minutes or more and the node has no connections, make
-/// one seed retry eligible at the next normal admission check.
+/// one bootstrap retry eligible at the next normal admission check.
 /// Keep failure history, dial limits and any in-progress attempt intact.
 pub(crate) fn resume_disconnected(
-    seeds: &mut [BootstrapPeerRedial],
+    bootstrap_peers: &mut [BootstrapPeerRedial],
     offline: bool,
     elapsed: Duration,
     now: Instant,
@@ -29,12 +29,12 @@ pub(crate) fn resume_disconnected(
     if !offline || elapsed < Duration::from_secs(120) {
         return;
     }
-    if let Some(seed) = seeds
+    if let Some(bootstrap) = bootstrap_peers
         .iter_mut()
-        .filter(|seed| seed.pending_dial.is_none())
-        .min_by_key(|seed| seed.next_attempt)
+        .filter(|bootstrap| bootstrap.pending_dial.is_none())
+        .min_by_key(|bootstrap| bootstrap.next_attempt)
     {
-        seed.next_attempt = seed.next_attempt.min(now);
+        bootstrap.next_attempt = bootstrap.next_attempt.min(now);
     }
 }
 
@@ -195,7 +195,7 @@ mod tests {
     fn preview12_wake_with_paused_clock_retries_one_seed_only_when_offline() {
         let now = Instant::now();
         let delay = Duration::from_secs(300);
-        let mut seeds = [1, 2, 3].map(|port| {
+        let mut bootstrap_peers = [1, 2, 3].map(|port| {
             BootstrapPeerRedial::new(
                 format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap(),
                 None,
@@ -203,15 +203,15 @@ mod tests {
                 delay,
             )
         });
-        seeds[0].pending_dial = Some(libp2p::swarm::ConnectionId::new_unchecked(1));
-        seeds[1].consecutive_failures = 4;
-        resume_disconnected(&mut seeds, false, Duration::from_secs(3600), now);
-        resume_disconnected(&mut seeds, true, Duration::from_secs(5), now);
-        assert!(seeds.iter().all(|seed| seed.next_attempt > now));
-        resume_disconnected(&mut seeds, true, Duration::from_secs(3600), now);
-        assert_eq!(seeds[1].next_attempt, now);
-        assert_eq!(seeds[1].consecutive_failures, 4);
-        assert!(seeds[0].next_attempt > now && seeds[2].next_attempt > now);
+        bootstrap_peers[0].pending_dial = Some(libp2p::swarm::ConnectionId::new_unchecked(1));
+        bootstrap_peers[1].consecutive_failures = 4;
+        resume_disconnected(&mut bootstrap_peers, false, Duration::from_secs(3600), now);
+        resume_disconnected(&mut bootstrap_peers, true, Duration::from_secs(5), now);
+        assert!(bootstrap_peers.iter().all(|bootstrap| bootstrap.next_attempt > now));
+        resume_disconnected(&mut bootstrap_peers, true, Duration::from_secs(3600), now);
+        assert_eq!(bootstrap_peers[1].next_attempt, now);
+        assert_eq!(bootstrap_peers[1].consecutive_failures, 4);
+        assert!(bootstrap_peers[0].next_attempt > now && bootstrap_peers[2].next_attempt > now);
     }
 
     #[test]

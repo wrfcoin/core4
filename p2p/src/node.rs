@@ -1996,10 +1996,10 @@ async fn event_loop(
                     bootstrap_redial_max_backoff,
                     &mut outbound_peers,
                 );
-                sync_peers_surface.set_seed_retry(
+                sync_peers_surface.set_bootstrap_retry(
                     bootstrap_redial_states.iter()
-                        .filter(|seed| seed.peer_id.is_none_or(|id| !peer_manager.contains(&id)))
-                        .map(|seed| seed.next_attempt)
+                        .filter(|bootstrap| bootstrap.peer_id.is_none_or(|id| !peer_manager.contains(&id)))
+                        .map(|bootstrap| bootstrap.next_attempt)
                         .min(),
                 );
             }

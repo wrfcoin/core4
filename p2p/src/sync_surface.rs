@@ -43,7 +43,7 @@ pub struct SyncPeerSurfaceEntry {
 #[derive(Debug, Clone, Default)]
 pub struct SyncPeersSurface {
     inner: Arc<RwLock<Vec<SyncPeerSurfaceEntry>>>,
-    seed_retry: Arc<RwLock<Option<std::time::Instant>>>,
+    bootstrap_retry: Arc<RwLock<Option<std::time::Instant>>>,
 }
 
 impl SyncPeersSurface {
@@ -60,15 +60,15 @@ impl SyncPeersSurface {
         }
     }
 
-    pub(crate) fn set_seed_retry(&self, deadline: Option<std::time::Instant>) {
-        if let Ok(mut guard) = self.seed_retry.write() {
+    pub(crate) fn set_bootstrap_retry(&self, deadline: Option<std::time::Instant>) {
+        if let Ok(mut guard) = self.bootstrap_retry.write() {
             *guard = deadline;
         }
     }
 
     /// Earliest planned bootstrap retry. No peer identity or address is exposed.
-    pub fn seed_retry_secs(&self) -> Option<u64> {
-        self.seed_retry.read().ok()?.map(|deadline| {
+    pub fn bootstrap_retry_secs(&self) -> Option<u64> {
+        self.bootstrap_retry.read().ok()?.map(|deadline| {
             deadline
                 .saturating_duration_since(std::time::Instant::now())
                 .as_secs()

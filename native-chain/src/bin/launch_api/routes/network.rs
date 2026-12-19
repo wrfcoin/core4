@@ -510,7 +510,7 @@ pub async fn get_network_stats(state: web::Data<AppState>) -> impl Responder {
             "sync_state": stats.sync_state,
             "sync_stale_advertisements": client.sync_peers.stale_advertisements(),
             "bootstrap_retry_after_secs": (if stats.connected_peers == 0 {
-                client.sync_peers.seed_retry_secs()
+                client.sync_peers.bootstrap_retry_secs()
             } else {
                 None
             }),
