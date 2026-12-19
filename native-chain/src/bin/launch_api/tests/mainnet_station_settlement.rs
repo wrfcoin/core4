@@ -1022,7 +1022,7 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
                     )
                 })
                 .expect("install the recorded protocol before replay");
-                assert_eq!(version, SigningProtocolVersion::V2);
+                assert_eq!(version, SigningProtocolVersion::V2); // secret-leak-ok: public protocol version enum, no key material.
                 let persisted = restored.expect("checkpoint and raw finality");
                 assert_eq!(persisted.height, h);
                 assert_eq!(persisted.finalized_height(), h);
