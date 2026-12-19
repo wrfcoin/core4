@@ -84,9 +84,13 @@ test('blocked, retrying and applying are distinct', () => {
 });
 test('a long pause clears the old rate and ETA', () => {
   const { run, render } = dashboard();
-  run('samples.push({t:Date.now()-60000,h:100}); recordHeight(150)');
+  // Fixed clock: the second sample lands exactly 60 s after the first, the
+  // longest gap that still counts as one run. Reading the real clock here let
+  // a 1 ms tick push the gap past 60 s and reset the samples (flaky in CI).
+  const t0 = 1_700_000_000_000;
+  run(`samples.push({t:${t0 - 60000},h:100}); recordHeight(150, ${t0})`);
   assert.match(render(150, 1, 200, 'downloading'), /about 1m/);
-  run('samples.forEach(x=>x.t-=3600000); recordHeight(151)');
+  run(`recordHeight(151, ${t0 + 3600000})`);
   assert.equal(run('blocksPerMinute()'), null);
   assert.doesNotMatch(render(151, 1, 200, 'downloading'), /about/);
 });
