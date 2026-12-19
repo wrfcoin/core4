@@ -80,3 +80,72 @@ mod integration_target_registration {
         );
     }
 }
+
+#[cfg(test)]
+mod dependency_floor_libp2p_057 {
+    //! libp2p 0.57 (#329) removed two advisory packages from the lock: yamux
+    //! below 0.14 (0.12.1 is GHSA-vxx9-2994-q338) and the yanked core2 0.4.0
+    //! (RUSTSEC-2026-0105). Fail if either comes back.
+    const LOCK: &str = include_str!("../../Cargo.lock");
+
+    fn versions<'a>(lock: &'a str, name: &str) -> Vec<&'a str> {
+        lock.split("[[package]]")
+            .filter_map(|package| {
+                let mut package_name = None;
+                let mut version = None;
+                for line in package.lines() {
+                    if let Some(value) = line.strip_prefix("name = \"") {
+                        package_name = value.strip_suffix('"');
+                    }
+                    if let Some(value) = line.strip_prefix("version = \"") {
+                        version = value.strip_suffix('"');
+                    }
+                }
+                (package_name == Some(name)).then_some(version).flatten()
+            })
+            .collect()
+    }
+
+    /// Every yamux in the lock is 0.14 or newer.
+    fn yamux_floor_violations(lock: &str) -> Vec<&str> {
+        versions(lock, "yamux")
+            .into_iter()
+            .filter(|v| {
+                let mut parts = v.split('.').map(|p| p.parse::<u64>());
+                match (parts.next(), parts.next()) {
+                    (Some(Ok(0)), Some(Ok(minor))) => minor < 14,
+                    (Some(Ok(_)), Some(Ok(_))) => false,
+                    // An unparseable version is a violation, not a pass.
+                    _ => true,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn no_yamux_below_014_in_lock() {
+        assert!(
+            !versions(LOCK, "yamux").is_empty(),
+            "lock scan found no yamux at all: parser is blind"
+        );
+        let old = yamux_floor_violations(LOCK);
+        assert!(old.is_empty(), "yamux below 0.14 is back: {old:?}");
+    }
+
+    #[test]
+    fn no_yanked_core2_in_lock() {
+        let core2 = versions(LOCK, "core2");
+        assert!(core2.is_empty(), "yanked core2 is back: {core2:?}");
+    }
+
+    #[test]
+    fn lock_parser_keeps_every_version_and_exact_names() {
+        let fixture = "[[package]]\nname = \"yamux\"\nversion = \"0.12.1\"\n\n[[package]]\nname = \"libp2p-yamux\"\nversion = \"0.47.0\"\n\n[[package]]\nname = \"yamux\"\nversion = \"0.13.10\"\n\n[[package]]\nname = \"yamux\"\nversion = \"0.14.1\"\n\n[[package]]\nname = \"yamux\"\nversion = \"1.0.0\"\n";
+        assert_eq!(
+            versions(fixture, "yamux"),
+            ["0.12.1", "0.13.10", "0.14.1", "1.0.0"]
+        );
+        assert_eq!(yamux_floor_violations(fixture), ["0.12.1", "0.13.10"]);
+        assert!(versions(fixture, "core2").is_empty());
+    }
+}
