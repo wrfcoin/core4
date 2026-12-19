@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
+use super::governance_signer::GovernanceSignerArgs;
 use wrfcoin_cli::{ApiClient, ApiConfig};
 use wrfcoin_shared_protocol::common::types::Address;
 use wrfcoin_shared_protocol::crypto::chain_binding::{
@@ -16,11 +17,11 @@ use wrfcoin_shared_protocol::governance::faucet_sink_pop::{
 };
 use wrfcoin_shared_protocol::governance::schedule_extension::{
     FeatureScheduleExtension, ScheduleExtensionContext, SignedFeatureScheduleExtension,
-    check_faucet_sink_binding_signable_against, sign_faucet_sink_binding_extension_with_key_against,
+    check_faucet_sink_binding_signable_against, sign_faucet_sink_binding_extension_against,
     verify_feature_schedule_extension,
 };
 use wrfcoin_shared_protocol::governance::upgrade_notice::{
-    SignedUpgradeNotice, UpgradeNotice, sign_upgrade_notice_with_key, verify_upgrade_notice,
+    SignedUpgradeNotice, UpgradeNotice, sign_upgrade_notice, verify_upgrade_notice,
 };
 
 /// Commands for governance participation
@@ -153,8 +154,8 @@ pub enum FaucetPopCommands {
 /// `wrfcoin governance schedule-extension sign|verify` — both usable offline.
 #[derive(Subcommand)]
 pub enum ScheduleExtensionCommands {
-    /// Sign an extension with the governance key file (same key-file contract
-    /// as `upgrade-notice sign`). The input may be an unsigned
+    /// Sign an extension with the governance key: a key file or a PKCS#11
+    /// token (same options as `upgrade-notice sign`). The input may be an unsigned
     /// `FeatureScheduleExtension` or an already-signed one, in which case this
     /// signature is appended (prepares #2156 threshold signing). Refuses a
     /// malformed extension and any feature this binary does not implement.
@@ -163,9 +164,8 @@ pub enum ScheduleExtensionCommands {
         #[clap(long)]
         extension: PathBuf,
 
-        /// File holding the governance private key hex
-        #[clap(long)]
-        governance_key: PathBuf,
+        #[clap(flatten)]
+        signer: GovernanceSignerArgs,
 
         /// Signed artifact output path
         #[clap(long)]
@@ -229,16 +229,15 @@ pub enum ScheduleExtensionCommands {
 #[derive(Subcommand)]
 pub enum ProducerSetCommands {
     /// Sign a `ProducerSetChange` (JSON: epoch, effective_height, members)
-    /// with the governance key file, in the chain-bound frame for
-    /// `chain_id`/`network_id`. Writes the `ProducerSetChangePayload` the
-    /// node's `POST /transactions/governance/producer-set-changes` takes.
+    /// with the governance key (a key file or a PKCS#11 token), in the
+    /// chain-bound frame for `chain_id`/`network_id`. Writes the
+    /// `ProducerSetChangePayload` the node's `POST /transactions/governance/producer-set-changes` takes.
     Sign {
         /// Change JSON
         #[clap(long)]
         change: PathBuf,
-        /// File holding the governance private key hex
-        #[clap(long)]
-        governance_key: PathBuf,
+        #[clap(flatten)]
+        signer: GovernanceSignerArgs,
         /// Chain id the change is for (e.g. 888)
         #[clap(long)]
         chain_id: String,
@@ -264,8 +263,8 @@ pub enum ProducerSetCommands {
 /// `wrfcoin governance upgrade-notice sign|verify` — both usable offline.
 #[derive(Subcommand)]
 pub enum UpgradeNoticeCommands {
-    /// Sign a notice with the governance key file (same key-file contract as
-    /// `oracle build-registrations --governance-key`). The input may be an
+    /// Sign a notice with the governance key: a key file or a PKCS#11 token
+    /// (same options as `oracle build-registrations`). The input may be an
     /// unsigned notice or an already-signed one, in which case this signature
     /// is appended (prepares #2156 threshold signing).
     Sign {
@@ -273,9 +272,8 @@ pub enum UpgradeNoticeCommands {
         #[clap(long)]
         notice: PathBuf,
 
-        /// File holding the governance private key hex
-        #[clap(long)]
-        governance_key: PathBuf,
+        #[clap(flatten)]
+        signer: GovernanceSignerArgs,
 
         /// Signed artifact output path
         #[clap(long)]
@@ -417,11 +415,17 @@ fn handle_producer_set(command: &ProducerSetCommands) -> Result<Value> {
     };
     use wrfcoin_shared_protocol::crypto::chain_binding::ChainIdentity;
     match command {
-        ProducerSetCommands::Sign { change, governance_key, chain_id, network_id, out } => {
+        ProducerSetCommands::Sign { change, signer, chain_id, network_id, out } => {
+            signer.check()?;
             let change: ProducerSetChange = read_json(change, "producer-set change")?;
-            let key = read_governance_key(governance_key)?;
+            let signer = signer.load()?;
             let identity = ChainIdentity::new(chain_id.clone(), network_id.clone());
-            let envelope = ProducerSetChangeEnvelope::sign(change, &key, &identity, PRODUCER_SET_SIGNING_VERSION);
+            let envelope = ProducerSetChangeEnvelope::sign_with_signer(
+                change,
+                &signer,
+                &identity,
+                PRODUCER_SET_SIGNING_VERSION,
+            )?;
             let payload = ProducerSetChangePayload { envelope };
             write_pretty_json(out, &payload)?;
             Ok(json!({
@@ -465,15 +469,6 @@ fn write_pretty_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let body = format!("{}\n", serde_json::to_string_pretty(value)?);
     fs::write(path, body).with_context(|| format!("failed to write {}", path.display()))?;
     Ok(())
-}
-
-/// Same contract as `oracle build-registrations --governance-key`: a file
-/// holding the governance private key hex.
-fn read_governance_key(path: &Path) -> Result<PrivateKey> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("failed to read governance key {}", path.display()))?;
-    PrivateKey::from_hex(raw.trim())
-        .map_err(|err| anyhow!("governance key at {} is not valid: {err}", path.display()))
 }
 
 /// Accept an unsigned notice or an already-signed artifact.
@@ -672,13 +667,14 @@ fn handle_schedule_extension_with_bindings(
     match action {
         ScheduleExtensionCommands::Sign {
             extension,
-            governance_key,
+            signer,
             out,
             carrying_height,
             station_submitter_key_activation_height,
             device_submission_limit_activation_height,
             faucet_pop,
         } => {
+            signer.check()?;
             let mut signed = read_extension_input(extension)?;
             // The block-1 hash is canonical lowercase hex; accept an operator's
             // pasted spelling, but only while nothing has been signed yet —
@@ -779,12 +775,12 @@ fn handle_schedule_extension_with_bindings(
                     sink.address.as_deref().unwrap_or("NO SINK (explicit unbind)")
                 );
             }
-            let key = read_governance_key(governance_key)?;
-            let (signature, _) = sign_faucet_sink_binding_extension_with_key_against(
+            let signer = signer.load()?;
+            let (signature, _) = sign_faucet_sink_binding_extension_against(
                 bindings,
                 &signed.extension,
                 proof.as_ref(),
-                &key,
+                &signer,
             )
             .map_err(|err| anyhow!("refusing to sign: {err}"))?;
             if signed
@@ -894,9 +890,10 @@ pub fn handle_upgrade_notice(action: &UpgradeNoticeCommands) -> Result<Value> {
     match action {
         UpgradeNoticeCommands::Sign {
             notice,
-            governance_key,
+            signer,
             out,
         } => {
+            signer.check()?;
             let mut signed = read_notice_input(notice)?;
             if signed.notice.notice_id.trim().is_empty() {
                 signed.notice.notice_id = UpgradeNotice::notice_id_for(
@@ -907,8 +904,8 @@ pub fn handle_upgrade_notice(action: &UpgradeNoticeCommands) -> Result<Value> {
             if signed.notice.chain_id.trim().is_empty() || signed.notice.network_id.trim().is_empty() {
                 bail!("notice must name chain_id and network_id; a notice is trusted for one chain only");
             }
-            let key = read_governance_key(governance_key)?;
-            let signature = sign_upgrade_notice_with_key(&signed.notice, &key);
+            let signer = signer.load()?;
+            let signature = sign_upgrade_notice(&signed.notice, &signer)?;
             if signed
                 .signatures
                 .iter()
@@ -1051,7 +1048,7 @@ mod tests {
 
         let result = handle_upgrade_notice(&UpgradeNoticeCommands::Sign {
             notice: notice.clone(),
-            governance_key: key_a.clone(),
+            signer: GovernanceSignerArgs::from_key_file(key_a.clone()),
             out: signed.clone(),
         })
         .expect("sign");
@@ -1061,14 +1058,14 @@ mod tests {
         // Second signer appends; the same signer twice is refused.
         let result = handle_upgrade_notice(&UpgradeNoticeCommands::Sign {
             notice: signed.clone(),
-            governance_key: key_b,
+            signer: GovernanceSignerArgs::from_key_file(key_b),
             out: signed.clone(),
         })
         .expect("second signature");
         assert_eq!(result["signatureCount"], json!(2));
         let err = handle_upgrade_notice(&UpgradeNoticeCommands::Sign {
             notice: signed.clone(),
-            governance_key: key_a,
+            signer: GovernanceSignerArgs::from_key_file(key_a),
             out: signed.clone(),
         })
         .expect_err("same signer twice");
@@ -1095,7 +1092,7 @@ mod tests {
         let signed = dir.join("signed.json");
         handle_upgrade_notice(&UpgradeNoticeCommands::Sign {
             notice,
-            governance_key: key_a,
+            signer: GovernanceSignerArgs::from_key_file(key_a),
             out: signed.clone(),
         })
         .expect("sign");
@@ -1170,7 +1167,7 @@ mod tests {
 
         let result = handle_schedule_extension(&ScheduleExtensionCommands::Sign {
             extension,
-            governance_key: key_a.clone(),
+            signer: GovernanceSignerArgs::from_key_file(key_a.clone()),
             out: signed.clone(),
             carrying_height: Some(21_300),
             station_submitter_key_activation_height: None,
@@ -1183,7 +1180,7 @@ mod tests {
 
         let result = handle_schedule_extension(&ScheduleExtensionCommands::Sign {
             extension: signed.clone(),
-            governance_key: key_b,
+            signer: GovernanceSignerArgs::from_key_file(key_b),
             out: signed.clone(),
             carrying_height: None,
             station_submitter_key_activation_height: None,
@@ -1194,7 +1191,7 @@ mod tests {
         assert_eq!(result["signatureCount"], json!(2));
         let err = handle_schedule_extension(&ScheduleExtensionCommands::Sign {
             extension: signed.clone(),
-            governance_key: key_a,
+            signer: GovernanceSignerArgs::from_key_file(key_a),
             out: signed.clone(),
             carrying_height: None,
             station_submitter_key_activation_height: None,
@@ -1231,7 +1228,7 @@ mod tests {
             fs::write(&path, serde_json::to_vec(&extension).unwrap()).unwrap();
             handle_schedule_extension(&ScheduleExtensionCommands::Sign {
                 extension: path,
-                governance_key: key.clone(),
+                signer: GovernanceSignerArgs::from_key_file(key.clone()),
                 out: signed.clone(),
                 carrying_height: Some(height - 3_000),
                 station_submitter_key_activation_height: prior,
@@ -1287,7 +1284,7 @@ mod tests {
             fs::write(&path, serde_json::to_vec(&extension).unwrap()).unwrap();
             handle_schedule_extension(&ScheduleExtensionCommands::Sign {
                 extension: path,
-                governance_key: key.clone(),
+                signer: GovernanceSignerArgs::from_key_file(key.clone()),
                 out: signed.clone(),
                 carrying_height: Some(height - 3_000),
                 station_submitter_key_activation_height: prior_keys,
@@ -1343,7 +1340,7 @@ mod tests {
         let sign = |features: &[(&str, u64)], carrying: Option<u64>| {
             handle_schedule_extension(&ScheduleExtensionCommands::Sign {
                 extension: write_extension(&dir, features),
-                governance_key: key.clone(),
+                signer: GovernanceSignerArgs::from_key_file(key.clone()),
                 out: dir.join("out.json"),
                 carrying_height: carrying,
                 station_submitter_key_activation_height: None,
@@ -1402,7 +1399,7 @@ mod tests {
         fs::write(&step_path, serde_json::to_string(&step).unwrap()).unwrap();
         let err = handle_schedule_extension(&ScheduleExtensionCommands::Sign {
             extension: step_path,
-            governance_key: key.clone(),
+            signer: GovernanceSignerArgs::from_key_file(key.clone()),
             out: dir.join("out.json"),
             carrying_height: None,
             station_submitter_key_activation_height: None,
@@ -1422,7 +1419,7 @@ mod tests {
         let (key, _) = write_key(&dir, 14);
         handle_schedule_extension(&ScheduleExtensionCommands::Sign {
             extension: write_extension(&dir, &[("reward_gross_outlier_guard", 25_000)]),
-            governance_key: key,
+            signer: GovernanceSignerArgs::from_key_file(key),
             out: dir.join("out.json"),
             carrying_height: None,
             station_submitter_key_activation_height: None,
@@ -1451,7 +1448,7 @@ mod tests {
         let signed = dir.join("signed.json");
         handle_schedule_extension(&ScheduleExtensionCommands::Sign {
             extension: write_extension(&dir, &[("passkey_p256_auth", 25_000)]),
-            governance_key: key,
+            signer: GovernanceSignerArgs::from_key_file(key),
             out: signed.clone(),
             carrying_height: None,
             station_submitter_key_activation_height: None,
@@ -1571,7 +1568,7 @@ mod tests {
         handle_schedule_extension_with_bindings(
             &ScheduleExtensionCommands::Sign {
                 extension,
-                governance_key,
+                signer: GovernanceSignerArgs::from_key_file(governance_key),
                 out: dir.join("e0f-signed.json"),
                 carrying_height: Some(37_000),
                 station_submitter_key_activation_height: None,
@@ -1704,7 +1701,7 @@ mod tests {
         let (governance_key, _) = write_key(&dir, 3362);
         let err = handle_schedule_extension(&ScheduleExtensionCommands::Sign {
             extension: write_faucet_extension(&dir, row_genesis(), "faucet_sink_binding"),
-            governance_key,
+            signer: GovernanceSignerArgs::from_key_file(governance_key),
             out: dir.join("out.json"),
             carrying_height: None,
             station_submitter_key_activation_height: None,

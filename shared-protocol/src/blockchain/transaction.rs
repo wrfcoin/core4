@@ -525,6 +525,26 @@ impl OracleRegistrationPayload {
         self.auth_pubkey = Some(PublicKey::from_private_key(governance_key).to_hex());
     }
 
+    /// Sign this payload with any [`BlockSigner`](crate::crypto::signer::BlockSigner)
+    /// (for example a PKCS#11 token) over the exact preimage
+    /// [`Self::sign_with_domain`] signs.
+    pub fn sign_with_signer(
+        &mut self,
+        chain_id: &str,
+        network_id: &str,
+        signer: &dyn crate::crypto::signer::BlockSigner,
+    ) -> anyhow::Result<()> {
+        // Clear any prior signature so it is never folded into its own preimage.
+        self.auth_pubkey = None;
+        self.auth_signature = None;
+        let message =
+            oracle_registration_authorization_message_with_domain(chain_id, network_id, self);
+        let signature = signer.sign(&message)?;
+        self.auth_signature = Some(signature.to_hex());
+        self.auth_pubkey = Some(signer.public_key().to_hex());
+        Ok(())
+    }
+
     /// Verify the embedded governance signature against the runtime chain
     /// domain. This proves signature integrity only; callers that authorize a
     /// registration must additionally require `auth_pubkey` to be in the
@@ -4172,6 +4192,40 @@ impl Transaction {
         );
         payload.payout_bond = payout_bond.map(str::to_string);
         payload.sign_with_domain(chain_id, network_id, governance_key);
+        Self::build_signed_oracle_registration(payload)
+    }
+
+    /// [`Self::new_oracle_registration_with_payout_bond_and_domain`] signed by
+    /// any [`BlockSigner`](crate::crypto::signer::BlockSigner) (for example a
+    /// PKCS#11 token), over the same preimage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_oracle_registration_with_payout_bond_and_signer(
+        chain_id: &str,
+        network_id: &str,
+        oracle_set: Vec<String>,
+        oracle_quorum: usize,
+        identity: &str,
+        public_key: &str,
+        epoch: u64,
+        activated_at: i64,
+        payout_bond: Option<&str>,
+        signer: &dyn crate::crypto::signer::BlockSigner,
+    ) -> anyhow::Result<Self> {
+        let mut payload = OracleRegistrationPayload::new(
+            oracle_set,
+            oracle_quorum,
+            identity,
+            public_key,
+            epoch,
+            activated_at,
+        );
+        payload.payout_bond = payout_bond.map(str::to_string);
+        payload.sign_with_signer(chain_id, network_id, signer)?;
+        Ok(Self::build_signed_oracle_registration(payload))
+    }
+
+    /// Wrap a signed registration payload in its transaction envelope.
+    fn build_signed_oracle_registration(payload: OracleRegistrationPayload) -> Self {
         let fingerprint = hash_bytes(&payload.authorization_message());
         let input = TransactionInput {
             txid: hash_bytes(format!("oracle_registration:{}", fingerprint.to_hex()).as_bytes()),
@@ -4189,7 +4243,7 @@ impl Transaction {
         // reaches every peer's block-extraction path (#2055 fork-safety).
         let output = TransactionOutput {
             amount: 0,
-            address: identity.to_string(),
+            address: payload.identity.clone(),
             script: String::new(),
             nft_data: None,
         };

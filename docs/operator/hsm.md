@@ -114,7 +114,48 @@ cargo test -p wrfcoin-shared-protocol --lib \
 This runs on every PR and blocks #1394 from silently changing the wire
 format.
 
-## 7. Troubleshooting
+## 7. Offline governance signing
+
+Four `wrfcoin` commands sign with the governance key and need no node:
+
+- `wrfcoin governance schedule-extension sign`
+- `wrfcoin governance producer-set sign`
+- `wrfcoin governance upgrade-notice sign`
+- `wrfcoin oracle build-registrations`
+
+Each takes **either** `--governance-key <FILE>` **or** a PKCS#11 token, never
+both. The token options need a binary built with `--features hsm`. If the token
+cannot sign, the command stops; it never uses a file instead.
+
+| Option | Meaning |
+|---|---|
+| `--pkcs11-module` | Path of the PKCS#11 library |
+| `--token-label` | Token label, e.g. from `pkcs11-tool -T` |
+| `--key-label` | Label of the private key object |
+| `--pubkey-label` | Label of the public key object, if it differs (it does on a YubiKey with `libykcs11`); defaults to `--key-label` |
+| `--pin-env` | **Name** of the environment variable holding the PIN; defaults to `WRFCOIN_HSM_PIN` |
+| `--expected-pubkey` | Optional governance public key (hex). If the token or file holds another key, nothing is signed |
+
+```bash
+# Read the PIN without echoing it or putting it in the shell history.
+read -rs WRFCOIN_HSM_PIN && export WRFCOIN_HSM_PIN
+
+wrfcoin governance upgrade-notice sign \
+  --notice notice.json \
+  --pkcs11-module /usr/lib/x86_64-linux-gnu/libykcs11.so \
+  --token-label "YubiKey PIV #<serial>" \
+  --key-label "Private key for Digital Signature" \
+  --pubkey-label "Public key for Digital Signature" \
+  --expected-pubkey <governance public key hex> \
+  --out notice.signed.json
+
+unset WRFCOIN_HSM_PIN
+```
+
+Every signature is verified against the signer's public key before the output is
+written. The same key gives the same bytes from a file and from a token.
+
+## 8. Troubleshooting
 
 | Symptom                                            | Cause / fix |
 |----------------------------------------------------|-------------|

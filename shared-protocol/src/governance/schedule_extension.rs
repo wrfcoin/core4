@@ -871,8 +871,26 @@ pub fn sign_faucet_sink_binding_extension(
     proof: Option<&FaucetSinkPossessionProof>,
     signer: &dyn BlockSigner,
 ) -> Result<GovernanceSignature, ScheduleExtensionError> {
-    check_faucet_sink_binding_signable(extension, proof)?;
-    sign_checked(extension, signer)
+    sign_faucet_sink_binding_extension_against(
+        crate::crypto::chain_binding::LEGACY_FAUCET_BINDINGS,
+        extension,
+        proof,
+        signer,
+    )
+    .map(|(signature, _)| signature)
+}
+
+/// [`sign_faucet_sink_binding_extension`] over an explicit row table (see
+/// [`check_faucet_sink_binding_signable_against`]), also returning the sink
+/// the signature approves so the signer can show it.
+pub fn sign_faucet_sink_binding_extension_against(
+    rows: &[crate::crypto::chain_binding::LegacyFaucetBinding],
+    extension: &FeatureScheduleExtension,
+    proof: Option<&FaucetSinkPossessionProof>,
+    signer: &dyn BlockSigner,
+) -> Result<(GovernanceSignature, Option<ResolvedFaucetBinding>), ScheduleExtensionError> {
+    let resolved = check_faucet_sink_binding_signable_against(rows, extension, proof)?;
+    Ok((sign_checked(extension, signer)?, resolved))
 }
 
 /// [`sign_faucet_sink_binding_extension`] with a raw governance key.

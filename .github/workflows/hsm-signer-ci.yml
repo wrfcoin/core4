@@ -12,6 +12,7 @@ on:
     paths:
       - 'native-chain/**'
       - 'shared-protocol/**'
+      - 'tools/cli/WrfcoinCLI/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'vendor/**'
@@ -22,6 +23,7 @@ on:
     paths:
       - 'native-chain/**'
       - 'shared-protocol/**'
+      - 'tools/cli/WrfcoinCLI/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'vendor/**'
@@ -233,3 +235,12 @@ jobs:
         run: |
           cargo test --locked -p wrfcoin-shared-protocol --features hsm \
             --test hsm_attestation_seam_2464 -- --nocapture
+
+      # The CLI's PKCS#11 signing commands (station registrar, bond admission,
+      # governance). Self-provisioning like the step above. The CLI test gate
+      # builds without `hsm`, so on a pull request this step is the only place
+      # these run. The floor is the target's full count with `hsm`.
+      - name: cargo test -p wrfcoin_cli --features hsm --test mainnet_hsm_signer_roundtrip (CLI signing)
+        run: |
+          python3 scripts/cargo_test_nonvacuous.py --min-executed 5 -- \
+            test --locked -p wrfcoin_cli --features hsm --test mainnet_hsm_signer_roundtrip
