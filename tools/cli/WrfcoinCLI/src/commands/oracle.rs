@@ -6,7 +6,7 @@
 //! agreement rule validated an input that had no producer.
 //!
 //! `build-registrations` is deliberately offline. It reads the genesis config
-//! and a governance key, and writes a `genesis_oracle_ceremony_v1` artifact —
+//! and signs with a governance key (a key file or a PKCS#11 token), and writes a `genesis_oracle_ceremony_v1` artifact —
 //! no node contact, no wall-clock reads that reach the signed bytes. Two
 //! operators running it on the same inputs get byte-identical transactions,
 //! which is what lets two nodes cut the same block 1.
@@ -19,9 +19,11 @@ use anyhow::{Context, Result, anyhow};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use super::governance_signer::GovernanceSignerArgs;
 use wrfcoin_cli::{ApiClient, ApiConfig};
 use wrfcoin_shared_protocol::blockchain::transaction::oracle_registration_authorization_message_with_domain;
 use wrfcoin_shared_protocol::crypto::signature::{PrivateKey, PublicKey, Signature};
+use wrfcoin_shared_protocol::crypto::signer::BlockSigner;
 use wrfcoin_shared_protocol::oracle::ceremony::{
     CEREMONY_ARTIFACT_VERSION, GenesisOracleCeremony, GenesisOracleCeremonyArtifact,
 };
@@ -74,9 +76,8 @@ pub enum OracleCommands {
         #[clap(long)]
         submitted_at: i64,
 
-        /// File holding the governance private key hex.
-        #[clap(long)]
-        governance_key: PathBuf,
+        #[clap(flatten)]
+        signer: GovernanceSignerArgs,
 
         /// Optional identity -> payout bond map (JSON object of oracle id to
         /// a node bond `deployment_id`, 64 hex). The named identity's
@@ -197,10 +198,11 @@ pub async fn handle_oracle_command_with(command: &OracleCommands, interactive: b
             epoch,
             activated_at,
             submitted_at,
-            governance_key,
+            signer,
             payout_bonds,
             out,
         } => {
+            signer.check()?;
             let genesis_config = read_genesis_config(genesis)?;
             let network_id = network_id
                 .clone()
@@ -229,8 +231,8 @@ pub async fn handle_oracle_command_with(command: &OracleCommands, interactive: b
             )
             .map_err(|err| anyhow!("ceremony inputs rejected: {err}"))?;
 
-            let governance = read_private_key(governance_key)?;
-            let mut artifact = ceremony.build_artifact(&governance);
+            let governance = signer.load()?;
+            let mut artifact = ceremony.build_artifact_with_signer(&governance)?;
             if let Some(path) = payout_bonds {
                 let bonds = read_payout_bonds(path)?;
                 apply_payout_bonds(&mut artifact, &bonds, &governance)?;
@@ -647,7 +649,7 @@ fn read_payout_bonds(path: &Path) -> Result<BTreeMap<String, String>> {
 fn apply_payout_bonds(
     artifact: &mut GenesisOracleCeremonyArtifact,
     bonds: &BTreeMap<String, String>,
-    governance: &PrivateKey,
+    governance: &dyn BlockSigner,
 ) -> Result<()> {
     use wrfcoin_shared_protocol::blockchain::transaction::Transaction;
 
@@ -681,7 +683,7 @@ fn apply_payout_bonds(
             continue;
         };
         let timestamp = tx.timestamp;
-        let mut rebuilt = Transaction::new_oracle_registration_with_payout_bond_and_domain(
+        let mut rebuilt = Transaction::new_oracle_registration_with_payout_bond_and_signer(
             &artifact.chain_id,
             &artifact.network_id,
             payload.oracle_set,
@@ -692,7 +694,7 @@ fn apply_payout_bonds(
             payload.activated_at,
             Some(bond),
             governance,
-        );
+        )?;
         // Same pinned timestamp as the ceremony, so the id is reproducible.
         rebuilt.timestamp = timestamp;
         rebuilt.set_id();
@@ -758,13 +760,6 @@ pub(crate) fn oracle_private_key_from_file(path: &Path) -> Result<PrivateKey> {
     }
     let seed = zeroize::Zeroizing::new(hex::decode(text).map_err(|_| malformed())?);
     PrivateKey::from_bytes(&seed).map_err(|_| malformed())
-}
-
-fn read_private_key(path: &Path) -> Result<PrivateKey> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("failed to read governance key {}", path.display()))?;
-    PrivateKey::from_hex(raw.trim())
-        .map_err(|err| anyhow!("governance key at {} is not valid: {err}", path.display()))
 }
 
 fn write_pretty_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -862,6 +857,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn gov_signer(key: &PrivateKey) -> crate::commands::governance_signer::KeyFileSigner {
+        crate::commands::governance_signer::KeyFileSigner::new(key.clone(), Path::new("gov.key"))
+    }
+
     const BOND_A: &str = "aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11";
     const BOND_B: &str = "bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22";
 
@@ -901,7 +900,7 @@ mod tests {
         let (plain, gov) = artifact();
         let mut built = plain.clone();
         let target = built.oracle_set[1].clone();
-        apply_payout_bonds(&mut built, &bonds(&[(&target, BOND_A)]), &gov).unwrap();
+        apply_payout_bonds(&mut built, &bonds(&[(&target, BOND_A)]), &gov_signer(&gov)).unwrap();
         verify_artifact(&built).unwrap();
 
         for (before, after) in plain.transactions.iter().zip(&built.transactions) {
@@ -944,7 +943,7 @@ mod tests {
 
         // Deterministic: the same inputs give the same bytes.
         let mut again = plain.clone();
-        apply_payout_bonds(&mut again, &bonds(&[(&target, BOND_A)]), &gov).unwrap();
+        apply_payout_bonds(&mut again, &bonds(&[(&target, BOND_A)]), &gov_signer(&gov)).unwrap();
         assert_eq!(
             serde_json::to_string(&built).unwrap(),
             serde_json::to_string(&again).unwrap()
@@ -956,7 +955,7 @@ mod tests {
     fn verify_rejects_a_tampered_payout_bond() {
         let (mut built, gov) = artifact();
         let target = built.oracle_set[0].clone();
-        apply_payout_bonds(&mut built, &bonds(&[(&target, BOND_A)]), &gov).unwrap();
+        apply_payout_bonds(&mut built, &bonds(&[(&target, BOND_A)]), &gov_signer(&gov)).unwrap();
 
         let mut swapped = built.clone();
         set_bond_member(&mut swapped.transactions[0], Some(json!(BOND_B)));
@@ -1024,7 +1023,7 @@ mod tests {
             ),
         ] {
             let mut copy = built.clone();
-            let err = apply_payout_bonds(&mut copy, &map, &gov)
+            let err = apply_payout_bonds(&mut copy, &map, &gov_signer(&gov))
                 .unwrap_err()
                 .to_string();
             assert!(err.contains(want), "{case}: {err}");
@@ -1072,7 +1071,7 @@ mod tests {
                 epoch: 5,
                 activated_at: 1_700_000_000,
                 submitted_at: 1_700_000_100,
-                governance_key: gov_file.clone(),
+                signer: GovernanceSignerArgs::from_key_file(gov_file.clone()),
                 payout_bonds,
                 out,
             };

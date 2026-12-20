@@ -213,6 +213,7 @@
       "must_trigger": [
         "native-chain/src/lib.rs",
         "shared-protocol/src/crypto/mod.rs",
+        "tools/cli/WrfcoinCLI/src/main.rs",
         "Cargo.lock"
       ]
     },

@@ -817,6 +817,7 @@ mod tests {
             pkcs11_module: Some(PathBuf::from("/usr/lib/softhsm/libsofthsm2.so")),
             token_label: Some("wrfcoin-mainnet-bond-admission".into()),
             key_label: Some("wrfcoin-mainnet-bond-admission".into()),
+            pubkey_label: None,
             pin_env: Some("WRFCOIN_HSM_PIN".into()),
         }
     }

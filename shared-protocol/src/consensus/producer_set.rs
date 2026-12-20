@@ -138,6 +138,20 @@ impl ProducerSetChangeEnvelope {
         Self { change, authorizer_pubkey, signature: sig.as_bytes().to_vec() }
     }
 
+    /// [`Self::sign`] with any [`BlockSigner`](crate::crypto::signer::BlockSigner)
+    /// (for example a PKCS#11 token), over the same preimage.
+    pub fn sign_with_signer(
+        change: ProducerSetChange,
+        signer: &dyn crate::crypto::signer::BlockSigner,
+        identity: &crate::crypto::chain_binding::ChainIdentity,
+        version: crate::crypto::chain_binding::SigningProtocolVersion,
+    ) -> anyhow::Result<Self> {
+        use crate::crypto::domain_signing::DomainSeparated;
+        let sig = signer.sign(&change.signing_preimage_for(identity, version))?;
+        let authorizer_pubkey: [u8; 32] = signer.public_key().as_bytes().try_into()?;
+        Ok(Self { change, authorizer_pubkey, signature: sig.as_bytes().to_vec() })
+    }
+
     /// Verify the authorization, returning the authenticated authorizer key.
     /// Fail-closed: malformed key/signature or a bad signature all return `Err`.
     pub fn verify(

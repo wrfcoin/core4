@@ -493,6 +493,7 @@ mod tests {
         pkcs11_module: None,
         token_label: None,
         key_label: None,
+        pubkey_label: None,
         pin_env: None,
     };
 
@@ -865,6 +866,7 @@ mod tests {
             pkcs11_module: Some(PathBuf::from("/usr/lib/softhsm/libsofthsm2.so")),
             token_label: Some("wrfcoin-mainnet-registrar".into()),
             key_label: Some("wrfcoin-mainnet-registrar".into()),
+            pubkey_label: None,
             pin_env: Some("WRFCOIN_HSM_PIN".into()),
         }
     }
