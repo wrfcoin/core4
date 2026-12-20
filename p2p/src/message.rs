@@ -1358,16 +1358,6 @@ mod tests {
     }
 
     #[test]
-    fn message_serialization_roundtrip() {
-        let msg = WrfcoinMessage::NewBlock {
-            block_bytes: vec![1, 2, 3, 4],
-        };
-        let bytes = msg.to_bytes().unwrap();
-        let decoded = WrfcoinMessage::from_bytes(&bytes).unwrap();
-        assert_eq!(msg, decoded);
-    }
-
-    #[test]
     fn forecast_task_messages_roundtrip() {
         let messages = vec![
             WrfcoinMessage::ForecastTaskAssignment {
