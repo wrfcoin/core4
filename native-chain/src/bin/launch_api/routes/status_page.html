@@ -652,9 +652,8 @@ function setErr(el, messages) {
 function barClass(pct) { return pct >= 90 ? 'bar bad' : pct >= 75 ? 'bar warn' : 'bar'; }
 
 // ---------- blocks per minute ----------
-function recordHeight(h) {
+function recordHeight(h, now = Date.now()) {
   if (typeof h !== 'number' || !isFinite(h)) return;
-  const now = Date.now();
   const prev = samples[samples.length - 1];
   if (prev && (h < prev.h || now < prev.t || now - prev.t > 60000)) samples.length = 0;
   samples.push({ t: now, h });
