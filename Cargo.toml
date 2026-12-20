@@ -27,7 +27,6 @@ members = [
     "security-demo",
 ]
 exclude = [
-    "src-tauri",
     "fuzz",
     "shared-protocol/fuzz",
     "vendor/cryptoki",

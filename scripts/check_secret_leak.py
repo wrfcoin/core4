@@ -144,7 +144,6 @@ OMITTED_ROOTS = [
     ("tools/ (except tools/cli/WrfcoinCLI/src)", "RAG/MCP dev tooling; the shipped CLI IS scanned"),
     ("fuzz/", "fuzz harness"),
     ("sdks/", "generated SDK bindings"),
-    ("src-tauri/", "desktop shell, excluded from the cargo workspace"),
     ("test_server/", "standalone test fixture server, not shipped"),
     ("security-demo/", "demo binary, not shipped"),
     ("dev-mocks/", "mock services"),

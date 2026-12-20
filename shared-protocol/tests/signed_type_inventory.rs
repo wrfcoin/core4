@@ -60,10 +60,6 @@ const SKIPPED_CRATES: &[(&str, &str)] = &[
         "a standalone test fixture server, not shipped",
     ),
     ("security-demo", "a demo binary, not shipped"),
-    (
-        "src-tauri",
-        "desktop shell, excluded from the cargo workspace",
-    ),
     ("fuzz", "fuzz harness crate"),
     ("target", "build output"),
     ("sdks", "generated SDK bindings, not protocol definitions"),
