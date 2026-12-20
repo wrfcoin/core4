@@ -507,7 +507,9 @@ impl ConsensusEngine for PopConsensusAdapter {
         );
 
         // Compute publishing score from the assembled transactions.
-        let publishing_score = pop.calculate_block_publishing_score(&transactions, next_height);
+        let publishing_score = pop.calculate_publishing_score_for_policy(
+            &transactions, next_height, chain.state.station_scaled_settlement(),
+        );
 
         // Evaluate useful-work evidence for liveness fallback metadata.
         let evidence = pop.evaluate_useful_work_evidence(&transactions, next_height);

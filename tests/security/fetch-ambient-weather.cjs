@@ -717,23 +717,8 @@ function testComputeReadingQualityTier() {
     if (staleTier !== 'good') throw new Error(`Test (d) failed: expected 'good' (stale NWS), got '${staleTier}'`);
 }
 
-// Run tests only in test environments (not when imported)
-if (process.env.NODE_ENV === 'test' || process.argv.includes('--test')) {
-    try {
-        if (typeof testPostWithRetry === 'function') {
-            testPostWithRetry().catch(e => {
-                console.error('testPostWithRetry failed:', e.message);
-                process.exit(1);
-            });
-        }
-        testRedactSecrets();
-        testComputeReadingQualityTier();
-    } catch (e) {
-        console.error('inline unit tests failed:', e.message);
-        process.exit(1);
-    }
-}
-
+// Imports must be side-effect free, including under Jest. Run the inline
+// checks once and await the asynchronous retry test in the explicit test path.
 module.exports = {
     parseElevationOverride,
     computeCommitId,
@@ -774,6 +759,7 @@ if (require.main === module) {
             .then(() => {
                 console.log('✓ All postWithRetry tests passed');
                 try {
+                    testRedactSecrets();
                     testComputeReadingQualityTier();
                     console.log('✓ All computeReadingQualityTier tests passed');
                 } catch (err) {

@@ -1,0 +1,174 @@
+[
+  {
+    "lane": "ambient",
+    "commit": {
+      "commit_id": "a8f922c5bc5d876a888fa1752a58dd8c1855fb5a11c940e781f083886ebc141b",
+      "contribution_type": "contribution",
+      "station_id": "pws-000000000000002a",
+      "timestamp": 1800259200,
+      "auth_pubkey": "e92eb6054fe9bc682a1bcf3b759f65ab38a4cfbd81c4d1f3342e4cc9cded8b0b",
+      "auth_signature": "05e75c11d28a271715ea076b0bb9a310b6066277c835032fc72b48f1d9927bc612fa51f2139071843284bc2323ae3f88a465a41a01c34fed2219c7ea3ffda000"
+    },
+    "reveal": {
+      "commit_id": "a8f922c5bc5d876a888fa1752a58dd8c1855fb5a11c940e781f083886ebc141b",
+      "station_id": "pws-000000000000002a",
+      "nonce": "55ade7bbfb03c96fa2f233c348e7cd21",
+      "timestamp": 1800259200,
+      "data": {
+        "absolute_pressure_hpa": 1009.1,
+        "comparison_pressure_hpa": 1019.3,
+        "dew_point_c": 11.3,
+        "elevation_m": null,
+        "humidity_pct": 61,
+        "indoor_humidity_pct": 45,
+        "indoor_temperature_c": 21.4,
+        "latitude": 0,
+        "location": "synthetic",
+        "longitude": 0,
+        "precipitation_mm": 0,
+        "pressure_comparison_method": "ambient_relative_pressure",
+        "pressure_hpa": 1019.3,
+        "pressure_kind": "relative",
+        "pressure_sea_level_hpa": 1019.3,
+        "recorded_at": "2027-01-18T08:00:00.000Z",
+        "relative_pressure_hpa": 1019.3,
+        "solar_radiation_wm2": null,
+        "source": "ambient_weather_network",
+        "source_device": "lab-device",
+        "source_id": "pws-000000000000002a",
+        "source_verification": {
+          "collection_node_id": "ambient-weather-collector",
+          "device_model_binding": "unspecified",
+          "source_id": "pws-000000000000002a",
+          "source_verification_method": "derived_identifier_hash",
+          "source_verification_status": "unverified"
+        },
+        "temperature_c": 18.2,
+        "upstream_device_id_hash": "c27c02f297b7a634b7b2c5c214e807c983bf64855e84e49620441b9f37d4df3d",
+        "uv_index": null,
+        "wind_direction_deg": 116.5,
+        "wind_gust_ms": 2,
+        "wind_speed_ms": 1.1
+      },
+      "contribution_type": "contribution",
+      "compute_receipt": {
+        "task_id": "pressure-profile-v1",
+        "worker_id": "520afbaed34187f7d238119df9b81590fa0e49d506951df1283f8abcddf91e03",
+        "work_hash": "2394280a0c10ff761f6261d0e02c6f07a8e262f4b11165b0f9a75b3629b9751d",
+        "work_factor": 1000,
+        "completed_at": 1800259202,
+        "nonce": "a8f922c5bc5d876a888fa1752a58dd8c1855fb5a11c940e781f083886ebc141b",
+        "signature": "1ecbf3fbabbef0ab767ffd023c49e77bbbda54e04faa23ec13e4d42162dc143d577dfdb8ad6d445f6e87f835063dfa7ee5a7cc324871ad014f0d0f1ddf38a207"
+      }
+    }
+  },
+  {
+    "lane": "ecowitt",
+    "commit": {
+      "commit_id": "d68d395d242527e7d112cc96a5e11f3531e8a143c0ab523993677e4f65e30b22",
+      "contribution_type": "contribution",
+      "station_id": "pws-000000000000002b",
+      "timestamp": 1800259200,
+      "auth_pubkey": "4508a07aa941707f3eb2db94c8897a80b2c1197476b6de213ac273df7d86c4ff",
+      "auth_signature": "13ab6f58f70b18ace8e025cd58e7c0a38509f3ddf72db0c48431c4995863d1c3e3e0949e69d6fee51f8765864c1422b6f4dae786530a8b3bf5bdcee3da2ffc04"
+    },
+    "reveal": {
+      "commit_id": "d68d395d242527e7d112cc96a5e11f3531e8a143c0ab523993677e4f65e30b22",
+      "station_id": "pws-000000000000002b",
+      "nonce": "93ed99554027a35159ee0144ba0e3046",
+      "timestamp": 1800259200,
+      "data": {
+        "absolute_pressure_hpa": 1006.7,
+        "comparison_pressure_hpa": 1009.8,
+        "dew_point_c": 10.2,
+        "elevation_m": null,
+        "humidity_pct": 61,
+        "latitude": 0,
+        "location": "synthetic",
+        "longitude": 0,
+        "precipitation_mm": null,
+        "pressure_comparison_method": "ecowitt_relative_pressure",
+        "pressure_hpa": 1009.8,
+        "pressure_kind": "relative",
+        "pressure_sea_level_hpa": 1009.8,
+        "recorded_at": "2027-01-18T08:00:00.000Z",
+        "relative_pressure_hpa": 1009.8,
+        "solar_radiation_wm2": null,
+        "source": "ecowitt",
+        "source_device": "lab-device",
+        "source_id": "pws-000000000000002b",
+        "source_verification": {
+          "collection_node_id": "ambient-weather-collector",
+          "device_model_binding": "operator_asserted",
+          "source_id": "pws-000000000000002b",
+          "source_verification_method": "derived_identifier_hash",
+          "source_verification_status": "unverified"
+        },
+        "temperature_c": 18.4,
+        "upstream_device_id_hash": "0384e7c1359cc609799a2b7353a8087e3796dbad1ea8cebaa6a27cfb6e4df962",
+        "uv_index": null,
+        "wind_direction_deg": 274,
+        "wind_gust_ms": null,
+        "wind_speed_ms": 4.1
+      },
+      "contribution_type": "contribution",
+      "compute_receipt": {
+        "task_id": "pressure-profile-v1",
+        "worker_id": "520afbaed34187f7d238119df9b81590fa0e49d506951df1283f8abcddf91e03",
+        "work_hash": "30b6185e7a9b264a33ac6573030ad7939fef879486d9ed25fa9d3b85224819ce",
+        "work_factor": 1000,
+        "completed_at": 1800259202,
+        "nonce": "d68d395d242527e7d112cc96a5e11f3531e8a143c0ab523993677e4f65e30b22",
+        "signature": "a4e0f001cb4a27c47745a64ef9bef4af5722c1f9b9b6f5d4d6adba146d84be0d9b2a08b82ef46c2470f299ee182e3f0ed5efb328c06eafe62af678c4637e6202"
+      }
+    }
+  },
+  {
+    "lane": "phone",
+    "commit": {
+      "commit_id": "d48f499c35ae91c6ca61cc7a2f1f91e8fbdf6b623fb4c168be24320d2894bc20",
+      "contribution_type": "contribution",
+      "station_id": "mob-82be5ddb64b8c5164e003feab2377048",
+      "timestamp": 1800259200,
+      "auth_pubkey": "0beef5a9e679e6a3e134fe27837bff32c7cb5f5d44ea09bcb0e542bad6a4c0cc",
+      "auth_signature": "dfd580dfac96ace7108f65ab9024e9ce6eb2ca64ab3d40adb03973204d4783358334ad9faf62b3bfd9c5f9bd356b20b64044e099f923ce5181471c6b39833509"
+    },
+    "reveal": {
+      "commit_id": "d48f499c35ae91c6ca61cc7a2f1f91e8fbdf6b623fb4c168be24320d2894bc20",
+      "station_id": "mob-82be5ddb64b8c5164e003feab2377048",
+      "nonce": "846cafb26d9fa5409135684d12c12f82",
+      "timestamp": 1800259200,
+      "data": {
+        "temperature_c": 0,
+        "humidity_pct": 0,
+        "pressure_hpa": 1008.28,
+        "wind_mps": 0,
+        "rainfall_mm": 0
+      },
+      "contribution_type": "contribution",
+      "compute_receipt": {
+        "task_id": "pressure-profile-v1",
+        "worker_id": "520afbaed34187f7d238119df9b81590fa0e49d506951df1283f8abcddf91e03",
+        "work_hash": "b94df0d0deed468cfde71b22c60e67d48741381c16986e497c674cf737847216",
+        "work_factor": 1000,
+        "completed_at": 1800259202,
+        "nonce": "d48f499c35ae91c6ca61cc7a2f1f91e8fbdf6b623fb4c168be24320d2894bc20",
+        "signature": "58b44864399218949ad8569fa51a7e227136ec6345f1fecd67eae4db18449d5d1bb3554c8820bb33e6f0b71741e1aec84d09a56db2f280b24eb8e261f369240c"
+      }
+    },
+    "raw_hpa": 1008.2767333984375,
+    "profile": {
+      "pressurePa": 100828,
+      "heightsM": [
+        100,
+        500,
+        1000
+      ],
+      "microPa": [
+        99639624575,
+        95024545650,
+        89555126314
+      ]
+    }
+  }
+]

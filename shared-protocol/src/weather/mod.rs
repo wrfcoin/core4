@@ -1,4 +1,5 @@
 pub mod lorawan;
+pub mod pressure_profile;
 pub mod quality_tier;
 pub mod reference;
 pub mod schema;

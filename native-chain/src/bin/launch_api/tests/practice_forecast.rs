@@ -115,7 +115,7 @@ impl Work {
         // hide a diverted payment if we used the same voters for both records.
         let mut add = |work, owner, signer, tag: &str, voters: [u8; 2]| {
             let station = mobile_station_id(&PublicKey::from_private_key(&key(owner)).to_address(), 0).unwrap();
-            let (commit, reveal, id) = commit_and_reveal(now, 1., &station, signer, addr(signer), tag, work);
+            let (commit, reveal, id) = commit_and_reveal(now, 1., &station, signer, addr(signer), tag, work, 20);
             commits.push(commit);
             next.push(reveal);
             for voter in voters {

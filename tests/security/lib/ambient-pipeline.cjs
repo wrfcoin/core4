@@ -704,6 +704,7 @@ function normalizePendingRevealEntry(entry) {
         contributor: entry.contributor ? String(entry.contributor) : null,
         timestamp: Number.isFinite(entry.timestamp) ? entry.timestamp : null,
         quality_tier: entry.quality_tier || null,
+        ...(entry.compute_receipt ? { compute_receipt: entry.compute_receipt } : {}),
         phase: entry.phase === PENDING_PHASE_AWAITING_QUORUM
             ? PENDING_PHASE_AWAITING_QUORUM
             : PENDING_PHASE_COMMITTED,
@@ -931,6 +932,39 @@ async function getBlockchainHeight(options = {}) {
     }
 }
 
+// The single and roster collectors both take this path. Never send credentials,
+// locations or station names to the pressure worker. Recheck the node identity
+// before replaying a saved receipt, including after a restart.
+async function observationWork(sorted, commitHash, options, saved) {
+    const cid = (process.env[CHAIN_ID_ENV] || '').trim();
+    const net = (process.env[NETWORK_ID_ENV] || '').trim();
+    if (cid !== '111' && net !== 'mainnet') {
+        if (saved) throw new Error('Refusing a Mainnet receipt outside Mainnet');
+        return null;
+    }
+    if (signingChainId() !== '111' || signingNetworkId() !== 'mainnet') {
+        throw new Error('Expected 111/mainnet');
+    }
+    const profile = require('./pressure-profile.cjs');
+    const get = options.httpGet || httpGet;
+    const reply = await get(options.host, options.port, '/network/info', options.token, {timeoutMs: 5000});
+    if (reply.status !== 200 || !reply.data || reply.data.ok === false || reply.data.success === false) {
+        throw new Error('Network information unavailable');
+    }
+    const input = profile.jobForNode(reply.data.data || reply.data, process.env.WRFCOIN_GENESIS_HASH,
+        commitHash, sorted.pressure_hpa);
+    const pin = process.env.WRFCOIN_PRESSURE_WORKER_PUBKEY;
+    if (saved && saved.work_factor === input.factor) {
+        try {
+            return profile.verified(input, saved, pin).computeReceipt;
+        } catch {
+            // A rotation or a damaged saved record requires fresh work.
+            // Never submit the old signature or fall back to a naked reveal.
+        }
+    }
+    return (await profile.requestReceipt(input, process.env.WRFCOIN_PRESSURE_SOCKET, pin)).computeReceipt;
+}
+
 async function submitContributionCommit(reading, stationId, contributor, options = {}) {
     const request = options.httpPost || httpPost;
     const randomBytes = options.randomBytes || crypto.randomBytes;
@@ -956,6 +990,16 @@ async function submitContributionCommit(reading, stationId, contributor, options
     // node parses commit_id=commit_hash, contribution_type="contribution", and
     // station_id=station_id for the ContributionCommit tx, so we sign over the
     // same triple (see launch_api submit_contribution_commit).
+    if (signingChainId() === '111') {
+        try { require('./pressure-profile.cjs').pressurePa(sorted.pressure_hpa); }
+        catch { return { ok: false, phase: 'commit', status: 422, detail: { error: 'PRESSURE_FIELD_MISSING' } }; }
+    }
+    let computeReceipt;
+    try {
+        computeReceipt = await observationWork(sorted, commitHash, options);
+    } catch {
+        return { ok: false, phase: 'commit', status: null, detail: { error: 'Pressure work unavailable or refused' } };
+    }
     const auth = signCommitAuthorization(stationId, commitHash, 'contribution', options);
 
     try {
@@ -981,7 +1025,8 @@ async function submitContributionCommit(reading, stationId, contributor, options
         return { ok: false, phase: 'commit', status: null, detail: { error: error.message } };
     }
 
-    return { ok: true, commitHash, nonce, timestamp, payload: sorted, commitBlockHeight };
+    return { ok: true, commitHash, nonce, timestamp, payload: sorted, commitBlockHeight,
+        ...(computeReceipt ? { computeReceipt } : {}) };
 }
 
 async function submitContributionReveal(reading, stationId, contributor, nonce, commitHash, timestamp, options = {}) {
@@ -993,6 +1038,7 @@ async function submitContributionReveal(reading, stationId, contributor, nonce, 
     const qualityTier = options.qualityTier || null;
 
     try {
+        const receipt = await observationWork(sorted, commitHash, options, options.computeReceipt);
         const revealRes = await postWithRetry(
             request,
             host,
@@ -1006,6 +1052,7 @@ async function submitContributionReveal(reading, stationId, contributor, nonce, 
                 commit_hash: commitHash,
                 timestamp,
                 ...(qualityTier != null ? { quality_tier: qualityTier } : {}),
+                ...(receipt ? { compute_receipt: receipt } : {}),
             },
             token,
             'reveal',
@@ -1070,7 +1117,7 @@ async function processPendingReveals(options = {}) {
             entry.nonce,
             entry.commit_hash,
             entry.timestamp,
-            { ...requestOptions, qualityTier: entry.quality_tier || null },
+            { ...requestOptions, qualityTier: entry.quality_tier || null, computeReceipt: entry.compute_receipt },
         );
 
         if (result.ok) {
@@ -1130,6 +1177,7 @@ async function submitCommitReveal(reading, stationId, contributor, options = {})
         commitResult.timestamp,
         options.qualityTier || null,
     );
+    if (commitResult.computeReceipt) pendingEntry.compute_receipt = commitResult.computeReceipt;
 
     try {
         upsertPendingRevealEntry(stateFilePath, pendingEntry);
@@ -1148,7 +1196,7 @@ async function submitCommitReveal(reading, stationId, contributor, options = {})
         commitResult.nonce,
         commitResult.commitHash,
         commitResult.timestamp,
-        options,
+        { ...options, computeReceipt: commitResult.computeReceipt },
     );
 
     if (!revealResult.ok) return revealResult;
@@ -1192,6 +1240,7 @@ async function submitCommitForAttestation(reading, stationId, contributor, optio
         commitResult.timestamp,
         options.qualityTier || null,
     );
+    if (commitResult.computeReceipt) pendingEntry.compute_receipt = commitResult.computeReceipt;
     try {
         upsertPendingRevealEntry(stateFilePath, pendingEntry);
     } catch (error) {
@@ -1845,7 +1894,7 @@ async function submitEligiblePendingReveals(options = {}) {
             entry.nonce,
             entry.commit_hash,
             entry.timestamp,
-            { ...options, qualityTier: entry.quality_tier || null },
+            { ...options, qualityTier: entry.quality_tier || null, computeReceipt: entry.compute_receipt },
         );
         if (!reveal.ok) {
             next.push(entry);

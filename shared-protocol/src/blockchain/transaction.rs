@@ -1745,7 +1745,7 @@ pub struct ComputeReceipt {
     pub task_id: String,
     /// Worker node that performed the computation.
     pub worker_id: String,
-    /// Blake3 hash of the compute output.
+    /// Task-specific result digest. The pressure profile uses SHA3-256.
     pub work_hash: String,
     /// Difficulty/cost factor of work performed (higher = more work).
     pub work_factor: u64,
@@ -1760,7 +1760,7 @@ pub struct ComputeReceipt {
 
 impl ComputeReceipt {
     /// Build the canonical domain-separated signing message for this receipt.
-    fn canonical_signing_message(&self) -> String {
+    fn canonical_signing_message(&self, cid: &str, nid: &str) -> String {
         #[derive(Serialize)]
         struct SigningPayload<'a> {
             task_id: &'a str,
@@ -1779,26 +1779,28 @@ impl ComputeReceipt {
             nonce: &self.nonce,
         };
         let digest = payload_digest_hex(&signing_payload);
-        let cid = signing_chain_id();
-        let nid = signing_network_id();
         let context = DomainSigningContext {
             action: DomainSigningAction::ComputeReceipt,
             signer_id: &self.worker_id,
             timestamp: self.completed_at,
             nonce: Some(&self.nonce),
-            chain_id: &cid,
-            network_id: &nid,
+            chain_id: cid,
+            network_id: nid,
         };
         canonical_signing_message(&context, &digest)
     }
 
     /// Canonical domain-separated signing message for compute receipts.
     pub fn signing_message(&self) -> String {
-        self.canonical_signing_message()
+        self.canonical_signing_message(&signing_chain_id(), &signing_network_id())
     }
 
     /// Verify the receipt's signature against the worker_id public key.
     pub fn has_valid_signature(&self) -> bool {
+        self.has_valid_signature_for(&signing_chain_id(), &signing_network_id())
+    }
+
+    pub(crate) fn has_valid_signature_for(&self, chain: &str, network: &str) -> bool {
         let Some(signature_hex) = self.signature.as_deref() else {
             return false;
         };
@@ -1810,7 +1812,7 @@ impl ComputeReceipt {
             Ok(sig) => sig,
             Err(_) => return false,
         };
-        let message = self.signing_message();
+        let message = self.canonical_signing_message(chain, network);
         public_key.verify(message.as_bytes(), &signature)
     }
 }
@@ -4587,6 +4589,19 @@ impl Transaction {
         )
     }
 
+    /// Offline self-check for a governance-authorized Mainnet registration.
+    /// The caller obtains the governance key from a verified block one. Does
+    /// not install or change node authority, nor grant registrar permissions.
+    pub fn verify_mainnet_station_registration_with_governance_key(&self, key: &str) -> bool {
+        self.verify_station_registration_authorization_for(
+            crate::crypto::mainnet::CHAIN_ID,
+            "mainnet",
+            false,
+            &|pubkey| pubkey == key,
+        ) && self.parse_station_registration()
+            .is_some_and(|payload| payload.is_v2() && payload.owner_address_is_bound_to_owner_pubkey())
+    }
+
     /// Offline (CLI) form of the `station_registrar_key` path in
     /// [`Self::station_registration_authority_at_height`]: is this tx signed
     /// by a key pinned for `genesis_hash` (the f64 preimage, as before
@@ -4882,8 +4897,10 @@ impl Transaction {
             &is_authorized_oracle_governance,
             passkey_owner_allowed,
         ) {
-            if block_height
-                < crate::consensus::proof_of_publishing::STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT
+            // New Mainnet pays the registered owner from genesis. Bind that
+            // address from the first registration in the same signing domain.
+            if !crate::crypto::mainnet::matches(&chain_id, &network_id)
+                && block_height < crate::consensus::proof_of_publishing::STATION_OWNERSHIP_BINDING_ACTIVATION_HEIGHT
             {
                 return Some(StationRegistrationAuthority::Governance);
             }

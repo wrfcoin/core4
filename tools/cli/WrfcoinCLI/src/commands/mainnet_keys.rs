@@ -10,6 +10,7 @@ use wrfcoin_shared_protocol::{
 pub(super) struct VerifiedPins {
     pub hash: String,
     pub registrar: String,
+    pub governance: String,
     pub admission: String,
 }
 
@@ -27,6 +28,9 @@ fn verify(block: &Block, expected: &str) -> Result<VerifiedPins> {
     Ok(VerifiedPins {
         hash: expected.into(),
         registrar: block.metadata[mainnet::REGISTRAR_KEYS].clone(),
+        governance: block.metadata
+            .get(wrfcoin_shared_protocol::crypto::chain_binding::GENESIS_GOVERNANCE_KEYS_KEY)
+            .ok_or_else(|| anyhow!("missing Mainnet governance key"))?.clone(),
         admission: block.metadata[mainnet::ADMISSION_KEYS].clone(),
     })
 }
@@ -42,6 +46,12 @@ pub(super) fn verify_file(path: &Path, expected: &str) -> Result<VerifiedPins> {
 pub fn load(path: &Path, expected: &str) -> Result<()> {
     let pins = verify_file(path, expected)?;
     PINS.set(pins).map_err(|_| anyhow!("mainnet keys already loaded"))
+}
+
+/// Only a verified Mainnet block may supply the offline governance authority.
+pub(super) fn station_governance() -> Result<&'static str> {
+    PINS.get().map(|p| p.governance.as_str())
+        .ok_or_else(|| anyhow!("supply top-level --mainnet-block-one and --mainnet-block-hash"))
 }
 
 /// None means no file was loaded. A mismatched hash yields an empty
@@ -142,7 +152,16 @@ fn mainnet_block_file_requires_the_published_hash_and_valid_service_keys() {
     let pins = verify(&block, &hash.to_hex()).unwrap();
     assert_eq!(pins.admission, fixture::test_public(3));
     assert_eq!(pins.registrar, fixture::test_public(2));
+    assert_eq!(pins.governance, fixture::test_public(1));
     assert!(verify(&block, &"00".repeat(32)).is_err());
+    let field = wrfcoin_shared_protocol::crypto::chain_binding::GENESIS_GOVERNANCE_KEYS_KEY;
+    for extra in [None, Some(format!("{},{}", fixture::test_public(1), fixture::test_public(9)))] {
+        let mut malformed = block.clone();
+        malformed.metadata.remove(field);
+        if let Some(value) = extra { malformed.metadata.insert(field.into(), value); }
+        let actual = malformed.calculate_hash_for(SigningProtocolVersion::V2, Some(&ChainIdentity::new("111","mainnet")));
+        assert!(verify(&malformed, &actual.to_hex()).is_err());
+    }
     block.metadata.insert(mainnet::REGISTRAR_KEYS.into(), fixture::test_public(9));
     assert!(verify(&block, &hash.to_hex()).is_err());
 }
