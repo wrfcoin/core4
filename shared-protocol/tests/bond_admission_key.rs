@@ -324,6 +324,7 @@ fn an_update_can_be_admitted_after_activation_but_not_before() {
 
 #[test]
 fn a_wrong_key_or_a_mismatched_signature_is_refused_once_active() {
+    install();
     let good = cosigned(10, 1, 0, NodeBondAction::Deposit, 1, ADMISSION);
     assert!(verify_at(&good, K));
     // A key nobody pinned, correctly signed.
