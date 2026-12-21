@@ -35,7 +35,7 @@ use wrfcoin_shared_protocol::governance::upgrade_notice::{
     verify_upgrade_notice, SignedUpgradeNotice, UpgradeNotice, UpgradeNoticeError,
 };
 
-use crate::upgrade::{install_upgrade_deadline, upgrade_deadline, UpgradeDeadline};
+use crate::upgrade::{tighten_upgrade_deadline, UpgradeDeadline};
 
 /// Optional path to a signed notice file, read once at boot.
 pub const NOTICE_FILE_ENV: &str = "WRFCOIN_UPGRADE_NOTICE_FILE";
@@ -335,35 +335,11 @@ pub fn sync_deadline_from_notice() {
     let Some(from_notice) = deadline_from_notice(&signed.notice, PROTOCOL_VERSION) else {
         return;
     };
-    match upgrade_deadline() {
-        Some(existing) if existing.height <= from_notice.height => {},
-        Some(existing) => {
-            log::warn!(
-                "Upgrade notice {} tightens the clean-halt deadline from height {} (feature {:?}) \
-                 to height {} (feature {:?}) (#3095)",
-                signed.notice.notice_id,
-                existing.height,
-                existing.feature,
-                from_notice.height,
-                from_notice.feature
-            );
-            install_upgrade_deadline(Some(from_notice));
-        },
-        None => {
-            log::warn!(
-                "Upgrade notice {} installs a clean-halt deadline at height {}: this binary is \
-                 protocol v{} and the announced release {} carries v{}. This node will stop \
-                 cleanly at height {} (#3093/#3095)",
-                signed.notice.notice_id,
-                from_notice.height,
-                PROTOCOL_VERSION,
-                signed.notice.release_commit,
-                signed.notice.min_protocol_version,
-                from_notice.height.saturating_sub(1)
-            );
-            install_upgrade_deadline(Some(from_notice));
-        },
-    }
+    let notice_id = signed.notice.notice_id.clone();
+    let release_commit = signed.notice.release_commit.clone();
+    let min_proto = signed.notice.min_protocol_version;
+    let source = format!("upgrade notice {notice_id} (release {release_commit} v{min_proto})");
+    let _ = tighten_upgrade_deadline(from_notice, &source);
 }
 
 /// Why a candidate did not become the installed notice. Not an error — a
