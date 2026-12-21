@@ -76,6 +76,10 @@ class TestFullPqRoadmap(unittest.TestCase):
         # Incomplete non-empty inventory must still fail closed.
         with self.assertRaises(ValueError):
             check_pq_claim((CryptoSubsystemStatus("hybrid_user_accounts", True, True),), require_fully_pq=True)
+        # Duplicate subsystem entries must fail closed.
+        dup = migrated + (CryptoSubsystemStatus("hybrid_user_accounts", False, True),)
+        with self.assertRaisesRegex(ValueError, "duplicate subsystem"):
+            check_pq_claim(dup, require_fully_pq=True)
 
 
 if __name__ == "__main__":

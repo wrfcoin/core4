@@ -100,6 +100,11 @@ def check_pq_claim(
         return True
     if not subsystems:
         raise ValueError("cannot claim fully PQ: empty subsystem inventory")
+    seen_names: set[str] = set()
+    for s in subsystems:
+        if s.name in seen_names:
+            raise ValueError(f"cannot claim fully PQ: duplicate subsystem entry {s.name!r}")
+        seen_names.add(s.name)
     by_name = {s.name: s for s in subsystems}
     missing = sorted(REQUIRED_PQ_SUBSYSTEMS - set(by_name.keys()))
     if missing:
