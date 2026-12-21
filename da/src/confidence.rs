@@ -121,4 +121,41 @@ mod tests {
         // Over-sampling saturates rather than overflowing.
         assert!((detection_probability(p, u16::MAX) - 1.0).abs() < 1e-12);
     }
+
+    fn binom(n: u16, k: u16) -> u128 {
+        if k > n {
+            return 0;
+        }
+        let k = k.min(n - k);
+        let mut acc = 1u128;
+        for i in 0..k {
+            acc = acc * u128::from(n - i) / u128::from(i + 1);
+        }
+        acc
+    }
+
+    #[test]
+    fn detection_probability_matches_exact_integer_combinations() {
+        for n in 1u16..=8 {
+            for data in 1u16..=n {
+                let p = ErasureParams {
+                    data_chunks: data,
+                    total_chunks: n,
+                };
+                let w = p.min_withheld_to_break();
+                for s in 0u16..=n {
+                    let exact = if s > n.saturating_sub(w) {
+                        1.0
+                    } else {
+                        1.0 - (binom(n - w, s) as f64) / (binom(n, s) as f64)
+                    };
+                    let got = detection_probability(p, s);
+                    assert!(
+                        (got - exact).abs() < 1e-12,
+                        "n={n} data={data} w={w} s={s}: got={got} exact={exact}"
+                    );
+                }
+            }
+        }
+    }
 }
