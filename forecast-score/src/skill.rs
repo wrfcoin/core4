@@ -154,6 +154,18 @@ fn population_sigma(xs: &[f64]) -> f64 {
     (xs.iter().map(|x| (x - m).powi(2)).sum::<f64>() / xs.len() as f64).sqrt() // determinism-ok: off-chain scorer arithmetic
 }
 
+/// Checked `clamp(1 − error / reference, 0, 1)`.
+///
+/// Returns `None` when the reference error vanishes (`<= EPS`), when either
+/// input is non-finite, or when `error` is negative, keeping undefined skill
+/// distinct from a zero score.
+pub fn checked_ratio_skill(error: f64, reference: f64) -> Option<f64> {
+    if !error.is_finite() || !reference.is_finite() || error < 0.0 || reference <= EPS {
+        return None;
+    }
+    Some((1.0 - error / reference).clamp(0.0, 1.0))
+}
+
 /// `clamp(1 − error / reference, 0, 1)`; a zero reference scores 1 only for a
 /// zero error (the prototype's and the crate's shared degenerate case).
 fn ratio_skill(error: f64, reference: f64) -> f64 {
@@ -589,5 +601,20 @@ mod tests {
         reversed.reverse();
         assert_eq!(reasons(&reversed), got);
         assert_eq!(CapKey::of(&cand("x", "w", "s", 7, 0, 0.5)).lead_window, 2);
+    }
+
+    #[test]
+    fn checked_ratio_skill_distinguishes_vanishing_reference_from_zero_skill() {
+        assert_eq!(checked_ratio_skill(0.0, 0.0), None);
+        assert_eq!(checked_ratio_skill(0.0, 1.0), Some(1.0));
+        assert_eq!(checked_ratio_skill(1.0, 1.0), Some(0.0));
+        assert_eq!(checked_ratio_skill(1.0, 0.0), None);
+        assert_eq!(checked_ratio_skill(0.5, f64::EPSILON), None);
+        assert_eq!(checked_ratio_skill(0.5, -1.0), None);
+        assert_eq!(checked_ratio_skill(-0.1, 1.0), None);
+        assert_eq!(checked_ratio_skill(f64::NAN, 1.0), None);
+        assert_eq!(checked_ratio_skill(0.5, f64::INFINITY), None);
+        assert_eq!(checked_ratio_skill(2.0, 1.0), Some(0.0));
+        assert_eq!(checked_ratio_skill(0.25, 1.0), Some(0.75));
     }
 }
