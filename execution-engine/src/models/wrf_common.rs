@@ -55,6 +55,16 @@ pub fn domain_config_from_spec(
         .or_else(|| p.get("dy"))
         .and_then(|v| v.as_f64())
         .unwrap_or(dx_meters);
+    if !dx_meters.is_finite() || dx_meters < 0.5 {
+        return Err(ExecutionError::Model(format!(
+            "invalid grid spacing dx_meters={dx_meters}: must be finite and >= 0.5 m"
+        )));
+    }
+    if !dy_meters.is_finite() || dy_meters < 0.5 {
+        return Err(ExecutionError::Model(format!(
+            "invalid grid spacing dy_meters={dy_meters}: must be finite and >= 0.5 m"
+        )));
+    }
 
     let center_lat = p
         .get("center_lat")
@@ -666,5 +676,73 @@ mod tests {
         assert!(domain.bottomlat < domain.toplat);
         assert!(domain.leftlon >= -180.0);
         assert!(domain.rightlon <= 180.0);
+    }
+
+    #[test]
+    fn leap_day_and_year_rollover_reconcile_between_namelist_and_wps() {
+        for (start, expected_end) in [
+            ("2024-02-28_18:00:00", "2024-02-29_06:00:00"),
+            ("2025-12-31_18:00:00", "2026-01-01_06:00:00"),
+        ] {
+            let mut spec = sample_spec();
+            spec.horizon_hours = 12;
+            spec.params = serde_json::json!({
+                "start_time": start,
+                "skip_gfs_fetch": true,
+            });
+            let cfg = domain_config_from_spec(&spec, PhysicsSuite::Midlatitude).unwrap();
+            let nl = generate_namelist(&cfg);
+            let wps = generate_namelist_wps(&cfg);
+            assert!(nl.contains("run_hours = 12,"));
+            assert!(wps.contains(&format!("start_date = '{start}'")));
+            assert!(wps.contains(&format!("end_date = '{expected_end}'")));
+        }
+    }
+
+    #[test]
+    fn invalid_and_sub_half_meter_grid_spacing_rejected() {
+        for bad in [0.0, -100.0, -0.1, 0.4] {
+            let mut spec = sample_spec();
+            let mut params = serde_json::Map::new();
+            params.insert("dx_meters".into(), serde_json::json!(bad));
+            spec.params = serde_json::Value::Object(params);
+            assert!(
+                domain_config_from_spec(&spec, PhysicsSuite::Midlatitude).is_err(),
+                "expected dx_meters={bad} to fail"
+            );
+        }
+        // Note: serde_json::json!(NaN/Inf) produces JSON null, treated as omitted default.
+        let mut omitted = sample_spec();
+        omitted.params = serde_json::json!({});
+        let cfg = domain_config_from_spec(&omitted, PhysicsSuite::Midlatitude).unwrap();
+        assert_eq!(cfg.dx_meters, 3000.0);
+        assert_eq!(cfg.dy_meters, 3000.0);
+    }
+
+    #[test]
+    fn non_hour_aligned_start_time_and_physics_suites_documented() {
+        let mut spec = sample_spec();
+        spec.params = serde_json::json!({
+            "start_time": "2026-03-10_12:30:00",
+        });
+        let cfg = domain_config_from_spec(&spec, PhysicsSuite::Midlatitude).unwrap();
+        let nl = generate_namelist(&cfg);
+        let wps = generate_namelist_wps(&cfg);
+        assert!(wps.contains("2026-03-10_12:30:00"));
+        assert!(!nl.contains("start_minute"));
+
+        for (suite, mp, cu) in [
+            (PhysicsSuite::Tropical, 6, 1),
+            (PhysicsSuite::Midlatitude, 8, 5),
+            (PhysicsSuite::HighRes, 10, 0),
+            (PhysicsSuite::Fire, 2, 0),
+        ] {
+            let mut s = sample_spec();
+            s.params = serde_json::json!({});
+            let c = domain_config_from_spec(&s, suite).unwrap();
+            let out = generate_namelist(&c);
+            assert!(out.contains(&format!("mp_physics = {mp},")));
+            assert!(out.contains(&format!("cu_physics = {cu},")));
+        }
     }
 }

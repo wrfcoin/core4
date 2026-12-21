@@ -51,16 +51,26 @@ impl WeatherModel for WrfFire {
         work_dir: &str,
     ) -> Result<PreparedInputs, ExecutionError> {
         let config = domain_config_from_spec(spec, PhysicsSuite::Fire)?;
-        let ignition_lon = spec
-            .params
-            .get("fire_ignition_start_lon1")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(config.center_lon);
-        let ignition_lat = spec
-            .params
-            .get("fire_ignition_start_lat1")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(config.center_lat);
+        let raw_lon = spec.params.get("fire_ignition_start_lon1").and_then(|v| v.as_f64());
+        let raw_lat = spec.params.get("fire_ignition_start_lat1").and_then(|v| v.as_f64());
+        let (ignition_lon, ignition_lat) = match (raw_lon, raw_lat) {
+            (Some(lon), Some(lat)) => {
+                if !(lon.is_finite() && (-180.0..=180.0).contains(&lon))
+                    || !(lat.is_finite() && (-90.0..=90.0).contains(&lat))
+                {
+                    return Err(ExecutionError::Model(format!(
+                        "invalid fire ignition coordinates ({lat}, {lon})"
+                    )));
+                }
+                (lon, lat)
+            },
+            (None, None) => (config.center_lon, config.center_lat),
+            _ => {
+                return Err(ExecutionError::Model(
+                    "fire_ignition_start_lon1 and fire_ignition_start_lat1 must both be provided or both omitted".to_string(),
+                ));
+            },
+        };
 
         let mut namelist = generate_namelist(&config);
         namelist.push_str(&format!(
@@ -155,5 +165,26 @@ mod tests {
         assert!(content.contains("&fire"));
         assert!(content.contains("fire_ignition_start_lon1 = -120.5"));
         assert!(content.contains("fire_ignition_start_lat1 = 37.8"));
+    }
+
+    #[tokio::test]
+    async fn prepare_inputs_rejects_partial_or_out_of_range_ignition() {
+        let model = WrfFire::default();
+        let tmp = tempfile::tempdir().unwrap();
+        for params in [
+            serde_json::json!({"skip_gfs_fetch": true, "fire_ignition_start_lon1": -120.5}),
+            serde_json::json!({"skip_gfs_fetch": true, "fire_ignition_start_lat1": 37.8}),
+            serde_json::json!({"skip_gfs_fetch": true, "fire_ignition_start_lon1": 200.0, "fire_ignition_start_lat1": 37.8}),
+        ] {
+            let spec = ModelRunSpec {
+                run_id: "bad-fire".to_string(),
+                model_id: "wrf-fire".to_string(),
+                region: "us-west".to_string(),
+                horizon_hours: 1,
+                resource_limits: ResourceLimits::default(),
+                params,
+            };
+            assert!(model.prepare_inputs(&spec, tmp.path().to_string_lossy().as_ref()).await.is_err());
+        }
     }
 }
