@@ -475,4 +475,47 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn range_and_page_boundaries_near_u64_max() {
+        let c = QueryCost {
+            max_page_size: 500,
+            max_history_blocks: 10,
+            ..cost()
+        };
+        let single = HistoryRange::bounded(Some(u64::MAX), Some(u64::MAX), u64::MAX, &c).unwrap();
+        assert_eq!(single.span(), 1);
+        assert!(single.contains(u64::MAX));
+
+        let exact_max = HistoryRange::bounded(Some(u64::MAX - 9), Some(u64::MAX), u64::MAX, &c).unwrap();
+        assert_eq!(exact_max.span(), 10);
+
+        assert_eq!(
+            HistoryRange::bounded(Some(u64::MAX), Some(u64::MAX - 1), u64::MAX, &c),
+            Err(RangeError::Inverted {
+                from: u64::MAX,
+                to: u64::MAX - 1
+            })
+        );
+        assert_eq!(
+            HistoryRange::bounded(Some(u64::MAX - 10), Some(u64::MAX), u64::MAX, &c),
+            Err(RangeError::TooWide { span: 11, max: 10 })
+        );
+        assert_eq!(
+            HistoryRange::bounded(Some(0), Some(u64::MAX), u64::MAX, &c),
+            Err(RangeError::TooWide {
+                span: u64::MAX,
+                max: 10
+            })
+        );
+        assert_eq!(page_size(Some(0), 10, &c), Err(PageError::Zero));
+        assert_eq!(page_size(Some(500), 10, &c), Ok(500));
+        assert_eq!(
+            page_size(Some(501), 10, &c),
+            Err(PageError::TooLarge {
+                requested: 501,
+                max: 500
+            })
+        );
+    }
 }

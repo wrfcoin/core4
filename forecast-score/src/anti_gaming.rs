@@ -250,4 +250,52 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn persistence_uses_the_final_pair_and_rejects_nonfinite_observations() {
+        // Divergent seed prediction at pairs[0] must not affect persistence skill on pairs[1..].
+        let a = [
+            Pair::new(-500.0, 10.0),
+            Pair::new(11.0, 12.0),
+            Pair::new(13.0, 14.0),
+        ];
+        let b = [
+            Pair::new(999.0, 10.0),
+            Pair::new(11.0, 12.0),
+            Pair::new(13.0, 14.0),
+        ];
+        let sa = score(&a, ReferenceStrategy::Persistence);
+        let sb = score(&b, ReferenceStrategy::Persistence);
+        assert_eq!(sa.skill_score, sb.skill_score);
+        assert!((sa.skill_score - 0.5).abs() < 1e-12);
+
+        // A non-finite middle observation fails explicitly instead of skipping silently.
+        let gap = [
+            Pair::new(10.0, 10.0),
+            Pair::new(11.0, f64::NAN),
+            Pair::new(12.0, 14.0),
+        ];
+        assert!(
+            ForecastAccuracyMetrics::from_pairs_with_reference(&gap, ReferenceStrategy::Persistence)
+                .is_err()
+        );
+
+        // Actual final-pair mismatch drops skill relative to matching final pair on same span.
+        let matched_last = [
+            Pair::new(0.0, 10.0),
+            Pair::new(12.0, 12.0),
+            Pair::new(14.0, 14.0),
+        ];
+        let mismatched_last = [
+            Pair::new(0.0, 10.0),
+            Pair::new(12.0, 12.0),
+            Pair::new(30.0, 14.0),
+        ];
+        assert_eq!(score(&matched_last, ReferenceStrategy::Persistence).skill_score, 1.0);
+        assert_eq!(score(&mismatched_last, ReferenceStrategy::Persistence).skill_score, 0.0);
+
+        // Flat reference yields 0.0 skill (no division by zero or infinity).
+        let flat = [Pair::new(7.0, 7.0), Pair::new(7.0, 7.0), Pair::new(7.0, 7.0)];
+        assert_eq!(score(&flat, ReferenceStrategy::Persistence).skill_score, 0.0);
+    }
 }
