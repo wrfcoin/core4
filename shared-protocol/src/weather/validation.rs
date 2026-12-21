@@ -1381,6 +1381,55 @@ mod tests {
     }
 
     #[test]
+    fn json_decoder_key_modes_null_absent_finite_and_alias_precedence() {
+        // Null and absent fields decode to None; finite unit-suffixed canonical keys work in both modes.
+        let with_null = serde_json::json!({
+            "temperature_c": 18.0,
+            "pressure_hpa": null
+        });
+        let strict = weather_observation_from_json_with_key_mode(
+            &with_null,
+            WeatherFieldKeyMode::CanonicalV1Only,
+        )
+        .expect("null optional field should decode");
+        assert_eq!(strict.temperature_c, Some(18.0));
+        assert_eq!(strict.pressure_hpa, None);
+        assert_eq!(strict.humidity_percent, None);
+
+        let compat_null = weather_observation_from_json_with_key_mode(
+            &with_null,
+            WeatherFieldKeyMode::LegacyCompatible,
+        )
+        .expect("legacy mode decodes null optional field");
+        assert_eq!(compat_null.temperature_c, Some(18.0));
+        assert_eq!(compat_null.pressure_hpa, None);
+        assert_eq!(compat_null.humidity_percent, None);
+
+        // Precedence when both legacy and canonical keys are supplied.
+        let both = serde_json::json!({
+            "temperature": 10.0,
+            "temperature_c": 22.0,
+            "windSpeed": 2.0,
+            "wind_speed_ms": 6.0
+        });
+        let compat = weather_observation_from_json_with_key_mode(
+            &both,
+            WeatherFieldKeyMode::LegacyCompatible,
+        )
+        .unwrap();
+        assert_eq!(compat.temperature_c, Some(10.0));
+        assert_eq!(compat.wind_speed_ms, Some(2.0));
+
+        let strict_both = weather_observation_from_json_with_key_mode(
+            &both,
+            WeatherFieldKeyMode::CanonicalV1Only,
+        )
+        .unwrap();
+        assert_eq!(strict_both.temperature_c, Some(22.0));
+        assert_eq!(strict_both.wind_speed_ms, Some(6.0));
+    }
+
+    #[test]
     fn valid_sdr_radio_metadata_passes_validation() {
         let errors = validate_radio_source_metadata(&radio_metadata(RadioSourceType::Sdr));
         assert!(

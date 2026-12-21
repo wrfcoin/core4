@@ -1332,44 +1332,7 @@ impl SyncManager {
             // A timeout just completed the halt evidence.
             return Vec::new();
         }
-        let mut ready = Vec::new();
-        let peer_chains = &self.peer_chains;
-        self.deferred_ranges.retain(|(range, not_before, owner)| {
-            // A refusal holds the range only against its own peer: once the
-            // deadline passes, the peer is gone, or another peer can serve it,
-            // the range goes back to the queue.
-            let release = *not_before <= now
-                || owner.is_some_and(|owner| {
-                    !peer_chains.contains_key(&owner)
-                        || peer_chains.iter().any(|(peer_id, info)| {
-                            *peer_id != owner
-                                && info.height >= range.end
-                                && !info.health.score.is_banned()
-                                && !info
-                                    .health
-                                    .retry_not_before
-                                    .is_some_and(|deadline| deadline > now)
-                        })
-                });
-            if release {
-                ready.push(*range);
-            }
-            !release
-        });
-        // `requeue_range` uses `push_front`, so feeding ready ranges in
-        // ascending order reverses them and retries the HIGHEST gap first.
-        // Those blocks are stored as orphans; local height does not advance,
-        // so `handle_response` requeues the identical high range at the front
-        // and the requester selects it again instead of closing the low gap.
-        // Multiple refusals from one rolling window naturally share an
-        // absolute deadline, so order the ready set explicitly and push it
-        // back-to-front. This bounds that livelock: if a lower range is still
-        // deferred, a high range can temporarily win until the lower deadline
-        // releases it. Response arrival order is not a contract.
-        ready.sort_unstable_by_key(|range| (range.start, range.end));
-        for range in ready.into_iter().rev() {
-            self.requeue_range(range);
-        }
+        self.release_ready_deferred_ranges(now);
         self.ensure_backtrack_scheduled();
         self.refill_pending_ranges();
 
@@ -1401,34 +1364,7 @@ impl SyncManager {
                     (peer, true)
                 };
 
-            // Split only ordinary forward work after selection, preserving
-            // the failed-range fallback and fork backtrack identity. Keep the
-            // suffix at the head so no height is lost or downloaded twice.
-            let mut range = range;
-            let failures = self.peer_chains[&peer_id]
-                .health
-                .consecutive_transport_failures;
-            let limit = match (probe, failures) {
-                (true, _) => 1,
-                (_, 0 | 1) => MAX_BLOCKS_PER_REQUEST,
-                (_, 2) => 50,
-                (_, 3) => 25,
-                _ => 10,
-            };
-            if range.len() > limit
-                && range.start > self.local_height
-                && self.fork_backtrack.is_none()
-                && self.pending_ranges.len() + planned.len() + self.in_flight.len() + 2
-                    <= MAX_PENDING_SYNC_RANGES
-            {
-                let split = range.start + u64::from(limit);
-                self.pending_ranges.push_front(HeightRange {
-                    start: split,
-                    end: range.end,
-                });
-                range.end = split - 1;
-            }
-
+            let range = self.split_forward_range_for_peer(range, peer_id, probe, planned.len());
             busy_peers.push(peer_id);
             planned.push(PlannedRequest {
                 peer_id,
@@ -1444,6 +1380,73 @@ impl SyncManager {
         }
 
         planned
+    }
+
+    /// Release deferred ranges whose deadline passed, whose owning peer is gone,
+    /// or that another healthy peer can now serve. Requeue back-to-front in
+    /// ascending order to prevent high-gap livelock.
+    fn release_ready_deferred_ranges(&mut self, now: Instant) {
+        let mut ready = Vec::new();
+        let peer_chains = &self.peer_chains;
+        self.deferred_ranges.retain(|(range, not_before, owner)| {
+            let release = *not_before <= now
+                || owner.is_some_and(|owner| {
+                    !peer_chains.contains_key(&owner)
+                        || peer_chains.iter().any(|(peer_id, info)| {
+                            *peer_id != owner
+                                && info.height >= range.end
+                                && !info.health.score.is_banned()
+                                && !info
+                                    .health
+                                    .retry_not_before
+                                    .is_some_and(|deadline| deadline > now)
+                        })
+                });
+            if release {
+                ready.push(*range);
+            }
+            !release
+        });
+        ready.sort_unstable_by_key(|range| (range.start, range.end));
+        for range in ready.into_iter().rev() {
+            self.requeue_range(range);
+        }
+    }
+
+    /// Split only ordinary forward work after peer selection, preserving failed-range
+    /// fallback and fork-backtrack identity. Keeps the suffix at the head of
+    /// `pending_ranges` so no height is lost or downloaded twice.
+    fn split_forward_range_for_peer(
+        &mut self,
+        mut range: HeightRange,
+        peer_id: PeerId,
+        probe: bool,
+        planned_len: usize,
+    ) -> HeightRange {
+        let failures = self.peer_chains[&peer_id]
+            .health
+            .consecutive_transport_failures;
+        let limit = match (probe, failures) {
+            (true, _) => 1,
+            (_, 0 | 1) => MAX_BLOCKS_PER_REQUEST,
+            (_, 2) => 50,
+            (_, 3) => 25,
+            _ => 10,
+        };
+        if range.len() > limit
+            && range.start > self.local_height
+            && self.fork_backtrack.is_none()
+            && self.pending_ranges.len() + planned_len + self.in_flight.len() + 2
+                <= MAX_PENDING_SYNC_RANGES
+        {
+            let split = range.start + u64::from(limit);
+            self.pending_ranges.push_front(HeightRange {
+                start: split,
+                end: range.end,
+            });
+            range.end = split - 1;
+        }
+        range
     }
 
     /// A stale target can outlive the last peer advertising it. Another

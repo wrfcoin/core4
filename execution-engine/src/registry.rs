@@ -102,4 +102,52 @@ mod tests {
         let ids = registry.list_models();
         assert_eq!(ids, vec!["wrf-nano"]);
     }
+
+    struct StubModel {
+        id: &'static str,
+        image: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl WeatherModel for StubModel {
+        fn model_id(&self) -> &str { self.id }
+        fn docker_image(&self) -> &str { self.image }
+        fn default_resource_limits(&self) -> crate::types::ResourceLimits {
+            crate::types::ResourceLimits::default()
+        }
+        async fn prepare_inputs(
+            &self,
+            _spec: &crate::types::ModelRunSpec,
+            _work_dir: &str,
+        ) -> Result<crate::types::PreparedInputs, crate::error::ExecutionError> {
+            unreachable!("not executed in registry unit test")
+        }
+        async fn extract_outputs(
+            &self,
+            _work_dir: &str,
+            _logs: &str,
+        ) -> Result<crate::types::ModelOutput, crate::error::ExecutionError> {
+            unreachable!("not executed in registry unit test")
+        }
+    }
+
+    #[test]
+    fn registration_replacement_and_order_independent_listing() {
+        let mut a = ModelRegistry::new();
+        a.register(Box::new(StubModel { id: "wrf-nano", image: "stub:v1" }));
+        a.register(Box::new(crate::models::wrf_chem::WrfChem::default()));
+        a.register(Box::new(crate::models::hydro_wrf::HydroWrf::default()));
+
+        let mut b = ModelRegistry::new();
+        b.register(Box::new(crate::models::hydro_wrf::HydroWrf::default()));
+        b.register(Box::new(crate::models::wrf_chem::WrfChem::default()));
+        b.register(Box::new(StubModel { id: "wrf-nano", image: "stub:v1" }));
+
+        assert_eq!(a.list_models(), b.list_models());
+        assert_eq!(a.get("wrf-nano").unwrap().docker_image(), "stub:v1");
+        // Replacing an existing model swaps behavior while preserving unique sorted listing.
+        a.register(Box::new(StubModel { id: "wrf-nano", image: "stub:v2" }));
+        assert_eq!(a.list_models(), vec!["hydro-wrf", "wrf-chem", "wrf-nano"]);
+        assert_eq!(a.get("wrf-nano").unwrap().docker_image(), "stub:v2");
+    }
 }
