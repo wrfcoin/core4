@@ -716,4 +716,42 @@ mod tests {
             "per-IP default must leave room for several peers behind one NAT"
         );
     }
+
+    #[test]
+    fn partial_refusal_and_repeated_release_preserve_sibling_accounting() {
+        let mut q = ConnectionQuota::new(ConnectionLimits {
+            max_per_ip: 1,
+            max_per_ipv4_subnet: 2,
+            max_per_ipv6_subnet: 0,
+        });
+        assert_eq!(q.admit(conn(1), &tcp("203.0.113.10")), Ok(()));
+        assert_eq!(q.admit(conn(2), &tcp("203.0.113.11")), Ok(()));
+        let groupings_before = q.tracked_groupings();
+        let conns_before = q.tracked_connections();
+
+        // Subnet limit reached (2/2): admission refused without charging IP 203.0.113.12.
+        assert_eq!(q.admit(conn(3), &tcp("203.0.113.12")), Err(RejectReason::Ipv4Subnet));
+        assert_eq!(q.tracked_groupings(), groupings_before);
+        assert_eq!(q.tracked_connections(), conns_before);
+
+        // Repeated release of closed conn(1) must not disturb sibling conn(2).
+        q.release(conn(1));
+        q.release(conn(1));
+        assert_eq!(q.tracked_connections(), 1);
+        assert_eq!(q.admit(conn(4), &tcp("203.0.113.11")), Err(RejectReason::PerIp));
+        assert_eq!(q.admit(conn(5), &tcp("203.0.113.12")), Ok(()));
+    }
+
+    #[test]
+    fn ipv4_and_ipv4_mapped_ipv6_use_distinct_quota_keys() {
+        let mut q = ConnectionQuota::new(ConnectionLimits {
+            max_per_ip: 1,
+            max_per_ipv4_subnet: 1,
+            max_per_ipv6_subnet: 1,
+        });
+        // Documents current representation split: IPv4 maps to V4Subnet; ::ffff:... maps to V6Subnet.
+        assert_eq!(q.admit(conn(1), &tcp("192.0.2.1")), Ok(()));
+        assert_eq!(q.admit(conn(2), &tcp6("::ffff:192.0.2.1")), Ok(()));
+        assert_eq!(q.tracked_groupings(), 4);
+    }
 }

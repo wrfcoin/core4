@@ -27,10 +27,11 @@ where
     out
 }
 
-/// Mean of per-variable skills over the scored variables, clamped to `[0, 1]`;
-/// `None` when nothing was scored or the mean is not finite (`f64::clamp`
-/// passes NaN through, so a NaN skill must not become a receipt).
-pub fn mean_skill<I: IntoIterator<Item = f64>>(skills: I) -> Option<f64> {
+/// Mean of per-variable skills over the scored variables, clamped to `[0, 1]`,
+/// paired with the count of contributing variables. Returns `None` when
+/// nothing was scored or the mean is not finite (`f64::clamp` passes NaN
+/// through, so a NaN skill must not become a receipt).
+pub fn mean_skill_with_count<I: IntoIterator<Item = f64>>(skills: I) -> Option<(f64, usize)> {
     let (sum, n) = skills
         .into_iter()
         .fold((0.0_f64, 0usize), |(s, n), v| (s + v, n + 1));
@@ -38,8 +39,15 @@ pub fn mean_skill<I: IntoIterator<Item = f64>>(skills: I) -> Option<f64> {
     if n == 0 || !mean.is_finite() {
         None
     } else {
-        Some(mean.clamp(0.0, 1.0))
+        Some((mean.clamp(0.0, 1.0), n))
     }
+}
+
+/// Mean of per-variable skills over the scored variables, clamped to `[0, 1]`;
+/// `None` when nothing was scored or the mean is not finite (`f64::clamp`
+/// passes NaN through, so a NaN skill must not become a receipt).
+pub fn mean_skill<I: IntoIterator<Item = f64>>(skills: I) -> Option<f64> {
+    mean_skill_with_count(skills).map(|(mean, _)| mean)
 }
 
 #[cfg(test)]
@@ -72,5 +80,13 @@ mod tests {
     fn non_finite_skill_scores_nothing() {
         assert_eq!(mean_skill([0.5, f64::NAN]), None);
         assert_eq!(mean_skill([f64::INFINITY]), None);
+    }
+
+    #[test]
+    fn mean_skill_with_count_reports_contributing_variable_count() {
+        assert_eq!(mean_skill_with_count(std::iter::empty()), None);
+        assert_eq!(mean_skill_with_count([0.2, 0.6]), Some((0.4, 2)));
+        assert_eq!(mean_skill_with_count([0.1, 0.5, 0.9]), Some((0.5, 3)));
+        assert_eq!(mean_skill_with_count([0.5, f64::NAN]), None);
     }
 }
