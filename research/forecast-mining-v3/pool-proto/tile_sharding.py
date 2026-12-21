@@ -19,6 +19,13 @@ import farm_queue  # noqa: E402
 import worker  # noqa: E402
 
 
+def _shard_job_id(parent_job_id: str, tile: str) -> str:
+    """Preserve parent_job_id verbatim and escape only the coordinate suffix."""
+    lat_s, lon_s = tile.split(",")
+    coord = f"{lat_s}_{lon_s}".replace("-", "m")
+    return f"{parent_job_id}.t{coord}"
+
+
 def split_job_into_tile_shards(parent_job: dict[str, Any], out_dir: Path) -> list[Path]:
     """Write one standalone wrfcoin-job-v1 shard file per 0.1-deg tile."""
     worker.validate_job(parent_job)
@@ -29,7 +36,7 @@ def split_job_into_tile_shards(parent_job: dict[str, Any], out_dir: Path) -> lis
         lat, lon = float(lat_s), float(lon_s)
         shard = {
             **parent_job,
-            "job_id": f"{parent_job['job_id']}.t{lat_s}_{lon_s}".replace("-", "m"),
+            "job_id": _shard_job_id(parent_job["job_id"], tile),
             "region_bounds": {
                 "lat_min": lat,
                 "lat_max": lat,
@@ -57,8 +64,8 @@ def merge_tile_artifacts(
         for h in parent_job["lead_hours"]
         for v in parent_job["variables"]
     ]
-    expected_shard_ids = {
-        f"{parent_job['job_id']}.t{t.replace(',', '_')}".replace("-", "m")
+    shard_id_to_tile = {
+        _shard_job_id(parent_job["job_id"], t): t
         for t in expected_tiles
     }
     by_key: dict[str, dict[str, Any]] = {}
@@ -67,16 +74,32 @@ def merge_tile_artifacts(
     for rig_id, art_path in shard_results:
         art = json.loads(art_path.read_text(encoding="utf-8"))
         art_job_id = art.get("job_id")
-        if not isinstance(art_job_id, str) or art_job_id not in expected_shard_ids:
+        assigned_tile = shard_id_to_tile.get(art_job_id) if isinstance(art_job_id, str) else None
+        if assigned_tile is None:
             raise ValueError(
                 f"SHARD_PARENT_JOB_MISMATCH: shard job_id {art_job_id!r} does not belong to {parent_job['job_id']!r}"
             )
+        expected_shard_keys = {
+            f"{assigned_tile}|h{h}|{v}"
+            for h in parent_job["lead_hours"]
+            for v in parent_job["variables"]
+        }
+        shard_seen: set[str] = set()
         for entry in art["entries"]:
             k = entry["key"]
+            if entry.get("tile") != assigned_tile or k not in expected_shard_keys:
+                raise ValueError(
+                    f"SHARD_TILE_MISMATCH: entry {k!r} does not match assigned tile {assigned_tile!r}"
+                )
             if k in by_key:
                 raise ValueError(f"overlapping shard entry {k!r}")
             by_key[k] = entry
+            shard_seen.add(k)
             rig_counts[rig_id] = rig_counts.get(rig_id, 0) + 1
+        if shard_seen != expected_shard_keys:
+            raise ValueError(
+                f"SHARD_TILE_INCOMPLETE: shard {art_job_id!r} missing {len(expected_shard_keys - shard_seen)} entries"
+            )
 
     missing = sorted(set(expected_keys) - set(by_key))
     extra = sorted(set(by_key) - set(expected_keys))

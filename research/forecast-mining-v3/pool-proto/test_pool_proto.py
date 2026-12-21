@@ -194,6 +194,21 @@ class PoolPrototypesTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "overlapping shard entry"):
                 tile_sharding.merge_tile_artifacts(job, overlap_gap)
 
+            # Parent IDs differing only by '-' vs 'm' (cycle-a vs cyclema) must never collide.
+            parent_dash = dict(job, job_id="cycle-a")
+            parent_em = dict(job, job_id="cyclema")
+            dash_shards = tile_sharding.split_job_into_tile_shards(parent_dash, root / "dash_shards")
+            q3 = farm_queue.FarmQueue(lease_secs=60.0)
+            for sp in dash_shards:
+                q3.enqueue(sp)
+            dash_done = []
+            for i in range(len(dash_shards)):
+                r3 = q3.run_next(f"rig-d{i}", root / "dash_out", f"sd{i}", ensemble_members=8)
+                dash_done.append((f"rig-d{i}", Path(r3["artifact_path"])))
+            self.assertEqual(tile_sharding.merge_tile_artifacts(parent_dash, dash_done)["entry_count"], 16)
+            with self.assertRaisesRegex(ValueError, "SHARD_PARENT_JOB_MISMATCH"):
+                tile_sharding.merge_tile_artifacts(parent_em, dash_done)
+
     def test_checker_also_acting_as_primary_keeps_only_surviving_role(self) -> None:
         # 139 Evidence: rig-dual is primary on member 2 (clean) and checker on member 0 (clean).
         # Also test when rig-dual is quarantined on another member: both roles are dropped.
