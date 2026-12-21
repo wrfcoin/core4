@@ -64,8 +64,26 @@ impl UpgradeDeadline {
 }
 
 static DEADLINE: RwLock<Option<UpgradeDeadline>> = RwLock::new(None);
+/// Deadline installed by `refresh_schedule_from_canonical_state` only because
+/// block 1 did not exist yet (so pinned keys like `bond_admission_key` had no
+/// authority hash to check against). Cleared solely when block 1 resolves cleanly
+/// and re-checking the resolved schedule finds no remaining requirement.
+static PROVISIONAL_PIN_DEADLINE: RwLock<Option<UpgradeDeadline>> = RwLock::new(None);
 static HALT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static HALT: OnceLock<Arc<Notify>> = OnceLock::new();
+
+fn set_provisional_pin_deadline(deadline: Option<UpgradeDeadline>) {
+    if let Ok(mut slot) = PROVISIONAL_PIN_DEADLINE.write() {
+        *slot = deadline;
+    }
+}
+
+fn take_provisional_pin_deadline() -> Option<UpgradeDeadline> {
+    PROVISIONAL_PIN_DEADLINE
+        .write()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
 
 /// Install (or clear) the process-wide deadline. Production calls this once
 /// at boot; tests may call it repeatedly.
@@ -73,6 +91,7 @@ pub fn install_upgrade_deadline(deadline: Option<UpgradeDeadline>) {
     if let Ok(mut slot) = DEADLINE.write() {
         *slot = deadline;
     }
+    set_provisional_pin_deadline(None);
 }
 
 /// The installed deadline, if any.
@@ -156,7 +175,16 @@ pub fn refresh_schedule_from_canonical_state(
             &effective,
         )?;
     let candidate = UpgradeDeadline::from_required(&required);
-    tighten_upgrade_deadline(candidate.clone(), surface);
+    let provisional_pre_block1 =
+        wrfcoin_shared_protocol::crypto::chain_binding::base_feature_schedule_is_provisional()
+            && wrfcoin_shared_protocol::governance::schedule_extension::schedule_extension_authority()
+                .is_none()
+            && wrfcoin_shared_protocol::crypto::protocol_support::KNOWN_FEATURES
+                .contains(&required.feature.as_str());
+    let changed = tighten_upgrade_deadline(candidate.clone(), surface);
+    if changed {
+        set_provisional_pin_deadline(provisional_pre_block1.then(|| candidate.clone()));
+    }
     Some(candidate)
 }
 
@@ -279,11 +307,37 @@ pub fn reresolve_base_schedule_if_block1(block: &wrfcoin_shared_protocol::blockc
         return;
     }
     match cb::reresolve_base_feature_schedule_from_block1(block) {
-        Ok(schedule) => log::info!(
-            "Base feature schedule re-resolved from synced block 1: {} entr{} (#3277 F4)",
-            schedule.entries().len(),
-            if schedule.entries().len() == 1 { "y" } else { "ies" }
-        ),
+        Ok(schedule) => {
+            log::info!(
+                "Base feature schedule re-resolved from synced block 1: {} entr{} (#3277 F4)",
+                schedule.entries().len(),
+                if schedule.entries().len() == 1 { "y" } else { "ies" }
+            );
+            if let Some(provisional) = take_provisional_pin_deadline() {
+                if upgrade_deadline().as_ref() == Some(&provisional) {
+                    match wrfcoin_shared_protocol::crypto::protocol_support::upgrade_required_in_feature_schedule(&schedule) {
+                        None => {
+                            install_upgrade_deadline(None);
+                            log::info!(
+                                "Cleared provisional pre-block-1 clean-halt deadline ({:?} at height {}); \
+                                 block 1 resolved all pinned features (#3093/#3277)",
+                                provisional.feature,
+                                provisional.height
+                            );
+                        },
+                        Some(still_required) => {
+                            let updated = UpgradeDeadline::from_required(&still_required);
+                            log::warn!(
+                                "Provisional pre-block-1 deadline remains active after block 1 ({:?} at height {}) (#3093/#3277)",
+                                updated.feature,
+                                updated.height
+                            );
+                            install_upgrade_deadline(Some(updated));
+                        },
+                    }
+                }
+            }
+        },
         Err(e) => {
             log::error!(
                 "Block 1 carries a feature schedule this binary cannot resolve ({e:?}); \
