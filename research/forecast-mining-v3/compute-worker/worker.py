@@ -64,6 +64,7 @@ def validate_job(job: dict[str, Any]) -> None:
         "lead_hours",
         "commit_cutoff_utc",
         "reveal_open_utc",
+        "reveal_close_utc",
         "valid_window_utc",
     ):
         if key not in job:
@@ -89,18 +90,15 @@ def validate_job(job: dict[str, Any]) -> None:
 
     cutoff = parse_utc(job["commit_cutoff_utc"])
     reveal_open = parse_utc(job["reveal_open_utc"])
+    reveal_close = parse_utc(job["reveal_close_utc"])
     vw = job["valid_window_utc"]
     if not isinstance(vw, list) or len(vw) != 2:
         raise ValueError("valid_window_utc must be [start, end]")
     v_start, v_end = parse_utc(vw[0]), parse_utc(vw[1])
-    if "reveal_close_utc" in job:
-        reveal_close = parse_utc(job["reveal_close_utc"])
-        if not (cutoff < reveal_open <= reveal_close < v_start < v_end):
-            raise ValueError(
-                "must satisfy commit_cutoff_utc < reveal_open_utc <= reveal_close_utc < valid_start < valid_end"
-            )
-    elif not (cutoff < reveal_open < v_start < v_end):
-        raise ValueError("must satisfy commit_cutoff_utc < reveal_open_utc < valid_start < valid_end")
+    if not (cutoff < reveal_open <= reveal_close < v_start < v_end):
+        raise ValueError(
+            "must satisfy commit_cutoff_utc < reveal_open_utc <= reveal_close_utc < valid_start < valid_end"
+        )
 
     mult = job.get("scarcity_multiplier_bps", 10_000)
     cap = job.get("max_multiplier_bps", MAX_MULTIPLIER_BPS)
@@ -377,13 +375,18 @@ def score_submissions(
     reveal_now_utc: str | None = None,
     clone_tolerance: int = 0,
     allow_synthetic_offline: bool = False,
+    trusted_commit_records: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Verify commit hashes, enforce anti-leak window, and compute integer CRPS + leave-one-out."""
+    """Verify commit hashes, Ed25519 receipt auth, anti-leak window, and score in integer bps."""
     job = json.loads(job_path.read_text(encoding="utf-8"))
     validate_job(job)
 
     if clone_tolerance < 0:
         raise ValueError("clone_tolerance must be non-negative")
+    if not allow_synthetic_offline and trusted_commit_records is None:
+        raise ValueError(
+            "MISSING_COMMIT_REGISTRY: operational scoring requires trusted_commit_records with attested acceptance times"
+        )
     if reveal_now_utc is None:
         if not allow_synthetic_offline:
             raise ValueError("MISSING_REVEAL_TIME: reveal_now_utc is required")
@@ -392,16 +395,11 @@ def score_submissions(
         reveal_open = parse_utc(job["reveal_open_utc"])
         if now < reveal_open:
             raise ValueError("anti-leak refusal: reveal attempted before reveal_open_utc")
-        reveal_close = job.get("reveal_close_utc")
-        if reveal_close is None:
-            if not allow_synthetic_offline:
-                raise ValueError("MISSING_REVEAL_CLOSE: reveal_close_utc is required in job")
-        else:
-            close_dt = parse_utc(reveal_close)
-            if close_dt < reveal_open:
-                raise ValueError("invalid reveal window: reveal_close_utc < reveal_open_utc")
-            if now > close_dt:
-                raise ValueError("late reveal refusal: reveal attempted after reveal_close_utc")
+        close_dt = parse_utc(job["reveal_close_utc"])
+        if close_dt < reveal_open:
+            raise ValueError("invalid reveal window: reveal_close_utc < reveal_open_utc")
+        if now > close_dt:
+            raise ValueError("late reveal refusal: reveal attempted after reveal_close_utc")
 
     obs_doc = json.loads(obs_path.read_text(encoding="utf-8"))
     obs_map: dict[str, int] = obs_doc["observations"]
@@ -436,6 +434,34 @@ def score_submissions(
             raise ValueError(f"COMMIT_MISMATCH for miner {miner_id!r}")
         if sha256_hex(artifact_bytes) != commit["artifact_sha256"]:
             raise ValueError(f"ARTIFACT_SHA256_MISMATCH for miner {miner_id!r}")
+
+        if not allow_synthetic_offline:
+            # Operational path: verify Ed25519 receipt signature, registered identity,
+            # artifact metadata binding, and independently attested acceptance time.
+            import ed25519_signer  # local import avoids cycle with ed25519_signer -> worker
+
+            assert trusted_commit_records is not None
+            rec = trusted_commit_records.get(miner_id)
+            if not isinstance(rec, dict):
+                raise ValueError(f"UNREGISTERED_COMMIT for miner {miner_id!r}")
+            if not ed25519_signer.verify_commit_receipt_ed25519(commit):
+                raise ValueError(f"INVALID_COMMIT_SIGNATURE for miner {miner_id!r}")
+            sig_pub = commit["signature"]["signer_pubkey_hex"]
+            if sig_pub != rec.get("signer_pubkey_hex"):
+                raise ValueError(f"SIGNER_IDENTITY_MISMATCH for miner {miner_id!r}")
+            if (
+                rec.get("job_id") != job["job_id"]
+                or rec.get("commit_hash") != commit["commit_hash"]
+                or rec.get("artifact_sha256") != commit["artifact_sha256"]
+            ):
+                raise ValueError(f"ATTESTED_COMMIT_METADATA_MISMATCH for miner {miner_id!r}")
+            accepted_at = rec.get("accepted_at_utc")
+            if not isinstance(accepted_at, str) or not accepted_at:
+                raise ValueError(f"MISSING_ACCEPTED_TIMESTAMP for miner {miner_id!r}")
+            if parse_utc(accepted_at) >= cutoff_dt:
+                raise ValueError(
+                    f"LATE_ACCEPTED_COMMIT for miner {miner_id!r}: {accepted_at} >= {job['commit_cutoff_utc']}"
+                )
 
         artifact = json.loads(artifact_bytes.decode("utf-8"))
         entries = {e["key"]: e for e in artifact["entries"]}
@@ -572,6 +598,7 @@ def main(argv: list[str] | None = None) -> int:
     p_score.add_argument("--obs", type=Path, required=True)
     p_score.add_argument("--reveal-now-utc", default=None)
     p_score.add_argument("--clone-tolerance", type=int, default=0)
+    p_score.add_argument("--commit-registry", type=Path, required=True, help="JSON map of miner_id -> attested commit record")
     p_score.add_argument(
         "--submission",
         action="append",
@@ -601,12 +628,14 @@ def main(argv: list[str] | None = None) -> int:
         if len(parts) != 3:
             raise ValueError("--submission must be ARTIFACT_PATH:COMMIT_PATH:SALT")
         subs.append((Path(parts[0]), Path(parts[1]), parts[2]))
+    registry = json.loads(args.commit_registry.read_text(encoding="utf-8"))
     report = score_submissions(
         args.job,
         args.obs,
         subs,
         reveal_now_utc=args.reveal_now_utc,
         clone_tolerance=args.clone_tolerance,
+        trusted_commit_records=registry,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0
