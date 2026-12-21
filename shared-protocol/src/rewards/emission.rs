@@ -67,6 +67,11 @@ impl TokenEmissionManager {
         }
 
         let ppm_total: u64 = ppm_map.values().map(|&p| p as u64).sum();
+        if ppm_total == 0 {
+            // Nonempty but all-zero weights: no valid divisor. Allocate
+            // nothing (same as an empty map); no payout policy is invented.
+            return role_rewards;
+        }
 
         let mut distributed: u64 = 0;
         let last_idx = ppm_map.len() - 1;
@@ -76,10 +81,13 @@ impl TokenEmissionManager {
                 // Last role absorbs remainder for exact sum.
                 role_rewards.insert(role, total_reward.saturating_sub(distributed));
             } else {
-                let share = total_reward
-                    .checked_mul(ppm as u64)
-                    .map(|v| v / ppm_total)
-                    .unwrap_or(0);
+                // Wide intermediate: `reward * ppm` can exceed u64 for large
+                // totals. `ppm <= ppm_total`, so the quotient fits in u64.
+                let Ok(share) = u64::try_from(
+                    u128::from(total_reward) * u128::from(ppm) / u128::from(ppm_total),
+                ) else {
+                    return BTreeMap::new();
+                };
                 role_rewards.insert(role, share);
                 distributed = distributed.saturating_add(share);
             }
@@ -421,6 +429,65 @@ mod tests {
         // sorted by Ord derive), integer division assigns shares and the last
         // role absorbs the remainder. Sum must be exact.
         assert_eq!(rewards.values().sum::<u64>(), 3);
+    }
+
+    #[test]
+    fn distribute_role_rewards_zero_total_weights_allocate_nothing() {
+        for zeros in [1usize, 2, 4] {
+            let mut manager = TokenEmissionManager::default();
+            let roles = [
+                PublishingRole::Collector,
+                PublishingRole::Analyzer,
+                PublishingRole::Keeper,
+                PublishingRole::Offsetter,
+            ];
+            let mut m = BTreeMap::new();
+            for r in roles.iter().take(zeros) {
+                m.insert(*r, 0u32);
+            }
+            manager.reward_config.role_percentages_ppm = m;
+            assert!(
+                manager.distribute_role_rewards(1_000).is_empty(),
+                "{zeros} zero weight(s)"
+            );
+        }
+    }
+
+    #[test]
+    fn distribute_role_rewards_matches_exact_reference_per_recipient_including_large_totals() {
+        let manager = TokenEmissionManager::default();
+        let ppm = manager.reward_config.role_percentages_ppm.clone();
+        let total_ppm: u128 = ppm.values().map(|&p| u128::from(p)).sum();
+        let last = ppm.len() - 1;
+        // Straddles the u64 product-overflow boundary up to the maximum total.
+        for total in [
+            0u64,
+            1,
+            3,
+            10_000,
+            20_000_000_000,
+            u64::MAX / 350_000,
+            u64::MAX / 350_000 + 1,
+            1 << 62,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let got = manager.distribute_role_rewards(total);
+            let mut expected = BTreeMap::new();
+            let mut distributed: u128 = 0;
+            for (i, (&role, &p)) in ppm.iter().enumerate() {
+                if i == last {
+                    expected.insert(role, (u128::from(total) - distributed) as u64);
+                } else {
+                    let share = u128::from(total) * u128::from(p) / total_ppm;
+                    distributed += share;
+                    expected.insert(role, share as u64);
+                }
+            }
+            assert_eq!(got, expected, "total {total}");
+            let sum: u128 = got.values().map(|&v| u128::from(v)).sum();
+            assert_eq!(sum, u128::from(total));
+        }
     }
 }
 
