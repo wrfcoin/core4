@@ -321,6 +321,27 @@ mod native_work_tests {
             }
         }
     }
+
+    #[test]
+    fn partially_populated_identity_never_claims_allocation() {
+        for partial in [
+            json!({"chain_id": "111"}),
+            json!({"network_id": "mainnet"}),
+            json!({"chain_id": "111", "network_id": ""}),
+            json!({"chain_id": "", "network_id": "mainnet"}),
+            json!({"chain_id": 111, "network_id": "mainnet"}),
+            json!({"chain_id": "111", "network_id": null}),
+        ] {
+            let mut data = partial;
+            include_native_policy(&mut data, 993, Some(json!({"in_existence": "0"})));
+            for field in ["weather_work", "disclaimer_url", "supply_base_units"] {
+                assert!(
+                    data.get(field).is_none(),
+                    "incomplete identity must not attach {field}: {data}"
+                );
+            }
+        }
+    }
 }
 
 /// The burned transfer fee (`transfer_fee_burn`) for a transfer mined at

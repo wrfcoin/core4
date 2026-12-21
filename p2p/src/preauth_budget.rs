@@ -857,4 +857,29 @@ mod tests {
         assert!(d.max_verify_ops_per_window >= 16);
         assert!(!d.verify_window.is_zero(), "a zero window would refill every call");
     }
+
+    #[test]
+    fn per_peer_and_global_budgets_expire_together_after_window() {
+        let window = Duration::from_secs(1);
+        let lim = PreAuthLimits {
+            max_bytes_total: 100,
+            max_verify_ops_per_window: 1,
+            verify_window: window,
+        };
+        let mut global = PreAuthBudget::new(lim);
+        let mut per_peer = VerifyBudget::new(lim);
+        let t0 = Instant::now();
+        let p = peer(7);
+
+        assert_eq!(global.try_reserve(100, t0), Ok(()));
+        assert_eq!(per_peer.try_claim(p, t0), Ok(()));
+        assert_eq!(global.try_reserve(1, t0), Err(BudgetRefusal::TotalExhausted));
+        assert_eq!(per_peer.try_claim(p, t0), Err(BudgetRefusal::VerifyRateExceeded));
+
+        let t1 = t0 + window;
+        per_peer.evict_expired(t1);
+        assert_eq!(per_peer.tracked_peers(), 0);
+        assert_eq!(global.try_reserve(100, t1), Ok(()));
+        assert_eq!(per_peer.try_claim(p, t1), Ok(()));
+    }
 }

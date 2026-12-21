@@ -34,7 +34,10 @@ pub use blockchain::{
 
 // Re-export metric functions at crate root.
 pub use anti_gaming::{ReferenceStrategy, persistence_rmse};
-pub use categorical::{CategoricalScores, categorical_scores, csi, far, pod};
+pub use categorical::{
+    CategoricalError, CategoricalScores, CheckedCategoricalScores, categorical_scores,
+    categorical_scores_checked, csi, far, pod,
+};
 pub use continuous::{bias, mae, rmse};
 pub use variables::{mean_skill, scored_variables};
 pub use probabilistic::{

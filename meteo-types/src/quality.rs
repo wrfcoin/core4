@@ -198,6 +198,15 @@ impl DataQualityBand {
             Self::Low
         }
     }
+
+    /// Checked classification rejecting non-finite or out-of-domain scores
+    /// instead of mapping them to [`Self::Low`].
+    pub fn try_from_score(score: f64) -> Result<Self, DataQualityError> {
+        if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+            return Err(DataQualityError::InvalidOverall);
+        }
+        Ok(Self::from_score(score))
+    }
 }
 
 #[cfg(test)]
@@ -314,5 +323,22 @@ mod tests {
         assert_eq!(DataQualityBand::Borderline.to_string(), "Borderline");
         assert_eq!(DataQualityBand::WarningOnly.to_string(), "WarningOnly");
         assert_eq!(DataQualityBand::Low.to_string(), "Low");
+    }
+
+    #[test]
+    fn try_from_score_distinguishes_invalid_from_valid_low() {
+        assert_eq!(DataQualityBand::try_from_score(0.0), Ok(DataQualityBand::Low));
+        assert_eq!(DataQualityBand::try_from_score(0.49), Ok(DataQualityBand::Low));
+        assert_eq!(DataQualityBand::try_from_score(0.50), Ok(DataQualityBand::WarningOnly));
+        assert_eq!(DataQualityBand::try_from_score(0.70), Ok(DataQualityBand::Borderline));
+        assert_eq!(DataQualityBand::try_from_score(0.85), Ok(DataQualityBand::High));
+        assert_eq!(DataQualityBand::try_from_score(1.0), Ok(DataQualityBand::High));
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] {
+            assert_eq!(
+                DataQualityBand::try_from_score(bad),
+                Err(DataQualityError::InvalidOverall)
+            );
+        }
     }
 }

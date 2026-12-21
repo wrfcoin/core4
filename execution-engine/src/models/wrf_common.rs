@@ -7,6 +7,42 @@ use super::gfs_fetch::{GfsCycle, GfsDomain, GfsFetchConfig, fetch_gfs_data};
 
 const DEFAULT_START: (i32, u32, u32, u32) = (2026, 1, 1, 0);
 
+/// Longest supported forecast horizon. Mirrors the forecast artifact manifest
+/// contract (`ForecastArtifactManifest::validate`: horizon_hours in 1..=720)
+/// so an execution request can never ask for work its result could not be
+/// published under.
+pub const MAX_RUN_HORIZON_HOURS: u32 = 720;
+/// Shortest supported forecast horizon (same manifest contract).
+pub const MIN_RUN_HORIZON_HOURS: u32 = 1;
+
+/// Cheap, allocation-free validation of the work a run spec asks for. Runs
+/// before any date arithmetic, directory creation, job launch or I/O.
+///
+/// Rejects a horizon outside `1..=720` and any explicit `forecast_hours`
+/// entry (within the scanned prefix) that is a non-`u32`-representable or
+/// out-of-range integer. Non-integer entries keep being ignored and arrays
+/// longer than `MAX_EXPLICIT_FORECAST_HOURS` keep being truncated (existing,
+/// characterized behavior).
+pub fn validate_run_limits(spec: &ModelRunSpec) -> Result<(), ExecutionError> {
+    if !(MIN_RUN_HORIZON_HOURS..=MAX_RUN_HORIZON_HOURS).contains(&spec.horizon_hours) {
+        return Err(ExecutionError::InvalidSpec(format!(
+            "horizon_hours must be between {MIN_RUN_HORIZON_HOURS} and {MAX_RUN_HORIZON_HOURS}"
+        )));
+    }
+    if let Some(hours) = spec.params.get("forecast_hours").and_then(|v| v.as_array()) {
+        for value in hours.iter().take(MAX_EXPLICIT_FORECAST_HOURS) {
+            if let Some(h) = value.as_u64() {
+                if h > u64::from(MAX_RUN_HORIZON_HOURS) {
+                    return Err(ExecutionError::InvalidSpec(format!(
+                        "forecast_hours entry exceeds {MAX_RUN_HORIZON_HOURS}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhysicsSuite {
     Tropical,
@@ -32,6 +68,7 @@ pub fn domain_config_from_spec(
     spec: &ModelRunSpec,
     default_suite: PhysicsSuite,
 ) -> Result<WrfDomainConfig, ExecutionError> {
+    validate_run_limits(spec)?;
     let p = &spec.params;
 
     let west_east = p
@@ -91,7 +128,11 @@ pub fn domain_config_from_spec(
         .clamp(-180.0, 180.0);
 
     let start_time = parse_start_time(spec)?;
-    let end_time = start_time + Duration::hours(spec.horizon_hours as i64);
+    let end_time = Duration::try_hours(i64::from(spec.horizon_hours))
+        .and_then(|d| start_time.checked_add_signed(d))
+        .ok_or_else(|| {
+            ExecutionError::InvalidSpec("start_time + horizon_hours overflows the calendar".to_string())
+        })?;
 
     let physics_suite = parse_physics_suite(p).unwrap_or(default_suite);
 
@@ -248,6 +289,7 @@ pub async fn prepare_wrf_inputs(
     gfs_endpoint: &str,
     extra_env: Vec<String>,
 ) -> Result<PreparedInputs, ExecutionError> {
+    validate_run_limits(spec)?;
     let run_dir = format!("{work_dir}/run");
     let output_dir = format!("{work_dir}/output");
     let gfs_dir = format!("{run_dir}/gfs");
@@ -285,7 +327,7 @@ pub async fn prepare_wrf_inputs(
             .saturating_mul(6);
         let cycle = GfsCycle::from_hour(cycle_hour);
 
-        let forecast_hours = parse_forecast_hours(spec);
+        let forecast_hours = parse_forecast_hours(spec)?;
         let domain = build_gfs_domain(config);
 
         let fetch_cfg = GfsFetchConfig {
@@ -451,26 +493,50 @@ fn parse_start_time(spec: &ModelRunSpec) -> Result<NaiveDateTime, ExecutionError
         });
     }
 
-    let start_year = spec
-        .params
-        .get("start_year")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(DEFAULT_START.0 as i64) as i32;
-    let start_month = spec
-        .params
-        .get("start_month")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(DEFAULT_START.1 as u64) as u32;
-    let start_day = spec
-        .params
-        .get("start_day")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(DEFAULT_START.2 as u64) as u32;
-    let start_hour = spec
-        .params
-        .get("start_hour")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(DEFAULT_START.3 as u64) as u32;
+    let start_year = match spec.params.get("start_year") {
+        Some(v) => {
+            let raw = v.as_i64().ok_or_else(|| {
+                ExecutionError::Model(format!("invalid start_year {v}: expected integer"))
+            })?;
+            i32::try_from(raw).map_err(|_| {
+                ExecutionError::Model(format!("start_year {raw} out of range"))
+            })?
+        },
+        None => DEFAULT_START.0,
+    };
+    let start_month = match spec.params.get("start_month") {
+        Some(v) => {
+            let raw = v.as_u64().ok_or_else(|| {
+                ExecutionError::Model(format!("invalid start_month {v}: expected unsigned integer"))
+            })?;
+            u32::try_from(raw).map_err(|_| {
+                ExecutionError::Model(format!("start_month {raw} out of range"))
+            })?
+        },
+        None => DEFAULT_START.1,
+    };
+    let start_day = match spec.params.get("start_day") {
+        Some(v) => {
+            let raw = v.as_u64().ok_or_else(|| {
+                ExecutionError::Model(format!("invalid start_day {v}: expected unsigned integer"))
+            })?;
+            u32::try_from(raw).map_err(|_| {
+                ExecutionError::Model(format!("start_day {raw} out of range"))
+            })?
+        },
+        None => DEFAULT_START.2,
+    };
+    let start_hour = match spec.params.get("start_hour") {
+        Some(v) => {
+            let raw = v.as_u64().ok_or_else(|| {
+                ExecutionError::Model(format!("invalid start_hour {v}: expected unsigned integer"))
+            })?;
+            u32::try_from(raw).map_err(|_| {
+                ExecutionError::Model(format!("start_hour {raw} out of range"))
+            })?
+        },
+        None => DEFAULT_START.3,
+    };
 
     let date = NaiveDate::from_ymd_opt(start_year, start_month, start_day).ok_or_else(|| {
         ExecutionError::Model(format!(
@@ -488,37 +554,44 @@ fn parse_start_time(spec: &ModelRunSpec) -> Result<NaiveDateTime, ExecutionError
 // allocation in the execution worker.
 const MAX_EXPLICIT_FORECAST_HOURS: usize = 256;
 
-fn parse_forecast_hours(spec: &ModelRunSpec) -> Vec<u32> {
+fn parse_forecast_hours(spec: &ModelRunSpec) -> Result<Vec<u32>, ExecutionError> {
+    // Validate first: nothing below can loop or allocate past 720 hours.
+    validate_run_limits(spec)?;
+
     if let Some(hours) = spec.params.get("forecast_hours").and_then(|v| v.as_array()) {
         let mut values = Vec::new();
         for value in hours.iter().take(MAX_EXPLICIT_FORECAST_HOURS) {
             if let Some(hour) = value.as_u64() {
-                values.push(hour as u32);
+                // validate_run_limits guarantees hour <= 720; convert checked anyway.
+                let hour = u32::try_from(hour).map_err(|_| {
+                    ExecutionError::InvalidSpec("forecast_hours entry is not a u32".to_string())
+                })?;
+                values.push(hour);
             }
         }
         values.sort_unstable();
         values.dedup();
         if !values.is_empty() {
-            return values;
+            return Ok(values);
         }
     }
 
-    let horizon = spec.horizon_hours.max(1);
+    let horizon = spec.horizon_hours; // 1..=720 after validation
     let mut out = Vec::new();
     let mut h = 0_u32;
     while h <= horizon {
         out.push(h);
-        h = h.saturating_add(3);
-        if h == 0 {
-            break;
-        }
+        h = match h.checked_add(3) {
+            Some(next) => next,
+            None => break,
+        };
     }
     if out.last().copied() != Some(horizon) {
         out.push(horizon);
     }
     out.sort_unstable();
     out.dedup();
-    out
+    Ok(out)
 }
 
 fn parse_physics_suite(params: &serde_json::Value) -> Option<PhysicsSuite> {
@@ -620,7 +693,7 @@ mod tests {
         spec.horizon_hours = 10;
         spec.params = serde_json::json!({});
 
-        let hours = parse_forecast_hours(&spec);
+        let hours = parse_forecast_hours(&spec).unwrap();
         assert_eq!(hours, vec![0, 3, 6, 9, 10]);
     }
 
@@ -631,10 +704,126 @@ mod tests {
             "forecast_hours": (0..(MAX_EXPLICIT_FORECAST_HOURS + 10)).collect::<Vec<_>>()
         });
 
-        let hours = parse_forecast_hours(&spec);
+        let hours = parse_forecast_hours(&spec).unwrap();
         assert_eq!(hours.len(), MAX_EXPLICIT_FORECAST_HOURS);
         assert_eq!(hours.first(), Some(&0));
         assert_eq!(hours.last(), Some(&((MAX_EXPLICIT_FORECAST_HOURS - 1) as u32)));
+    }
+
+
+    // ---- bound forecast work before execution ----
+
+    fn spec_with(horizon: u32, params: serde_json::Value) -> ModelRunSpec {
+        let mut s = sample_spec();
+        s.horizon_hours = horizon;
+        s.params = params;
+        s
+    }
+
+    fn base_params() -> serde_json::Value {
+        serde_json::json!({"start_year":2026,"start_month":1,"start_day":30,"start_hour":12,"skip_gfs_fetch":true})
+    }
+
+    #[test]
+    fn horizon_bounds_min_last_valid_first_invalid() {
+        for ok in [1u32, 6, 719, 720] {
+            let spec = spec_with(ok, base_params());
+            domain_config_from_spec(&spec, PhysicsSuite::Midlatitude)
+                .unwrap_or_else(|e| panic!("horizon {ok} must be accepted: {e}"));
+        }
+        for bad in [0u32, 721, 100_000, u32::MAX / 2, u32::MAX - 1, u32::MAX] {
+            let spec = spec_with(bad, base_params());
+            let err = domain_config_from_spec(&spec, PhysicsSuite::Midlatitude)
+                .expect_err(&format!("horizon {bad} must be rejected"));
+            assert!(matches!(err, ExecutionError::InvalidSpec(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_hours_out_of_range_or_oversized_are_rejected_not_narrowed() {
+        for bad in [
+            serde_json::json!([721]),
+            serde_json::json!([0, 6, 4294967296u64 + 6]), // would narrow to 6
+            serde_json::json!([u64::MAX]),
+        ] {
+            let mut p = base_params();
+            p["forecast_hours"] = bad.clone();
+            let spec = spec_with(24, p);
+            let err = domain_config_from_spec(&spec, PhysicsSuite::Midlatitude)
+                .expect_err(&format!("{bad} must be rejected"));
+            assert!(matches!(err, ExecutionError::InvalidSpec(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_hours_valid_schedule_is_sorted_unique_and_unchanged() {
+        let mut p = base_params();
+        p["forecast_hours"] = serde_json::json!([12, 0, 6, 6, 720, 12]);
+        let spec = spec_with(24, p);
+        domain_config_from_spec(&spec, PhysicsSuite::Midlatitude).unwrap();
+        assert_eq!(parse_forecast_hours(&spec).unwrap(), vec![0, 6, 12, 720]);
+    }
+
+    #[test]
+    fn fallback_schedule_at_bounds_keeps_terminal_hour() {
+        let spec = spec_with(1, serde_json::json!({}));
+        assert_eq!(parse_forecast_hours(&spec).unwrap(), vec![0, 1]);
+        let spec = spec_with(720, serde_json::json!({}));
+        let h = parse_forecast_hours(&spec).unwrap();
+        assert_eq!(h.len(), 241);
+        assert_eq!(h.first(), Some(&0));
+        assert_eq!(h.last(), Some(&720));
+        assert!(h.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn parse_forecast_hours_rejects_unbounded_horizon_without_looping() {
+        // Must return promptly with a typed error, not scan/allocate ~u32::MAX/3 hours.
+        for bad in [721u32, u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+            let spec = spec_with(bad, serde_json::json!({}));
+            assert!(matches!(
+                parse_forecast_hours(&spec),
+                Err(ExecutionError::InvalidSpec(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn calendar_overflow_is_a_typed_error_not_a_panic() {
+        // Max chrono date + a valid horizon would overflow. Use a start the
+        // parser accepts but near the representable end of NaiveDate.
+        let mut p = base_params();
+        p["start_year"] = serde_json::json!(262142);
+        p["start_month"] = serde_json::json!(12);
+        p["start_day"] = serde_json::json!(31);
+        p["start_hour"] = serde_json::json!(23);
+        let spec = spec_with(720, p);
+        match domain_config_from_spec(&spec, PhysicsSuite::Midlatitude) {
+            Err(ExecutionError::InvalidSpec(_)) | Err(ExecutionError::Model(_)) => {},
+            other => panic!("expected typed error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_rejects_invalid_spec_before_touching_the_filesystem() {
+        let ok_spec = sample_spec();
+        let config = domain_config_from_spec(&ok_spec, PhysicsSuite::Midlatitude).unwrap();
+        let mut bad = sample_spec();
+        bad.horizon_hours = u32::MAX;
+        let tmp = tempfile::tempdir().unwrap();
+        let err = prepare_wrf_inputs(
+            &bad,
+            tmp.path().to_string_lossy().as_ref(),
+            &config,
+            "nl",
+            "wps",
+            "https://example.invalid/gfs",
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ExecutionError::InvalidSpec(_)), "{err:?}");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "no dirs/files may be created");
     }
 
     #[tokio::test]
@@ -764,5 +953,34 @@ mod tests {
             assert!(out.contains(&format!("mp_physics = {mp},")));
             assert!(out.contains(&format!("cu_physics = {cu},")));
         }
+    }
+
+    #[test]
+    fn parse_start_time_rejects_narrowing_negative_and_handles_leap_and_defaults() {
+        let mut s = sample_spec();
+        s.params = serde_json::json!({});
+        let def = parse_start_time(&s).unwrap();
+        assert_eq!((def.year(), def.month(), def.day(), def.hour()), (2026, 1, 1, 0));
+
+        // Leap date accepted; non-leap Feb 29 rejected.
+        s.params = serde_json::json!({"start_year": 2024, "start_month": 2, "start_day": 29, "start_hour": 18});
+        let leap = parse_start_time(&s).unwrap();
+        assert_eq!((leap.year(), leap.month(), leap.day(), leap.hour()), (2024, 2, 29, 18));
+        s.params = serde_json::json!({"start_year": 2026, "start_month": 2, "start_day": 29, "start_hour": 0});
+        assert!(parse_start_time(&s).is_err());
+
+        // Huge numbers that would truncate to valid values via `as u32` / `as i32` MUST fail.
+        let alias_month = (1_u64 << 32) + 1;
+        s.params = serde_json::json!({"start_year": 2026, "start_month": alias_month, "start_day": 1, "start_hour": 0});
+        assert!(parse_start_time(&s).is_err());
+        let alias_year = (1_i64 << 32) + 2026;
+        s.params = serde_json::json!({"start_year": alias_year, "start_month": 1, "start_day": 1, "start_hour": 0});
+        assert!(parse_start_time(&s).is_err());
+        s.params = serde_json::json!({"start_year": 2026, "start_month": -1, "start_day": 1, "start_hour": 0});
+        assert!(parse_start_time(&s).is_err());
+        s.params = serde_json::json!({"start_year": 2026, "start_month": 1, "start_day": (1_u64 << 32) + 1, "start_hour": 0});
+        assert!(parse_start_time(&s).is_err());
+        s.params = serde_json::json!({"start_year": 2026, "start_month": 1, "start_day": 1, "start_hour": (1_u64 << 32) + 6});
+        assert!(parse_start_time(&s).is_err());
     }
 }

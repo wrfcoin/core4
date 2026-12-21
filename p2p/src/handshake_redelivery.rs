@@ -223,6 +223,25 @@ mod tests {
     }
 
     #[test]
+    fn disconnect_when_retry_due_then_reconnect_restarts_schedule() {
+        let start = Instant::now();
+        let mut tracker = HandshakeRedelivery::default();
+        let peer = PeerId::random();
+        tracker.peer_connected(peer, start);
+        assert!(tracker.should_publish(start + secs(2)));
+
+        tracker.peer_disconnected(&peer);
+        assert!(!tracker.should_publish(start + secs(2)));
+        assert_eq!(tracker.len(), 0);
+
+        let reconnect = start + secs(3);
+        tracker.peer_connected(peer, reconnect);
+        assert!(!tracker.should_publish(reconnect + secs(1)));
+        assert!(tracker.should_publish(reconnect + secs(2)));
+        assert_eq!(tracker.len(), 1);
+    }
+
+    #[test]
     fn a_reconnect_starts_a_fresh_schedule_without_a_second_entry() {
         let start = Instant::now();
         let mut tracker = HandshakeRedelivery::default();
