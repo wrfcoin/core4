@@ -82,4 +82,27 @@ mod tests {
         assert_eq!(protected.as_str(), Some("9007199254740992"));
         assert!(raw.as_str().is_none(), "raw integer serialization is not an HTTP decimal string");
     }
+
+    #[test]
+    fn contribution_rewards_fields_are_exact_json_strings_at_boundaries() {
+        use wrfcoin_native_chain::common::types::Balance;
+        #[derive(Serialize)]
+        struct Wrapped(
+            #[serde(serialize_with = "contribution_rewards")] ContributionRewardAggregate,
+        );
+        let agg = ContributionRewardAggregate {
+            real_paid: Balance::new(u128::MAX),
+            real_pending: Balance::new(u64::MAX as u128),
+            synthetic_paid: Balance::new(9_007_199_254_740_992),
+            unclassified_paid: Balance::new(9_007_199_254_740_993),
+            real_decision_count: 1,
+            synthetic_decision_count: 2,
+            unclassified_decision_count: 3,
+        };
+        let json = serde_json::to_value(Wrapped(agg)).unwrap();
+        assert_eq!(json["real_paid"].as_str(), Some("340282366920938463463374607431768211455"));
+        assert_eq!(json["real_pending"].as_str(), Some(u64::MAX.to_string().as_str()));
+        assert_eq!(json["synthetic_paid"].as_str(), Some("9007199254740992"));
+        assert_eq!(json["unclassified_paid"].as_str(), Some("9007199254740993"));
+    }
 }

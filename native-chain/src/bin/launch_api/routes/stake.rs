@@ -25,6 +25,10 @@ pub struct StakeStatusResponse {
     #[serde(serialize_with = "crate::routes::decimal::contribution_rewards")]
     pub contribution_rewards: ContributionRewardAggregate,
     pub maturity_percent: f64,
+    #[serde(default)]
+    pub account_initialized: bool,
+    #[serde(default)]
+    pub maturity_measured: bool,
     pub note: String,
 }
 
@@ -72,6 +76,7 @@ pub async fn get_stake_status(
     let contribution_rewards = blockchain
         .state
         .contribution_reward_aggregate(&parsed_address);
+    let account_initialized = account.is_some();
     let (stake_required, stake_locked, spendable_balance, earned_balance_total, note) =
         if let Some(account) = account {
             (
@@ -91,6 +96,7 @@ pub async fn get_stake_status(
             )
         };
 
+    let maturity_measured = account_initialized && stake_required > 0;
     let maturity_percent = if stake_required == 0 {
         100.0
     } else {
@@ -105,6 +111,8 @@ pub async fn get_stake_status(
         earned_balance_total,
         contribution_rewards,
         maturity_percent,
+        account_initialized,
+        maturity_measured,
         note,
     })
 }

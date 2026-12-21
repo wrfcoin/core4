@@ -94,3 +94,77 @@ impl SyncPeersSurface {
             .unwrap_or_default()
     }
 }
+
+#[cfg(test)]
+mod sync_surface_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn synth_entry(label: &str, age: Option<u64>) -> SyncPeerSurfaceEntry {
+        SyncPeerSurfaceEntry {
+            peer_id: label.to_string(),
+            advertised_height: 100,
+            required_height: 99,
+            advertisement_age_secs: age,
+            connection_age_secs: Some(10),
+            in_flight_requests: 0,
+            consecutive_transport_failures: 0,
+            cooling_down: false,
+            retry_after_ms: 0,
+            banned: false,
+            metered: false,
+            priority: 0,
+            eligible: true,
+            eligible_via: Some("strict"),
+            ineligible_reason: None,
+        }
+    }
+
+    #[test]
+    fn publish_replaces_snapshot_and_caller_copy_cannot_mutate_state() {
+        let surface = SyncPeersSurface::new();
+        surface.publish(vec![synth_entry("p-a", Some(10)), synth_entry("p-b", Some(20))]);
+        let mut copy = surface.snapshot();
+        assert_eq!(copy.len(), 2);
+        copy[0].peer_id = "mutated-local".to_string();
+        copy.clear();
+        assert_eq!(
+            surface.snapshot().iter().map(|e| e.peer_id.as_str()).collect::<Vec<_>>(),
+            vec!["p-a", "p-b"]
+        );
+
+        surface.publish(vec![synth_entry("p-c", Some(5))]);
+        assert_eq!(
+            surface.snapshot().iter().map(|e| e.peer_id.as_str()).collect::<Vec<_>>(),
+            vec!["p-c"]
+        );
+    }
+
+    #[test]
+    fn stale_advertisements_handles_missing_and_300s_boundary() {
+        let surface = SyncPeersSurface::new();
+        surface.publish(vec![
+            synth_entry("none", None),
+            synth_entry("just-under", Some(299)),
+            synth_entry("exact", Some(300)),
+            synth_entry("beyond", Some(301)),
+        ]);
+        assert_eq!(surface.stale_advertisements(), 2);
+        for (age, expected) in [(None, 0), (Some(299), 0), (Some(300), 1), (Some(301), 1)] {
+            surface.publish(vec![synth_entry("sample", age)]);
+            assert_eq!(surface.stale_advertisements(), expected, "age {age:?}");
+        }
+    }
+
+    #[test]
+    fn bootstrap_retry_clears_and_never_underflows_past_deadline() {
+        let surface = SyncPeersSurface::new();
+        assert_eq!(surface.bootstrap_retry_secs(), None);
+        surface.set_bootstrap_retry(Some(Instant::now() + Duration::from_secs(30)));
+        assert!(surface.bootstrap_retry_secs().is_some());
+        surface.set_bootstrap_retry(Some(Instant::now() - Duration::from_secs(5)));
+        assert_eq!(surface.bootstrap_retry_secs(), Some(0));
+        surface.set_bootstrap_retry(None);
+        assert_eq!(surface.bootstrap_retry_secs(), None);
+    }
+}

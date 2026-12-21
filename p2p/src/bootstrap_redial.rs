@@ -178,6 +178,17 @@ mod tests {
     }
 
     #[test]
+    fn compute_backoff_bounded_at_u32_max_and_adjacent() {
+        let base = Duration::from_secs(15);
+        let cap = Duration::from_secs(120);
+        for failures in [u32::MAX - 1, u32::MAX] {
+            let got = compute_backoff(failures, base, cap);
+            assert!(got >= cap, "failures={failures}: {got:?} < {cap:?}");
+            assert!(got <= cap + cap / 4, "failures={failures}: {got:?} > max+25%");
+        }
+    }
+
+    #[test]
     fn peer_id_from_multiaddr_extracts_p2p_component() {
         let peer_id = PeerId::random();
         let addr: Multiaddr =
@@ -268,5 +279,24 @@ mod tests {
         assert_eq!(state.consecutive_failures, 1);
         assert!(state.next_attempt >= now + Duration::from_secs(60));
         assert!(state.next_attempt <= now + Duration::from_secs(75));
+    }
+
+    #[test]
+    fn obsolete_dial_failure_does_not_reschedule_connected_peer() {
+        use libp2p::swarm::ConnectionId;
+        let now = Instant::now();
+        let mut state = BootstrapPeerRedial::new(
+            Multiaddr::empty().with(libp2p::multiaddr::Protocol::Memory(1)),
+            None,
+            now,
+            Duration::from_secs(30),
+        );
+        let stale_dial = ConnectionId::new_unchecked(42);
+        state.pending_dial = Some(stale_dial);
+        let scheduled_before = state.next_attempt;
+        state.mark_connected();
+        assert!(!state.owns_failure(stale_dial));
+        assert_eq!(state.consecutive_failures, 0);
+        assert_eq!(state.next_attempt, scheduled_before);
     }
 }

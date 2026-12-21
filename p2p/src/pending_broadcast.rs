@@ -468,4 +468,70 @@ mod tests {
         );
         assert_eq!(tight.len(), 1);
     }
+
+    #[test]
+    fn burst_enqueue_respects_item_and_byte_bounds() {
+        let now = Instant::now();
+        let mut queue = PendingBroadcasts::default();
+        let mut queued = 0usize;
+        let mut overflow = 0usize;
+        for i in 0..200u32 {
+            let payload = i.to_le_bytes().to_vec();
+            let item = PendingBroadcast::new(
+                libp2p::gossipsub::IdentTopic::new("wrfcoin/blocks/1").hash(),
+                MessageKind::NewBlock,
+                payload,
+                now,
+            );
+            match queue.enqueue(item) {
+                EnqueueOutcome::Queued => queued += 1,
+                EnqueueOutcome::Overflow => overflow += 1,
+                EnqueueOutcome::Deduplicated => panic!("distinct payloads"),
+            }
+            assert!(queue.len() <= MAX_PENDING_BROADCAST_ITEMS);
+            assert!(queue.total_bytes() <= MAX_PENDING_BROADCAST_BYTES);
+        }
+        assert_eq!(queued, MAX_PENDING_BROADCAST_ITEMS);
+        assert_eq!(overflow, 200 - MAX_PENDING_BROADCAST_ITEMS);
+    }
+
+    #[test]
+    fn exact_order_and_byte_accounting_across_overflow_failed_retry_and_drain() {
+        let now = Instant::now();
+        let mut q = PendingBroadcasts::new(PendingBroadcastLimits {
+            max_items: 2,
+            max_bytes: 20,
+            max_retries: 2,
+            max_age: Duration::from_secs(10),
+        });
+        assert_eq!(q.enqueue(pending(1, 21, now)), EnqueueOutcome::Overflow);
+        assert_eq!((q.len(), q.total_bytes()), (0, 0));
+
+        assert_eq!(q.enqueue(pending(1, 8, now)), EnqueueOutcome::Queued);
+        assert_eq!(q.enqueue(pending(2, 12, now)), EnqueueOutcome::Queued);
+        assert_eq!((q.len(), q.total_bytes()), (2, 20));
+        // Overflow refuses the newest item without evicting existing FIFO entries.
+        assert_eq!(q.enqueue(pending(3, 1, now)), EnqueueOutcome::Overflow);
+        assert_eq!((q.len(), q.total_bytes()), (2, 20));
+
+        // Failed retry retains exact items and byte count (no eviction here).
+        let r_fail = q.retry_ready(now, |_| true, |_| RetryOutcome::NoPeers);
+        assert_eq!(r_fail.attempts, 1);
+        assert_eq!((q.len(), q.total_bytes()), (2, 20));
+
+        // Partial drain publishes item 1 and retains item 2 across a failed retry.
+        let mut published = Vec::new();
+        let mut first = true;
+        let _ = q.retry_ready(now, |_| true, |item| {
+            if first {
+                first = false;
+                published.push(item.data()[0]);
+                RetryOutcome::Published
+            } else {
+                RetryOutcome::NoPeers
+            }
+        });
+        assert_eq!(published, vec![1]);
+        assert_eq!((q.len(), q.total_bytes()), (1, 12));
+    }
 }

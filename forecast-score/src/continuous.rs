@@ -45,12 +45,108 @@ pub fn bias(pairs: &[Pair]) -> f64 {
     sum / pairs.len() as f64
 }
 
+/// Errors returned by checked continuous verification metrics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContinuousMetricError {
+    /// No pairs were provided.
+    EmptyInput,
+    /// At least one pair contained a non-finite value.
+    NonFiniteInput,
+    /// An intermediate or final aggregate overflowed to a non-finite value.
+    NonFiniteResult,
+}
+
+fn checked_mean_from<F>(pairs: &[Pair], term: F) -> Result<f64, ContinuousMetricError>
+where
+    F: Fn(&Pair) -> f64,
+{
+    if pairs.is_empty() {
+        return Err(ContinuousMetricError::EmptyInput);
+    }
+    let mut sum = 0.0_f64;
+    for p in pairs {
+        if !p.predicted.is_finite() || !p.observed.is_finite() {
+            return Err(ContinuousMetricError::NonFiniteInput);
+        }
+        let val = term(p);
+        if !val.is_finite() {
+            return Err(ContinuousMetricError::NonFiniteResult);
+        }
+        sum += val;
+        if !sum.is_finite() {
+            return Err(ContinuousMetricError::NonFiniteResult);
+        }
+    }
+    let out = sum / pairs.len() as f64;
+    if !out.is_finite() {
+        return Err(ContinuousMetricError::NonFiniteResult);
+    }
+    Ok(out)
+}
+
+/// Checked off-chain MAE distinguishing empty/invalid input from valid zero error.
+pub fn checked_mae(pairs: &[Pair]) -> Result<f64, ContinuousMetricError> {
+    checked_mean_from(pairs, |p| (p.predicted - p.observed).abs())
+}
+
+/// Checked off-chain RMSE distinguishing empty/invalid input from valid zero error.
+pub fn checked_rmse(pairs: &[Pair]) -> Result<f64, ContinuousMetricError> {
+    let mse = checked_mean_from(pairs, |p| {
+        let d = p.predicted - p.observed;
+        d * d
+    })?;
+    let out = mse.sqrt();
+    if !out.is_finite() {
+        return Err(ContinuousMetricError::NonFiniteResult);
+    }
+    Ok(out)
+}
+
+/// Checked off-chain bias distinguishing empty/invalid input from valid zero bias.
+pub fn checked_bias(pairs: &[Pair]) -> Result<f64, ContinuousMetricError> {
+    checked_mean_from(pairs, |p| p.predicted - p.observed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn pairs(data: &[(f64, f64)]) -> Vec<Pair> {
         data.iter().map(|&(p, o)| Pair::new(p, o)).collect()
+    }
+
+    #[test]
+    fn checked_metrics_distinguish_empty_invalid_and_valid_zero() {
+        assert_eq!(checked_mae(&[]), Err(ContinuousMetricError::EmptyInput));
+        assert_eq!(checked_rmse(&[]), Err(ContinuousMetricError::EmptyInput));
+        assert_eq!(checked_bias(&[]), Err(ContinuousMetricError::EmptyInput));
+
+        let zero = pairs(&[(10.0, 10.0)]);
+        assert_eq!(checked_mae(&zero), Ok(0.0));
+        assert_eq!(checked_rmse(&zero), Ok(0.0));
+        assert_eq!(checked_bias(&zero), Ok(0.0));
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let p = pairs(&[(bad, 1.0), (2.0, 1.0)]);
+            assert_eq!(checked_mae(&p), Err(ContinuousMetricError::NonFiniteInput));
+            assert_eq!(checked_rmse(&p), Err(ContinuousMetricError::NonFiniteInput));
+            assert_eq!(checked_bias(&p), Err(ContinuousMetricError::NonFiniteInput));
+        }
+
+        let overflow = pairs(&[(f64::MAX, -f64::MAX)]);
+        assert_eq!(
+            checked_mae(&overflow),
+            Err(ContinuousMetricError::NonFiniteResult)
+        );
+        assert_eq!(
+            checked_rmse(&overflow),
+            Err(ContinuousMetricError::NonFiniteResult)
+        );
+
+        let mixed = pairs(&[(12.0, 10.0), (18.0, 20.0)]);
+        assert!((checked_mae(&mixed).unwrap() - mae(&mixed)).abs() < 1e-12);
+        assert!((checked_rmse(&mixed).unwrap() - rmse(&mixed)).abs() < 1e-12);
+        assert!((checked_bias(&mixed).unwrap() - bias(&mixed)).abs() < 1e-12);
     }
 
     #[test]

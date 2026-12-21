@@ -92,6 +92,92 @@ class LaunchApiSpecCheckTest(unittest.TestCase):
         document["paths"]["/privacy/commitment/create"]["post"]["x-feature"] = "privacy"
         self.assertEqual(check(self._write_spec(document), ROUTES), [])
 
+    @staticmethod
+    def _validate_stake_status_contract(document: dict) -> list[str]:
+        errors: list[str] = []
+        op = document.get("paths", {}).get("/transactions/stake/{address}", {}).get("get", {})
+        ref = (
+            op.get("responses", {})
+            .get("200", {})
+            .get("content", {})
+            .get("application/json", {})
+            .get("schema", {})
+            .get("$ref")
+        )
+        if ref != "#/components/schemas/StakeStatus":
+            errors.append("stake status GET response must reference #/components/schemas/StakeStatus")
+        schema = document.get("components", {}).get("schemas", {}).get("StakeStatus", {})
+        required = set(schema.get("required", []))
+        props = schema.get("properties", {})
+        for opt_field in ("account_initialized", "maturity_measured"):
+            if opt_field in required:
+                errors.append(f"{opt_field} must remain optional")
+            prop = props.get(opt_field)
+            if not isinstance(prop, dict):
+                errors.append(f"missing optional property: {opt_field}")
+            elif prop.get("type") != "boolean":
+                errors.append(f"{opt_field} must have type boolean")
+            elif not prop.get("description"):
+                errors.append(f"{opt_field} must document its meaning")
+        for decimal_field in (
+            "stake_required",
+            "stake_locked",
+            "spendable_balance",
+            "earned_balance_total",
+        ):
+            if props.get(decimal_field, {}).get("type") != "string":
+                errors.append(f"{decimal_field} must remain type string")
+        if props.get("contribution_rewards", {}).get("type") != "object":
+            errors.append("contribution_rewards must remain type object")
+        if props.get("maturity_percent", {}).get("type") != "number":
+            errors.append("maturity_percent must remain type number")
+        return errors
+
+    def test_stake_status_schema_keeps_optional_evidence_booleans_and_string_decimals(self):
+        document = yaml.safe_load(SPEC.read_text(encoding="utf-8"))
+        self.assertEqual(self._validate_stake_status_contract(document), [])
+
+        # Older responses missing both optional booleans still satisfy required fields.
+        legacy_required = set(document["components"]["schemas"]["StakeStatus"]["required"])
+        legacy_sample = {
+            "address": "0x0000000000000000000000000000000000000001",
+            "stake_required": "0",
+            "stake_locked": "0",
+            "spendable_balance": "0",
+            "earned_balance_total": "0",
+            "contribution_rewards": {},
+            "maturity_percent": 100.0,
+            "note": "legacy",
+        }
+        self.assertTrue(legacy_required.issubset(legacy_sample.keys()))
+        self.assertNotIn("account_initialized", legacy_required)
+        self.assertNotIn("maturity_measured", legacy_required)
+
+    def test_stake_status_schema_mutations_are_red(self):
+        base = yaml.safe_load(SPEC.read_text(encoding="utf-8"))
+        for field in ("account_initialized", "maturity_measured"):
+            with self.subTest(removed=field):
+                mut = yaml.safe_load(yaml.safe_dump(base))
+                del mut["components"]["schemas"]["StakeStatus"]["properties"][field]
+                self.assertIn(
+                    f"missing optional property: {field}",
+                    self._validate_stake_status_contract(mut),
+                )
+            with self.subTest(wrong_type=field):
+                mut = yaml.safe_load(yaml.safe_dump(base))
+                mut["components"]["schemas"]["StakeStatus"]["properties"][field]["type"] = "string"
+                self.assertIn(
+                    f"{field} must have type boolean",
+                    self._validate_stake_status_contract(mut),
+                )
+            with self.subTest(made_required=field):
+                mut = yaml.safe_load(yaml.safe_dump(base))
+                mut["components"]["schemas"]["StakeStatus"]["required"].append(field)
+                self.assertIn(
+                    f"{field} must remain optional",
+                    self._validate_stake_status_contract(mut),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
