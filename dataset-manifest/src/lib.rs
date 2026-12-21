@@ -198,11 +198,15 @@ pub struct ArchiveReceipt {
 
 impl ArchiveReceipt {
     /// Count unique non-empty providers whose receipt matches `canonical_cid`.
+    /// Provider labels are trimmed so whitespace padding cannot inflate coverage.
     pub fn unique_matching_providers(&self) -> usize {
+        let canonical = self.canonical_cid.trim();
         self.provider_receipts
             .iter()
-            .filter(|r| !r.provider.trim().is_empty() && r.content_id == self.canonical_cid)
-            .map(|r| r.provider.as_str())
+            .filter_map(|r| {
+                let provider = r.provider.trim();
+                (!provider.is_empty() && r.content_id.trim() == canonical).then_some(provider)
+            })
             .collect::<std::collections::BTreeSet<_>>()
             .len()
     }
@@ -211,7 +215,8 @@ impl ArchiveReceipt {
     ///
     /// Returns the number of unique matching providers on success.
     pub fn validate_accounting(&self) -> Result<usize, String> {
-        if self.canonical_cid.trim().is_empty() {
+        let canonical = self.canonical_cid.trim();
+        if canonical.is_empty() {
             return Err("canonical_cid is required".to_string());
         }
         if self.providers_succeeded > self.providers_attempted {
@@ -219,16 +224,17 @@ impl ArchiveReceipt {
         }
         let mut seen = std::collections::BTreeSet::new();
         for receipt in &self.provider_receipts {
-            if receipt.provider.trim().is_empty() {
+            let provider = receipt.provider.trim();
+            if provider.is_empty() {
                 return Err("provider name is required".to_string());
             }
-            if !seen.insert(receipt.provider.as_str()) {
-                return Err(format!("duplicate provider receipt for '{}'", receipt.provider));
+            if !seen.insert(provider) {
+                return Err(format!("duplicate provider receipt for '{provider}'"));
             }
-            if receipt.content_id != self.canonical_cid {
+            if receipt.content_id.trim() != canonical {
                 return Err(format!(
-                    "provider '{}' content_id '{}' does not match canonical_cid '{}'",
-                    receipt.provider, receipt.content_id, self.canonical_cid
+                    "provider '{provider}' content_id '{}' does not match canonical_cid '{canonical}'",
+                    receipt.content_id
                 ));
             }
         }
@@ -500,11 +506,18 @@ mod tests {
         assert_eq!(base.unique_matching_providers(), 2);
         assert_eq!(base.validate_accounting(), Ok(2));
 
-        // Duplicate provider does not inflate unique coverage and fails accounting.
+        // Duplicate provider (including whitespace-padded variant) does not inflate
+        // unique coverage and fails accounting.
         let mut dup = base.clone();
         dup.provider_receipts[1].provider = "p1".to_string();
         assert_eq!(dup.unique_matching_providers(), 1);
         assert!(dup.validate_accounting().is_err());
+
+        let mut dup_padded = base.clone();
+        dup_padded.provider_receipts[0].provider = "demo".to_string();
+        dup_padded.provider_receipts[1].provider = " demo ".to_string();
+        assert_eq!(dup_padded.unique_matching_providers(), 1);
+        assert!(dup_padded.validate_accounting().is_err());
 
         // Succeeded > attempted fails accounting.
         let mut over = base.clone();
