@@ -37,15 +37,12 @@ pub enum ProducerPqError {
     SignatureRejected,
 }
 
-/// Returns true iff `suite` meets the conservative root threshold for block
-/// producers and governance authorizers.
+/// Returns true iff `suite` is an **currently active** conservative root PQ
+/// suite in `agility.rs` (`HybridEd25519MlDsa87` `0x11`). Future suites
+/// (`0x13` pure ML-DSA-87, `0x14` SLH-DSA-192s hybrid) stay rejected until
+/// explicitly activated in `verify_consensus_with_policy`.
 pub const fn is_root_pq_suite(suite: CryptoSuiteId) -> bool {
-    matches!(
-        suite,
-        CryptoSuiteId::HybridEd25519MlDsa87
-            | CryptoSuiteId::MlDsa87
-            | CryptoSuiteId::HybridEd25519SlhDsa192s
-    )
+    matches!(suite, CryptoSuiteId::HybridEd25519MlDsa87)
 }
 
 /// A full-replacement PQ producer committee with order-independent canonical hash.

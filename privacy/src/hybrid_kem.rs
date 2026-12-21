@@ -15,12 +15,14 @@ use libcrux_ml_kem::mlkem768::{
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
+use zeroize::Zeroizing;
 
 use crate::error::{PrivacyError, PrivacyResult};
 
 /// Domain separator binding both classical and PQ secrets and ciphertexts.
 pub const HYBRID_KEM_COMBINE_DOMAIN: &[u8] = b"wrfcoin.hybrid_kem.v1|";
 
+pub const X25519_PUBLIC_KEY_LEN: usize = 32;
 pub const ML_KEM_768_KEYGEN_SEED_LEN: usize = 64;
 pub const ML_KEM_768_ENCAP_RND_LEN: usize = 32;
 pub const ML_KEM_768_PUBLIC_KEY_LEN: usize = 1_184;
@@ -89,10 +91,15 @@ pub fn hybrid_kem_combine(
     ss_mlkem768: &[u8; 32],
     ct_x25519: &[u8],
     ct_mlkem768: &[u8],
-) -> PrivacyResult<[u8; 32]> {
-    if ct_x25519.is_empty() || ct_mlkem768.is_empty() {
+) -> PrivacyResult<Zeroizing<[u8; 32]>> {
+    if ct_x25519.len() != X25519_PUBLIC_KEY_LEN {
         return Err(PrivacyError::Encryption(
-            "hybrid KEM ciphertexts must be non-empty".into(),
+            "X25519 ephemeral key must be exactly 32 bytes".into(),
+        ));
+    }
+    if ct_mlkem768.len() != ML_KEM_768_CIPHERTEXT_LEN {
+        return Err(PrivacyError::Encryption(
+            "ML-KEM-768 ciphertext must be exactly 1088 bytes".into(),
         ));
     }
     let mut hasher = Sha3_256::new();
@@ -106,7 +113,7 @@ pub fn hybrid_kem_combine(
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part);
     }
-    Ok(hasher.finalize().into())
+    Ok(Zeroizing::new(hasher.finalize().into()))
 }
 
 /// Wire envelope for a hybrid `X25519 + ML-KEM-768` ChaCha20-Poly1305 payload.
@@ -127,7 +134,7 @@ impl HybridKemEnvelopeV1 {
         plaintext: &[u8],
     ) -> PrivacyResult<Self> {
         let key = hybrid_kem_combine(ss_x25519, ss_mlkem768, &ct_x25519, &ct_mlkem768)?;
-        let cipher = ChaCha20Poly1305::new_from_slice(&key)
+        let cipher = ChaCha20Poly1305::new_from_slice(key.as_ref())
             .map_err(|e| PrivacyError::Encryption(e.to_string()))?;
         let mut nonce_bytes = [0u8; 12];
         OsRng.fill_bytes(&mut nonce_bytes);
@@ -148,7 +155,7 @@ impl HybridKemEnvelopeV1 {
         ss_mlkem768: &[u8; 32],
     ) -> PrivacyResult<Vec<u8>> {
         let key = hybrid_kem_combine(ss_x25519, ss_mlkem768, &self.ct_x25519, &self.ct_mlkem768)?;
-        let cipher = ChaCha20Poly1305::new_from_slice(&key)
+        let cipher = ChaCha20Poly1305::new_from_slice(key.as_ref())
             .map_err(|e| PrivacyError::Encryption(e.to_string()))?;
         cipher
             .decrypt(Nonce::from_slice(&self.nonce), self.ciphertext.as_ref())
