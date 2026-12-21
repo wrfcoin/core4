@@ -66,6 +66,43 @@ def verify_tile_leaf(root: bytes, tile_id: str, p10: int, p50: int, p90: int, cl
     return hmac.compare_digest(cur, root)
 
 
+def obs_leaf(tile_id: str, obs_value: int) -> bytes:
+    tb = tile_id.encode("utf-8")
+    h = hashlib.sha256()
+    h.update(b"wrfcoin.obs_leaf.v1|")
+    h.update(struct.pack("<Q", len(tb)) + tb)
+    h.update(struct.pack("<q", obs_value))
+    return h.digest()
+
+
+def build_obs_tree(obs_by_tile: Dict[str, int]) -> tuple[bytes, Dict[str, List[bytes]]]:
+    keys = sorted(obs_by_tile.keys())
+    leaves = [obs_leaf(k, obs_by_tile[k]) for k in keys]
+    levels = [leaves]
+    cur = leaves
+    while len(cur) > 1:
+        nxt = [merkle_node(cur[i], cur[i + 1] if i + 1 < len(cur) else cur[i]) for i in range(0, len(cur), 2)]
+        levels.append(nxt)
+        cur = nxt
+    proofs: Dict[str, List[bytes]] = {}
+    for idx, k in enumerate(keys):
+        i = idx
+        sibs: List[bytes] = []
+        for lv in levels[:-1]:
+            si = i ^ 1
+            sibs.append(lv[si] if si < len(lv) else lv[i])
+            i //= 2
+        proofs[k] = sibs
+    return levels[-1][0], proofs
+
+
+def verify_obs_leaf(obs_root: bytes, tile_id: str, obs_value: int, sibs: Sequence[bytes]) -> bool:
+    cur = obs_leaf(tile_id, obs_value)
+    for s in sibs:
+        cur = merkle_node(cur, s)
+    return hmac.compare_digest(cur, obs_root)
+
+
 @dataclasses.dataclass
 class ComputeSubmission:
     job_id: str
@@ -74,6 +111,7 @@ class ComputeSubmission:
     worker_bond: int
     submit_height: int
     challenge_deadline: int
+    obs_root: Optional[bytes] = None
     tee_attestation_hash: Optional[str] = None
     settled: bool = False
     slashed: bool = False
@@ -95,6 +133,7 @@ class DisputeGameLedger:
         artifact_root: bytes,
         worker_bond: int,
         height: int,
+        obs_root: Optional[bytes] = None,
         tee_attestation_hash: Optional[str] = None,
     ) -> ComputeSubmission:
         if job_id in self.submissions:
@@ -108,6 +147,7 @@ class DisputeGameLedger:
             worker_bond=worker_bond,
             submit_height=height,
             challenge_deadline=height + self.challenge_blocks,
+            obs_root=obs_root,
             tee_attestation_hash=tee_attestation_hash,
         )
         self.submissions[job_id] = sub
@@ -126,6 +166,8 @@ class DisputeGameLedger:
         proof: Sequence[bytes],
         attested_obs: int,
         height: int,
+        *,
+        obs_proof: Optional[Sequence[bytes]] = None,
     ) -> str:
         sub = self.submissions[job_id]
         if sub.settled:
@@ -134,6 +176,10 @@ class DisputeGameLedger:
             raise TimeoutError("challenge window closed")
         if challenger_bond < self.min_challenger_bond:
             raise ValueError("challenger_bond below minimum")
+        if sub.obs_root is None:
+            raise ValueError("missing registered obs_root for job")
+        if obs_proof is None or not verify_obs_leaf(sub.obs_root, tile_id, attested_obs, obs_proof):
+            raise ValueError("observation merkle proof invalid")
         if not verify_tile_leaf(sub.artifact_root, tile_id, p10, p50, p90, claimed_crps, proof):
             raise ValueError("tile merkle proof invalid")
 

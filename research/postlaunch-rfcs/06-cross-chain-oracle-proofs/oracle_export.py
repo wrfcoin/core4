@@ -70,6 +70,78 @@ def bundle_digest(source_chain_id: str, height: int, state_root: str, key: str, 
     return h.digest()
 
 
+def header_digest(
+    chain_id: str,
+    height: int,
+    epoch: int,
+    state_root: str,
+    next_committee_hash: str,
+) -> bytes:
+    cb = chain_id.encode("utf-8")
+    h = hashlib.sha256()
+    h.update(b"wrfcoin.finalized_header.v1|")
+    h.update(struct.pack("<Q", len(cb)) + cb)
+    h.update(struct.pack("<QQ", height, epoch))
+    h.update(bytes.fromhex(state_root))
+    h.update(bytes.fromhex(next_committee_hash))
+    return h.digest()
+
+
+def committee_hash(committee: Dict[str, str]) -> str:
+    h = hashlib.sha256()
+    h.update(b"wrfcoin.committee.v1|")
+    for vid in sorted(committee.keys()):
+        vb = vid.encode("utf-8")
+        kb = committee[vid].encode("utf-8")
+        h.update(struct.pack("<Q", len(vb)) + vb)
+        h.update(struct.pack("<Q", len(kb)) + kb)
+    return h.hexdigest()
+
+
+@dataclasses.dataclass(frozen=True)
+class FinalizedHeader:
+    """BFT-finalized block header authenticating state_root & epoch committee."""
+
+    chain_id: str
+    height: int
+    epoch: int
+    state_root: str
+    next_committee_hash: str
+    quorum_sigs: Dict[str, str]  # validator_id -> signature hex over header_digest
+
+
+def verify_finalized_header(
+    header: FinalizedHeader,
+    expected_chain_id: str,
+    expected_epoch: int,
+    committee: Dict[str, str],
+) -> None:
+    if header.chain_id != expected_chain_id:
+        raise ValueError(f"header chain mismatch: {header.chain_id} != {expected_chain_id}")
+    if header.epoch != expected_epoch:
+        raise ValueError(f"header epoch mismatch: {header.epoch} != {expected_epoch}")
+    if not committee:
+        raise ValueError("empty committee")
+    need = (2 * len(committee)) // 3 + 1
+    digest = header_digest(
+        header.chain_id,
+        header.height,
+        header.epoch,
+        header.state_root,
+        header.next_committee_hash,
+    )
+    valid = 0
+    for vid, sig in header.quorum_sigs.items():
+        secret = committee.get(vid)
+        if secret is None:
+            continue
+        expected = hmac.new(secret.encode("utf-8"), digest, hashlib.sha256).hexdigest()
+        if hmac.compare_digest(expected, sig):
+            valid += 1
+    if valid < need:
+        raise ValueError(f"insufficient header quorum: {valid} < {need}")
+
+
 @dataclasses.dataclass(frozen=True)
 class OracleExportBundle:
     source_chain_id: str
@@ -80,6 +152,7 @@ class OracleExportBundle:
     obs_utc: int
     siblings_hex: tuple[str, ...]
     quorum_sigs: Dict[str, str]  # validator_id -> signature hex (HMAC demo stand-in for Ed25519)
+    header: FinalizedHeader | None = None
 
     def event_replay_id(self) -> str:
         """Economic-event replay ID independent of block height or state_root."""
@@ -101,13 +174,33 @@ class OracleExportBundle:
 class ExternalChainOracleVerifier:
     """Simulates a Solidity/Solana/Base light-verifier contract checking WRFCoin facts."""
 
-    def __init__(self, expected_chain_id: str, committee: Dict[str, str], max_age_secs: int = 3_600) -> None:
+    def __init__(
+        self,
+        expected_chain_id: str,
+        committee: Dict[str, str],
+        max_age_secs: int = 3_600,
+        epoch: int = 0,
+    ) -> None:
         self.expected_chain_id = expected_chain_id
         self.committee = dict(committee)
+        self.epoch = epoch
         self.max_age_secs = max_age_secs
         self.consumed: Set[str] = set()
 
-    def verify_and_consume(self, bundle: OracleExportBundle, now_utc: int) -> Dict[str, object]:
+    def advance_epoch(self, header: FinalizedHeader, next_committee: Dict[str, str]) -> None:
+        verify_finalized_header(header, self.expected_chain_id, self.epoch, self.committee)
+        if not hmac.compare_digest(committee_hash(next_committee), header.next_committee_hash):
+            raise ValueError("next committee does not match header.next_committee_hash")
+        self.committee = dict(next_committee)
+        self.epoch += 1
+
+    def verify_and_consume(
+        self,
+        bundle: OracleExportBundle,
+        now_utc: int,
+        *,
+        require_header: bool = True,
+    ) -> Dict[str, object]:
         if bundle.source_chain_id != self.expected_chain_id:
             raise ValueError(f"wrong source chain: {bundle.source_chain_id}")
         if now_utc < bundle.obs_utc or (now_utc - bundle.obs_utc) > self.max_age_secs:
@@ -115,6 +208,13 @@ class ExternalChainOracleVerifier:
         eid = bundle.event_replay_id()
         if eid in self.consumed:
             raise ValueError("replayed oracle economic event rejected")
+
+        if require_header:
+            if bundle.header is None:
+                raise ValueError("missing finalized header")
+            verify_finalized_header(bundle.header, self.expected_chain_id, self.epoch, self.committee)
+            if bundle.header.height != bundle.height or bundle.header.state_root != bundle.state_root:
+                raise ValueError("bundle does not match finalized header height/state_root")
 
         need = (2 * len(self.committee)) // 3 + 1
         digest = bytes.fromhex(bundle.replay_id())
@@ -139,8 +239,8 @@ class ExternalChainOracleVerifier:
             raise ValueError("invalid merkle state proof")
 
         data = json.loads(bundle.payload_json)
-        if "obs_utc" in data and int(data["obs_utc"]) != bundle.obs_utc:
-            raise ValueError("obs_utc does not match proved payload")
+        if "obs_utc" not in data or int(data["obs_utc"]) != bundle.obs_utc:
+            raise ValueError("obs_utc missing or does not match proved payload")
 
         self.consumed.add(eid)
         return data
