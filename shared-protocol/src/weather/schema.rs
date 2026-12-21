@@ -423,4 +423,26 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn canonicalization_is_stable_across_reordered_keys_and_checks_precedence() {
+        let first = r#"{"station_id":"sample","observed_at_unix":1700000000,"schema_version":"VERSION","observation":{"pressure_hpa":1013.0,"temperature_c":21.0,"humidity_percent":50.0}}"#
+            .replace("VERSION", WEATHER_SCHEMA_V1);
+        let second = r#"{"observation":{"humidity_percent":50.0,"temperature_c":21.0,"pressure_hpa":1013.0},"schema_version":"VERSION","observed_at_unix":1700000000,"station_id":"sample"}"#
+            .replace("VERSION", WEATHER_SCHEMA_V1);
+        assert_ne!(first, second);
+        let a: serde_json::Value = serde_json::from_str(&first).unwrap();
+        let b: serde_json::Value = serde_json::from_str(&second).unwrap();
+        let ca = canonicalize_weather_payload(&a, WeatherPayloadParseOptions::default()).unwrap().unwrap();
+        let cb = canonicalize_weather_payload(&b, WeatherPayloadParseOptions::default()).unwrap().unwrap();
+        assert_eq!(serde_json::to_string(&ca).unwrap(), serde_json::to_string(&cb).unwrap());
+
+        let both = serde_json::json!({
+            "temperature_c": 25.0,
+            "observation": {"temperature_c": 10.0}
+        });
+        let parsed = parse_weather_payload(&both).unwrap().unwrap();
+        assert_eq!(parsed.version, WeatherPayloadSchemaVersion::LegacyUnversioned);
+        assert_eq!(parsed.observation.temperature_c, Some(25.0));
+    }
 }

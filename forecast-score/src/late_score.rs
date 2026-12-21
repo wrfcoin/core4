@@ -1176,4 +1176,72 @@ mod tests {
         assert!(hashes[0] != hashes[1] && hashes[1] != hashes[2] && hashes[0] != hashes[2]);
         assert_eq!(window_hash(&empty[..23]), Err(LateScoreError::WindowLength));
     }
+
+    #[test]
+    fn isqrt_u128_matches_division_oracle_at_high_boundaries() {
+        let u64_max = u128::from(u64::MAX);
+        let u64_max_sq = u64_max * u64_max;
+        let cases = [
+            0u128,
+            1,
+            2,
+            3,
+            (1u128 << 64) - 1,
+            1u128 << 64,
+            (1u128 << 64) + 1,
+            u64_max_sq - 1,
+            u64_max_sq,
+            u64_max_sq + 1,
+            u128::MAX - 1,
+            u128::MAX,
+        ];
+        for n in cases {
+            let r = isqrt_u128(n);
+            if n == 0 {
+                assert_eq!(r, 0);
+            } else {
+                assert!(r >= 1 && r <= n / r, "n={n} r={r}");
+                assert!(r == u128::MAX || r + 1 > n / (r + 1), "n={n} r={r}");
+            }
+        }
+    }
+
+    #[test]
+    fn truth_window_half_open_edges_and_absent_vs_zero_reference() {
+        let target = 10_000i64;
+        let mk = |id: &str, block_time: i64| ChainSample {
+            id: id.into(),
+            observed_at: target,
+            value: 1_500,
+            height: 10,
+            block_time,
+            has_quorum: true,
+            provenance: None,
+        };
+        let samples = vec![
+            mk("too-early", target - TRUTH_MAX_DISTANCE_SECS - 1),
+            mk("at-start", target - TRUTH_MAX_DISTANCE_SECS),
+            mk("last-in", target + SCORE_DELAY_SECS - 1),
+            mk("at-end", target + SCORE_DELAY_SECS),
+        ];
+        let ids: Vec<String> = truth_candidates(&samples, ScoredVariable::TemperatureC, target)
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, vec!["at-start", "last-in"]);
+
+        // Fewer than MIN_WINDOW_SAMPLES returns Ok(None), distinct from a constant window (ref=0).
+        let mut short = [None; WINDOW_HOURS];
+        for slot in &mut short[..MIN_WINDOW_SAMPLES - 1] {
+            *slot = Some(2_000);
+        }
+        assert_eq!(reference_from_window(&short, 6).unwrap(), None);
+
+        let mut constant = [None; WINDOW_HOURS];
+        for slot in &mut constant[..MIN_WINDOW_SAMPLES] {
+            *slot = Some(2_000);
+        }
+        let ref_zero = reference_from_window(&constant, 6).unwrap().expect("enough samples");
+        assert_eq!(ref_zero.reference, 0);
+    }
 }

@@ -517,6 +517,28 @@ mod tests {
     }
 
     #[test]
+    fn exhaustive_small_limits_preserve_outbound_reserve_boundaries() {
+        for total in 0u32..=6 {
+            for inbound in 0u32..=8 {
+                let res = PeerSlots::from_limits(Some(total), Some(inbound));
+                if inbound >= total {
+                    assert!(res.is_err(), "total={total} inbound={inbound} must fail");
+                } else {
+                    let slots = res.unwrap();
+                    assert_eq!(slots.outbound_reserved(), total - inbound);
+                    assert_eq!(slots.inbound_max(), inbound);
+                    for load in [0u32, inbound, inbound.saturating_add(10), u32::MAX] {
+                        assert_eq!(
+                            slots.outbound_capacity_under_inbound_load(load),
+                            total - inbound
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn an_inbound_ceiling_at_the_total_is_refused() {
         // This is the silent-dissolution case: it looks like a bigger inbound
         // allowance, and it actually removes the reservation entirely.
