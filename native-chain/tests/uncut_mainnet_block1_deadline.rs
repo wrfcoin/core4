@@ -33,12 +33,12 @@ use wrfcoin_shared_protocol::governance::schedule_extension::schedule_extension_
 const MAINNET_111_SCHEDULE: &str = "0:v2,2:account_authorization_dispatch,2:advisory_governance,2:attester_pay_v2,2:bft_finality_v1,2:bond_admission_key,2:crypto_agility_v1,2:device_submission_limit,2:forecaster_key_binding,2:late_data_pay,2:node_share_settlement,2:passkey_bond_payout,2:passkey_p256_auth,2:pq_hybrid_sig_v1,2:reward_gross_outlier_guard,2:schedule_extension,2:security_key_spend,2:send_allowlist,2:station_active_reward_gate,2:station_owner_actions,2:station_owner_consent,2:station_owner_slash_identity,2:station_registrar_key,2:station_registration_nonce,2:station_submitter_key,2:streak_replay_recipient_parity,2:verify_unit_pricing,2:weather_skew_block_time_allowance";
 
 // Public synthetic rehearsal keys (n*B demo points, sorted producers).
-const P1: &str = "353c87af007e102ecfc37dc9e12b7fed6ea679f8b83f155dbb5b3faee9c16803";
-const P2: &str = "71e6dd89d181c3bcd3b1626ccb7df76f0352622e026fcce99360cf9d7a78fb45";
-const P3: &str = "7e922ada155d34d69da63e8724075221579a51cf76e090e8a214ff70e6abd08e";
-const GOV: &str = "361ea18435fa428610a7dfdfb0c7b5215d4457603abf688e11a731b6f9d3ea7e";
-const REG: &str = "72d1bd049568e22d22a9949cdf37ddb1b63bf485b82eec59b7ea2a8bbdf91315";
-const ADM: &str = "00f19673cd9bd6c42012b2151a4cc72d8557adeb4d553b682ed9df6d8f640c7f";
+const P1: &str = "353c87af007e102ecfc37dc9e12b7fed6ea679f8b83f155dbb5b3faee9c16803"; // pragma: allowlist secret -- synthetic public key
+const P2: &str = "71e6dd89d181c3bcd3b1626ccb7df76f0352622e026fcce99360cf9d7a78fb45"; // pragma: allowlist secret -- synthetic public key
+const P3: &str = "7e922ada155d34d69da63e8724075221579a51cf76e090e8a214ff70e6abd08e"; // pragma: allowlist secret -- synthetic public key
+const GOV: &str = "361ea18435fa428610a7dfdfb0c7b5215d4457603abf688e11a731b6f9d3ea7e"; // pragma: allowlist secret -- synthetic public key
+const REG: &str = "72d1bd049568e22d22a9949cdf37ddb1b63bf485b82eec59b7ea2a8bbdf91315"; // pragma: allowlist secret -- synthetic public key
+const ADM: &str = "00f19673cd9bd6c42012b2151a4cc72d8557adeb4d553b682ed9df6d8f640c7f"; // pragma: allowlist secret -- synthetic public key
 
 #[test]
 fn uncut_mainnet_111_clears_provisional_bond_admission_deadline_after_block1() {
