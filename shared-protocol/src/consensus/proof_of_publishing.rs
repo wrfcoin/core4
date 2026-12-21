@@ -16871,6 +16871,11 @@ mod tests {
                     &sk, &oracle, "model", author, &test_manifest(), 1_700_000_000,
                     "practice", skill, false,
                 );
+                assert!(!chain.state.contribution_reward_records.contains_key(&key));
+                assert!(!chain.state.finalized_contribution_rewards.contains(&key));
+                assert!(!chain.state.attester_settlement_due.contains_key(&key));
+                assert!(!chain.state.attester_settlements.contains_key(&key));
+
                 let mut block = Block::new(3, chain.tip, vec![commit, reveal, vote], 1, height);
                 pop.apply_contribution_rewards(&mut chain, &mut block).unwrap();
                 assert!(chain.state.attestations[&key].has_quorum(1));
@@ -16879,13 +16884,37 @@ mod tests {
                     let (recipient, other) = if height < 3_000 { (author, owner) } else { (owner, author) };
                     assert!(chain.state.get_account(&recipient).unwrap().earned_balance_total.0 > 0);
                     assert!(chain.state.get_account(&other).is_none_or(|a| a.earned_balance_total.0 == 0));
+                    assert!(chain.state.contribution_reward_records.contains_key(&key));
+                    assert!(chain.state.finalized_contribution_rewards.contains(&key));
                     assert!(chain.state.attester_settlements[&key].total_amount() > 0);
                 } else {
                     assert!(!block.metadata.contains_key("reward_entries"));
                     assert!(!chain.state.contribution_reward_records.contains_key(&key));
+                    assert!(!chain.state.finalized_contribution_rewards.contains(&key));
+                    assert!(!chain.state.attester_settlement_due.contains_key(&key));
+                    // A terminal marker closes the unpaid crossing without creating a claim.
+                    let closed = &chain.state.attester_settlements[&key];
+                    assert!(closed.allocations.is_empty());
+                    assert_eq!(closed.total_amount(), 0);
+                    assert_eq!(closed.finalization_height, height);
                     assert_eq!(block.metadata["forecast_rewards_decided_count"], "0");
                     assert_eq!(block.metadata["forecast_rewards_minted_total"], "0");
                     assert_eq!(chain.state.emission_ledger.total_spent(), 0);
+                    assert_eq!(chain.state.issuance_committed_supply(), 0);
+
+                    // Follow-up block with no new contributions must not later claim the practice work.
+                    let mut followup = Block::new(3, chain.tip, vec![], 1, height + 1);
+                    pop.apply_contribution_rewards(&mut chain, &mut followup).unwrap();
+                    assert!(!chain.state.contribution_reward_records.contains_key(&key));
+                    assert!(!chain.state.finalized_contribution_rewards.contains(&key));
+                    assert!(!chain.state.attester_settlement_due.contains_key(&key));
+                    assert!(!followup.metadata.contains_key("reward_entries"));
+                    let closed_after = &chain.state.attester_settlements[&key];
+                    assert!(closed_after.allocations.is_empty());
+                    assert_eq!(closed_after.total_amount(), 0);
+                    assert_eq!(closed_after.finalization_height, height);
+                    assert_eq!(followup.metadata["forecast_rewards_decided_count"], "0");
+                    assert_eq!(followup.metadata["forecast_rewards_minted_total"], "0");
                     assert_eq!(chain.state.issuance_committed_supply(), 0);
                 }
             }
@@ -16923,6 +16952,16 @@ mod tests {
         assert!(!state.finalized_contribution_rewards.contains("model"));
         assert_eq!(block.metadata["forecast_rewards_decided_count"], "0");
         assert_eq!(block.metadata["forecast_rewards_minted_total"], "0");
+
+        // Second attempt confirms idempotence of station pay and continued exclusion of the
+        // seeded (otherwise unreachable) forecast retry.
+        let mut followup = Block::new(3, Hash::default(), vec![], 1, 3);
+        pop.process_contribution_rewards(state, &mut followup, &Default::default(), &Default::default()).unwrap();
+        assert_eq!(state.get_account(&addr(94)).unwrap().earned_balance_total.0, 700_000);
+        assert_eq!(state.issuance_committed_supply(), 700_000);
+        assert!(!state.finalized_contribution_rewards.contains("model"));
+        assert_eq!(followup.metadata["forecast_rewards_decided_count"], "0");
+        assert_eq!(followup.metadata["forecast_rewards_minted_total"], "0");
     }
 
     #[test]
