@@ -63,40 +63,63 @@ impl UpgradeDeadline {
     }
 }
 
-static DEADLINE: RwLock<Option<UpgradeDeadline>> = RwLock::new(None);
-/// Deadline installed by `refresh_schedule_from_canonical_state` only because
-/// block 1 did not exist yet (so pinned keys like `bond_admission_key` had no
-/// authority hash to check against). Cleared solely when block 1 resolves cleanly
-/// and re-checking the resolved schedule finds no remaining requirement.
-static PROVISIONAL_PIN_DEADLINE: RwLock<Option<UpgradeDeadline>> = RwLock::new(None);
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DeadlineSources {
+    /// Non-provisional deadlines (boot/genesis, signed notices, applied extensions, errors).
+    permanent: Option<UpgradeDeadline>,
+    /// Pre-block-1 provisional pinned-key deadline (cleared solely when block 1 resolves).
+    provisional: Option<UpgradeDeadline>,
+}
+
+impl DeadlineSources {
+    fn effective(&self) -> Option<UpgradeDeadline> {
+        match (&self.permanent, &self.provisional) {
+            (Some(perm), Some(prov)) => {
+                if perm.height <= prov.height {
+                    Some(perm.clone())
+                } else {
+                    Some(prov.clone())
+                }
+            },
+            (Some(perm), None) => Some(perm.clone()),
+            (None, Some(prov)) => Some(prov.clone()),
+            (None, None) => None,
+        }
+    }
+
+    fn tighten_slot(slot: &mut Option<UpgradeDeadline>, candidate: UpgradeDeadline) -> bool {
+        match slot {
+            Some(existing) if existing.height <= candidate.height => false,
+            _ => {
+                *slot = Some(candidate);
+                true
+            },
+        }
+    }
+}
+
+static DEADLINE_SOURCES: RwLock<DeadlineSources> = RwLock::new(DeadlineSources {
+    permanent: None,
+    provisional: None,
+});
 static HALT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static HALT: OnceLock<Arc<Notify>> = OnceLock::new();
 
-fn set_provisional_pin_deadline(deadline: Option<UpgradeDeadline>) {
-    if let Ok(mut slot) = PROVISIONAL_PIN_DEADLINE.write() {
-        *slot = deadline;
-    }
-}
-
-fn take_provisional_pin_deadline() -> Option<UpgradeDeadline> {
-    PROVISIONAL_PIN_DEADLINE
-        .write()
-        .ok()
-        .and_then(|mut slot| slot.take())
-}
-
-/// Install (or clear) the process-wide deadline. Production calls this once
-/// at boot; tests may call it repeatedly.
+/// Install (or clear) the process-wide deadline, resetting both permanent and
+/// provisional sources. Production calls this at boot; tests may call it repeatedly.
 pub fn install_upgrade_deadline(deadline: Option<UpgradeDeadline>) {
-    if let Ok(mut slot) = DEADLINE.write() {
-        *slot = deadline;
+    if let Ok(mut sources) = DEADLINE_SOURCES.write() {
+        sources.permanent = deadline;
+        sources.provisional = None;
     }
-    set_provisional_pin_deadline(None);
 }
 
-/// The installed deadline, if any.
+/// The effective deadline (minimum height across permanent and provisional sources).
 pub fn upgrade_deadline() -> Option<UpgradeDeadline> {
-    DEADLINE.read().ok().and_then(|slot| slot.clone())
+    DEADLINE_SOURCES
+        .read()
+        .ok()
+        .and_then(|sources| sources.effective())
 }
 
 /// The deadline that refuses a block at `height`, if one is installed and
@@ -133,29 +156,46 @@ pub fn request_upgrade_halt(deadline: &UpgradeDeadline, at_height: u64, surface:
     message
 }
 
-/// Install `candidate` only if no deadline is installed or it is EARLIER
-/// than the installed one: the safe composition of independent deadline
-/// sources (genesis, a signed notice, applied schedule extensions) is the
-/// lowest — stopping early costs a restart, stopping late is the #1972 fork.
-/// Returns whether the deadline changed.
+/// Record `candidate` in the permanent deadline slot (keeping the earlier
+/// height if one is already recorded). Never erases or is shadowed out by a
+/// temporary pre-block-1 provisional deadline.
 pub fn tighten_upgrade_deadline(candidate: UpgradeDeadline, source: &str) -> bool {
-    match upgrade_deadline() {
-        Some(existing) if existing.height <= candidate.height => false,
-        existing => {
-            log::warn!(
-                "{source} installs a clean-halt deadline at height {} (feature {:?}; was {:?}): \
-                 this binary (protocol v{}) does not implement it and will stop cleanly at \
-                 height {} (#3093/#3277)",
-                candidate.height,
-                candidate.feature,
-                existing.map(|d| d.height),
-                candidate.running_protocol_version,
-                candidate.height.saturating_sub(1)
-            );
-            install_upgrade_deadline(Some(candidate));
-            true
-        },
+    let Ok(mut sources) = DEADLINE_SOURCES.write() else {
+        return false;
+    };
+    let prev = sources.permanent.as_ref().map(|d| d.height);
+    let changed = DeadlineSources::tighten_slot(&mut sources.permanent, candidate.clone());
+    if changed {
+        log::warn!(
+            "{source} installs a clean-halt deadline at height {} (feature {:?}; was {:?}): \
+             this binary (protocol v{}) does not implement it and will stop cleanly at \
+             height {} (#3093/#3277)",
+            candidate.height,
+            candidate.feature,
+            prev,
+            candidate.running_protocol_version,
+            candidate.height.saturating_sub(1)
+        );
     }
+    changed
+}
+
+fn tighten_provisional_pin_deadline(candidate: UpgradeDeadline, source: &str) -> bool {
+    let Ok(mut sources) = DEADLINE_SOURCES.write() else {
+        return false;
+    };
+    let prev = sources.provisional.as_ref().map(|d| d.height);
+    let changed = DeadlineSources::tighten_slot(&mut sources.provisional, candidate.clone());
+    if changed {
+        log::warn!(
+            "{source} installs a provisional pre-block-1 clean-halt deadline at height {} \
+             (feature {:?}; was {:?}): will be re-checked once block 1 resolves (#3093/#3277)",
+            candidate.height,
+            candidate.feature,
+            prev
+        );
+    }
+    changed
 }
 
 /// #3277 S3: after the CANONICAL chain state changes (block apply, reorg,
@@ -181,9 +221,10 @@ pub fn refresh_schedule_from_canonical_state(
                 .is_none()
             && wrfcoin_shared_protocol::crypto::protocol_support::KNOWN_FEATURES
                 .contains(&required.feature.as_str());
-    let changed = tighten_upgrade_deadline(candidate.clone(), surface);
-    if changed {
-        set_provisional_pin_deadline(provisional_pre_block1.then(|| candidate.clone()));
+    if provisional_pre_block1 {
+        tighten_provisional_pin_deadline(candidate.clone(), surface);
+    } else {
+        tighten_upgrade_deadline(candidate.clone(), surface);
     }
     Some(candidate)
 }
@@ -313,26 +354,27 @@ pub fn reresolve_base_schedule_if_block1(block: &wrfcoin_shared_protocol::blockc
                 schedule.entries().len(),
                 if schedule.entries().len() == 1 { "y" } else { "ies" }
             );
-            if let Some(provisional) = take_provisional_pin_deadline() {
-                if upgrade_deadline().as_ref() == Some(&provisional) {
+            if let Ok(mut sources) = DEADLINE_SOURCES.write() {
+                if let Some(provisional) = sources.provisional.take() {
                     match wrfcoin_shared_protocol::crypto::protocol_support::upgrade_required_in_feature_schedule(&schedule) {
                         None => {
-                            install_upgrade_deadline(None);
                             log::info!(
                                 "Cleared provisional pre-block-1 clean-halt deadline ({:?} at height {}); \
-                                 block 1 resolved all pinned features (#3093/#3277)",
+                                 block 1 resolved all pinned features (remaining permanent={:?}) (#3093/#3277)",
                                 provisional.feature,
-                                provisional.height
+                                provisional.height,
+                                sources.permanent.as_ref().map(|d| d.height)
                             );
                         },
                         Some(still_required) => {
                             let updated = UpgradeDeadline::from_required(&still_required);
                             log::warn!(
-                                "Provisional pre-block-1 deadline remains active after block 1 ({:?} at height {}) (#3093/#3277)",
+                                "Provisional pre-block-1 deadline promoted to permanent after block 1 \
+                                 ({:?} at height {}) (#3093/#3277)",
                                 updated.feature,
                                 updated.height
                             );
-                            install_upgrade_deadline(Some(updated));
+                            DeadlineSources::tighten_slot(&mut sources.permanent, updated);
                         },
                     }
                 }
@@ -414,6 +456,39 @@ mod tests {
         // Idempotent.
         request_upgrade_halt(&d, 11, "test");
         assert!(halt_requested());
+        reset_for_tests();
+    }
+
+    #[test]
+    fn clearing_provisional_deadline_preserves_later_permanent_deadline() {
+        let _serial = serialised();
+        reset_for_tests();
+
+        let provisional = UpgradeDeadline {
+            feature: "bond_admission_key".into(),
+            height: 2,
+            running_protocol_version: PROTOCOL_VERSION,
+        };
+        let signed_notice = UpgradeDeadline {
+            feature: "signed_future_feature".into(),
+            height: 500,
+            running_protocol_version: PROTOCOL_VERSION,
+        };
+
+        assert!(tighten_provisional_pin_deadline(provisional.clone(), "boot"));
+        assert_eq!(upgrade_deadline(), Some(provisional.clone()));
+
+        // Independent later deadline (e.g. signed upgrade notice before block 1)
+        // MUST be stored in `permanent`, not dropped because provisional is earlier.
+        assert!(tighten_upgrade_deadline(signed_notice.clone(), "upgrade_notice"));
+        assert_eq!(upgrade_deadline(), Some(provisional));
+
+        // Simulate block 1 resolving cleanly and clearing ONLY the provisional slot.
+        {
+            let mut sources = DEADLINE_SOURCES.write().unwrap();
+            sources.provisional.take();
+        }
+        assert_eq!(upgrade_deadline(), Some(signed_notice));
         reset_for_tests();
     }
 }
