@@ -131,12 +131,17 @@ class TimelockedGovernance:
         self.next_nonce: int = 1
         self.proposals: Dict[str, Proposal] = {}
         self.executed_actions: List[Proposal] = []
-        # Emergency circuit breaker: unilateral pause permitted once per cooldown window;
-        # extending beyond requires k-of-n signer quorum so no single actor can perpetually halt.
+        # Emergency circuit breaker: unilateral pause permitted once per cooldown window
+        # derived dynamically from the CURRENT policy's timelock_blocks * 2;
+        # extending any active pause requires k-of-n signer quorum.
         self.paused_until: int = 0
         self.paused_reason: str = ""
         self.last_unilateral_pause_height: Optional[int] = None
-        self.pause_cooldown_blocks: int = policy.timelock_blocks * 2
+        self._min_cooldown_until: int = 0
+
+    @property
+    def pause_cooldown_blocks(self) -> int:
+        return self.policy.timelock_blocks * 2
 
     def emergency_pause(
         self,
@@ -153,13 +158,20 @@ class TimelockedGovernance:
             raise ValueError("pause duration must be bounded within timelock_blocks")
         supporters = ({actor} | (co_signers or set())) & self.policy.signers
         has_quorum = len(supporters) >= self.policy.threshold
+        if not has_quorum and self.is_paused(height):
+            raise PermissionError("extending an active pause requires k-of-n signer quorum")
         if not has_quorum and self.last_unilateral_pause_height is not None:
-            if height < self.last_unilateral_pause_height + self.pause_cooldown_blocks:
+            cooldown_until = max(
+                self._min_cooldown_until,
+                self.last_unilateral_pause_height + self.pause_cooldown_blocks,
+            )
+            if height < cooldown_until:
                 raise PermissionError(
                     "unilateral pause cooldown active — extending pause requires k-of-n signer quorum"
                 )
         if not has_quorum:
             self.last_unilateral_pause_height = height
+            self._min_cooldown_until = height + self.pause_cooldown_blocks
         self.paused_until = max(self.paused_until, height + duration_blocks)
         self.paused_reason = reason
         return self.paused_until
@@ -286,6 +298,13 @@ class TimelockedGovernance:
         prop.status = ProposalStatus.EXECUTED
         self.executed_actions.append(prop)
         if new_policy is not None:
+            # Preserve prior incident cooldown while ensuring any longer new timelock
+            # immediately governs the dynamic pause_cooldown_blocks property.
+            if self.last_unilateral_pause_height is not None:
+                self._min_cooldown_until = max(
+                    self._min_cooldown_until,
+                    self.last_unilateral_pause_height + new_policy.timelock_blocks * 2,
+                )
             self.policy = new_policy
         return prop.view()  # type: ignore[return-value]
 

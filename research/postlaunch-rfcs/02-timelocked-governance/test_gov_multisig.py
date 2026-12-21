@@ -86,6 +86,32 @@ class TestTimelockedGovernance(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.gov.execute(stale.proposal_id, height=202)
 
+    def test_pause_cooldown_tracks_longer_timelock_after_rotation(self) -> None:
+        # Initial timelock=100 (cooldown=200). Unilateral pause at 50 expires at 100.
+        self.assertEqual(self.gov.emergency_pause("g1", height=50, duration_blocks=50, reason="init"), 100)
+        # Rotate to timelock=200 (new cooldown MUST be 400 -> blocked until height 450).
+        rot = self.gov.propose(
+            "s1",
+            ActionKind.ROTATE_GOV_POLICY,
+            {
+                "signers": ["s1", "s2", "s3"],
+                "threshold": 2,
+                "guardians": ["g1", "g2"],
+                "veto_threshold": 1,
+                "timelock_blocks": 200,
+                "expiry_blocks": 600,
+            },
+            height=110,
+        )
+        self.gov.approve(rot.proposal_id, "s2", height=110)
+        self.gov.execute(rot.proposal_id, height=210)
+        self.assertEqual(self.gov.pause_cooldown_blocks, 400)
+        # At height 300 (> old cooldown 250, < new cooldown 450), unilateral pause MUST fail.
+        with self.assertRaises(PermissionError):
+            self.gov.emergency_pause("g1", height=300, duration_blocks=50, reason="too soon")
+        # At height 450, unilateral pause is permitted again.
+        self.assertEqual(self.gov.emergency_pause("g1", height=450, duration_blocks=50, reason="allowed"), 500)
+
     def test_emergency_pause_auto_expires_and_requires_quorum_to_unpause(self) -> None:
         until = self.gov.emergency_pause("g1", height=500, duration_blocks=50, reason="paymaster anomaly")
         self.assertEqual(until, 550)
