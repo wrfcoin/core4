@@ -138,10 +138,12 @@ def execute_atomic(
     contract_id: str,
     fuel_limit: int,
     fn: Callable[[WvmHostContext], object],
+    *,
+    active_lock: Set[str] | None = None,
 ) -> tuple[bool, object, int]:
     """Executes contract call atomically; any trap or OutOfFuel rolls back ALL state."""
     snapshot = copy.deepcopy(world)
-    ctx = WvmHostContext(world, contract_id, fuel_limit)
+    ctx = WvmHostContext(world, contract_id, fuel_limit, active_lock=active_lock)
     try:
         ctx.enter(contract_id)
         result = fn(ctx)

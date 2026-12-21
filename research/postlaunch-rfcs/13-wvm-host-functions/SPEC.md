@@ -23,7 +23,7 @@
 | `wrf_storage_put(key, val)` | `50` | Buffered; rolled back atomically on trap/OOF |
 | `wrf_read_attested_obs(station_id, max_age_blocks)` | `100` | Rejects stale readings using **block height**, never wall clock |
 | `wrf_score_crps_i128(obs, p10, p50, p90)` | `40` | Exact Forecast Mining v3 integer CRPS |
-| `wrf_verify_pq_sig(suite_tag, pk, msg, sig)` | `600` (`0x10`) / `900` (`0x11`) / `20,100` (`0x14`) | Provisional native verify-cost units pending benchmark calibration; rejects classical-only if policy requires PQ |
+| `wrf_verify_pq_sig(suite_tag, pk, msg, sig)` | `600` (`0x12` pure ML-DSA-65) / `900` (`0x13` pure ML-DSA-87) / `20,100` (`0xF4` experimental pure SLH-DSA-192s) | Pure WVM verification rejects native hybrid tags (`0x10`, `0x11`, `0x14`) which require dual verification in native `core4`; prices are provisional pending benchmark calibration |
 | `wrf_transfer_escrow(to, amount)` | `80` | Reentrancy-locked; rolls back if contract traps |
 
 ## Hard Determinism Rules
