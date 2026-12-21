@@ -494,9 +494,14 @@ fn load_checkpoint_file(path: &std::path::Path) -> Result<Option<LightCheckpoint
 /// Refuse a checkpoint older than the trust file, or one at the same height
 /// that disagrees with a structurally valid trust file on block hash,
 /// effective producer set at `cp.height`, or scheduled future producer-set
-/// changes (`effective_height > cp.height`). A missing, unparsable, or
-/// structurally invalid trust file does not block a restart when a checkpoint
-/// already exists.
+/// changes (`effective_height > cp.height`).
+///
+/// Intentional fail-closed asymmetry: a parseable `TrustFile` with a strictly
+/// higher `height` blocks restart with [`CheckpointError::Stale`] before
+/// structural validation of `hash_hex` or `producer_history`, so a typo in the
+/// operator's newer anchor hash cannot silently fall back to an older
+/// checkpoint. At equal height, a missing, unparsable, or structurally invalid
+/// trust file does not block a restart when a checkpoint already exists.
 fn check_not_stale(cp: &LightCheckpoint, trust_path: &str) -> Result<(), CheckpointError> {
     let Ok(raw) = std::fs::read_to_string(trust_path) else {
         return Ok(());
@@ -1034,6 +1039,24 @@ mod checkpoint_tests {
         let parsed_bad_hash: TrustFile =
             serde_json::from_str(&std::fs::read_to_string(&bad_hash).unwrap()).unwrap();
         assert!(parsed_bad_hash.into_checkpoint().is_err());
+
+        // Case 4b: malformed-newer trust file (short hash_hex at height 101 > cp height 100)
+        // deliberately returns Stale before structural validation (fail-closed against downgrade).
+        let bad_hash_newer = d.join("bad_hash_newer.json");
+        std::fs::write(
+            &bad_hash_newer,
+            serde_json::to_vec(&serde_json::json!({
+                "height": 101,
+                "hash_hex": "00",
+                "producer_history": [{ "epoch": 0, "effective_height": 0, "members": [ja] }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            check_not_stale(&cp_valid, &bad_hash_newer.to_string_lossy()),
+            Err(CheckpointError::Stale { checkpoint: 100, trust: 101 })
+        ));
 
         // Case 5: semantically invalid trust file (empty producer_history)
         let empty_hist = d.join("empty_hist.json");
