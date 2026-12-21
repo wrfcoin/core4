@@ -1374,4 +1374,142 @@ mod tests {
             assert!(!out.succeeded, "expected tag 0x{bad_tag:02x} to fail");
         }
     }
+
+    #[test]
+    fn nested_clone_cost_scales_with_world_size_on_success_and_trap() {
+        // child_clone_cost == max(1, balances + storage + observations) charged BEFORE child runs.
+        let vm = WvmEngine::new();
+        let child_ok = r#"(module (func (export "go") (result i64) (i64.const 7)))"#;
+        let child_trap = r#"(module (func (export "go") (result i64) (unreachable)))"#;
+        let parent = r#"(module
+            (import "wrf" "call_contract" (func $call (param i64 i32 i32 i64) (result i64)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "go")
+            (func (export "go") (result i64)
+                (call $call (i64.const 2) (i32.const 0) (i32.const 2) (i64.const 5000))
+            )
+        )"#;
+
+        let run_with_size = |child_wat: &str, extra_entries: i64| -> (bool, u64) {
+            let mut world = ChainWorld::default();
+            for i in 0..extra_entries {
+                world.storage.insert((99, i), i);
+                world.observations.insert(
+                    100 + i,
+                    AttestedObs { station_id: 100 + i, height: 1, wind_cm_s: 100, temp_c_x100: 100 },
+                );
+            }
+            let mut reg = BTreeMap::new();
+            reg.insert(2, child_wat.as_bytes().to_vec());
+            let out = vm.execute_call_with_registry(
+                &mut world,
+                &reg,
+                1,
+                parent.as_bytes(),
+                "go",
+                50_000,
+            );
+            (out.succeeded, out.fuel_used)
+        };
+
+        let (ok_small, fuel_ok_small) = run_with_size(child_ok, 0);
+        let (ok_large, fuel_ok_large) = run_with_size(child_ok, 50);
+        assert!(ok_small && ok_large);
+        // Both root snapshot (line 309) and nested call_contract snapshot (line 725) charge
+        // max(1, balances + storage + observations): 2 * (100 - 1) = +198 fuel.
+        assert_eq!(fuel_ok_large - fuel_ok_small, 198, "root + child clone fuel delta");
+
+        let (tr_small, fuel_tr_small) = run_with_size(child_trap, 0);
+        let (tr_large, fuel_tr_large) = run_with_size(child_trap, 50);
+        assert!(!tr_small && !tr_large);
+        assert_eq!(fuel_tr_large - fuel_tr_small, 198, "trap still pays exact clone fuel delta");
+    }
+
+    #[test]
+    fn three_level_call_rolls_back_grandchild_when_parent_fails() {
+        // grandchild (3) writes storage and succeeds; child (2) traps; root (1) fails -> full rollback.
+        let vm = WvmEngine::new();
+        let grandchild = r#"(module
+            (import "wrf" "storage_put" (func $put (param i64 i64)))
+            (func (export "go") (result i64)
+                (call $put (i64.const 1) (i64.const 42))
+                (i64.const 42)
+            )
+        )"#;
+        let child_fails_after_grandchild = r#"(module
+            (import "wrf" "call_contract" (func $call (param i64 i32 i32 i64) (result i64)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "go")
+            (func (export "go") (result i64)
+                (drop (call $call (i64.const 3) (i32.const 0) (i32.const 2) (i64.const 5000)))
+                (unreachable)
+            )
+        )"#;
+        let root = r#"(module
+            (import "wrf" "call_contract" (func $call (param i64 i32 i32 i64) (result i64)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "go")
+            (func (export "go") (result i64)
+                (call $call (i64.const 2) (i32.const 0) (i32.const 2) (i64.const 20000))
+            )
+        )"#;
+        let mut world = ChainWorld::default();
+        world.balances.insert(1, 100);
+        let mut reg = BTreeMap::new();
+        reg.insert(2, child_fails_after_grandchild.as_bytes().to_vec());
+        reg.insert(3, grandchild.as_bytes().to_vec());
+        let out = vm.execute_call_with_registry(
+            &mut world,
+            &reg,
+            1,
+            root.as_bytes(),
+            "go",
+            50_000,
+        );
+        assert!(!out.succeeded);
+        assert!(world.storage.get(&(3, 1)).is_none(), "grandchild write must roll back");
+        assert_eq!(world.balances.get(&1), Some(&100));
+    }
+
+    #[test]
+    fn max_call_depth_permits_limit_rejects_next_and_releases_locks() {
+        // chain of depth 1..=MAX_CALL_DEPTH succeeds; depth MAX_CALL_DEPTH+1 rejects;
+        // subsequent independent call succeeds (no stranded lock).
+        let vm = WvmEngine::new();
+        let make_hop = |next: i64| -> String {
+            format!(
+                r#"(module
+                    (import "wrf" "call_contract" (func $call (param i64 i32 i32 i64) (result i64)))
+                    (memory (export "memory") 1)
+                    (data (i32.const 0) "go")
+                    (func (export "go") (result i64)
+                        (call $call (i64.const {next}) (i32.const 0) (i32.const 2) (i64.const 500000))
+                    )
+                )"#
+            )
+        };
+        let leaf = r#"(module (func (export "go") (result i64) (i64.const 123)))"#;
+        // Depth 1 is root (contract 100); calling 101..116 reaches depth 17 (> MAX_CALL_DEPTH=16).
+        let hops: Vec<(i64, String)> = (100i64..116)
+            .map(|id| (id, make_hop(id + 1)))
+            .collect();
+        let mut reg: BTreeMap<i64, Vec<u8>> = hops.iter().skip(1).map(|(id, s)| (*id, s.as_bytes().to_vec())).collect();
+        reg.insert(116, leaf.as_bytes().to_vec());
+
+        let mut world = ChainWorld::default();
+        // Exact boundary: starting at 101 (15 nested calls -> depth 16 == MAX_CALL_DEPTH) succeeds.
+        let ok = vm.execute_call_with_registry(&mut world, &reg, 101, hops[1].1.as_bytes(), "go", 500_000);
+        assert!(ok.succeeded, "depth {MAX_CALL_DEPTH} should succeed: {:?}", ok.error);
+        assert_eq!(ok.return_value, Some(123));
+
+        // One deeper: starting at 100 (16 nested calls -> depth 17 > MAX_CALL_DEPTH) fails.
+        let deep = vm.execute_call_with_registry(&mut world, &reg, 100, hops[0].1.as_bytes(), "go", 500_000);
+        assert!(!deep.succeeded);
+        assert!(deep.error.unwrap_or_default().to_lowercase().contains("depth"));
+
+        // Subsequent independent call to contract 116 succeeds (no stranded lock).
+        let after = vm.execute_call(&mut world, 116, leaf.as_bytes(), "go", 5_000);
+        assert!(after.succeeded);
+        assert_eq!(after.return_value, Some(123));
+    }
 }
