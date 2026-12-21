@@ -264,4 +264,17 @@ mod tests {
             assert_eq!(w.tick(t0 + SILENCE * n, &[peer]), WatchdogAction::None);
         }
     }
+
+    #[test]
+    fn removed_peers_and_duplicate_answers_do_not_trigger_reconnect() {
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let (mut w, t0) = armed(&[a, b]);
+        let t1 = t0 + SILENCE;
+        assert!(matches!(w.tick(t1, &[a, b]), WatchdogAction::Probe(_)));
+        assert_eq!(w.tick(t1 + Duration::from_secs(1), &[a]), WatchdogAction::None);
+        assert!(!w.on_probe_answer(b, ProbeAnswer::Failed, t1 + Duration::from_secs(2)));
+        assert!(!w.on_probe_answer(a, ProbeAnswer::Level, t1 + Duration::from_secs(3)));
+        assert!(!w.on_probe_answer(a, ProbeAnswer::Ahead, t1 + Duration::from_secs(4)));
+        assert_eq!(w.tick(t1 + PROBE * 2, &[a]), WatchdogAction::None);
+    }
 }

@@ -180,4 +180,19 @@ mod tests {
         assert_eq!(snap[0].peer_id, peer_b.to_string());
         assert_eq!(snap[1].peer_id, peer_a.to_string());
     }
+
+    #[test]
+    fn refreshing_peer_moves_it_to_newest_so_oldest_is_evicted() {
+        let log = DiscoveredPeers::with_capacity(2);
+        let peer_a = make_peer();
+        let peer_b = make_peer();
+        let peer_c = make_peer();
+        log.record(peer_a, [make_addr(1)]);
+        log.record(peer_b, [make_addr(2)]);
+        // Refresh peer_a so peer_b becomes oldest.
+        log.record(peer_a, [make_addr(10)]);
+        log.record(peer_c, [make_addr(3)]);
+        let ids: Vec<String> = log.snapshot().into_iter().map(|p| p.peer_id).collect();
+        assert_eq!(ids, vec![peer_c.to_string(), peer_a.to_string()]);
+    }
 }

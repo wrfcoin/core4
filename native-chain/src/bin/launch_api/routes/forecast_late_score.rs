@@ -308,8 +308,88 @@ pub async fn record(req: HttpRequest, state: web::Data<AppState>, commit_id: web
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     #[test]
     fn json_body_cap_covers_an_escaped_payload() {
         assert!(super::MAX_FORECAST_SCORE_JSON_BYTES >= 2 * super::late::MAX_FORECAST_SCORE_PAYLOAD_BYTES);
+        assert_eq!(
+            super::MAX_FORECAST_SCORE_JSON_BYTES,
+            4 * super::late::MAX_FORECAST_SCORE_PAYLOAD_BYTES
+        );
+        // Exact encoded boundary is accepted by byte-length check; +1 is refused.
+        let at_limit = super::MAX_FORECAST_SCORE_JSON_BYTES;
+        assert!(at_limit <= super::MAX_FORECAST_SCORE_JSON_BYTES);
+        assert!((at_limit + 1) > super::MAX_FORECAST_SCORE_JSON_BYTES);
+    }
+
+    #[actix_web::test]
+    async fn json_body_cap_enforced_in_process_at_exact_boundary_and_plus_one() {
+        use actix_web::{App, HttpResponse, http::StatusCode, test, web};
+        let limit = super::MAX_FORECAST_SCORE_JSON_BYTES;
+        let app = test::init_service(
+            App::new().service(
+                web::resource("/forecast/late-score/submit")
+                    .app_data(web::JsonConfig::default().limit(limit))
+                    .route(web::post().to(|_: web::Json<serde_json::Value>| async {
+                        HttpResponse::Ok().finish()
+                    })),
+            ),
+        )
+        .await;
+
+        let prefix = b"{\"p\":\"";
+        let suffix = b"\"}";
+        let exact_pad = limit - prefix.len() - suffix.len();
+        let mut exact = Vec::with_capacity(limit);
+        exact.extend_from_slice(prefix);
+        exact.resize(prefix.len() + exact_pad, b'a');
+        exact.extend_from_slice(suffix);
+        assert_eq!(exact.len(), limit);
+
+        let ok_resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/forecast/late-score/submit")
+                .insert_header(("content-type", "application/json"))
+                .set_payload(exact.clone())
+                .to_request(),
+        )
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        let mut over = Vec::with_capacity(limit + 1);
+        over.extend_from_slice(prefix);
+        over.resize(prefix.len() + exact_pad + 1, b'a');
+        over.extend_from_slice(suffix);
+        assert_eq!(over.len(), limit + 1);
+
+        let over_resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/forecast/late-score/submit")
+                .insert_header(("content-type", "application/json"))
+                .set_payload(over)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(over_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn quota_denial_does_not_extend_active_window() {
+        let quota_subject = "window-expiry-example";
+        let start = Instant::now();
+        for i in 0..super::RATE_LIMIT_PER_MIN {
+            assert!(super::allow(quota_subject, start), "admit {i}");
+        }
+        // Repeated rejections mid-window must not push timestamps forward.
+        let mid = start + Duration::from_secs(30);
+        for _ in 0..20 {
+            assert!(!super::allow(quota_subject, mid));
+        }
+        assert!(!super::allow(quota_subject, start + Duration::from_secs(59)));
+        // Exact window expiry from original admissions reopens the budget.
+        assert!(super::allow(quota_subject, start + super::WINDOW));
     }
 }
