@@ -202,6 +202,70 @@ class V3SuiteTests(unittest.TestCase):
             self.assertIsNotNone(c3)
             self.assertEqual(sum(1 for it in q.items.values() if it.status == "leased"), 3)
 
+    def test_report_markup_escaping_parity_and_atomic_write_on_html_failure(self) -> None:
+        from unittest import mock
+        import report
+
+        artifact = {
+            "job_id": "job-rpt-1",
+            "backend": "cpu-ref",
+            "ensemble_members": 4,
+            "entries": [
+                {
+                    "tile": "35.0,-97.0",
+                    "lead_h": 12,
+                    "variable": "temp_2m",
+                    "p10": -125,
+                    "p50": 350,
+                    "p90": 900,
+                }
+            ],
+        }
+        score_report = {
+            "job_id": "job-rpt-1",
+            "ensemble_crps_scaled": 1234,
+            "multiplier_bps": 15_000,
+            "results": [
+                {
+                    "miner_id": "m1",
+                    "matched_obs": 2,
+                    "mean_crps_scaled": 1234,
+                    "clone_group_size": 1,
+                    "marginal_improvement_scaled": 100,
+                    "multiplier_bps": 15_000,
+                    "weighted_points": 200,
+                }
+            ],
+        }
+        evil_title = "Briefing <script>alert(1)</script>\n## Injected"
+        md = report.generate_report_markdown(artifact, score_report, title=evil_title)
+        ht = report.generate_report_html(artifact, score_report, title=evil_title)
+        self.assertNotIn("<script>", md)
+        self.assertNotIn("\n## Injected", md)
+        self.assertNotIn("<script>", ht)
+        self.assertIn("&lt;script&gt;", md)
+        self.assertIn("&lt;script&gt;", ht)
+        # Same sign, precision, and units across formats.
+        self.assertIn("-1.25 °C", md)
+        self.assertIn("-1.25 °C", ht)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ap = root / "art.json"
+            sp = root / "score.json"
+            ap.write_text(json.dumps(artifact), encoding="utf-8")
+            sp.write_text(json.dumps(score_report), encoding="utf-8")
+            out_dir = root / "out"
+            md_path, html_path = report.write_reports(ap, sp, out_dir, title="Old")
+            old_md = md_path.read_text(encoding="utf-8")
+            old_html = html_path.read_text(encoding="utf-8")
+
+            with mock.patch.object(report, "generate_report_html", side_effect=RuntimeError("boom")):
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    report.write_reports(ap, sp, out_dir, title="New")
+            self.assertEqual(md_path.read_text(encoding="utf-8"), old_md)
+            self.assertEqual(html_path.read_text(encoding="utf-8"), old_html)
+
 
 if __name__ == "__main__":
     unittest.main()

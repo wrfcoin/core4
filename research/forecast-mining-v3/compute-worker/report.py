@@ -35,6 +35,17 @@ def _fmt_val(variable: str, val: int) -> str:
     return f"{val / 100:.2f} {unit}"
 
 
+def _md_text(value: str) -> str:
+    """Keep user/fixture text on a single line and neutralise raw HTML/table chars in Markdown."""
+    single = value.replace("\r", " ").replace("\n", " ")
+    return single.replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _md_code(value: str) -> str:
+    single = value.replace("\r", " ").replace("\n", " ").replace("`", "'").replace("|", "\\|")
+    return f"`{single}`"
+
+
 def _build_region_svg(entries: list[dict[str, Any]]) -> str:
     coords: list[tuple[float, float, str]] = []
     seen: set[str] = set()
@@ -93,10 +104,10 @@ def generate_report_markdown(
     severe_wind = [e for e in entries if e["variable"] == "wind_speed_10m" and e["p90"] >= 1_500]
 
     lines = [
-        f"# {title}",
+        f"# {_md_text(title)}",
         "",
-        f"- **Job ID:** `{score_report['job_id']}`",
-        f"- **Backend:** `{artifact['backend']}` · **Ensemble members:** {artifact['ensemble_members']}",
+        f"- **Job ID:** {_md_code(str(score_report['job_id']))}",
+        f"- **Backend:** {_md_code(str(artifact['backend']))} · **Ensemble members:** {artifact['ensemble_members']}",
         f"- **Ensemble CRPS (integer ×10,000, lower is better):** `{score_report['ensemble_crps_scaled']}`",
         f"- **Regime multiplier:** `{score_report['multiplier_bps']} bps` (`{score_report['multiplier_bps'] / 10_000:.2f}×`, capped at `3.00×`)",
         f"- **High-wind tiles (`p90 >= 15.00 m/s`):** {len(severe_wind)} of {len(entries)} entries",
@@ -122,7 +133,7 @@ def generate_report_markdown(
     ]
     for e in entries[:24]:
         lines.append(
-            f"| `{e['tile']}` | +{e['lead_h']} | `{e['variable']}` | "
+            f"| {_md_code(str(e['tile']))} | +{e['lead_h']} | {_md_code(str(e['variable']))} | "
             f"{_fmt_val(e['variable'], e['p10'])} | {_fmt_val(e['variable'], e['p50'])} | {_fmt_val(e['variable'], e['p90'])} |"
         )
 
@@ -236,10 +247,19 @@ def write_reports(artifact_path: Path, score_json_path: Path, out_dir: Path, *, 
     import worker as _worker
 
     job_id = _worker.validate_path_segment(score_report["job_id"], "job_id")
-    out_dir.mkdir(parents=True, exist_ok=True)
     kwargs = {"title": title} if title else {}
+    # Render both formats in memory before writing either file so a failure
+    # producing the second report never leaves an updated/stale companion pair.
+    md_text = generate_report_markdown(artifact, score_report, **kwargs)
+    html_text = generate_report_html(artifact, score_report, **kwargs)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
     md_path = out_dir / f"{job_id}.report.md"
     html_path = out_dir / f"{job_id}.report.html"
-    md_path.write_text(generate_report_markdown(artifact, score_report, **kwargs), encoding="utf-8")
-    html_path.write_text(generate_report_html(artifact, score_report, **kwargs), encoding="utf-8")
+    md_tmp = out_dir / f".{job_id}.report.md.tmp"
+    html_tmp = out_dir / f".{job_id}.report.html.tmp"
+    md_tmp.write_text(md_text, encoding="utf-8")
+    html_tmp.write_text(html_text, encoding="utf-8")
+    md_tmp.replace(md_path)
+    html_tmp.replace(html_path)
     return md_path, html_path
