@@ -88,13 +88,19 @@ def validate_job(job: dict[str, Any]) -> None:
         raise ValueError("lead_hours must be non-empty positive integers")
 
     cutoff = parse_utc(job["commit_cutoff_utc"])
-    reveal = parse_utc(job["reveal_open_utc"])
+    reveal_open = parse_utc(job["reveal_open_utc"])
     vw = job["valid_window_utc"]
     if not isinstance(vw, list) or len(vw) != 2:
         raise ValueError("valid_window_utc must be [start, end]")
     v_start, v_end = parse_utc(vw[0]), parse_utc(vw[1])
-    if not (cutoff < reveal <= v_start < v_end):
-        raise ValueError("must satisfy commit_cutoff_utc < reveal_open_utc <= valid_start < valid_end")
+    if "reveal_close_utc" in job:
+        reveal_close = parse_utc(job["reveal_close_utc"])
+        if not (cutoff < reveal_open <= reveal_close < v_start < v_end):
+            raise ValueError(
+                "must satisfy commit_cutoff_utc < reveal_open_utc <= reveal_close_utc < valid_start < valid_end"
+            )
+    elif not (cutoff < reveal_open < v_start < v_end):
+        raise ValueError("must satisfy commit_cutoff_utc < reveal_open_utc < valid_start < valid_end")
 
     mult = job.get("scarcity_multiplier_bps", 10_000)
     cap = job.get("max_multiplier_bps", MAX_MULTIPLIER_BPS)

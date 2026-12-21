@@ -15,6 +15,7 @@
     "lead_hours",
     "commit_cutoff_utc",
     "reveal_open_utc",
+    "reveal_close_utc",
     "valid_window_utc"
   ],
   "properties": {
