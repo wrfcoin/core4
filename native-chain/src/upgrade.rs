@@ -475,7 +475,7 @@ mod tests {
             running_protocol_version: PROTOCOL_VERSION,
         };
 
-        assert!(tighten_provisional_pin_deadline(provisional.clone(), "boot"));
+        assert!(tighten_provisional_pin_deadline(provisional.clone(), "boot")); // secret-leak-ok: UpgradeDeadline height pin, not a credential
         assert_eq!(upgrade_deadline(), Some(provisional.clone()));
 
         // Independent later deadline (e.g. signed upgrade notice before block 1)
