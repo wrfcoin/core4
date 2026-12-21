@@ -81,6 +81,17 @@ class OracleExportBundle:
     siblings_hex: tuple[str, ...]
     quorum_sigs: Dict[str, str]  # validator_id -> signature hex (HMAC demo stand-in for Ed25519)
 
+    def event_replay_id(self) -> str:
+        """Economic-event replay ID independent of block height or state_root."""
+        h = hashlib.sha256()
+        h.update(b"wrfcoin.oracle_event.v1|")
+        cb = self.source_chain_id.encode("utf-8")
+        kb = self.key.encode("utf-8")
+        h.update(struct.pack("<Q", len(cb)) + cb)
+        h.update(struct.pack("<Q", len(kb)) + kb)
+        h.update(struct.pack("<q", self.obs_utc))
+        return h.hexdigest()
+
     def replay_id(self) -> str:
         return bundle_digest(
             self.source_chain_id, self.height, self.state_root, self.key, self.obs_utc
@@ -101,12 +112,12 @@ class ExternalChainOracleVerifier:
             raise ValueError(f"wrong source chain: {bundle.source_chain_id}")
         if now_utc < bundle.obs_utc or (now_utc - bundle.obs_utc) > self.max_age_secs:
             raise ValueError("stale or future observation bundle")
-        rid = bundle.replay_id()
-        if rid in self.consumed:
-            raise ValueError("replayed oracle bundle rejected")
+        eid = bundle.event_replay_id()
+        if eid in self.consumed:
+            raise ValueError("replayed oracle economic event rejected")
 
         need = (2 * len(self.committee)) // 3 + 1
-        digest = bytes.fromhex(rid)
+        digest = bytes.fromhex(bundle.replay_id())
         valid = 0
         for vid, sig in bundle.quorum_sigs.items():
             secret = self.committee.get(vid)
@@ -127,5 +138,9 @@ class ExternalChainOracleVerifier:
         if not ok:
             raise ValueError("invalid merkle state proof")
 
-        self.consumed.add(rid)
-        return json.loads(bundle.payload_json)
+        data = json.loads(bundle.payload_json)
+        if "obs_utc" in data and int(data["obs_utc"]) != bundle.obs_utc:
+            raise ValueError("obs_utc does not match proved payload")
+
+        self.consumed.add(eid)
+        return data

@@ -23,8 +23,12 @@ class TestOptimisticComputeDisputes(unittest.TestCase):
             "job-1", "troll", 200, "tile-01", 1_200, 1_500, 1_800, good_crps, proofs["tile-01"], obs, height=105
         )
         self.assertEqual(res, "CHALLENGER_SLASHED")
-        self.assertEqual(ledger.payouts["worker-a"], 1_100)
+        self.assertEqual(ledger.payouts["worker-a"], 100)
         self.assertEqual(ledger.burned, 100)
+        # Submission remains open after a failed challenge so real fraud on another tile stays challengeable.
+        self.assertFalse(ledger.submissions["job-1"].settled)
+        ledger.finalize("job-1", height=111, reward=0)
+        self.assertEqual(ledger.payouts["worker-a"], 1_100)
 
         # Second honest job settles normally after deadline
         ledger.submit("job-2", "worker-a", root, 1_000, height=100)

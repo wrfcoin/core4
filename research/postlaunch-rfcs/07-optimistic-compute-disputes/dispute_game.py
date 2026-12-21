@@ -97,6 +97,8 @@ class DisputeGameLedger:
         height: int,
         tee_attestation_hash: Optional[str] = None,
     ) -> ComputeSubmission:
+        if job_id in self.submissions:
+            raise ValueError(f"duplicate job_id {job_id!r} cannot overwrite active submission")
         if worker_bond < self.min_worker_bond:
             raise ValueError("worker_bond below minimum")
         sub = ComputeSubmission(
@@ -136,19 +138,20 @@ class DisputeGameLedger:
             raise ValueError("tile merkle proof invalid")
 
         recomputed = crps_proxy_scaled(attested_obs, p10, p50, p90)
-        sub.settled = True
         if recomputed != claimed_crps:
-            # Worker caught lying: slash worker bond (50% challenger, 50% burn), return challenger bond
+            # Worker caught lying: settle & slash worker bond (50% challenger, 50% burn), return challenger bond
+            sub.settled = True
             sub.slashed = True
             reward = sub.worker_bond // 2
             burn = sub.worker_bond - reward
             self.payouts[challenger] = self.payouts.get(challenger, 0) + challenger_bond + reward
             self.burned += burn
             return "WORKER_SLASHED"
-        # Frivolous challenge: forfeit challenger bond (50% worker, 50% burn), return worker bond
+        # Frivolous challenge: forfeit challenger bond ONLY; keep submission open until deadline
+        # so a real fraud proof on another tile can still slash a dishonest worker!
         comp = challenger_bond // 2
         burn = challenger_bond - comp
-        self.payouts[sub.worker] = self.payouts.get(sub.worker, 0) + sub.worker_bond + comp
+        self.payouts[sub.worker] = self.payouts.get(sub.worker, 0) + comp
         self.burned += burn
         return "CHALLENGER_SLASHED"
 
