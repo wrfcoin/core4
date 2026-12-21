@@ -204,6 +204,42 @@ class TestOptimisticComputeDisputes(unittest.TestCase):
         self.assertEqual(ledger.payouts["watcher"], 700)
         self.assertEqual(ledger.burned, 500)
 
+    def test_rejects_non_32byte_artifact_root_and_slashes_invalid_quantile_order(self) -> None:
+        ledger = DisputeGameLedger(trusted_oracles=ORACLES, challenge_blocks=10)
+        with self.assertRaisesRegex(ValueError, "32 bytes"):
+            ledger.submit("job-empty", "worker-x", b"", 1_000, height=100)
+
+        # Invalid committed quantile ordering (p10 > p50) must be slashable rather than stuck.
+        obs = 1_500
+        obs_root, obs_proofs = build_obs_tree(
+            {"tile-01": obs},
+            job_id="job-qbad",
+            variable=VAR,
+            window_start_utc=WIN_START,
+            window_end_utc=WIN_END,
+        )
+        root, proofs = build_artifact_tree({"tile-01": (1_800, 1_500, 1_200, 0)})
+        ledger.submit(
+            "job-qbad", "cheater", root, 1_000, height=100, variable=VAR, window_start_utc=WIN_START, window_end_utc=WIN_END
+        )
+        self._register(ledger, "job-qbad", obs_root, pub_height=110)
+        res = ledger.dispute_tile(
+            "job-qbad",
+            "watcher",
+            200,
+            "tile-01",
+            1_800,
+            1_500,
+            1_200,
+            0,
+            proofs["tile-01"],
+            obs,
+            height=115,
+            obs_proof=obs_proofs["tile-01"],
+        )
+        self.assertEqual(res, "WORKER_SLASHED")
+        self.assertTrue(ledger.submissions["job-qbad"].slashed)
+
 
 if __name__ == "__main__":
     unittest.main()

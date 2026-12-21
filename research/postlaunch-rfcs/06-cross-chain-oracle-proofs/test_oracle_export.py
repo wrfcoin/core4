@@ -103,6 +103,26 @@ class TestCrossChainOracleProofs(unittest.TestCase):
         with self.assertRaises(ValueError):
             ver.verify_and_consume(self._make_bundle(height=501, epoch=0), now_utc=10_100)
 
+    def test_rejects_retroactive_handoff_and_conflicting_same_height_header(self) -> None:
+        # Case A: consuming height 501 first MUST block installing a retroactive epoch handoff at 500.
+        ver = ExternalChainOracleVerifier(
+            "111", self.committee, max_age_secs=3600, last_finalized_height=100
+        )
+        ver.verify_and_consume(self._make_bundle(height=501, epoch=0), now_utc=10_100)
+        next_comm = {"v1": "nk1", "v2": "nk2", "v3": "nk3", "v4": "nk4"}
+        handoff_500 = self._make_header(height=500, epoch=0, next_committee=next_comm)
+        with self.assertRaisesRegex(ValueError, "precedes accepted finality"):
+            ver.advance_epoch(handoff_500, next_comm)
+
+        # Case B: consuming height 500 with header A MUST reject conflicting handoff header B at height 500.
+        ver2 = ExternalChainOracleVerifier(
+            "111", self.committee, max_age_secs=3600, last_finalized_height=100
+        )
+        hdr_a = self._make_header(height=500, epoch=0, next_committee=self.committee)
+        ver2.verify_and_consume(self._make_bundle(height=500, epoch=0, header=hdr_a), now_utc=10_100)
+        with self.assertRaisesRegex(ValueError, "conflicts with previously accepted header"):
+            ver2.advance_epoch(handoff_500, next_comm)
+
     def test_rejects_testnet_spoof_stale_short_quorum_and_tampered_value(self) -> None:
         ver = ExternalChainOracleVerifier("111", self.committee, max_age_secs=3600)
         with self.assertRaises(ValueError):

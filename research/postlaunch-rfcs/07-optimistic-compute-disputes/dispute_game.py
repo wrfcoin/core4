@@ -140,10 +140,13 @@ def obs_registration_digest(
     window_end_utc: int,
     obs_root: bytes,
     publication_height: int,
+    *,
+    chain_id: str = "111",
+    instance_id: str = "dispute-game-v1",
 ) -> bytes:
     h = hashlib.sha256()
-    h.update(b"wrfcoin.obs_registration.v1|")
-    for s in (job_id, variable):
+    h.update(b"wrfcoin.obs_registration.v2|")
+    for s in (chain_id, instance_id, job_id, variable):
         b = s.encode("utf-8")
         h.update(struct.pack("<Q", len(b)) + b)
     h.update(struct.pack("<qqQ", window_start_utc, window_end_utc, publication_height))
@@ -159,8 +162,20 @@ def sign_obs_registration(
     window_end_utc: int,
     obs_root: bytes,
     publication_height: int,
+    *,
+    chain_id: str = "111",
+    instance_id: str = "dispute-game-v1",
 ) -> str:
-    digest = obs_registration_digest(job_id, variable, window_start_utc, window_end_utc, obs_root, publication_height)
+    digest = obs_registration_digest(
+        job_id,
+        variable,
+        window_start_utc,
+        window_end_utc,
+        obs_root,
+        publication_height,
+        chain_id=chain_id,
+        instance_id=instance_id,
+    )
     return hmac.new(oracle_secret.encode("utf-8"), digest, hashlib.sha256).hexdigest()
 
 
@@ -198,6 +213,8 @@ class DisputeGameLedger:
         self,
         *,
         trusted_oracles: Dict[str, str],
+        chain_id: str = "111",
+        instance_id: str = "dispute-game-v1",
         challenge_blocks: int = 50,
         min_worker_bond: int = 1_000,
         min_challenger_bond: int = 100,
@@ -205,6 +222,8 @@ class DisputeGameLedger:
         if not trusted_oracles or any(not k or not v for k, v in trusted_oracles.items()):
             raise ValueError("trusted_oracles must be a non-empty map of oracle_id -> key")
         self.trusted_oracles = dict(trusted_oracles)
+        self.chain_id = chain_id
+        self.instance_id = instance_id
         self.challenge_blocks = challenge_blocks
         self.min_worker_bond = min_worker_bond
         self.min_challenger_bond = min_challenger_bond
@@ -234,7 +253,15 @@ class DisputeGameLedger:
         if secret is None:
             raise PermissionError(f"unauthorized oracle_id {oracle_id!r}")
         expected_sig = sign_obs_registration(
-            secret, job_id, variable, window_start_utc, window_end_utc, obs_root, publication_height
+            secret,
+            job_id,
+            variable,
+            window_start_utc,
+            window_end_utc,
+            obs_root,
+            publication_height,
+            chain_id=self.chain_id,
+            instance_id=self.instance_id,
         )
         if not hmac.compare_digest(expected_sig, oracle_sig):
             raise PermissionError("invalid oracle registration signature")
@@ -290,6 +317,8 @@ class DisputeGameLedger:
             raise ValueError(f"duplicate job_id {job_id!r} cannot overwrite active submission")
         if job_id in self.authoritative_obs:
             raise ValueError(f"late worker submission rejected: observations already published for {job_id!r}")
+        if len(artifact_root) != 32:
+            raise ValueError("artifact_root must be exactly 32 bytes")
         if window_end_utc <= window_start_utc:
             raise ValueError("invalid job verification window")
         if worker_bond < self.min_worker_bond:
@@ -350,6 +379,15 @@ class DisputeGameLedger:
         if not verify_tile_leaf(sub.artifact_root, tile_id, p10, p50, p90, claimed_crps, proof):
             raise ValueError("tile merkle proof invalid")
 
+        if not (p10 <= p50 <= p90):
+            # Invalid committed quantile ordering is provable fraud (slash worker).
+            sub.settled = True
+            sub.slashed = True
+            reward = sub.worker_bond // 2
+            burn = sub.worker_bond - reward
+            self.payouts[challenger] = self.payouts.get(challenger, 0) + challenger_bond + reward
+            self.burned += burn
+            return "WORKER_SLASHED"
         recomputed = crps_proxy_scaled(attested_obs, p10, p50, p90)
         if recomputed != claimed_crps:
             sub.settled = True
