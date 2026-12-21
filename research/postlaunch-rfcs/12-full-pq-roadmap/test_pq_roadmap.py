@@ -30,11 +30,18 @@ class TestFullPqRoadmap(unittest.TestCase):
         self.assertEqual(enforce_suite_policy(0x14, "producer", require_pq=True), "HybridEd25519SlhDsa192s")
 
     def test_hybrid_kem_combiner_binds_both_secrets_and_ciphertexts(self) -> None:
-        k1 = hybrid_kem_combine(b"\xaa" * 32, b"\xbb" * 32, b"ct-x", b"ct-m")
+        ct_x = b"\x11" * 32
+        ct_x2 = b"\x12" * 32
+        ct_m = b"\x22" * 1_088
+        k1 = hybrid_kem_combine(b"\xaa" * 32, b"\xbb" * 32, ct_x, ct_m)
         # Changing either secret OR ciphertext changes the combined key
-        self.assertNotEqual(k1, hybrid_kem_combine(b"\xac" * 32, b"\xbb" * 32, b"ct-x", b"ct-m"))
-        self.assertNotEqual(k1, hybrid_kem_combine(b"\xaa" * 32, b"\xbc" * 32, b"ct-x", b"ct-m"))
-        self.assertNotEqual(k1, hybrid_kem_combine(b"\xaa" * 32, b"\xbb" * 32, b"ct-x2", b"ct-m"))
+        self.assertNotEqual(k1, hybrid_kem_combine(b"\xac" * 32, b"\xbb" * 32, ct_x, ct_m))
+        self.assertNotEqual(k1, hybrid_kem_combine(b"\xaa" * 32, b"\xbc" * 32, ct_x, ct_m))
+        self.assertNotEqual(k1, hybrid_kem_combine(b"\xaa" * 32, b"\xbb" * 32, ct_x2, ct_m))
+        with self.assertRaises(ValueError):
+            hybrid_kem_combine(b"\xaa" * 32, b"\xbb" * 32, b"short", ct_m)
+        with self.assertRaises(ValueError):
+            hybrid_kem_combine(b"\xaa" * 32, b"\xbb" * 32, ct_x, b"short")
         self.assertEqual(len(k1), 32)
 
     def test_fully_pq_claim_guard_rejects_active_classical_subsystems(self) -> None:

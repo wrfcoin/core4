@@ -63,8 +63,8 @@ def hybrid_kem_combine(
     """
     if len(ss_x25519) != 32 or len(ss_mlkem768) != 32:
         raise ValueError("shared secrets must be 32 bytes each")
-    if not ct_x25519 or not ct_mlkem768:
-        raise ValueError("ciphertexts must be non-empty")
+    if len(ct_x25519) != 32 or len(ct_mlkem768) != 1_088:
+        raise ValueError("ciphertexts must be 32 B (X25519) and 1,088 B (ML-KEM-768)")
     h = hashlib.sha3_256()
     h.update(b"wrfcoin.hybrid_kem.v1|")
     for part in (ss_x25519, ss_mlkem768, ct_x25519, ct_mlkem768):
