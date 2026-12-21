@@ -82,24 +82,25 @@ class CryptoSubsystemStatus:
 
 REQUIRED_PQ_SUBSYSTEMS = frozenset({
     "hybrid_user_accounts",
+    "station_owner_actions",
+    "desktop_client",
     "producer_hybrid_mldsa87",
     "p2p_x25519_mlkem768",
+    "privacy_zk_circuits",
 })
 
 
 def check_pq_claim(
     subsystems: Tuple[CryptoSubsystemStatus, ...],
     require_fully_pq: bool,
-    *,
-    required_names: frozenset[str] = REQUIRED_PQ_SUBSYSTEMS,
 ) -> bool:
-    """Fail-closed audit helper: refuses incomplete inventory or any active classical subsystem."""
+    """Fail-closed audit helper: requires the complete 6-layer RFC-12 inventory."""
     if not require_fully_pq:
         return True
     if not subsystems:
         raise ValueError("cannot claim fully PQ: empty subsystem inventory")
-    present = {s.name for s in subsystems}
-    missing = sorted(required_names - present)
+    by_name = {s.name: s for s in subsystems}
+    missing = sorted(REQUIRED_PQ_SUBSYSTEMS - set(by_name.keys()))
     if missing:
         raise ValueError(f"cannot claim fully PQ: missing subsystem status for {missing}")
     for s in subsystems:
