@@ -448,6 +448,10 @@
     },
     {
       "package": "wrfcoin-native-chain",
+      "target": "uncut_mainnet_block1_deadline"
+    },
+    {
+      "package": "wrfcoin-native-chain",
       "target": "upgrade_notice_runtime"
     },
     {
