@@ -141,6 +141,14 @@ class FeeMarketSim:
         sponsored_data_units: int = 0,
         priority_tips: int = 0,
     ) -> BlockResult:
+        # 0. Validate ALL inputs BEFORE mutating any state or fee.
+        if transfer_units < 0 or transfer_units > TRANSFER_LANE_MAX_UNITS:
+            raise ValueError(f"invalid transfer_units: {transfer_units}")
+        if data_units < 0 or data_units > DATA_LANE_MAX_UNITS:
+            raise ValueError(f"invalid data_units: {data_units}")
+        if earned_reward_demand < 0 or sponsored_data_units < 0 or sponsored_data_units > data_units or priority_tips < 0:
+            raise ValueError("negative or out-of-range block parameters")
+
         # 1. Opening budgets (fixed for the block, per MAINNET_EMISSION.md)
         first_budget = emission_rate(self.supply.first_available, height)
         tail_budget = emission_rate(self.supply.burn_available, height)

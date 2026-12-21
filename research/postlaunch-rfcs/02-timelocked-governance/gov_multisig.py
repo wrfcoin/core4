@@ -222,6 +222,8 @@ class TimelockedGovernance:
         return prop.status
 
     def execute(self, proposal_id: str, height: int) -> Proposal:
+        if self.is_paused(height):
+            raise RuntimeError(f"governance execution paused until height {self.paused_until}")
         prop = self._get_open(proposal_id)
         if prop.policy_epoch != self.policy.epoch:
             raise ValueError("stale policy_epoch cannot execute after rotation")
