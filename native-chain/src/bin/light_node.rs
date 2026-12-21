@@ -232,13 +232,23 @@ fn usage() -> ! {
 /// The secret is what keeps sample indices unpredictable to the serving node
 /// (#3124), so (review of core4#3128):
 /// * a new secret file is created exclusively with mode 0600 (owner only);
-/// * an existing file that is too short, or cannot be read, is REFUSED rather
-///   than silently replaced: replacing it would hide a truncated or tampered
-///   secret and change which chunks this node samples.
+/// * an existing file is opened via `open_owner_only_key_file` (regular file,
+///   not a symlink, mode 0600/0400 on Unix / owner-only ACL on Windows);
+/// * an existing file that is too short, too permissive, or cannot be read is
+///   REFUSED rather than silently replaced: replacing it would hide a truncated
+///   or tampered secret and change which chunks this node samples.
 fn load_or_create_secret_at(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    match std::fs::read(path) {
-        Ok(bytes) if bytes.len() >= wrfcoin_da::NODE_SECRET_MIN_LEN => return Ok(bytes),
-        Ok(bytes) => {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            let mut file =
+                wrfcoin_shared_protocol::security::key_file::open_owner_only_key_file(path)
+                    .map_err(|e| format!("cannot read node secret {}: {e}", path.display()))?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut bytes)
+                .map_err(|e| format!("cannot read node secret {}: {e}", path.display()))?;
+            if bytes.len() >= wrfcoin_da::NODE_SECRET_MIN_LEN {
+                return Ok(bytes);
+            }
             return Err(format!(
                 // secret-leak-ok: reports only the file path, the observed length and the minimum constant, never secret bytes
                 "node secret {} is {} bytes, shorter than the {}-byte minimum; refusing to replace it (remove it deliberately to generate a new one)",
@@ -1135,11 +1145,38 @@ mod secret_file_tests {
     fn a_too_short_existing_secret_is_refused_not_replaced() {
         let path = scratch("short");
         std::fs::write(&path, b"short").unwrap();
-        assert!(load_or_create_secret_at(&path).is_err()); // secret-leak-ok: test; asserts only that the load is refused
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let err = load_or_create_secret_at(&path).unwrap_err(); // secret-leak-ok: test; checks refusal reason only
+        assert!(err.contains("shorter than"), "unexpected error: {err}");
         assert_eq!(
             std::fs::read(&path).unwrap(),
             b"short",
             "the file is left untouched"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_or_world_readable_secret_is_refused_not_loaded() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = scratch("permissive");
+        let payload = vec![0x42u8; 32];
+        std::fs::write(&path, &payload).unwrap();
+        for bad_mode in [0o640u32, 0o644u32] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            let err = load_or_create_secret_at(&path).unwrap_err(); // secret-leak-ok: test; checks mode refusal only
+            assert!(err.contains("looser than 0600"), "mode {bad_mode:o}: {err}");
+            assert_eq!(std::fs::read(&path).unwrap(), payload, "file untouched");
+        }
+        let link = path.with_file_name("secret-link.bin");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link_err = load_or_create_secret_at(&link).unwrap_err(); // secret-leak-ok: test; checks symlink refusal only
+        assert!(link_err.contains("not a regular file"), "symlink: {link_err}");
+        assert!(load_or_create_secret_at(&path).unwrap() == payload);
     }
 }
