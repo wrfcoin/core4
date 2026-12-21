@@ -37,9 +37,22 @@ class TestDasGridArchives(unittest.TestCase):
         ok_resp = [{i: chunks[i] for i in indices}, {i: chunks[i] for i in indices}]
         self.assertEqual(sample_availability(comm, indices, ok_resp), SampleOutcome.AVAILABLE)
 
-        # Two distinct peers report missing/corrupt chunk 2 -> UNAVAILABLE
+        # Two distinct authenticated peers report missing/corrupt chunk 2 -> UNAVAILABLE
         bad_resp = [{0: chunks[0], 2: None}, {0: chunks[0], 2: b"corrupt!"}]
-        self.assertEqual(sample_availability(comm, indices, bad_resp, distinct_peers_required=2), SampleOutcome.UNAVAILABLE)
+        self.assertEqual(
+            sample_availability(comm, indices, bad_resp, distinct_peers_required=2, peer_ids=["peer-a", "peer-b"]),
+            SampleOutcome.UNAVAILABLE,
+        )
+        # Without authenticated peer_ids, even distinct bad payloads stay INCONCLUSIVE (never fake corroboration).
+        self.assertEqual(
+            sample_availability(comm, indices, bad_resp, distinct_peers_required=2),
+            SampleOutcome.INCONCLUSIVE,
+        )
+        # Same peer_id twice stays INCONCLUSIVE.
+        self.assertEqual(
+            sample_availability(comm, indices, bad_resp, distinct_peers_required=2, peer_ids=["peer-a", "peer-a"]),
+            SampleOutcome.INCONCLUSIVE,
+        )
 
         # Timeout (key omitted) -> INCONCLUSIVE (never false withholding!)
         timeout_resp = [{0: chunks[0]}, {0: chunks[0]}]

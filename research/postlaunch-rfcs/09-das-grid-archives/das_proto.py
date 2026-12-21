@@ -147,14 +147,12 @@ def sample_availability(
             if chunk is not None and verify_chunk_proof(commitment.root, idx, chunk, commitment.proofs[idx]):
                 verified = True
                 break
+            # Only authenticated peer_ids establish independent corroboration for UNAVAILABLE.
             if peer_ids is not None:
-                bad_peer_keys.add(f"peer:{peer_ids[p_idx]}")
-            else:
-                fp = "none" if chunk is None else hashlib.sha256(chunk).hexdigest()
-                bad_peer_keys.add(f"fp:{fp}")
+                bad_peer_keys.add(peer_ids[p_idx])
         if verified:
             continue
-        if len(bad_peer_keys) >= distinct_peers_required:
+        if peer_ids is not None and len(bad_peer_keys) >= distinct_peers_required:
             return SampleOutcome.UNAVAILABLE
         saw_inconclusive = True
     return SampleOutcome.INCONCLUSIVE if saw_inconclusive else SampleOutcome.AVAILABLE
