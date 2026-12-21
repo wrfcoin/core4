@@ -37,12 +37,21 @@ def _run_openssl(args: list[str], *, input_bytes: bytes | None = None) -> bytes:
 
 
 def generate_forecaster_keypair(priv_pem_path: Path) -> str:
-    """Create a mode-0600 Ed25519 private key PEM and return raw 64-hex pubkey."""
+    """Create a new mode-0600 Ed25519 private key PEM (refuses to overwrite existing files)."""
     priv_pem_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(priv_pem_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # Fail closed with O_EXCL so we never truncate/clobber an existing signing key.
+    fd = os.open(priv_pem_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.close(fd)
-    _run_openssl(["genpkey", "-algorithm", "ED25519", "-out", str(priv_pem_path)])
-    os.chmod(priv_pem_path, 0o600)
+    try:
+        pem = _run_openssl(["genpkey", "-algorithm", "ED25519"])
+        with os.fdopen(
+            os.open(priv_pem_path, os.O_WRONLY | os.O_NOFOLLOW, 0o600), "wb"
+        ) as fh:
+            fh.write(pem)
+        os.chmod(priv_pem_path, 0o600)
+    except Exception:
+        priv_pem_path.unlink(missing_ok=True)
+        raise
     return public_key_hex_from_private(priv_pem_path)
 
 

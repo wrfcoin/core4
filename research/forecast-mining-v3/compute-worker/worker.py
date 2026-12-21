@@ -211,6 +211,10 @@ def run_job(
         if parse_utc(now_utc) >= parse_utc(job["commit_cutoff_utc"]):
             raise ValueError("anti-leak refusal: current time is at or past commit_cutoff_utc")
 
+    if not miner_id or "/" in miner_id or "\\" in miner_id or ".." in miner_id or miner_id.startswith("."):
+        raise ValueError(f"unsafe miner_id path segment: {miner_id!r}")
+    if not job["job_id"] or "/" in job["job_id"] or "\\" in job["job_id"] or ".." in job["job_id"] or job["job_id"].startswith("."):
+        raise ValueError(f"unsafe job_id path segment: {job['job_id']!r}")
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = out_dir / f"{job['job_id']}.{miner_id}.ckpt.json"
 
@@ -367,10 +371,23 @@ def score_submissions(
     regime_map: dict[str, dict[str, Any]] = obs_doc.get("regimes", {})
 
     verified: list[dict[str, Any]] = []
+    seen_miners: set[str] = set()
+    cutoff_dt = parse_utc(job["commit_cutoff_utc"])
     for artifact_path, commit_path, salt in submissions:
         artifact_bytes = artifact_path.read_bytes()
         commit = json.loads(commit_path.read_text(encoding="utf-8"))
-        miner_id = commit["miner_id"]
+        if commit.get("job_id") != job["job_id"]:
+            raise ValueError(f"JOB_ID_MISMATCH: commit={commit.get('job_id')!r} != job={job['job_id']!r}")
+        miner_id = commit.get("miner_id")
+        if not isinstance(miner_id, str) or not miner_id:
+            raise ValueError("missing commit miner_id")
+        if miner_id in seen_miners:
+            raise ValueError(f"DUPLICATE_MINER_ID: {miner_id!r}")
+        seen_miners.add(miner_id)
+        committed_at = commit.get("committed_at_utc")
+        if isinstance(committed_at, str) and committed_at != "synthetic-offline":
+            if parse_utc(committed_at) >= cutoff_dt:
+                raise ValueError(f"LATE_COMMIT for miner {miner_id!r}: {committed_at} >= {job['commit_cutoff_utc']}")
         expected = make_commitment(job["job_id"], miner_id, salt, artifact_bytes)
         if expected != commit["commit_hash"]:
             raise ValueError(f"COMMIT_MISMATCH for miner {miner_id!r}")
@@ -407,12 +424,15 @@ def score_submissions(
             }
         )
 
-    # Anti-clone grouping: count miners whose quantile vector matches within clone_tolerance.
-    group_sizes: list[int] = []
+    # Anti-clone grouping: count miners whose quantile vector matches within clone_tolerance,
+    # and pick ONE representative per clone group so clones cannot skew the ensemble median.
+    group_ids: list[int] = []
+    rep_indices: list[int] = []
     keys_sorted = sorted(obs_map.keys())
     for i, a in enumerate(verified):
-        clones = 0
-        for b in verified:
+        assigned = None
+        for g_idx, rep_i in enumerate(rep_indices):
+            b = verified[rep_i]
             is_clone = all(
                 abs(a["entries"][k]["p10"] - b["entries"][k]["p10"]) <= clone_tolerance
                 and abs(a["entries"][k]["p50"] - b["entries"][k]["p50"]) <= clone_tolerance
@@ -420,16 +440,24 @@ def score_submissions(
                 for k in keys_sorted
             )
             if is_clone:
-                clones += 1
-        group_sizes.append(clones)
+                assigned = g_idx
+                break
+        if assigned is None:
+            assigned = len(rep_indices)
+            rep_indices.append(i)
+        group_ids.append(assigned)
+    group_sizes = [group_ids.count(g) for g in group_ids]
 
-    # Ensemble median & leave-one-out marginal improvement (exact integer math).
-    def ensemble_loss(skip_idx: int | None) -> int:
+    # Ensemble median over UNIQUE clone-group representatives (exact integer math).
+    def ensemble_loss(skip_group: int | None) -> int:
+        active_reps = [r for g, r in enumerate(rep_indices) if g != skip_group]
+        if not active_reps:
+            return 0
         total = 0
         for k in keys_sorted:
-            p10s = sorted(v["entries"][k]["p10"] for idx, v in enumerate(verified) if idx != skip_idx)
-            p50s = sorted(v["entries"][k]["p50"] for idx, v in enumerate(verified) if idx != skip_idx)
-            p90s = sorted(v["entries"][k]["p90"] for idx, v in enumerate(verified) if idx != skip_idx)
+            p10s = sorted(verified[r]["entries"][k]["p10"] for r in active_reps)
+            p50s = sorted(verified[r]["entries"][k]["p50"] for r in active_reps)
+            p90s = sorted(verified[r]["entries"][k]["p90"] for r in active_reps)
             m = len(p50s)
             total += crps_proxy_scaled(obs_map[k], p10s[m // 2], p50s[m // 2], p90s[m // 2])
         return total // len(keys_sorted)
@@ -443,8 +471,8 @@ def score_submissions(
     results = []
     for i, v in enumerate(verified):
         clone_count = group_sizes[i]
-        if len(verified) > 1:
-            without_loss = ensemble_loss(i)
+        if len(rep_indices) > 1 and clone_count == 1:
+            without_loss = ensemble_loss(group_ids[i])
             raw_marginal = max(0, without_loss - full_ens_loss)
         else:
             raw_marginal = 0

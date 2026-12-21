@@ -102,7 +102,7 @@ def build_vectors() -> dict[str, Any]:
 
     return {
         "schema": "wrfcoin-golden-vectors-v1",
-        "source": "docs/plans/2026-12-20-forecast-mining-v2/compute-worker/worker.py",
+        "source": "research/forecast-mining-v3/compute-worker/worker.py",
         "pinball_loss_scaled": pinball_vectors,
         "crps_proxy_scaled": crps_vectors,
         "severe_weather_bonus_bps": regime_vectors,

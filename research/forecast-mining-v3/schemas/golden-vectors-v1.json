@@ -51,7 +51,7 @@
     }
   ],
   "end_to_end_score": {
-    "ensemble_crps_scaled": 633562,
+    "ensemble_crps_scaled": 51895,
     "job_id": "synthetic-sp-wind-20270201T00Z",
     "multiplier_bps": 25000,
     "results": [
@@ -78,7 +78,7 @@
       {
         "artifact_sha256": "cd9676b8a755d0e6",
         "clone_group_size": 1,
-        "marginal_improvement_scaled": 0,
+        "marginal_improvement_scaled": 581667,
         "matched_obs": 16,
         "mean_crps_scaled": 51895,
         "miner_id": "diverse-1",
@@ -173,5 +173,5 @@
       }
     }
   ],
-  "source": "docs/plans/2026-12-20-forecast-mining-v2/compute-worker/worker.py"
+  "source": "research/forecast-mining-v3/compute-worker/worker.py"
 }
