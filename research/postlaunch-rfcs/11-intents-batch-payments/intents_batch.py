@@ -72,6 +72,8 @@ class BatchLedger:
         return hashlib.sha256(b"wrfcoin.batch_payout.v1|" + canonical).hexdigest()
 
     def fill_intent(self, intent: IntentOrder, solver: str, actual_receive: int, height: int) -> None:
+        if intent.pay_amount <= 0 or intent.min_receive <= 0 or actual_receive <= 0:
+            raise ValueError("intent amounts must be strictly positive")
         if height > intent.deadline_height:
             raise TimeoutError("intent expired")
         if actual_receive < intent.min_receive:

@@ -121,26 +121,37 @@ def sample_availability(
     peer_responses: Sequence[Dict[int, Optional[bytes]]],
     distinct_peers_required: int = 2,
 ) -> SampleOutcome:
-    """Three-valued verdict: timeout (key absent) != missing/bad proof (withholding)."""
+    """Three-valued verdict: timeout (key absent) != missing/bad proof (withholding).
+
+    Rejects empty sample lists and deduplicates identical peer response dicts so a
+    single peer cannot be counted twice toward withholding corroboration.
+    """
+    if not indices:
+        raise ValueError("indices cannot be empty")
+    if distinct_peers_required < 1:
+        raise ValueError("distinct_peers_required must be >= 1")
     for idx in indices:
         verified = False
-        bad_or_missing_peers = 0
-        timeouts = 0
-        for resp in peer_responses:
+        bad_peer_ids: Set[int] = set()
+        seen_resp_fps: Set[tuple] = set()
+        for p_idx, resp in enumerate(peer_responses):
             if idx not in resp:
-                timeouts += 1
                 continue
             chunk = resp[idx]
             if chunk is None:
-                bad_or_missing_peers += 1
-                continue
-            if verify_chunk_proof(commitment.root, idx, chunk, commitment.proofs[idx]):
+                fp = (None,)
+            else:
+                fp = (hashlib.sha256(chunk).digest(),)
+            if verify_chunk_proof(commitment.root, idx, chunk, commitment.proofs[idx]) if chunk is not None else False:
                 verified = True
                 break
-            bad_or_missing_peers += 1
+            # Deduplicate identical peer-object references / duplicate dict ids
+            if id(resp) not in seen_resp_fps:
+                seen_resp_fps.add(id(resp))
+                bad_peer_ids.add(p_idx)
         if verified:
             continue
-        if bad_or_missing_peers >= distinct_peers_required:
+        if len(bad_peer_ids) >= distinct_peers_required:
             return SampleOutcome.UNAVAILABLE
         return SampleOutcome.INCONCLUSIVE
     return SampleOutcome.AVAILABLE

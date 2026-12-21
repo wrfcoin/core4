@@ -160,5 +160,10 @@ class SmartAccount:
             raise ValueError("recovery timelock not elapsed")
         req.executed = True
         self.owner_key = req.candidate_owner
+        # Revoke all old passkeys and active session keys upon recovery so a lost/stolen
+        # device cannot keep acting on the recovered account!
+        self.passkeys.clear()
+        for sess in self.sessions.values():
+            sess.revoked = True
         self.cooldown_until = height + self.cooldown_blocks
         return self.owner_key
