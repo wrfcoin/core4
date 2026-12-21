@@ -45,13 +45,24 @@ class TestFullPqRoadmap(unittest.TestCase):
         self.assertEqual(len(k1), 32)
 
     def test_fully_pq_claim_guard_rejects_active_classical_subsystems(self) -> None:
+        # Complete inventory with 1 active classical subsystem MUST fail active-classical check.
         current = (
             CryptoSubsystemStatus("hybrid_user_accounts", True, True),
-            CryptoSubsystemStatus("producer_ed25519", False, True),
-            CryptoSubsystemStatus("bn254_groth16_zk", False, False),
+            CryptoSubsystemStatus("station_owner_actions", True, True),
+            CryptoSubsystemStatus("desktop_client", True, True),
+            CryptoSubsystemStatus("producer_hybrid_mldsa87", False, True),
+            CryptoSubsystemStatus("p2p_x25519_mlkem768", True, True),
+            CryptoSubsystemStatus("privacy_zk_circuits", False, False),
         )
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "producer_hybrid_mldsa87"):
             check_pq_claim(current, require_fully_pq=True)
+
+        # Complete inventory with ALL mandatory subsystems inactive MUST ALSO fail!
+        all_inactive = tuple(
+            CryptoSubsystemStatus(s.name, True, False) for s in current
+        )
+        with self.assertRaisesRegex(ValueError, "not active and quantum-safe"):
+            check_pq_claim(all_inactive, require_fully_pq=True)
 
         migrated = (
             CryptoSubsystemStatus("hybrid_user_accounts", True, True),

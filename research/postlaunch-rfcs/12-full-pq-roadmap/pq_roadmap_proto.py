@@ -80,21 +80,22 @@ class CryptoSubsystemStatus:
     active_on_mainnet: bool
 
 
-REQUIRED_PQ_SUBSYSTEMS = frozenset({
+MANDATORY_ACTIVE_PQ_SUBSYSTEMS = frozenset({
     "hybrid_user_accounts",
     "station_owner_actions",
     "desktop_client",
     "producer_hybrid_mldsa87",
     "p2p_x25519_mlkem768",
-    "privacy_zk_circuits",
 })
+OPTIONAL_PQ_SUBSYSTEMS = frozenset({"privacy_zk_circuits"})
+REQUIRED_PQ_SUBSYSTEMS = MANDATORY_ACTIVE_PQ_SUBSYSTEMS | OPTIONAL_PQ_SUBSYSTEMS
 
 
 def check_pq_claim(
     subsystems: Tuple[CryptoSubsystemStatus, ...],
     require_fully_pq: bool,
 ) -> bool:
-    """Fail-closed audit helper: requires the complete 6-layer RFC-12 inventory."""
+    """Fail-closed audit helper: requires complete 6-layer inventory with mandatory layers active & PQ."""
     if not require_fully_pq:
         return True
     if not subsystems:
@@ -103,6 +104,10 @@ def check_pq_claim(
     missing = sorted(REQUIRED_PQ_SUBSYSTEMS - set(by_name.keys()))
     if missing:
         raise ValueError(f"cannot claim fully PQ: missing subsystem status for {missing}")
+    for name in sorted(MANDATORY_ACTIVE_PQ_SUBSYSTEMS):
+        st = by_name[name]
+        if not st.active_on_mainnet or not st.quantum_safe:
+            raise ValueError(f"cannot claim fully PQ: mandatory subsystem {name!r} is not active and quantum-safe")
     for s in subsystems:
         if s.active_on_mainnet and not s.quantum_safe:
             raise ValueError(f"cannot claim fully PQ: active subsystem {s.name!r} is not quantum-safe")
