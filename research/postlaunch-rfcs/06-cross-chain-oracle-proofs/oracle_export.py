@@ -188,14 +188,21 @@ class ExternalChainOracleVerifier:
         self.committee = dict(committee)
         self.epoch = epoch
         self.last_finalized_height = last_finalized_height
+        self.last_transition_height = last_finalized_height
+        earliest_height = max(0, last_finalized_height)
         self.committee_history: List[tuple[int, int, Dict[str, str]]] = [
-            (epoch, last_finalized_height, dict(committee))
+            (epoch, earliest_height, dict(committee))
         ]
         self.max_age_secs = max_age_secs
         self.consumed: Set[str] = set()
 
     def _committee_for_height(self, height: int) -> tuple[int, Dict[str, str]]:
-        chosen_epoch, _, chosen_comm = self.committee_history[0]
+        earliest_epoch, earliest_h, earliest_comm = self.committee_history[0]
+        if height < earliest_h:
+            raise ValueError(
+                f"bundle height {height} predates earliest trusted committee height {earliest_h}"
+            )
+        chosen_epoch, chosen_comm = earliest_epoch, earliest_comm
         for ep, start_h, comm in self.committee_history[1:]:
             if start_h <= height:
                 chosen_epoch, chosen_comm = ep, comm
@@ -206,14 +213,16 @@ class ExternalChainOracleVerifier:
     def advance_epoch(self, header: FinalizedHeader, next_committee: Dict[str, str]) -> None:
         if not next_committee or len(set(next_committee.values())) != len(next_committee):
             raise ValueError("next_committee must be non-empty with unique keys")
-        if header.height <= self.last_finalized_height:
+        if header.height <= self.last_transition_height:
             raise ValueError("epoch transition header height must strictly advance")
         verify_finalized_header(header, self.expected_chain_id, self.epoch, self.committee)
         if not hmac.compare_digest(committee_hash(next_committee), header.next_committee_hash):
             raise ValueError("next committee does not match header.next_committee_hash")
         self.committee = dict(next_committee)
         self.epoch += 1
-        self.last_finalized_height = header.height
+        self.last_transition_height = header.height
+        if header.height > self.last_finalized_height:
+            self.last_finalized_height = header.height
         self.committee_history.append((self.epoch, header.height + 1, dict(next_committee)))
 
     def verify_and_consume(

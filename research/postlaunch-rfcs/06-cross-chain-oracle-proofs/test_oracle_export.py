@@ -78,13 +78,25 @@ class TestCrossChainOracleProofs(unittest.TestCase):
         with self.assertRaises(ValueError):
             ver.verify_and_consume(b, now_utc=10_301)
 
-    def test_epoch_rotation_and_rejects_stale_epoch_header(self) -> None:
-        ver = ExternalChainOracleVerifier("111", self.committee, max_age_secs=3600)
+    def test_epoch_rotation_after_consuming_handoff_height_and_history_bound(self) -> None:
+        ver = ExternalChainOracleVerifier(
+            "111", self.committee, max_age_secs=3600, last_finalized_height=100
+        )
+        # Historical bundle predating earliest trusted committee height MUST be rejected.
+        with self.assertRaises(ValueError):
+            ver.verify_and_consume(self._make_bundle(height=99, epoch=0), now_utc=10_100)
+
+        # Consuming a valid bundle at handoff height 500 advances last_finalized_height to 500,
+        # which MUST NOT deadlock advancing the epoch using that same authenticated handoff header.
         next_comm = {"v1": "nk1", "v2": "nk2", "v3": "nk3", "v4": "nk4"}
         handoff = self._make_header(height=500, epoch=0, next_committee=next_comm)
+        ver.verify_and_consume(self._make_bundle(height=500, epoch=0, header=handoff), now_utc=10_100)
+        self.assertEqual(ver.last_finalized_height, 500)
         ver.advance_epoch(handoff, next_comm)
         self.assertEqual(ver.epoch, 1)
-        # Equal-height transition must be rejected (strictly advancing heights).
+        self.assertEqual(ver.last_transition_height, 500)
+
+        # Duplicate equal-height transition must still be rejected.
         with self.assertRaises(ValueError):
             ver.advance_epoch(self._make_header(height=500, epoch=1, committee=next_comm), next_comm)
         # Old epoch 0 header at post-handoff height 501 must be rejected.
