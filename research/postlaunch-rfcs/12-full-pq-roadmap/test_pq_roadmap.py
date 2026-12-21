@@ -81,6 +81,32 @@ class TestFullPqRoadmap(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate subsystem"):
             check_pq_claim(dup, require_fully_pq=True)
 
+    def test_fully_pq_claim_requires_exact_booleans(self) -> None:
+        names = (
+            "hybrid_user_accounts",
+            "station_owner_actions",
+            "desktop_client",
+            "producer_hybrid_mldsa87",
+            "p2p_x25519_mlkem768",
+            "privacy_zk_circuits",
+        )
+        # Valid six-row control passes.
+        valid = tuple(CryptoSubsystemStatus(n, True, True) for n in names)
+        self.assertTrue(check_pq_claim(valid, require_fully_pq=True))
+        # Non-bool values in either status field must raise ValueError.
+        for field in ("quantum_safe", "active_on_mainnet"):
+            for bad in ("false", 0, 1, None):
+                inv = tuple(
+                    CryptoSubsystemStatus(
+                        n,
+                        bad if field == "quantum_safe" else True,  # type: ignore[arg-type]
+                        bad if field == "active_on_mainnet" else True,  # type: ignore[arg-type]
+                    )
+                    for n in names
+                )
+                with self.assertRaisesRegex(ValueError, "exact booleans"):
+                    check_pq_claim(inv, require_fully_pq=True)
+
 
 if __name__ == "__main__":
     unittest.main()

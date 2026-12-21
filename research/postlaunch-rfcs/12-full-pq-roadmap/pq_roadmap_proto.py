@@ -105,15 +105,20 @@ def check_pq_claim(
         if s.name in seen_names:
             raise ValueError(f"cannot claim fully PQ: duplicate subsystem entry {s.name!r}")
         seen_names.add(s.name)
+    for s in subsystems:
+        if not isinstance(s.quantum_safe, bool) or not isinstance(s.active_on_mainnet, bool):
+            raise ValueError(
+                f"cannot claim fully PQ: subsystem {s.name!r} status fields must be exact booleans"
+            )
     by_name = {s.name: s for s in subsystems}
     missing = sorted(REQUIRED_PQ_SUBSYSTEMS - set(by_name.keys()))
     if missing:
         raise ValueError(f"cannot claim fully PQ: missing subsystem status for {missing}")
     for name in sorted(MANDATORY_ACTIVE_PQ_SUBSYSTEMS):
         st = by_name[name]
-        if not st.active_on_mainnet or not st.quantum_safe:
+        if st.active_on_mainnet is not True or st.quantum_safe is not True:
             raise ValueError(f"cannot claim fully PQ: mandatory subsystem {name!r} is not active and quantum-safe")
     for s in subsystems:
-        if s.active_on_mainnet and not s.quantum_safe:
+        if s.active_on_mainnet is True and s.quantum_safe is not True:
             raise ValueError(f"cannot claim fully PQ: active subsystem {s.name!r} is not quantum-safe")
     return True
