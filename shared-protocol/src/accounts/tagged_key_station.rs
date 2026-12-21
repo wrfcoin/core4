@@ -35,6 +35,8 @@ pub enum TaggedKeyStationRefusal {
     UnsupportedSuite(CryptoSuiteId),
     /// The presented public key's suite or `KeyId` does not match the account's committed rule.
     KeyMismatch,
+    /// The supplied domain tag is not one of the canonical station-owner domains.
+    InvalidDomain,
     /// Dual-verification (Ed25519 + FIPS 204 ML-DSA) failed or suite tags disagreed.
     BadSignature,
 }
@@ -42,7 +44,7 @@ pub enum TaggedKeyStationRefusal {
 /// Verify that `(public_key, signature)` satisfies `account_rule`
 /// (`AuthorizationRule::TaggedKey { suite, key_id }`) over
 /// [`tagged_key_station_digest`]. Fails closed on any classical suite,
-/// suite mismatch, key-id mismatch, or failed component verification.
+/// unknown domain tag, suite mismatch, key-id mismatch, or failed verification.
 pub fn verify_station_owner_tagged_key(
     account_rule: &AuthorizationRule,
     public_key: &TaggedPublicKey,
@@ -50,6 +52,9 @@ pub fn verify_station_owner_tagged_key(
     domain: &[u8],
     message: &[u8],
 ) -> Result<(), TaggedKeyStationRefusal> {
+    if domain != TAGGED_KEY_STATION_OWNER_DOMAIN && domain != TAGGED_KEY_STATION_ACTION_DOMAIN {
+        return Err(TaggedKeyStationRefusal::InvalidDomain);
+    }
     let AuthorizationRule::TaggedKey { suite, key_id } = account_rule else {
         return Err(TaggedKeyStationRefusal::RuleNotTaggedKey);
     };

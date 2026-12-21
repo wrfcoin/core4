@@ -46,9 +46,9 @@ impl MlKem768KeyPair {
     }
 
     pub fn generate() -> Self {
-        let mut seed = [0u8; ML_KEM_768_KEYGEN_SEED_LEN];
-        OsRng.fill_bytes(&mut seed);
-        Self::from_seed(seed)
+        let mut seed = Zeroizing::new([0u8; ML_KEM_768_KEYGEN_SEED_LEN]);
+        OsRng.fill_bytes(seed.as_mut());
+        Self::from_seed(*seed)
     }
 
     pub fn public_key_bytes(&self) -> &[u8; ML_KEM_768_PUBLIC_KEY_LEN] {
@@ -59,26 +59,26 @@ impl MlKem768KeyPair {
 /// Encapsulate a 32-byte shared secret to a validated `ML-KEM-768` public key.
 pub fn mlkem768_encapsulate(
     public_key: &MlKem768PublicKey,
-) -> PrivacyResult<(Vec<u8>, [u8; ML_KEM_768_SHARED_SECRET_LEN])> {
+) -> PrivacyResult<(Vec<u8>, Zeroizing<[u8; ML_KEM_768_SHARED_SECRET_LEN]>)> {
     if !mlkem768::portable::validate_public_key(public_key) {
         return Err(PrivacyError::InvalidKey("invalid ML-KEM-768 public key".into()));
     }
-    let mut rnd = [0u8; ML_KEM_768_ENCAP_RND_LEN];
-    OsRng.fill_bytes(&mut rnd);
-    let (ct, ss) = mlkem768::portable::encapsulate(public_key, rnd);
-    Ok((ct.as_slice().to_vec(), ss))
+    let mut rnd = Zeroizing::new([0u8; ML_KEM_768_ENCAP_RND_LEN]);
+    OsRng.fill_bytes(rnd.as_mut());
+    let (ct, ss) = mlkem768::portable::encapsulate(public_key, *rnd);
+    Ok((ct.as_slice().to_vec(), Zeroizing::new(ss)))
 }
 
 /// Decapsulate an `ML-KEM-768` ciphertext (implicit rejection on tamper).
 pub fn mlkem768_decapsulate(
     private_key: &MlKem768PrivateKey,
     ct_bytes: &[u8],
-) -> PrivacyResult<[u8; ML_KEM_768_SHARED_SECRET_LEN]> {
+) -> PrivacyResult<Zeroizing<[u8; ML_KEM_768_SHARED_SECRET_LEN]>> {
     let ct_arr: [u8; ML_KEM_768_CIPHERTEXT_LEN] = ct_bytes.try_into().map_err(|_| {
         PrivacyError::Encryption("invalid ML-KEM-768 ciphertext length".into())
     })?;
     let ct = MlKem768Ciphertext::from(ct_arr);
-    Ok(mlkem768::portable::decapsulate(private_key, &ct))
+    Ok(Zeroizing::new(mlkem768::portable::decapsulate(private_key, &ct)))
 }
 
 /// Combine one 32-byte classical shared secret (`X25519`) and one 32-byte PQ
