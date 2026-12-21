@@ -990,6 +990,92 @@ mod checkpoint_tests {
         );
         assert!(check_not_stale(&cp_two, &t).is_ok());
     }
+
+    #[test]
+    fn restart_table_for_trust_file_states_with_and_without_checkpoint() {
+        let d = dir("restart_table");
+        let (ma, ja) = member_json("alpha", 1, 0x11);
+        let cp_valid = LightCheckpoint {
+            height: 100,
+            hash: Hash::from_bytes([0xaa; 32]),
+            producer_history: vec![ProducerSetChange::new(0, 0, vec![ma])],
+        };
+
+        // Case 1: missing trust file
+        let missing = d.join("missing.json");
+        assert!(check_not_stale(&cp_valid, &missing.to_string_lossy()).is_ok());
+        assert!(std::fs::read_to_string(&missing).is_err()); // no checkpoint -> start fails (exit 66)
+
+        // Case 2: unreadable trust file (directory)
+        let unreadable = d.join("unreadable_dir");
+        std::fs::create_dir(&unreadable).unwrap();
+        assert!(check_not_stale(&cp_valid, &unreadable.to_string_lossy()).is_ok());
+        assert!(std::fs::read_to_string(&unreadable).is_err()); // no checkpoint -> start fails (exit 66)
+
+        // Case 3: malformed JSON trust file
+        let malformed = d.join("malformed.json");
+        std::fs::write(&malformed, b"{not json").unwrap();
+        assert!(check_not_stale(&cp_valid, &malformed.to_string_lossy()).is_ok());
+        assert!(serde_json::from_str::<TrustFile>(&std::fs::read_to_string(&malformed).unwrap()).is_err());
+
+        // Case 4: semantically invalid trust file (short hash_hex)
+        let bad_hash = d.join("bad_hash.json");
+        std::fs::write(
+            &bad_hash,
+            serde_json::to_vec(&serde_json::json!({
+                "height": 100,
+                "hash_hex": "00",
+                "producer_history": [{ "epoch": 0, "effective_height": 0, "members": [ja] }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(check_not_stale(&cp_valid, &bad_hash.to_string_lossy()).is_ok());
+        let parsed_bad_hash: TrustFile =
+            serde_json::from_str(&std::fs::read_to_string(&bad_hash).unwrap()).unwrap();
+        assert!(parsed_bad_hash.into_checkpoint().is_err());
+
+        // Case 5: semantically invalid trust file (empty producer_history)
+        let empty_hist = d.join("empty_hist.json");
+        write_trust(&empty_hist, 100, [0xbb; 32], serde_json::json!([]));
+        assert!(check_not_stale(&cp_valid, &empty_hist.to_string_lossy()).is_ok());
+
+        // Case 6: semantically invalid trust file (non-monotonic producer_history)
+        let non_mono = d.join("non_mono.json");
+        write_trust(
+            &non_mono,
+            100,
+            [0xbb; 32],
+            serde_json::json!([
+                { "epoch": 2, "effective_height": 50, "members": [ja] },
+                { "epoch": 1, "effective_height": 10, "members": [ja] }
+            ]),
+        );
+        assert!(check_not_stale(&cp_valid, &non_mono.to_string_lossy()).is_ok());
+    }
+
+    #[test]
+    fn newer_checkpoint_vs_older_trust_anchor_compares_height_only_no_ancestry_proof() {
+        let d = dir("newer_vs_older");
+        let (ma, _ja) = member_json("alpha", 1, 0x11);
+        let (_mb, jb) = member_json("beta", 2, 0x22);
+        let cp_newer = LightCheckpoint {
+            height: 105,
+            hash: Hash::from_bytes([0xaa; 32]),
+            producer_history: vec![ProducerSetChange::new(0, 0, vec![ma])],
+        };
+        // Older anchor at height 100 with unrelated hash and unrelated producer set:
+        // LightCheckpoint and TrustFile carry no header chain / descent proof, so
+        // check_not_stale only enforces `cp.height >= trust.height` (NOT ancestry).
+        let trust_older = d.join("trust_older.json");
+        write_trust(
+            &trust_older,
+            100,
+            [0xdd; 32],
+            serde_json::json!([{ "epoch": 0, "effective_height": 0, "members": [jb] }]),
+        );
+        assert!(check_not_stale(&cp_newer, &trust_older.to_string_lossy()).is_ok());
+    }
 }
 
 #[cfg(test)]
