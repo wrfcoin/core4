@@ -160,3 +160,79 @@ pub fn qualify(
         && current.iter().sum::<i64>() >= FIELDS as i64;
     Ok(accepted.then_some(skills))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uniform_loss(pred_err: u64, ref_err: u64) -> Losses {
+        Losses([[500, pred_err, ref_err]; FIELDS])
+    }
+
+    #[test]
+    fn pooled_metric_is_ratio_of_sums_not_equal_weight_average() {
+        // Round 1: 1/10 (per-run skill 0.9); Round 2: 90/100 (per-run skill 0.1).
+        // Equal-weight mean would be 0.5 (500_000). Ratio-of-sums is 1 - 91/110 = 172_728.
+        let history = [Some(uniform_loss(1, 10)), Some(uniform_loss(90, 100))];
+        let got = pooled(&history).unwrap();
+        let expected = (SCALE as i64) - ((91u64 * SCALE) / 110u64) as i64;
+        assert_eq!(got, [expected; FIELDS]);
+        assert_ne!(got[0], 500_000);
+    }
+
+    #[test]
+    fn qualify_distinguishes_short_history_missed_round_and_poor_skill() {
+        let rules = Qualification {
+            window: 30,
+            minimum_millionths: 100_000,
+        };
+        let good = Some(uniform_loss(50, 100)); // skill = 500_000
+        let poor = Some(uniform_loss(120, 100)); // skill = -200_000
+
+        // Short history (< 30) -> Ok(None)
+        assert_eq!(qualify(&vec![good; 29], rules).unwrap(), None);
+
+        // Missed round (None inside window) -> Ok(None)
+        let mut with_gap = vec![good; 30];
+        with_gap[10] = None;
+        assert_eq!(qualify(&with_gap, rules).unwrap(), None);
+
+        // Genuine poor skill -> Ok(None)
+        assert_eq!(qualify(&vec![poor; 30], rules).unwrap(), None);
+
+        // Full qualifying window -> Ok(Some(_))
+        let ok = qualify(&vec![good; 30], rules).unwrap();
+        assert_eq!(ok, Some([500_000; FIELDS]));
+
+        // Invalid policy window -> Err(InvalidPolicy)
+        let bad = Qualification {
+            window: 15,
+            minimum_millionths: 100_000,
+        };
+        assert_eq!(qualify(&vec![good; 30], bad), Err(PilotError::InvalidPolicy));
+    }
+
+    #[test]
+    fn evaluate_enforces_449_vs_450_truth_coverage_threshold() {
+        let row_ok = [200i16, 100, 10130, 10, 5];
+        let row_base = [210i16, 110, 10140, 20, 15];
+        let row_truth = [205i16, 105, 10135, 15, 10];
+        let row_missing = [MISSING; FIELDS];
+
+        let forecast: Grid = [row_ok; AIRPORTS];
+        let reference: Grid = [row_base; AIRPORTS];
+
+        let mut truth_450: Grid = [row_truth; AIRPORTS];
+        for r in &mut truth_450[450..] {
+            *r = row_missing;
+        }
+        assert!(evaluate(&forecast, &reference, &truth_450).is_ok());
+
+        let mut truth_449 = truth_450;
+        truth_449[449] = row_missing;
+        assert_eq!(
+            evaluate(&forecast, &reference, &truth_449),
+            Err(PilotError::Coverage)
+        );
+    }
+}

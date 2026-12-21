@@ -343,7 +343,7 @@ pub async fn sample<S: SampleSource + ?Sized, P: PeerPenalty + ?Sized>(
         };
     }
     SampleOutcome::Available {
-        sampled: indices.len() as u16,
+        sampled: u16::try_from(satisfied.len()).unwrap_or(u16::MAX),
     }
 }
 
@@ -480,5 +480,67 @@ mod tests {
             let proof = DaCommitment::prove(&layout, index).unwrap();
             assert!(c.verify(&proof));
         }
+    }
+
+    struct MapSource {
+        layout: ChunkLayout,
+        missing: BTreeSet<u16>,
+    }
+
+    #[async_trait]
+    impl SampleSource for MapSource {
+        async fn fetch(
+            &self,
+            _peer: &str,
+            _height: u64,
+            index: u16,
+        ) -> Result<ChunkResponse, SampleFetchError> {
+            if self.missing.contains(&index) {
+                return Err(SampleFetchError::Missing);
+            }
+            let proof = DaCommitment::prove(&self.layout, index).map_err(|_| SampleFetchError::Missing)?;
+            Ok(ChunkResponse { proof })
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_indices_report_distinct_satisfied_count() {
+        let payload = vec![42u8; 1024 * 3];
+        let layout = ChunkLayout::for_payload(&payload).unwrap();
+        let c = DaCommitment::commit(&layout);
+        let src = MapSource {
+            layout,
+            missing: BTreeSet::new(),
+        };
+        let peers = vec!["peer-a".to_string(), "peer-b".to_string()];
+        let cfg = SamplingConfig::default();
+        let outcome = sample(1, &c, &[0, 0, 1], &cfg, &peers, &src, &NoPenalty).await;
+        assert_eq!(outcome, SampleOutcome::Available { sampled: 2 });
+    }
+
+    #[tokio::test]
+    async fn zero_samples_and_duplicate_success_with_missing_distinct_index() {
+        let payload = vec![7u8; 1024 * 3];
+        let layout = ChunkLayout::for_payload(&payload).unwrap();
+        let c = DaCommitment::commit(&layout);
+        let peers = vec!["peer-a".to_string(), "peer-b".to_string()];
+        let cfg = SamplingConfig::default();
+
+        let src_ok = MapSource {
+            layout: layout.clone(),
+            missing: BTreeSet::new(),
+        };
+        assert!(matches!(
+            sample(1, &c, &[], &cfg, &peers, &src_ok, &NoPenalty).await,
+            SampleOutcome::Inconclusive { .. }
+        ));
+
+        let mut missing = BTreeSet::new();
+        missing.insert(1);
+        let src_missing = MapSource { layout, missing };
+        assert_eq!(
+            sample(1, &c, &[0, 0, 1], &cfg, &peers, &src_missing, &NoPenalty).await,
+            SampleOutcome::Unavailable { missing: vec![1] }
+        );
     }
 }

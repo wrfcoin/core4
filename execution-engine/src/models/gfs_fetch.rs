@@ -242,19 +242,12 @@ fn build_nomads_url(config: &GfsFetchConfig, forecast_hour: u32) -> Result<Url, 
 
 fn parse_forecast_hour(path: &std::path::Path) -> Option<u32> {
     let name = path.file_name()?.to_string_lossy();
-    let marker = ".f";
-    let start = name.rfind(marker)? + marker.len();
-    let digits: String = name[start..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .take(3)
-        .collect();
-
-    if digits.len() == 3 {
-        digits.parse().ok()
-    } else {
-        None
+    let (_, rest) = name.rsplit_once(".f")?;
+    let digits = rest.split('.').next()?;
+    if digits.len() != 3 || !digits.bytes().all(|ch| ch.is_ascii_digit()) {
+        return None;
     }
+    digits.parse().ok()
 }
 
 fn parse_hours_from_paths(paths: &[PathBuf]) -> Result<BTreeSet<u32>, ExecutionError> {
@@ -316,5 +309,42 @@ mod tests {
     fn parse_hour_from_filename() {
         let path = PathBuf::from("gfs.t18z.pgrb2.0p25.f012.grib2");
         assert_eq!(parse_forecast_hour(&path), Some(12));
+    }
+
+    #[test]
+    fn parse_hour_accepts_valid_suffixes_and_rejects_fourth_digit() {
+        for (name, expected) in [
+            ("gfs.t00z.pgrb2.0p25.f000.grib2", Some(0)),
+            ("gfs.t06z.pgrb2.0p25.f006.grb2", Some(6)),
+            ("gfs.t12z.pgrb2.0p25.f384.idx", Some(384)),
+            ("gfs.t18z.pgrb2.0p25.f024", Some(24)),
+            ("gfs.t00z.pgrb2.0p25.f0123.grib2", None),
+            ("gfs.t00z.pgrb2.0p25.f0123", None),
+            ("gfs.t00z.pgrb2.0p25.f12.grib2", None),
+            ("gfs.t00z.pgrb2.0p25.f01a.grib2", None),
+            ("gfs.t00z.pgrb2.0p25.f012a.grib2", None),
+            ("gfs.t00z.pgrb2.0p25.grib2", None),
+        ] {
+            assert_eq!(
+                parse_forecast_hour(&PathBuf::from(name)),
+                expected,
+                "unexpected result for {name}"
+            );
+        }
+
+        let bad_paths = vec![
+            PathBuf::from("gfs.t00z.pgrb2.0p25.f012.grib2"),
+            PathBuf::from("gfs.t00z.pgrb2.0p25.f0123.grib2"),
+        ];
+        assert!(parse_hours_from_paths(&bad_paths).is_err());
+
+        let good_paths = vec![
+            PathBuf::from("gfs.t00z.pgrb2.0p25.f000.grib2"),
+            PathBuf::from("gfs.t00z.pgrb2.0p25.f012.grb2"),
+        ];
+        assert_eq!(
+            parse_hours_from_paths(&good_paths).unwrap(),
+            BTreeSet::from([0, 12])
+        );
     }
 }

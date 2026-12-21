@@ -132,4 +132,18 @@ mod tests {
         // Do not allocate 64 MiB in a unit test: exercise the arithmetic only.
         assert!(chunk_count(len) > MAX_CHUNKS);
     }
+
+    #[test]
+    fn chunk_count_zero_and_partial_single_byte_round_trip() {
+        assert_eq!(chunk_count(0), 0);
+        assert_eq!(chunk_count(CHUNK_SIZE), 1);
+        assert_eq!(chunk_count(CHUNK_SIZE + 1), 2);
+        let one = [0x5au8];
+        let layout = ChunkLayout::for_payload(&one).unwrap();
+        assert_eq!(layout.total_chunks(), 1);
+        assert_eq!(layout.payload_len(), 1);
+        assert_eq!(layout.to_payload(), one);
+        assert!(layout.chunk(0).unwrap()[1..].iter().all(|b| *b == 0));
+        assert!(layout.chunk(1).is_none());
+    }
 }

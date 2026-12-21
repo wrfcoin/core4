@@ -151,8 +151,31 @@ impl AiEmissionController {
         })
     }
 
-    /// Validate that an adjustment is within safe bounds.
+    /// Validate that an adjustment is within safe finite bounds.
     pub fn validate_adjustment(&self, adj: &EmissionAdjustment) -> Result<(), String> {
+        if !self.min_throttle.is_finite()
+            || !self.max_throttle.is_finite()
+            || self.min_throttle > self.max_throttle
+        {
+            return Err("Controller throttle bounds must be finite and ordered".to_string());
+        }
+        let boost = self.underserved_region_boost;
+        // Both signs of zero are valid bounds.
+        if !boost.is_finite()
+            || (boost.is_sign_negative() && boost.classify() != std::num::FpCategory::Zero)
+        {
+            return Err("Controller underserved_region_boost must be finite and non-negative".to_string());
+        }
+        let cap = self.underserved_region_boost * 2.0;
+        if !cap.is_finite() {
+            return Err("Derived weight safety cap must be finite".to_string());
+        }
+        if !adj.emission_throttle.is_finite() {
+            return Err(format!(
+                "Throttle {} must be finite",
+                adj.emission_throttle
+            ));
+        }
         if adj.emission_throttle < self.min_throttle || adj.emission_throttle > self.max_throttle {
             return Err(format!(
                 "Throttle {:.2} outside bounds [{:.2}, {:.2}]",
@@ -160,13 +183,18 @@ impl AiEmissionController {
             ));
         }
         for (region, &weight) in &adj.region_weights {
+            if !weight.is_finite() {
+                return Err(format!(
+                    "Weight {} for region {} must be finite",
+                    weight, region
+                ));
+            }
             if weight < 0.0 {
                 return Err(format!(
                     "Negative weight {:.2} for region {}",
                     weight, region
                 ));
             }
-            let cap = self.underserved_region_boost * 2.0;
             if weight > cap {
                 return Err(format!(
                     "Weight {:.2} for region {} exceeds safety cap {:.2}",
@@ -346,5 +374,60 @@ mod tests {
             rationale: "test".to_string(),
         };
         assert!(ctrl.validate_adjustment(&adj_low).is_err());
+    }
+
+    #[test]
+    fn test_validate_rejects_non_finite_and_preserves_valid_boundaries() {
+        let ctrl = AiEmissionController::new();
+        let cap = ctrl.underserved_region_boost * 2.0;
+
+        // Valid finite boundaries still pass.
+        for throttle in [ctrl.min_throttle, ctrl.max_throttle] {
+            for weight in [0.0, 1.0, cap] {
+                let adj = EmissionAdjustment {
+                    emission_throttle: throttle,
+                    region_weights: [("ok".to_string(), weight)].into_iter().collect(),
+                    rationale: "boundary".to_string(),
+                };
+                assert!(ctrl.validate_adjustment(&adj).is_ok());
+            }
+        }
+
+        // Non-finite throttle rejected.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let adj = EmissionAdjustment {
+                emission_throttle: bad,
+                region_weights: [("ok".to_string(), 1.0)].into_iter().collect(),
+                rationale: "bad-throttle".to_string(),
+            };
+            assert!(ctrl.validate_adjustment(&adj).is_err());
+        }
+
+        // Non-finite weight mixed with normal weights rejected.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let weights = [
+                ("ok-a".to_string(), 1.0),
+                ("bad".to_string(), bad),
+                ("ok-b".to_string(), 1.25),
+            ]
+            .into_iter()
+            .collect();
+            let adj = EmissionAdjustment {
+                emission_throttle: 0.5,
+                region_weights: weights,
+                rationale: "bad-weight".to_string(),
+            };
+            assert!(ctrl.validate_adjustment(&adj).is_err());
+        }
+
+        // Non-finite controller derived cap rejected.
+        let mut bad_ctrl = AiEmissionController::new();
+        bad_ctrl.underserved_region_boost = f64::MAX;
+        let adj = EmissionAdjustment {
+            emission_throttle: 0.5,
+            region_weights: [("ok".to_string(), 1.0)].into_iter().collect(),
+            rationale: "bad-cap".to_string(),
+        };
+        assert!(bad_ctrl.validate_adjustment(&adj).is_err());
     }
 }

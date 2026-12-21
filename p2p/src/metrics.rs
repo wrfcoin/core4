@@ -1051,3 +1051,63 @@ mod sentry_refusal_metric_tests_2120 {
         assert_eq!(crate::handshake_guard::DropReason::NotAllowlistedSentry.as_str(), "sentry_allowlist_refusal");
     }
 }
+
+#[cfg(test)]
+mod reporting_consistency_tests {
+    use super::*;
+    use crate::sync::SyncLivenessMetrics;
+
+    #[test]
+    fn rejection_counters_and_sync_gauges_round_trip_and_replace_cleanly() {
+        let mc = MetricsCollector::new();
+        mc.messages_rejected.fetch_add(2, Ordering::Relaxed);
+        mc.record_handshake_drop(crate::handshake_guard::DropReason::ConcurrentPerIp);
+        mc.set_sync_observation(10, 20, "downloading", 3, 2);
+        let snap1 = mc.snapshot(4);
+        assert_eq!(snap1.connected_peers, 4);
+        assert_eq!(snap1.messages_rejected, 2);
+        assert_eq!(snap1.handshake_concurrent_per_ip_drops, 1);
+        assert_eq!((snap1.sync_pending_ranges, snap1.sync_in_flight_ranges, snap1.sync_outstanding_ranges), (3, 2, 5));
+
+        let restored = MetricsCollector::from_snapshot(&snap1);
+        let snap_rt = restored.snapshot(2);
+        assert_eq!(snap_rt.connected_peers, 2);
+        assert_eq!(snap_rt.messages_rejected, 2);
+        assert_eq!(snap_rt.sync_pending_ranges, snap1.sync_pending_ranges);
+        assert_eq!(snap_rt.sync_in_flight_ranges, snap1.sync_in_flight_ranges);
+        assert_eq!(snap_rt.sync_outstanding_ranges, snap1.sync_outstanding_ranges);
+        assert_eq!(snap_rt.handshake_concurrent_per_ip_drops, 1);
+
+        mc.set_sync_observation(25, 25, "complete", 0, 0);
+        mc.set_sync_liveness(SyncLivenessMetrics {
+            requests_dispatched: 9,
+            responses_received: 9,
+            transport_failures: 1,
+            ranges_requeued: 1,
+            peer_rotations: 0,
+            cooldown_deferrals: 0,
+            last_resort_dispatches: 0,
+        });
+        mc.record_sync_inbound_request();
+        let snap2 = mc.snapshot(1);
+        assert_eq!(snap2.connected_peers, 1);
+        assert_eq!(snap2.sync_state, "complete");
+        assert_eq!(snap2.sync_outstanding_ranges, 0);
+        assert!(snap2.messages_rejected >= snap1.messages_rejected);
+        assert_eq!(snap2.sync_requests_dispatched, 9);
+        assert_eq!(snap2.sync_inbound_requests, 1);
+        mc.set_sync_liveness(SyncLivenessMetrics {
+            requests_dispatched: 11,
+            responses_received: 10,
+            transport_failures: 1,
+            ranges_requeued: 1,
+            peer_rotations: 0,
+            cooldown_deferrals: 0,
+            last_resort_dispatches: 0,
+        });
+        let snap3 = mc.snapshot(1);
+        assert_eq!(snap3.sync_requests_dispatched, 11);
+        assert_eq!(snap3.sync_responses_received, 10);
+        assert_eq!(snap3.sync_inbound_requests, 1);
+    }
+}
