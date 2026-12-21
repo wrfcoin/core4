@@ -140,4 +140,36 @@ mod tests {
         assert_eq!(h1, h2);
         assert_eq!(h1.len(), 64);
     }
+
+    #[test]
+    fn permuted_and_duplicate_output_variables_match_and_changed_output_differs() {
+        let spec = sample_spec();
+        let mut out_a = sample_output();
+        out_a.variables = vec![
+            "wind_v".to_string(),
+            "temperature".to_string(),
+            "temperature".to_string(),
+            "pressure".to_string(),
+        ];
+        let mut out_b = sample_output();
+        out_b.variables = vec![
+            "pressure".to_string(),
+            "wind_v".to_string(),
+            "temperature".to_string(),
+        ];
+        let mut out_changed = out_b.clone();
+        out_changed.output_hash = "d".repeat(64);
+
+        let mut m_a = build_forecast_manifest(&spec, &out_a, &"b".repeat(64));
+        let mut m_b = build_forecast_manifest(&spec, &out_b, &"b".repeat(64));
+        let mut m_c = build_forecast_manifest(&spec, &out_changed, &"b".repeat(64));
+        m_a.produced_at = 1_700_000_000;
+        m_b.produced_at = 1_700_000_000;
+        m_c.produced_at = 1_700_000_000;
+
+        assert_eq!(m_a.output_variables, m_b.output_variables);
+        assert_eq!(m_a.input_variables, m_b.input_variables);
+        assert_eq!(m_a.manifest_digest(), m_b.manifest_digest());
+        assert_ne!(m_a.manifest_digest(), m_c.manifest_digest());
+    }
 }

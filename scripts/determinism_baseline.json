@@ -2,10 +2,10 @@
   "version": 2,
   "generated_by": "scripts/check_determinism.py --update-baseline",
   "totals": {
-    "fingerprints": 1767,
-    "occurrences": 2040
+    "fingerprints": 1765,
+    "occurrences": 2037
   },
-  "digest": "sha256:5d86a5acfadf1f848422b1ebe4ec91fe0c77f66dd8f7580bf0664b8901e675d7",
+  "digest": "sha256:e4ff870f775dacbf5b1fd144dfac14c14925ea7baa0ae73d5fbc30cbe8a68309",
   "authorizations": [
     {
       "bootstrap_fingerprints": 1876,
@@ -1514,8 +1514,6 @@
     "shared-protocol/src/governance/voting.rs|unordered-iteration|for holdings in self.nft_holdings.values() {": 1,
     "shared-protocol/src/governance/voting.rs|unordered-iteration|let total = self.balances.values().try_fold(0u64, |acc, &balance| {": 1,
     "shared-protocol/src/governance/voting.rs|unordered-iteration|let total_staked = self.staked.values().try_fold(0u64, |acc, &v| {": 1,
-    "shared-protocol/src/governance/voting.rs|unordered-iteration|self.total_nfts = self.nft_holdings.values().try_fold(0u64, |acc, v| {": 1,
-    "shared-protocol/src/governance/voting.rs|unordered-iteration|self.total_supply = self.balances.values().try_fold(0u64, |acc, &v| {": 2,
     "shared-protocol/src/invariants/registration_audit.rs|readdir-unsorted|let entries = std::fs::read_dir(&dir)": 1,
     "shared-protocol/src/iso20022/messages.rs|float-type|pub value: f64,": 1,
     "shared-protocol/src/iso20022/messages.rs|float-type|value: transaction.outputs.iter().map(|o| o.amount as f64).sum(),": 1,

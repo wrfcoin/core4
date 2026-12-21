@@ -411,9 +411,21 @@ pub fn parse_trust_weights_metadata(
         let (key, value_raw) = item.trim().split_once('=')?;
         let value = value_raw.trim().parse::<f64>().ok()?;
         match key.trim() {
-            "unverified" => unverified = Some(value),
-            "verified_station" => verified = Some(value),
-            "trusted_provider" => trusted = Some(value),
+            "unverified" => {
+                if unverified.replace(value).is_some() {
+                    return None;
+                }
+            },
+            "verified_station" => {
+                if verified.replace(value).is_some() {
+                    return None;
+                }
+            },
+            "trusted_provider" => {
+                if trusted.replace(value).is_some() {
+                    return None;
+                }
+            },
             _ => {},
         }
     }
@@ -447,9 +459,16 @@ fn parse_quality_reward_segment(segment: &str) -> Option<(String, f64)> {
     let trimmed = segment.trim();
     let (band, rest) = trimmed.split_once('(')?;
     let mut reward = None;
+    let mut reward_seen = false;
+    // Preserve the legacy treatment of unrecognized extension bands.
+    let required = matches!(band.trim(), "borderline" | "warning" | "low");
     for part in rest.trim_end_matches(')').split(',') {
         let (k, v) = part.trim().split_once('=')?;
         if k.trim() == "reward" {
+            if required && reward_seen {
+                return None;
+            }
+            reward_seen = true;
             reward = v.trim().parse::<f64>().ok();
         }
     }
@@ -467,11 +486,14 @@ pub fn parse_quality_reward_multipliers_metadata(raw: &str) -> Option<QualityRew
             format!("{segment})")
         };
         let (band, reward) = parse_quality_reward_segment(&normalized)?;
-        match band.as_str() {
-            "borderline" => borderline = Some(reward),
-            "warning" => warning = Some(reward),
-            "low" => low = Some(reward),
-            _ => {},
+        let target = match band.as_str() {
+            "borderline" => &mut borderline,
+            "warning" => &mut warning,
+            "low" => &mut low,
+            _ => continue,
+        };
+        if !reward.is_finite() || target.replace(reward).is_some() {
+            return None;
         }
     }
 
@@ -1273,4 +1295,140 @@ pub async fn get_trust_reward_impact_summary(
             &default_quality_multipliers,
         ),
     })
+}
+
+#[cfg(test)]
+mod trust_weights_tests {
+    use super::parse_trust_weights_metadata;
+
+    #[test]
+    fn parse_trust_weights_rejects_duplicate_keys_and_preserves_valid_and_unknown() {
+        let valid = parse_trust_weights_metadata(
+            " unverified = 0.2 , verified_station = 0.6 , trusted_provider = 1.0 ",
+        )
+        .expect("valid metadata with whitespace");
+        assert_eq!(valid.unverified_weight, 0.2);
+        assert_eq!(valid.verified_station_weight, 0.6);
+        assert_eq!(valid.trusted_provider_weight, 1.0);
+
+        // Existing unknown-field policy preserved.
+        assert!(
+            parse_trust_weights_metadata(
+                "unverified=0.2,extra=9.9,verified_station=0.6,trusted_provider=1.0"
+            )
+            .is_some()
+        );
+
+        // Duplicate required keys MUST be refused.
+        for dup in [
+            "unverified=0.2,unverified=0.3,verified_station=0.6,trusted_provider=1.0",
+            "unverified=0.2, verified_station = 0.6 , verified_station=0.7,trusted_provider=1.0",
+            "unverified=0.2,verified_station=0.6,trusted_provider=0.8,trusted_provider=1.0",
+        ] {
+            assert!(
+                parse_trust_weights_metadata(dup).is_none(),
+                "expected duplicate key rejection for {dup:?}"
+            );
+        }
+
+        // Ordering and finite bounds still enforced.
+        assert!(
+            parse_trust_weights_metadata(
+                "unverified=0.7,verified_station=0.6,trusted_provider=1.0"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_trust_weights_metadata(
+                "unverified=NaN,verified_station=0.6,trusted_provider=1.0"
+            )
+            .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod quality_reward_multipliers_tests {
+    use super::{
+        build_trust_reward_cache_entry, collect_trust_reward_impact_points,
+        parse_quality_reward_multipliers_metadata,
+    };
+    use wrfcoin_native_chain::blockchain::{block::Block, chain::Blockchain};
+    use wrfcoin_native_chain::crypto::hash::Hash;
+
+    #[test]
+    fn parser_rejects_non_finite_and_duplicate_fields_or_bands() {
+        let valid = parse_quality_reward_multipliers_metadata(
+            "borderline(min=0.7,reward=0.8),warning(min=0.5,reward=0.5),low(max=0.5,reward=0.1)",
+        )
+        .expect("valid metadata");
+        assert_eq!(valid.high, 1.0);
+        assert_eq!(valid.borderline, 0.8);
+        assert_eq!(valid.warning_only, 0.5);
+        assert_eq!(valid.low, 0.1);
+
+        // Unknown band / extra field stays tolerated even if non-finite or repeated.
+        let with_unknown = parse_quality_reward_multipliers_metadata(
+            "borderline(extra=1,reward=0.8),warning(reward=0.5),low(reward=0.1),future(reward=NaN,reward=inf)"
+        )
+        .expect("unknown band must stay ignored");
+        assert_eq!(
+            (with_unknown.high, with_unknown.borderline, with_unknown.warning_only, with_unknown.low),
+            (1.0, 0.8, 0.5, 0.1)
+        );
+
+        // Non-finite values rejected.
+        for bad in [
+            "borderline(reward=NaN),warning(reward=0.5),low(reward=0.1)",
+            "borderline(reward=inf),warning(reward=0.5),low(reward=0.1)",
+            "borderline(reward=0.8),warning(reward=-inf),low(reward=0.1)",
+            "borderline(reward=0.8),warning(reward=0.5),low(reward=NaN)",
+        ] {
+            assert!(parse_quality_reward_multipliers_metadata(bad).is_none(), "{bad}");
+        }
+
+        // Duplicate reward fields or duplicate required bands rejected.
+        for dup in [
+            "borderline(reward=0.8,reward=0.9),warning(reward=0.5),low(reward=0.1)",
+            "borderline(reward=0.8),borderline(reward=0.9),warning(reward=0.5),low(reward=0.1)",
+            "borderline(reward=0.8),warning(reward=0.5),warning(reward=0.4),low(reward=0.1)",
+            "borderline(reward=0.8),warning(reward=0.5),low(reward=0.1),low(reward=0.0)",
+        ] {
+            assert!(parse_quality_reward_multipliers_metadata(dup).is_none(), "{dup}");
+        }
+    }
+
+    #[test]
+    fn missing_metadata_is_distinct_from_explicit_zero_in_report_callers() {
+        let mut chain = Blockchain::with_capacity(16);
+        let mut missing_block = Block::new(1, Hash::default(), vec![], 1, 1);
+        missing_block
+            .metadata
+            .insert("rewards_minted_count".to_string(), "1".to_string());
+        missing_block.set_hash(Hash::from_bytes([1u8; 32]));
+        let missing_entry = build_trust_reward_cache_entry(&missing_block);
+        assert!(missing_entry.quality_multipliers.is_none());
+        chain.add_block(missing_block).expect("add missing_block");
+
+        let mut zero_block = Block::new(1, chain.tip, vec![], 1, 2);
+        zero_block
+            .metadata
+            .insert("rewards_minted_count".to_string(), "1".to_string());
+        zero_block.metadata.insert(
+            "rewards_quality_multipliers".to_string(),
+            "borderline(reward=0.0),warning(reward=0.0),low(reward=0.0)".to_string(),
+        );
+        zero_block.set_hash(Hash::from_bytes([2u8; 32]));
+        let zero_entry = build_trust_reward_cache_entry(&zero_block);
+        assert_eq!(zero_entry.quality_multipliers, Some([1.0, 0.0, 0.0, 0.0]));
+        chain.add_block(zero_block).expect("add zero_block");
+
+        let points = collect_trust_reward_impact_points(&chain, Some(1), Some(2), false);
+        assert_eq!(points.len(), 2);
+        let p_missing = points.iter().find(|p| p.block_height == 1).expect("height 1");
+        let p_zero = points.iter().find(|p| p.block_height == 2).expect("height 2");
+        assert!(p_missing.quality_reward_multipliers.is_none());
+        let q_zero = p_zero.quality_reward_multipliers.as_ref().expect("explicit zero present");
+        assert_eq!((q_zero.high, q_zero.borderline, q_zero.warning_only, q_zero.low), (1.0, 0.0, 0.0, 0.0));
+    }
 }

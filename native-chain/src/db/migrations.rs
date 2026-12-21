@@ -81,6 +81,8 @@ pub enum MigrationError {
     },
     #[error("schema version record in database is invalid (expected 8 bytes, got {actual})")]
     CorruptVersion { actual: usize },
+    #[error("schema version {value} in database is not representable as a supported u32 version")]
+    UnsupportedVersion { value: u64 },
 }
 
 // ---------------------------------------------------------------------------
@@ -312,12 +314,14 @@ fn decode_version(bytes: &[u8]) -> Result<u32, MigrationError> {
     match bytes.len() {
         4 => Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
         8 => {
-            // Legacy 8-byte encoding — safely truncate (version will never exceed u32::MAX).
+            // Legacy 8-byte encoding. A value above u32::MAX is not a version this
+            // runner can represent; refuse it instead of narrowing it to an
+            // earlier schema.
             let v = u64::from_le_bytes([
                 bytes[0], bytes[1], bytes[2], bytes[3],
                 bytes[4], bytes[5], bytes[6], bytes[7],
             ]);
-            Ok(v as u32)
+            u32::try_from(v).map_err(|_| MigrationError::UnsupportedVersion { value: v })
         }
         actual => Err(MigrationError::CorruptVersion { actual }),
     }
@@ -427,5 +431,113 @@ mod tests {
         runner1.register(Migration::new(2, "step-two", |_txn| Ok(())));
         let v = runner1.run().unwrap();
         assert_eq!(v, 2);
+    }
+
+    // ---- legacy 8-byte schema version narrowing ----
+
+    #[test]
+    fn decode_version_accepts_both_widths_at_bounds() {
+        assert_eq!(decode_version(&0u32.to_le_bytes()).unwrap(), 0);
+        assert_eq!(decode_version(&u32::MAX.to_le_bytes()).unwrap(), u32::MAX);
+        assert_eq!(decode_version(&0u64.to_le_bytes()).unwrap(), 0);
+        assert_eq!(
+            decode_version(&u64::from(u32::MAX).to_le_bytes()).unwrap(),
+            u32::MAX
+        );
+    }
+
+    #[test]
+    fn decode_version_rejects_unrepresentable_legacy_value() {
+        for v in [(1u64 << 32) | 1, 1u64 << 32, u64::MAX] {
+            let err = decode_version(&v.to_le_bytes()).unwrap_err();
+            assert!(
+                matches!(err, MigrationError::UnsupportedVersion { value } if value == v),
+                "value {v:#x} must be refused as unsupported, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_version_malformed_lengths_stay_corrupt() {
+        for len in [0usize, 1, 3, 5, 7, 9, 16] {
+            let err = decode_version(&vec![0u8; len]).unwrap_err();
+            assert!(
+                matches!(err, MigrationError::CorruptVersion { actual } if actual == len),
+                "length {len} must be CorruptVersion, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn high_legacy_version_refuses_run_and_rollback_without_changes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let db = in_memory_db();
+        let high: u64 = (1u64 << 32) | 1; // would narrow to 1
+        let raw = high.to_le_bytes();
+        {
+            let txn = db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(MIGRATIONS_TABLE).unwrap();
+                t.insert(SCHEMA_VERSION_KEY, raw.as_slice()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        let (r1, r2) = (ran.clone(), ran.clone());
+        let mut runner = MigrationRunner::new(db);
+        runner.register(
+            Migration::new(1, "m1", move |_t| {
+                r1.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .with_down(move |_t| {
+                r2.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+        runner.register(Migration::new(2, "m2", |_t| Ok(())));
+
+        assert!(matches!(
+            runner.current_version(),
+            Err(MigrationError::UnsupportedVersion { .. })
+        ));
+        assert!(matches!(
+            runner.run(),
+            Err(MigrationError::UnsupportedVersion { .. })
+        ));
+        assert!(matches!(
+            runner.rollback(),
+            Err(MigrationError::UnsupportedVersion { .. })
+        ));
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "no up/down closure may run");
+
+        let rd = runner.db.begin_read().unwrap();
+        let t = rd.open_table(MIGRATIONS_TABLE).unwrap();
+        assert_eq!(
+            t.get(SCHEMA_VERSION_KEY).unwrap().unwrap().value(),
+            raw.as_slice(),
+            "stored version bytes must be unchanged"
+        );
+    }
+
+    #[test]
+    fn valid_legacy_eight_byte_version_still_runs() {
+        let db = in_memory_db();
+        {
+            let txn = db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(MIGRATIONS_TABLE).unwrap();
+                t.insert(SCHEMA_VERSION_KEY, 1u64.to_le_bytes().as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let mut runner = MigrationRunner::new(db);
+        runner.register(Migration::new(1, "m1", |_t| Ok(())));
+        runner.register(Migration::new(2, "m2", |_t| Ok(())));
+        assert_eq!(runner.run().unwrap(), 2);
     }
 }

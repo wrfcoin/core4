@@ -157,6 +157,27 @@ mod tests {
     }
 
     #[test]
+    fn wind_direction_boundaries_and_missing_vs_out_of_range() {
+        for (dir, ok) in [(0.0, true), (359.99, true), (360.0, false), (-0.1, false)] {
+            let obs = EnvironmentalWeatherMeasurements {
+                wind_direction_deg: Some(dir),
+                ..Default::default()
+            };
+            assert_eq!(obs.is_physically_plausible(), ok, "dir={dir}");
+        }
+        let missing = EnvironmentalWeatherMeasurements {
+            pressure_hpa: None,
+            ..Default::default()
+        };
+        assert!(missing.is_physically_plausible());
+        let out_of_range = EnvironmentalWeatherMeasurements {
+            pressure_hpa: Some(0.0),
+            ..Default::default()
+        };
+        assert!(!out_of_range.is_physically_plausible());
+    }
+
+    #[test]
     fn partial_observation() {
         let obs = EnvironmentalWeatherMeasurements {
             temperature_c: Some(20.0),
