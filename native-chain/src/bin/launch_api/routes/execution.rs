@@ -126,11 +126,33 @@ pub(crate) async fn charge_execution_quota(
     token_key: &str,
     now_ms: i64,
 ) -> Result<InFlightGuard, ExecutionQuotaDenied> {
+    charge_execution_quota_with_cap(
+        quotas,
+        config,
+        token_key,
+        now_ms,
+        EXECUTION_QUOTA_MAX_TRACKED_TOKENS,
+    )
+    .await
+}
+
+async fn charge_execution_quota_with_cap(
+    quotas: &Arc<RwLock<FxHashMap<String, ExecutionQuotaBucket>>>,
+    config: &ExecutionQuotaConfig,
+    token_key: &str,
+    now_ms: i64,
+    max_tracked_tokens: usize,
+) -> Result<InFlightGuard, ExecutionQuotaDenied> {
     let mut map = quotas.write().await;
 
-    // Capacity sweep: drop idle buckets before inserting a new one.
-    if map.len() > EXECUTION_QUOTA_MAX_TRACKED_TOKENS {
-        map.retain(|_k, b| !b.is_idle_after_prune(now_ms, config.window_ms));
+    // Enforce hard capacity on NEW identities while keeping existing identities usable.
+    if !map.contains_key(token_key) {
+        if map.len() >= max_tracked_tokens {
+            map.retain(|_k, b| !b.is_idle_after_prune(now_ms, config.window_ms));
+        }
+        if map.len() >= max_tracked_tokens {
+            return Err(ExecutionQuotaDenied::ConcurrencyExceeded);
+        }
     }
 
     let bucket = map
@@ -213,6 +235,24 @@ pub async fn submit_run(
     //    present before we touch the quota.
     if let Err(resp) = require_role(&req, &state, ApiRole::Contributor) {
         return resp;
+    }
+
+    // 1b. Reject unsupported work before quota, model lookup, date arithmetic,
+    //     allocation or any job launch: horizon outside the manifest contract
+    //     (1..=720 h) or an unrepresentable explicit forecast_hours entry.
+    {
+        let limits_spec = ModelRunSpec {
+            run_id: String::new(),
+            model_id: request.model_id.clone(),
+            region: request.region.clone(),
+            horizon_hours: request.horizon_hours,
+            resource_limits: ResourceLimits::default(),
+            params: request.params.clone().unwrap_or(serde_json::json!({})),
+        };
+        if let Err(e) = wrfcoin_execution_engine::models::wrf_common::validate_run_limits(&limits_spec)
+        {
+            return envelope_error(&req, StatusCode::BAD_REQUEST, "BAD_REQUEST", e.to_string());
+        }
     }
 
     let token_key = match bearer_token_from_request(&req) {
@@ -628,5 +668,44 @@ mod tests {
         // bucket reports idle — eligible for eviction from the map.
         let future = now + window + 1;
         assert!(bucket.is_idle_after_prune(future, window));
+    }
+
+    #[tokio::test]
+    async fn quota_capacity_denies_new_identity_when_full_and_keeps_existing_usable() {
+        let quotas = fresh_quota_map();
+        let config = tight_config();
+        let now = 5_000_000i64;
+
+        let g1 = charge_execution_quota_with_cap(&quotas, &config, "id-1", now, 2)
+            .await
+            .unwrap();
+        let g2 = charge_execution_quota_with_cap(&quotas, &config, "id-2", now, 2)
+            .await
+            .unwrap();
+        std::mem::forget(g1);
+        std::mem::forget(g2);
+
+        // Table is full with active buckets: new identity denied before allocation.
+        let err = charge_execution_quota_with_cap(&quotas, &config, "id-3", now, 2)
+            .await
+            .unwrap_err();
+        assert_eq!(err, ExecutionQuotaDenied::ConcurrencyExceeded);
+        assert_eq!(quotas.read().await.len(), 2);
+
+        // Existing identity remains usable while still within its own limits.
+        let g1b = charge_execution_quota_with_cap(&quotas, &config, "id-1", now, 2)
+            .await
+            .unwrap();
+        std::mem::forget(g1b);
+
+        // Releasing id-2 and advancing past window lets idle sweep make room for id-3.
+        release(&quotas, "id-2").await;
+        let later = now + config.window_ms + 1;
+        let g3 = charge_execution_quota_with_cap(&quotas, &config, "id-3", later, 2)
+            .await
+            .unwrap();
+        std::mem::forget(g3);
+        assert!(quotas.read().await.contains_key("id-3"));
+        assert!(!quotas.read().await.contains_key("id-2"));
     }
 }

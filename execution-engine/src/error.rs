@@ -4,6 +4,8 @@ use thiserror::Error;
 pub enum ExecutionError {
     #[error("Docker error: {0}")]
     Docker(String),
+    #[error("invalid run specification: {0}")]
+    InvalidSpec(String),
     #[error("model error: {0}")]
     Model(String),
     #[error("I/O error: {0}")]
