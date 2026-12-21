@@ -1335,6 +1335,10 @@
     {
       "package": "wrfcoin-forecast-score",
       "target": "airport_profile"
+    },
+    {
+      "package": "wrfcoin-forecast-score",
+      "target": "batch_cli"
     }
   ],
   "external_coverage": [
