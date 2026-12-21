@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 /// Returns 0.0 if there are no observed events (hits + misses = 0).
 #[inline]
 pub fn pod(hits: u64, misses: u64) -> f64 {
-    let denom = hits + misses;
+    let denom = u128::from(hits) + u128::from(misses);
     if denom == 0 {
         return 0.0;
     }
@@ -27,7 +27,7 @@ pub fn pod(hits: u64, misses: u64) -> f64 {
 /// Returns 0.0 if there are no forecast events (hits + false_alarms = 0).
 #[inline]
 pub fn far(hits: u64, false_alarms: u64) -> f64 {
-    let denom = hits + false_alarms;
+    let denom = u128::from(hits) + u128::from(false_alarms);
     if denom == 0 {
         return 0.0;
     }
@@ -41,7 +41,7 @@ pub fn far(hits: u64, false_alarms: u64) -> f64 {
 /// Returns 0.0 if there are no events (all three = 0).
 #[inline]
 pub fn csi(hits: u64, misses: u64, false_alarms: u64) -> f64 {
-    let denom = hits + misses + false_alarms;
+    let denom = u128::from(hits) + u128::from(misses) + u128::from(false_alarms);
     if denom == 0 {
         return 0.0;
     }
@@ -322,5 +322,12 @@ mod tests {
         assert!((scores.pod - 0.5).abs() < 1e-10);
         assert!((scores.far - 0.5).abs() < 1e-10);
         assert!((scores.csi - 1.0 / 3.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn full_u64_counts_do_not_overflow_denominators() {
+        assert!((pod(u64::MAX, u64::MAX) - 0.5).abs() < 1e-12);
+        assert!((far(u64::MAX, u64::MAX) - 0.5).abs() < 1e-12);
+        assert!((csi(u64::MAX, u64::MAX, u64::MAX) - (1.0 / 3.0)).abs() < 1e-12);
     }
 }
