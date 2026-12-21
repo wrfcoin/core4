@@ -35,6 +35,7 @@ use wrfcoin_da::{
     SamplingConfig, SyncError,
 };
 use wrfcoin_shared_protocol::blockchain::light_header::LightHeader;
+use wrfcoin_shared_protocol::consensus::producer_authority::resolve_authorized_producers_at;
 use wrfcoin_shared_protocol::consensus::producer_set::{ProducerMember, ProducerSetChange};
 use wrfcoin_shared_protocol::crypto::chain_binding::ChainIdentity;
 use wrfcoin_shared_protocol::crypto::hash::Hash;
@@ -446,13 +447,18 @@ enum CheckpointError {
     Corrupt(String),
     /// Older than the operator's trust anchor.
     Stale { checkpoint: u64, trust: u64 },
+    /// Same height as the operator's trust anchor, but disagrees on hash or
+    /// effective producer set.
+    ConflictingAnchor { height: u64, detail: String },
 }
 
 impl CheckpointError {
     fn exit_code(&self) -> i32 {
         match self {
             CheckpointError::Io(_) => 66,
-            CheckpointError::Corrupt(_) | CheckpointError::Stale { .. } => 65,
+            CheckpointError::Corrupt(_)
+            | CheckpointError::Stale { .. }
+            | CheckpointError::ConflictingAnchor { .. } => 65,
         }
     }
 }
@@ -465,6 +471,10 @@ impl std::fmt::Display for CheckpointError {
             CheckpointError::Stale { checkpoint, trust } => write!(
                 f,
                 "checkpoint height {checkpoint} is older than the trust file height {trust}; refusing to restart from it"
+            ),
+            CheckpointError::ConflictingAnchor { height, detail } => write!(
+                f,
+                "checkpoint height {height} conflicts with the trust file anchor ({detail}); refusing to restart from it"
             ),
         }
     }
@@ -481,9 +491,12 @@ fn load_checkpoint_file(path: &std::path::Path) -> Result<Option<LightCheckpoint
     }
 }
 
-/// Refuse a checkpoint older than the trust file, when a trust file is
-/// readable. A missing or unparsable trust file does not block a restart
-/// (the trust file is not otherwise needed once a checkpoint exists).
+/// Refuse a checkpoint older than the trust file, or one at the same height
+/// that disagrees with a structurally valid trust file on block hash,
+/// effective producer set at `cp.height`, or scheduled future producer-set
+/// changes (`effective_height > cp.height`). A missing, unparsable, or
+/// structurally invalid trust file does not block a restart when a checkpoint
+/// already exists.
 fn check_not_stale(cp: &LightCheckpoint, trust_path: &str) -> Result<(), CheckpointError> {
     let Ok(raw) = std::fs::read_to_string(trust_path) else {
         return Ok(());
@@ -496,6 +509,67 @@ fn check_not_stale(cp: &LightCheckpoint, trust_path: &str) -> Result<(), Checkpo
             checkpoint: cp.height,
             trust: trust.height,
         });
+    }
+    if cp.height == trust.height {
+        let Ok(trust_cp) = trust.into_checkpoint() else {
+            return Ok(());
+        };
+        if trust_cp.producer_history.is_empty() {
+            return Ok(());
+        }
+        // Validate structural history before comparing; note that a valid
+        // history whose first change is effective at H+1 still anchors the
+        // block hash at H and constrains the upcoming height H+1.
+        let Ok(mut trust_effective) =
+            resolve_authorized_producers_at(&trust_cp.producer_history, trust_cp.height)
+        else {
+            return Ok(());
+        };
+        if cp.hash.as_bytes() != trust_cp.hash.as_bytes() {
+            return Err(CheckpointError::ConflictingAnchor {
+                height: cp.height,
+                detail: format!(
+                    "hash mismatch: checkpoint {} != trust {}",
+                    cp.hash.to_hex(),
+                    trust_cp.hash.to_hex()
+                ),
+            });
+        }
+        let mut cp_effective =
+            resolve_authorized_producers_at(&cp.producer_history, cp.height).map_err(|e| {
+                CheckpointError::ConflictingAnchor {
+                    height: cp.height,
+                    detail: format!("checkpoint producer history invalid: {e}"),
+                }
+            })?;
+        // Canonical member equality ignores slice ordering (matches ProducerSetChange::canonical_members).
+        cp_effective.sort_by(|a, b| a.producer_id.cmp(&b.producer_id));
+        trust_effective.sort_by(|a, b| a.producer_id.cmp(&b.producer_id));
+        if cp_effective != trust_effective {
+            return Err(CheckpointError::ConflictingAnchor {
+                height: cp.height,
+                detail: "effective producer set mismatch".to_string(),
+            });
+        }
+        // Also compare scheduled future producer-set authority (effective_height > H),
+        // because LightClient validates H+1 next.
+        let canonical_future = |history: &[ProducerSetChange]| -> Vec<(u64, Vec<ProducerMember>)> {
+            history
+                .iter()
+                .filter(|c| c.effective_height > cp.height)
+                .map(|c| {
+                    let mut members = c.members.clone();
+                    members.sort_by(|a, b| a.producer_id.cmp(&b.producer_id));
+                    (c.effective_height, members)
+                })
+                .collect()
+        };
+        if canonical_future(&cp.producer_history) != canonical_future(&trust_cp.producer_history) {
+            return Err(CheckpointError::ConflictingAnchor {
+                height: cp.height,
+                detail: "scheduled future producer set mismatch".to_string(),
+            });
+        }
     }
     Ok(())
 }
@@ -721,6 +795,200 @@ mod checkpoint_tests {
         assert!(check_not_stale(&cp(101), &t).is_ok());
         // no trust file: restart is not blocked
         assert!(check_not_stale(&cp(1), &d.join("absent.json").to_string_lossy()).is_ok());
+    }
+
+    fn member_json(id: &str, byte: u8, payout_byte: u8) -> (ProducerMember, serde_json::Value) {
+        use wrfcoin_shared_protocol::common::types::Address;
+        use wrfcoin_shared_protocol::crypto::signature::{PrivateKey, PublicKey};
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(u64::from(byte));
+        let sk = PrivateKey::generate(&mut rng);
+        let pk = PublicKey::from_private_key(&sk);
+        let key: [u8; 32] = pk.as_bytes().try_into().unwrap();
+        let addr = Address([payout_byte; 20]).to_string();
+        let m = ProducerMember {
+            producer_id: id.to_string(),
+            payout_address: addr.clone(),
+            public_key: key,
+        };
+        let j = serde_json::json!({
+            "producer_id": id,
+            "payout_address": addr,
+            "public_key_hex": hex::encode(key),
+        });
+        (m, j)
+    }
+
+    fn write_trust(
+        path: &std::path::Path,
+        height: u64,
+        hash: [u8; 32],
+        history: serde_json::Value,
+    ) {
+        let doc = serde_json::json!({
+            "height": height,
+            "hash_hex": hex::encode(hash),
+            "producer_history": history,
+        });
+        std::fs::write(path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn equal_height_anchor_accepts_match_and_refuses_hash_conflict_without_touching_files() {
+        let d = dir("equal_height_hash");
+        let ckpt_path = d.join("ckpt.json");
+        let trust_path = d.join("trust.json");
+        let (ma, ja) = member_json("alpha", 1, 0x11);
+        let cp_anchor = LightCheckpoint {
+            height: 100,
+            hash: Hash::from_bytes([0xaa; 32]),
+            producer_history: vec![ProducerSetChange::new(0, 0, vec![ma])],
+        };
+        save_checkpoint_atomic(&ckpt_path, &cp_anchor).unwrap();
+        write_trust(
+            &trust_path,
+            100,
+            [0xaa; 32],
+            serde_json::json!([{ "epoch": 0, "effective_height": 0, "members": [ja] }]),
+        );
+        let t = trust_path.to_string_lossy().into_owned();
+        assert!(check_not_stale(&cp_anchor, &t).is_ok());
+
+        // Now write a conflicting hash at the exact same height.
+        write_trust(
+            &trust_path,
+            100,
+            [0xbb; 32],
+            serde_json::json!([{ "epoch": 0, "effective_height": 0, "members": [ja] }]),
+        );
+        let ckpt_before = std::fs::read(&ckpt_path).unwrap();
+        let trust_before = std::fs::read(&trust_path).unwrap();
+        let err = check_not_stale(&cp_anchor, &t).unwrap_err();
+        assert!(matches!(err, CheckpointError::ConflictingAnchor { height: 100, .. }));
+        assert_eq!(err.exit_code(), 65);
+        assert_eq!(std::fs::read(&ckpt_path).unwrap(), ckpt_before);
+        assert_eq!(std::fs::read(&trust_path).unwrap(), trust_before);
+    }
+
+    #[test]
+    fn equal_height_anchor_compares_effective_producer_set_and_canonical_order() {
+        let d = dir("equal_height_producers");
+        let trust_path = d.join("trust.json");
+        let t = trust_path.to_string_lossy().into_owned();
+        let (ma, ja) = member_json("alpha", 1, 0x11);
+        let (mb, jb) = member_json("beta", 2, 0x22);
+        let (_mc, jc) = member_json("gamma", 3, 0x33);
+
+        // Rotation boundary: epoch 0 active before height 100, epoch 1 active at/after height 100.
+        let cp_at_99 = LightCheckpoint {
+            height: 99,
+            hash: Hash::from_bytes([0xaa; 32]),
+            producer_history: vec![
+                ProducerSetChange::new(0, 0, vec![ma.clone()]),
+                ProducerSetChange::new(1, 100, vec![mb.clone()]),
+            ],
+        };
+        let cp_at_100 = LightCheckpoint {
+            height: 100,
+            hash: Hash::from_bytes([0xaa; 32]),
+            producer_history: vec![
+                ProducerSetChange::new(0, 0, vec![ma.clone()]),
+                ProducerSetChange::new(1, 100, vec![mb.clone()]),
+            ],
+        };
+        // At 99, effective set is [alpha] AND scheduled future rotation at 100 is [beta].
+        // Trust omitting the scheduled rotation at 100 must be refused (LightClient validates 100 next).
+        write_trust(
+            &trust_path,
+            99,
+            [0xaa; 32],
+            serde_json::json!([{ "epoch": 0, "effective_height": 0, "members": [ja] }]),
+        );
+        assert!(matches!(
+            check_not_stale(&cp_at_99, &t),
+            Err(CheckpointError::ConflictingAnchor { height: 99, .. })
+        ));
+        // Trust agreeing on both effective [alpha] and scheduled [beta]@100 passes.
+        write_trust(
+            &trust_path,
+            99,
+            [0xaa; 32],
+            serde_json::json!([
+                { "epoch": 0, "effective_height": 0, "members": [ja] },
+                { "epoch": 1, "effective_height": 100, "members": [jb] }
+            ]),
+        );
+        assert!(check_not_stale(&cp_at_99, &t).is_ok());
+        // History first effective at H+1 (100) still enforces hash comparison at H (99).
+        write_trust(
+            &trust_path,
+            99,
+            [0xcc; 32],
+            serde_json::json!([{ "epoch": 1, "effective_height": 100, "members": [jb] }]),
+        );
+        assert!(matches!(
+            check_not_stale(&cp_at_99, &t),
+            Err(CheckpointError::ConflictingAnchor { height: 99, .. })
+        ));
+
+        // At 100, effective set is [beta]; trust claiming [alpha] fails, trust claiming [beta] passes.
+        write_trust(
+            &trust_path,
+            100,
+            [0xaa; 32],
+            serde_json::json!([{ "epoch": 0, "effective_height": 0, "members": [ja] }]),
+        );
+        assert!(matches!(
+            check_not_stale(&cp_at_100, &t),
+            Err(CheckpointError::ConflictingAnchor { height: 100, .. })
+        ));
+        // Equivalent representation: single epoch at height 100 with effective set [beta] matches.
+        write_trust(
+            &trust_path,
+            100,
+            [0xaa; 32],
+            serde_json::json!([{ "epoch": 5, "effective_height": 50, "members": [jb] }]),
+        );
+        assert!(check_not_stale(&cp_at_100, &t).is_ok());
+
+        // Changed member (payout address changed) must fail.
+        let (_, jb_payout_changed) = member_json("beta", 2, 0x99);
+        write_trust(
+            &trust_path,
+            100,
+            [0xaa; 32],
+            serde_json::json!([{ "epoch": 1, "effective_height": 100, "members": [jb_payout_changed] }]),
+        );
+        assert!(matches!(
+            check_not_stale(&cp_at_100, &t),
+            Err(CheckpointError::ConflictingAnchor { height: 100, .. })
+        ));
+
+        // Changed member (different key) must fail.
+        write_trust(
+            &trust_path,
+            100,
+            [0xaa; 32],
+            serde_json::json!([{ "epoch": 1, "effective_height": 100, "members": [jc] }]),
+        );
+        assert!(matches!(
+            check_not_stale(&cp_at_100, &t),
+            Err(CheckpointError::ConflictingAnchor { height: 100, .. })
+        ));
+
+        // Member order equivalence: [alpha, beta] vs [beta, alpha] passes.
+        let cp_two = LightCheckpoint {
+            height: 100,
+            hash: Hash::from_bytes([0xaa; 32]),
+            producer_history: vec![ProducerSetChange::new(0, 0, vec![ma, mb])],
+        };
+        write_trust(
+            &trust_path,
+            100,
+            [0xaa; 32],
+            serde_json::json!([{ "epoch": 0, "effective_height": 0, "members": [jb, ja] }]),
+        );
+        assert!(check_not_stale(&cp_two, &t).is_ok());
     }
 }
 
