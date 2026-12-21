@@ -20,7 +20,11 @@ class TestOptimisticComputeDisputes(unittest.TestCase):
             }
         )
         ledger = DisputeGameLedger(challenge_blocks=10, min_worker_bond=1_000, min_challenger_bond=200)
-        ledger.submit("job-1", "worker-a", root, 1_000, height=100, obs_root=obs_root, tee_attestation_hash="tee-ok")
+        ledger.submit("job-1", "worker-a", root, 1_000, height=100, tee_attestation_hash="tee-ok")
+        # Cannot finalize or challenge before authoritative obs_root is registered!
+        with self.assertRaises(ValueError):
+            ledger.finalize("job-1", height=200, reward=0)
+        ledger.register_authoritative_obs_root("job-1", obs_root, height=100)
         res = ledger.dispute_tile(
             "job-1",
             "troll",
@@ -44,7 +48,8 @@ class TestOptimisticComputeDisputes(unittest.TestCase):
         self.assertEqual(ledger.payouts["worker-a"], 1_100)
 
         # Second honest job settles normally after deadline
-        ledger.submit("job-2", "worker-a", root, 1_000, height=100, obs_root=obs_root)
+        ledger.submit("job-2", "worker-a", root, 1_000, height=100)
+        ledger.register_authoritative_obs_root("job-2", obs_root, height=100)
         with self.assertRaises(ValueError):
             ledger.finalize("job-2", height=110, reward=500)
         ledger.finalize("job-2", height=111, reward=500)
@@ -60,7 +65,8 @@ class TestOptimisticComputeDisputes(unittest.TestCase):
             }
         )
         ledger = DisputeGameLedger(challenge_blocks=10, min_worker_bond=1_000, min_challenger_bond=200)
-        ledger.submit("job-bad", "cheater", root, 1_000, height=100, obs_root=obs_root)
+        ledger.submit("job-bad", "cheater", root, 1_000, height=100)
+        ledger.register_authoritative_obs_root("job-bad", obs_root, height=100)
         # Tampered observation without valid obs_proof must be rejected
         with self.assertRaises(ValueError):
             ledger.dispute_tile(

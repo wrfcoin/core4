@@ -123,8 +123,22 @@ class DisputeGameLedger:
         self.min_worker_bond = min_worker_bond
         self.min_challenger_bond = min_challenger_bond
         self.submissions: Dict[str, ComputeSubmission] = {}
+        self.authoritative_obs_roots: Dict[str, bytes] = {}
         self.burned: int = 0
         self.payouts: Dict[str, int] = {}
+
+    def register_authoritative_obs_root(self, job_id: str, obs_root: bytes, height: int) -> None:
+        """Oracle/consensus-side commitment registration (never controlled by worker)."""
+        if len(obs_root) != 32:
+            raise ValueError("authoritative obs_root must be 32 bytes")
+        if job_id in self.authoritative_obs_roots:
+            raise ValueError(f"authoritative obs_root already registered for {job_id!r}")
+        self.authoritative_obs_roots[job_id] = obs_root
+        sub = self.submissions.get(job_id)
+        if sub is not None and not sub.settled:
+            sub.obs_root = obs_root
+            # Challenge window begins only once authoritative observations are published.
+            sub.challenge_deadline = height + self.challenge_blocks
 
     def submit(
         self,
@@ -133,15 +147,13 @@ class DisputeGameLedger:
         artifact_root: bytes,
         worker_bond: int,
         height: int,
-        obs_root: bytes,
         tee_attestation_hash: Optional[str] = None,
     ) -> ComputeSubmission:
         if job_id in self.submissions:
             raise ValueError(f"duplicate job_id {job_id!r} cannot overwrite active submission")
         if worker_bond < self.min_worker_bond:
             raise ValueError("worker_bond below minimum")
-        if not obs_root or len(obs_root) != 32:
-            raise ValueError("authoritative 32-byte obs_root required for challengeable submission")
+        auth_root = self.authoritative_obs_roots.get(job_id)
         sub = ComputeSubmission(
             job_id=job_id,
             worker=worker,
@@ -149,11 +161,11 @@ class DisputeGameLedger:
             worker_bond=worker_bond,
             submit_height=height,
             challenge_deadline=height + self.challenge_blocks,
-            obs_root=obs_root,
+            obs_root=auth_root,
             tee_attestation_hash=tee_attestation_hash,
         )
         self.submissions[job_id] = sub
-        return sub
+        return dataclasses.replace(sub)
 
     def dispute_tile(
         self,
@@ -172,15 +184,16 @@ class DisputeGameLedger:
         obs_proof: Optional[Sequence[bytes]] = None,
     ) -> str:
         sub = self.submissions[job_id]
+        auth_root = self.authoritative_obs_roots.get(job_id)
         if sub.settled:
             raise ValueError("submission already settled")
+        if auth_root is None or sub.obs_root != auth_root:
+            raise ValueError("authoritative obs_root missing or disagrees with oracle state")
         if height > sub.challenge_deadline:
             raise TimeoutError("challenge window closed")
         if challenger_bond < self.min_challenger_bond:
             raise ValueError("challenger_bond below minimum")
-        if sub.obs_root is None:
-            raise ValueError("missing registered obs_root for job")
-        if obs_proof is None or not verify_obs_leaf(sub.obs_root, tile_id, attested_obs, obs_proof):
+        if obs_proof is None or not verify_obs_leaf(auth_root, tile_id, attested_obs, obs_proof):
             raise ValueError("observation merkle proof invalid")
         if not verify_tile_leaf(sub.artifact_root, tile_id, p10, p50, p90, claimed_crps, proof):
             raise ValueError("tile merkle proof invalid")
@@ -205,10 +218,11 @@ class DisputeGameLedger:
 
     def finalize(self, job_id: str, height: int, reward: int) -> None:
         sub = self.submissions[job_id]
+        auth_root = self.authoritative_obs_roots.get(job_id)
         if sub.settled:
             raise ValueError("already settled")
-        if sub.obs_root is None:
-            raise ValueError("cannot finalize submission without authoritative obs_root")
+        if auth_root is None or sub.obs_root != auth_root:
+            raise ValueError("cannot finalize submission without matching authoritative obs_root")
         if height <= sub.challenge_deadline:
             raise ValueError("challenge window still open")
         sub.settled = True

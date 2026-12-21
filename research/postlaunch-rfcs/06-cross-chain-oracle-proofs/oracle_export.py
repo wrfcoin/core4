@@ -188,20 +188,33 @@ class ExternalChainOracleVerifier:
         self.committee = dict(committee)
         self.epoch = epoch
         self.last_finalized_height = last_finalized_height
+        self.committee_history: List[tuple[int, int, Dict[str, str]]] = [
+            (epoch, last_finalized_height, dict(committee))
+        ]
         self.max_age_secs = max_age_secs
         self.consumed: Set[str] = set()
+
+    def _committee_for_height(self, height: int) -> tuple[int, Dict[str, str]]:
+        chosen_epoch, _, chosen_comm = self.committee_history[0]
+        for ep, start_h, comm in self.committee_history[1:]:
+            if start_h <= height:
+                chosen_epoch, chosen_comm = ep, comm
+            else:
+                break
+        return chosen_epoch, chosen_comm
 
     def advance_epoch(self, header: FinalizedHeader, next_committee: Dict[str, str]) -> None:
         if not next_committee or len(set(next_committee.values())) != len(next_committee):
             raise ValueError("next_committee must be non-empty with unique keys")
-        if header.height < self.last_finalized_height:
-            raise ValueError("non-monotonic epoch transition header height")
+        if header.height <= self.last_finalized_height:
+            raise ValueError("epoch transition header height must strictly advance")
         verify_finalized_header(header, self.expected_chain_id, self.epoch, self.committee)
         if not hmac.compare_digest(committee_hash(next_committee), header.next_committee_hash):
             raise ValueError("next committee does not match header.next_committee_hash")
         self.committee = dict(next_committee)
         self.epoch += 1
         self.last_finalized_height = header.height
+        self.committee_history.append((self.epoch, header.height + 1, dict(next_committee)))
 
     def verify_and_consume(
         self,
@@ -218,15 +231,16 @@ class ExternalChainOracleVerifier:
 
         if bundle.header is None:
             raise ValueError("missing finalized header")
-        verify_finalized_header(bundle.header, self.expected_chain_id, self.epoch, self.committee)
+        expected_epoch, expected_comm = self._committee_for_height(bundle.height)
+        verify_finalized_header(bundle.header, self.expected_chain_id, expected_epoch, expected_comm)
         if bundle.header.height != bundle.height or bundle.header.state_root != bundle.state_root:
             raise ValueError("bundle does not match finalized header height/state_root")
 
-        need = (2 * len(self.committee)) // 3 + 1
+        need = (2 * len(expected_comm)) // 3 + 1
         digest = bytes.fromhex(bundle.replay_id())
         valid = 0
         for vid, sig in bundle.quorum_sigs.items():
-            secret = self.committee.get(vid)
+            secret = expected_comm.get(vid)
             if secret is None:
                 continue
             expected = hmac.new(secret.encode("utf-8"), digest, hashlib.sha256).hexdigest()
@@ -248,5 +262,7 @@ class ExternalChainOracleVerifier:
         if "obs_utc" not in data or int(data["obs_utc"]) != bundle.obs_utc:
             raise ValueError("obs_utc missing or does not match proved payload")
 
+        if bundle.height > self.last_finalized_height:
+            self.last_finalized_height = bundle.height
         self.consumed.add(eid)
         return data

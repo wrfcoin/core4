@@ -81,12 +81,15 @@ class TestCrossChainOracleProofs(unittest.TestCase):
     def test_epoch_rotation_and_rejects_stale_epoch_header(self) -> None:
         ver = ExternalChainOracleVerifier("111", self.committee, max_age_secs=3600)
         next_comm = {"v1": "nk1", "v2": "nk2", "v3": "nk3", "v4": "nk4"}
-        handoff = self._make_header(epoch=0, next_committee=next_comm)
+        handoff = self._make_header(height=500, epoch=0, next_committee=next_comm)
         ver.advance_epoch(handoff, next_comm)
         self.assertEqual(ver.epoch, 1)
-        # Old epoch 0 header must be rejected after rotation
+        # Equal-height transition must be rejected (strictly advancing heights).
         with self.assertRaises(ValueError):
-            ver.verify_and_consume(self._make_bundle(epoch=0), now_utc=10_100)
+            ver.advance_epoch(self._make_header(height=500, epoch=1, committee=next_comm), next_comm)
+        # Old epoch 0 header at post-handoff height 501 must be rejected.
+        with self.assertRaises(ValueError):
+            ver.verify_and_consume(self._make_bundle(height=501, epoch=0), now_utc=10_100)
 
     def test_rejects_testnet_spoof_stale_short_quorum_and_tampered_value(self) -> None:
         ver = ExternalChainOracleVerifier("111", self.committee, max_age_secs=3600)
