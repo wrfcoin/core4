@@ -14,6 +14,8 @@
 //! - **P-256 ECDSA** -- secp256r1 verification for WebAuthn passkeys (#2169).
 
 pub mod error;
+/// Domain-separated hybrid KEM (`X25519 + ML-KEM-768`) envelope framing.
+pub mod hybrid_kem;
 pub mod key_image_registry;
 pub mod ml_dsa;
 pub mod mlsag_budget;
