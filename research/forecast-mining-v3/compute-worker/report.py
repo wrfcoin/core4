@@ -223,10 +223,13 @@ def generate_report_html(
 def write_reports(artifact_path: Path, score_json_path: Path, out_dir: Path, *, title: str | None = None) -> tuple[Path, Path]:
     artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
     score_report = json.loads(score_json_path.read_text(encoding="utf-8"))
+    import worker as _worker
+
+    job_id = _worker.validate_path_segment(score_report["job_id"], "job_id")
     out_dir.mkdir(parents=True, exist_ok=True)
     kwargs = {"title": title} if title else {}
-    md_path = out_dir / f"{score_report['job_id']}.report.md"
-    html_path = out_dir / f"{score_report['job_id']}.report.html"
+    md_path = out_dir / f"{job_id}.report.md"
+    html_path = out_dir / f"{job_id}.report.html"
     md_path.write_text(generate_report_markdown(artifact, score_report, **kwargs), encoding="utf-8")
     html_path.write_text(generate_report_html(artifact, score_report, **kwargs), encoding="utf-8")
     return md_path, html_path

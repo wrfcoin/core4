@@ -38,7 +38,8 @@ def split_job_into_tile_shards(parent_job: dict[str, Any], out_dir: Path) -> lis
                 "grid_step_deg": parent_job["region_bounds"]["grid_step_deg"],
             },
         }
-        p = out_dir / f"{shard['job_id']}.json"
+        shard_job_id = worker.validate_path_segment(shard["job_id"], "shard job_id")
+        p = out_dir / f"{shard_job_id}.json"
         p.write_text(json.dumps(shard, sort_keys=True, indent=2), encoding="utf-8")
         paths.append(p)
     return paths

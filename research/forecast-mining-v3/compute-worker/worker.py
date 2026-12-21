@@ -198,6 +198,13 @@ def make_commitment(job_id: str, miner_id: str, salt: str, artifact_bytes: bytes
     return h.hexdigest()
 
 
+def validate_path_segment(value: str, label: str) -> str:
+    """Reject empty, traversal, hidden, or separator-bearing path identifiers."""
+    if not isinstance(value, str) or not value or "/" in value or "\\" in value or ".." in value or value.startswith("."):
+        raise ValueError(f"unsafe {label} path segment: {value!r}")
+    return value
+
+
 def run_job(
     job_path: Path,
     out_dir: Path,
@@ -217,10 +224,8 @@ def run_job(
         if parse_utc(now_utc) >= parse_utc(job["commit_cutoff_utc"]):
             raise ValueError("anti-leak refusal: current time is at or past commit_cutoff_utc")
 
-    if not miner_id or "/" in miner_id or "\\" in miner_id or ".." in miner_id or miner_id.startswith("."):
-        raise ValueError(f"unsafe miner_id path segment: {miner_id!r}")
-    if not job["job_id"] or "/" in job["job_id"] or "\\" in job["job_id"] or ".." in job["job_id"] or job["job_id"].startswith("."):
-        raise ValueError(f"unsafe job_id path segment: {job['job_id']!r}")
+    validate_path_segment(miner_id, "miner_id")
+    validate_path_segment(job["job_id"], "job_id")
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = out_dir / f"{job['job_id']}.{miner_id}.ckpt.json"
 
@@ -232,11 +237,19 @@ def run_job(
         for var in job["variables"]
     ]
 
+    run_config = {
+        "input_dataset_sha256": job["input_dataset_sha256"],
+        "ensemble_members": ensemble_members,
+        "model_bias_offset": model_bias_offset,
+        "backend": backend,
+    }
     completed: dict[str, dict[str, Any]] = {}
     if ckpt_path.exists():
         ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
         if ckpt.get("job_id") != job["job_id"] or ckpt.get("miner_id") != miner_id:
             raise ValueError("checkpoint does not match job_id/miner_id")
+        if ckpt.get("run_config") != run_config:
+            raise ValueError("checkpoint run_config/dataset does not match current job parameters")
         completed = ckpt.get("completed", {})
 
     ran_now = 0
@@ -263,6 +276,7 @@ def run_job(
                 {
                     "job_id": job["job_id"],
                     "miner_id": miner_id,
+                    "run_config": run_config,
                     "total_chunks": len(work_items),
                     "completed_count": len(completed),
                     "completed": completed,

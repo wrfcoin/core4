@@ -104,11 +104,17 @@ def aggregate_super_ensemble(
     p90 = values[(n - 1) * 90 // 100]
     assert p10 <= p50 <= p90
 
-    # Pro-rata payout across contributing honest rigs (including verified spot-checkers).
+    # Pro-rata payout across UNIQUE (rig_id, member_id, is_spot_check) contributions
+    # so duplicate submissions cannot inflate payout shares.
     credit_counts: dict[str, int] = {}
+    seen_credits: set[tuple[str, int, bool]] = set()
     for r in results:
         if r.rig_id in flagged_rigs:
             continue
+        ck = (r.rig_id, r.member_id, r.is_spot_check)
+        if ck in seen_credits:
+            continue
+        seen_credits.add(ck)
         credit_counts[r.rig_id] = credit_counts.get(r.rig_id, 0) + 1
     total_credits = sum(credit_counts.values())
     payouts = {
