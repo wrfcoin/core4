@@ -65,14 +65,16 @@ impl TokenBasedVoting {
         }
     }
 
-    /// Update the token balance of an address
+    /// Update the token balance of an address atomically before mutating state.
     pub fn update_balance(&mut self, address: String, balance: u64) -> anyhow::Result<()> {
+        let previous = self.balances.get(&address).copied().unwrap_or(0);
+        let next_total = self
+            .total_supply
+            .checked_sub(previous)
+            .and_then(|subtotal| subtotal.checked_add(balance))
+            .ok_or_else(|| anyhow::anyhow!("invalid total_supply after balance update"))?;
         self.balances.insert(address, balance);
-
-        // Update total supply via checked arithmetic to prevent overflow panic
-        self.total_supply = self.balances.values().try_fold(0u64, |acc, &v| {
-            acc.checked_add(v).ok_or_else(|| anyhow::anyhow!("total_supply overflow"))
-        })?;
+        self.total_supply = next_total;
         Ok(())
     }
 
@@ -127,16 +129,23 @@ impl NftBasedVoting {
         }
     }
 
-    /// Update the NFT holdings of an address
+    /// Update the NFT holdings of an address atomically before mutating state.
     pub fn update_holdings(&mut self, address: String, nfts: Vec<String>) -> anyhow::Result<()> {
+        let old_len = self
+            .nft_holdings
+            .get(&address)
+            .map(|v| v.len() as u64)
+            .unwrap_or(0);
+        let new_len = nfts.len() as u64;
+        let base = self
+            .total_nfts
+            .checked_sub(old_len)
+            .ok_or_else(|| anyhow::anyhow!("total_nfts underflow"))?;
+        let next_total = base
+            .checked_add(new_len)
+            .ok_or_else(|| anyhow::anyhow!("total_nfts overflow"))?;
         self.nft_holdings.insert(address, nfts);
-
-        // Update total NFTs via checked arithmetic to prevent overflow panic
-        self.total_nfts = self.nft_holdings.values().try_fold(0u64, |acc, v| {
-            let len = v.len() as u64;
-            acc.checked_add(len)
-                .ok_or_else(|| anyhow::anyhow!("total_nfts overflow"))
-        })?;
+        self.total_nfts = next_total;
         Ok(())
     }
 
@@ -221,14 +230,16 @@ impl QuadraticVoting {
         }
     }
 
-    /// Update the token balance of an address
+    /// Update the token balance of an address atomically before mutating state.
     pub fn update_balance(&mut self, address: String, balance: u64) -> anyhow::Result<()> {
+        let previous = self.balances.get(&address).copied().unwrap_or(0);
+        let next_total = self
+            .total_supply
+            .checked_sub(previous)
+            .and_then(|subtotal| subtotal.checked_add(balance))
+            .ok_or_else(|| anyhow::anyhow!("invalid total_supply after balance update"))?;
         self.balances.insert(address, balance);
-
-        // Update total supply via checked arithmetic to prevent overflow panic
-        self.total_supply = self.balances.values().try_fold(0u64, |acc, &v| {
-            acc.checked_add(v).ok_or_else(|| anyhow::anyhow!("total_supply overflow"))
-        })?;
+        self.total_supply = next_total;
         Ok(())
     }
 }
@@ -293,5 +304,74 @@ mod tests {
             let n = i * i;
             assert_eq!(isqrt(n), i, "isqrt({n}) should be {i}");
         }
+    }
+
+    #[test]
+    fn token_voting_update_balance_atomic_on_overflow() {
+        let mut v = TokenBasedVoting::new();
+        v.update_balance("alice".to_string(), u64::MAX - 10).unwrap();
+
+        // Failing insert leaves map and total untouched.
+        assert!(v.update_balance("bob".to_string(), 11).is_err());
+        assert_eq!(v.balances.get("bob"), None);
+        assert_eq!(v.total_supply, u64::MAX - 10);
+
+        // Failing replacement leaves old balance and total untouched.
+        v.update_balance("bob".to_string(), 5).unwrap();
+        assert!(v.update_balance("bob".to_string(), 11).is_err());
+        assert_eq!(v.balances.get("bob"), Some(&5));
+        assert_eq!(v.total_supply, u64::MAX - 5);
+
+        // Valid replacement and recovery call succeed.
+        v.update_balance("bob".to_string(), 2).unwrap();
+        assert_eq!(v.total_supply, u64::MAX - 8);
+        v.update_balance("carol".to_string(), 8).unwrap();
+        assert_eq!(v.total_supply, u64::MAX);
+    }
+
+    #[test]
+    fn nft_voting_update_holdings_atomic_on_synthetic_overflow() {
+        // Synthetic boundary total (u64::MAX is unreachable via real Vec allocations).
+        let mut v = NftBasedVoting::new();
+        v.nft_holdings.insert("alice".to_string(), vec!["a1".to_string()]);
+        v.total_nfts = u64::MAX;
+
+        // Failing insert leaves map and total untouched.
+        assert!(v.update_holdings("bob".to_string(), vec!["b1".to_string()]).is_err());
+        assert_eq!(v.nft_holdings.get("bob"), None);
+        assert_eq!(v.total_nfts, u64::MAX);
+
+        // Failing replacement leaves old holdings and total untouched.
+        assert!(
+            v.update_holdings("alice".to_string(), vec!["a1".to_string(), "a2".to_string()])
+                .is_err()
+        );
+        assert_eq!(v.nft_holdings.get("alice").map(Vec::len), Some(1));
+        assert_eq!(v.total_nfts, u64::MAX);
+
+        // Valid replacement and recovery call succeed.
+        v.update_holdings("alice".to_string(), Vec::new()).unwrap();
+        assert_eq!(v.total_nfts, u64::MAX - 1);
+        v.update_holdings("bob".to_string(), vec!["b1".to_string()]).unwrap();
+        assert_eq!(v.total_nfts, u64::MAX);
+    }
+
+    #[cfg(feature = "governance")]
+    #[test]
+    fn quadratic_voting_update_balance_atomic_on_overflow() {
+        let mut v = QuadraticVoting::new();
+        v.update_balance("alice".to_string(), u64::MAX - 10).unwrap();
+
+        assert!(v.update_balance("bob".to_string(), 11).is_err());
+        assert_eq!(v.balances.get("bob"), None);
+        assert_eq!(v.total_supply, u64::MAX - 10);
+
+        v.update_balance("bob".to_string(), 5).unwrap();
+        assert!(v.update_balance("bob".to_string(), 11).is_err());
+        assert_eq!(v.balances.get("bob"), Some(&5));
+        assert_eq!(v.total_supply, u64::MAX - 5);
+
+        v.update_balance("bob".to_string(), 3).unwrap();
+        assert_eq!(v.total_supply, u64::MAX - 7);
     }
 }

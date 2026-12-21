@@ -75,4 +75,25 @@ mod tests {
         assert_eq!(setting(Some("1".into()),30,1000),1);
         assert_eq!(setting(Some("1000".into()),30,1000),1000);
     }
+
+    #[test]
+    fn deny_at_capacity_and_exact_expiry_with_reused_old_keys() {
+        let mut q = Quotas {
+            config: Config { limit: 1, window_secs: 60, max_keys: 2 },
+            buckets: HashMap::new(),
+        };
+        q.charge("old-a", false, 100).unwrap();
+        q.charge("old-b", false, 101).unwrap();
+        assert_eq!(q.charge("new-c", false, 102), Err(Refusal::Capacity));
+        assert_eq!(q.charge("old-a", false, 102), Err(Refusal::RateLimited(58)));
+        // One second before expiry of old-a: still at capacity for new-c.
+        assert_eq!(q.charge("new-c", false, 159), Err(Refusal::Capacity));
+        // Exact expiry of old-a (160 - 100 == 60): old-a expires, new-c enters, old-b stays rate-limited.
+        q.charge("new-c", false, 160).unwrap();
+        assert_eq!(q.charge("old-b", false, 160), Err(Refusal::RateLimited(1)));
+        assert_eq!(q.charge("old-a", false, 160), Err(Refusal::Capacity));
+        // Exact expiry of old-b (161 - 101 == 60): old-a can be reused without disturbing new-c.
+        q.charge("old-a", false, 161).unwrap();
+        assert_eq!(q.charge("new-c", false, 161), Err(Refusal::RateLimited(59)));
+    }
 }

@@ -9006,6 +9006,61 @@ mod tests {
 
     #[cfg(feature = "execution")]
     #[actix_web::test]
+    async fn execution_run_rejects_unsupported_horizon_before_quota_or_launch() {
+        let state = test_state(None);
+        let app = test::init_service(test_app(state.clone())).await;
+        // Unknown model id on purpose: a 400 (not 404) proves the limits check
+        // runs before the model lookup, quota charge and any job launch.
+        for (horizon, params) in [
+            (0u64, json!(null)),
+            (721, json!(null)),
+            (u32::MAX as u64, json!(null)),
+            (24, json!({"forecast_hours": [4294967302u64]})),
+            (24, json!({"forecast_hours": [721]})),
+        ] {
+            let mut body = json!({
+                "model_id": "model-does-not-exist",
+                "region": "us-west-1",
+                "horizon_hours": horizon,
+            });
+            if !params.is_null() {
+                body["params"] = params;
+            }
+            let resp = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri("/execution/run")
+                    .insert_header(("Authorization", ["Bearer ", TEST_CONTRIBUTOR_TOKEN].concat()))
+                    .set_json(&body)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "horizon {horizon}");
+        }
+        let quota_map_empty = state.execution_token_quotas.read().await.is_empty();
+        assert!(quota_map_empty, "rejected requests must not reserve or leak quota");
+
+        // Boundary values pass the limits check and reach the model lookup.
+        for horizon in [1u64, 720] {
+            let resp = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri("/execution/run")
+                    .insert_header(("Authorization", ["Bearer ", TEST_CONTRIBUTOR_TOKEN].concat()))
+                    .set_json(&json!({
+                        "model_id": "model-does-not-exist",
+                        "region": "us-west-1",
+                        "horizon_hours": horizon
+                    }))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "horizon {horizon}");
+        }
+    }
+
+    #[cfg(feature = "execution")]
+    #[actix_web::test]
     async fn execution_models_requires_reader_auth() {
         let state = test_state(None);
         let app = test::init_service(test_app(state.clone())).await;

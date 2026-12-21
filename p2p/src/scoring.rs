@@ -69,14 +69,23 @@ impl SyncPeerScore {
     /// Record a successful block-range response latency.
     pub fn record_latency(&mut self, latency: Duration) {
         let sample = latency.as_secs_f64() * 1000.0;
-        self.samples += 1;
-
-        if self.samples == 1 {
-            self.response_latency_ms = sample;
-        } else {
-            let total = self.response_latency_ms * f64::from(self.samples - 1);
-            self.response_latency_ms = (total + sample) / f64::from(self.samples);
+        if !sample.is_finite() || sample < 0.0 || self.samples == u32::MAX {
+            return;
         }
+        let next_samples = self.samples + 1;
+        let next_avg = if next_samples == 1 {
+            sample
+        } else {
+            let prev_weight = f64::from(self.samples);
+            let avg = self.response_latency_ms * (prev_weight / f64::from(next_samples))
+                + sample / f64::from(next_samples);
+            if !avg.is_finite() {
+                return;
+            }
+            avg
+        };
+        self.samples = next_samples;
+        self.response_latency_ms = next_avg;
     }
 
     /// Record that the peer returned invalid sync data.
@@ -374,10 +383,18 @@ pub struct SyncPeerMetrics {
 impl SyncPeerMetrics {
     pub fn record_success(&mut self, latency: Duration) {
         let latency_ms = latency.as_secs_f64() * 1000.0;
-        self.response_latency_ms = Some(match self.response_latency_ms {
-            Some(existing) => (existing * 0.7) + (latency_ms * 0.3),
+        if !latency_ms.is_finite() || latency_ms < 0.0 {
+            return;
+        }
+        let next_latency = match self.response_latency_ms {
+            Some(existing) if existing.is_finite() => (existing * 0.7) + (latency_ms * 0.3),
+            Some(_) => return,
             None => latency_ms,
-        });
+        };
+        if !next_latency.is_finite() {
+            return;
+        }
+        self.response_latency_ms = Some(next_latency);
         self.successful_responses = self.successful_responses.saturating_add(1);
     }
 
@@ -393,14 +410,17 @@ impl SyncPeerMetrics {
     }
 
     pub fn priority_score(&self, advertised_height: u64) -> i64 {
-        let latency_penalty = self.response_latency_ms.unwrap_or(0.0) as i64;
-        let reward = (advertised_height as i64) * 10 + (self.successful_responses as i64 * 15);
-        let penalties = (self.invalid_blocks as i64 * 500) + (self.stall_count as i64 * 100);
         if self.banned {
-            i64::MIN / 4
-        } else {
-            reward - penalties - latency_penalty
+            return i64::MIN / 4;
         }
+        let latency_penalty = match self.response_latency_ms {
+            Some(ms) if ms.is_finite() && ms >= 0.0 => i128::from(ms as i64),
+            Some(ms) if ms.is_infinite() && ms.is_sign_positive() => i64::MAX as i128,
+            _ => 0,
+        };
+        let reward = i128::from(advertised_height) * 10 + i128::from(self.successful_responses) * 15;
+        let penalties = i128::from(self.invalid_blocks) * 500 + i128::from(self.stall_count) * 100;
+        (reward - penalties - latency_penalty).clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 }
 
@@ -845,5 +865,83 @@ mod colocation_tests {
         let set = loopback_colocation_whitelist();
         assert_eq!(set.len(), 2);
         assert!(set.iter().all(|ip| ip.is_loopback()));
+    }
+}
+
+#[cfg(test)]
+mod overflow_and_latency_tests {
+    use super::*;
+
+    #[test]
+    fn priority_score_uses_wide_checked_math_and_preserves_order_and_ban() {
+        let mut healthy_low = SyncPeerMetrics::default();
+        healthy_low.record_success(Duration::from_millis(200));
+        let mut healthy_high = SyncPeerMetrics::default();
+        healthy_high.record_success(Duration::from_millis(20));
+        assert!(healthy_high.priority_score(100) > healthy_low.priority_score(100));
+        assert_eq!(healthy_low.priority_score(100), 1_000 + 15 - 200);
+
+        // Extreme heights and counters must not panic or wrap negative.
+        let extreme = SyncPeerMetrics {
+            response_latency_ms: Some(10.0),
+            successful_responses: u32::MAX,
+            invalid_blocks: 0,
+            stall_count: 0,
+            banned: false,
+        };
+        assert_eq!(extreme.priority_score(u64::MAX), i64::MAX);
+        assert!(extreme.priority_score(i64::MAX as u64) > 0);
+
+        for ms in [i64::MAX as f64, f64::MAX, f64::INFINITY] {
+            let saturated = SyncPeerMetrics {
+                response_latency_ms: Some(ms),
+                ..SyncPeerMetrics::default()
+            };
+            assert_eq!(saturated.priority_score(0), -i64::MAX);
+        }
+
+        let heavily_penalized = SyncPeerMetrics {
+            response_latency_ms: Some(f64::INFINITY),
+            successful_responses: 0,
+            invalid_blocks: u32::MAX,
+            stall_count: u32::MAX,
+            banned: false,
+        };
+        assert!(heavily_penalized.priority_score(0) < 0);
+
+        let mut banned = SyncPeerMetrics::default();
+        banned.record_invalid_blocks(3);
+        assert_eq!(banned.priority_score(u64::MAX), i64::MIN / 4);
+    }
+
+    #[test]
+    fn latency_recording_rejects_invalid_and_prevents_sample_rollover() {
+        let mut score = SyncPeerScore::default();
+        score.record_latency(Duration::from_millis(50));
+        assert_eq!(score.samples, 1);
+        assert!((score.response_latency_ms() - 50.0).abs() < 1e-9);
+
+        // Sample counter at u32::MAX must not roll over to 0.
+        score.samples = u32::MAX;
+        score.record_latency(Duration::from_millis(100));
+        assert_eq!(score.samples, u32::MAX);
+        assert!((score.response_latency_ms() - 50.0).abs() < 1e-9);
+
+        // Non-finite existing average in SyncPeerMetrics must not increment success count.
+        let mut metrics = SyncPeerMetrics {
+            response_latency_ms: Some(f64::NAN),
+            successful_responses: 4,
+            ..Default::default()
+        };
+        metrics.record_success(Duration::from_millis(10));
+        assert_eq!(metrics.successful_responses, 4);
+        assert!(metrics.response_latency_ms.unwrap().is_nan());
+
+        // Ordinary SyncPeerMetrics latency update works cleanly.
+        let mut ok = SyncPeerMetrics::default();
+        ok.record_success(Duration::from_millis(100));
+        ok.record_success(Duration::from_millis(200));
+        assert_eq!(ok.successful_responses, 2);
+        assert!((ok.response_latency_ms.unwrap() - 130.0).abs() < 1e-9);
     }
 }

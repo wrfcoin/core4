@@ -13,6 +13,26 @@ use serde::{Serialize, Deserialize};
 /// WRF base units per coin (10^8). All currency amounts are u64 in base units.
 pub const WRF_UNITS_PER_COIN: u64 = 100_000_000;
 
+/// Internal typed cause for invalid pending contribution weights during
+/// reward distribution calculation. Wrapped in `anyhow::Error` to preserve
+/// the existing `calculate_reward_distribution` signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RewardWeightError {
+    Overflow,
+    Zero,
+}
+
+impl std::fmt::Display for RewardWeightError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Overflow => f.write_str("Total contribution weight overflow"),
+            Self::Zero => f.write_str("Total contribution weight must be greater than zero"),
+        }
+    }
+}
+
+impl std::error::Error for RewardWeightError {}
+
 /// Mining contribution type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ContributionType {
@@ -167,8 +187,14 @@ impl RewardProofGenerator {
             return Err(anyhow::anyhow!("No pending contributions to include in reward distribution"));
         }
 
-        // Calculate total contribution weight
-        let total_weight: u64 = pending_contributions.iter().map(|c| c.weight).sum();
+        // Calculate total contribution weight without silent wrap or debug panic.
+        let total_weight = pending_contributions.iter().try_fold(0u64, |acc, c| {
+            acc.checked_add(c.weight)
+                .ok_or_else(|| anyhow::Error::new(RewardWeightError::Overflow))
+        })?;
+        if total_weight == 0 {
+            return Err(anyhow::Error::new(RewardWeightError::Zero));
+        }
 
         // Calculate distribution based on proportional contribution
         let mut distributions = HashMap::new();
@@ -573,8 +599,8 @@ mod tests {
     }
 
     /// Conservation: total distributed must equal total_reward (within rounding).
-    /// The implementation uses f64 rounding so we allow at most N satoshi of slack
-    /// where N is the number of distinct contributors.
+    /// The implementation uses integer u128 truncation toward zero (issue #1849),
+    /// leaving at most N base units unallocated where N is the number of entries.
     #[test]
     fn reward_conservation_two_contributors() {
         let a = make_addr(0x01);
@@ -660,5 +686,161 @@ mod tests {
     #[test]
     fn wrf_units_per_coin_is_one_hundred_million() {
         assert_eq!(WRF_UNITS_PER_COIN, 100_000_000u64);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Production-facing refusal and arithmetic tests
+    // ---------------------------------------------------------------------------
+
+    fn make_contrib(addr_seed: u8, hash_seed: u8, weight: u64, consumed: bool) -> MiningContribution {
+        MiningContribution {
+            contributor: make_addr(addr_seed),
+            contribution_type: ContributionType::DataProvision,
+            timestamp: 1_700_000_000,
+            hash: make_hash(hash_seed),
+            weight,
+            proof: vec![1],
+            verifications: HashMap::new(),
+            block_height: consumed.then_some(1),
+            block_hash: consumed.then_some(make_hash(0xFE)),
+        }
+    }
+
+    fn make_block(height: u64) -> Block {
+        let mut b = Block::new(1, Hash::default(), vec![], 1, height);
+        b.set_hash(make_hash(0xAA));
+        b
+    }
+
+    fn contrib_snapshot(items: &[MiningContribution]) -> Vec<(Address, Hash, u64, Option<u64>, Option<Hash>)> {
+        items
+            .iter()
+            .map(|c| (c.contributor, c.hash, c.weight, c.block_height, c.block_hash))
+            .collect()
+    }
+
+    async fn seed_existing_distribution(g: &RewardProofGenerator) -> (u64, Hash, u64, HashMap<Address, u64>) {
+        let mut prior = HashMap::new();
+        prior.insert(make_addr(9), 42u64);
+        let dist = RewardDistribution {
+            block_height: 1,
+            block_hash: make_hash(0x11),
+            timestamp: 1_700_000_000,
+            total_reward: 42,
+            distributions: prior.clone(),
+            distribution_proof: vec![7],
+            contributions_merkle_root: make_hash(0x12),
+            validator_signatures: HashMap::new(),
+        };
+        g.distributions.write().await.push(dist);
+        (1, make_hash(0x11), 42, prior)
+    }
+
+    fn assert_existing_distribution_intact(
+        dists: &[RewardDistribution],
+        expected: &(u64, Hash, u64, HashMap<Address, u64>),
+    ) {
+        assert_eq!(dists.len(), 1);
+        let d = &dists[0];
+        assert_eq!(d.block_height, expected.0);
+        assert_eq!(d.block_hash, expected.1);
+        assert_eq!(d.total_reward, expected.2);
+        assert_eq!(d.distributions, expected.3);
+    }
+
+    #[tokio::test]
+    async fn empty_and_all_consumed_pending_refuse_and_preserve_state() {
+        let g = gen();
+        let existing = seed_existing_distribution(&g).await;
+        assert!(g.calculate_reward_distribution(&make_block(2), 100).await.is_err());
+        assert!(g.contributions.read().await.is_empty());
+        assert_existing_distribution_intact(&*g.distributions.read().await, &existing);
+
+        let initial = vec![make_contrib(1, 1, 10, true)];
+        let expected_contribs = contrib_snapshot(&initial);
+        *g.contributions.write().await = initial;
+        assert!(g.calculate_reward_distribution(&make_block(2), 100).await.is_err());
+        assert_eq!(contrib_snapshot(&*g.contributions.read().await), expected_contribs);
+        assert_existing_distribution_intact(&*g.distributions.read().await, &existing);
+    }
+
+    #[tokio::test]
+    async fn zero_total_weight_returns_err_and_preserves_state() {
+        let g = gen();
+        let existing = seed_existing_distribution(&g).await;
+        let initial = vec![
+            make_contrib(1, 1, 0, false),
+            make_contrib(2, 2, 0, false),
+            make_contrib(3, 3, 25, true),
+        ];
+        let expected_contribs = contrib_snapshot(&initial);
+        *g.contributions.write().await = initial;
+        let err = g.calculate_reward_distribution(&make_block(2), 100).await.unwrap_err();
+        assert_eq!(err.downcast_ref::<RewardWeightError>(), Some(&RewardWeightError::Zero));
+        assert_eq!(contrib_snapshot(&*g.contributions.read().await), expected_contribs);
+        assert_existing_distribution_intact(&*g.distributions.read().await, &existing);
+    }
+
+    #[tokio::test]
+    async fn total_weight_overflow_returns_err_and_preserves_state() {
+        let g = gen();
+        let existing = seed_existing_distribution(&g).await;
+        let initial = vec![
+            make_contrib(1, 1, u64::MAX, false),
+            make_contrib(2, 2, 1, false),
+            make_contrib(3, 3, 9, true),
+        ];
+        let expected_contribs = contrib_snapshot(&initial);
+        *g.contributions.write().await = initial;
+        let err = g.calculate_reward_distribution(&make_block(2), 100).await.unwrap_err();
+        assert_eq!(err.downcast_ref::<RewardWeightError>(), Some(&RewardWeightError::Overflow));
+        assert_eq!(contrib_snapshot(&*g.contributions.read().await), expected_contribs);
+        assert_existing_distribution_intact(&*g.distributions.read().await, &existing);
+    }
+
+    #[tokio::test]
+    async fn exact_u64_max_total_weight_succeeds_and_excludes_consumed() {
+        let g = gen();
+        *g.contributions.write().await = vec![
+            make_contrib(1, 1, u64::MAX - 1, false),
+            make_contrib(2, 2, 1, false),
+            make_contrib(3, 3, u64::MAX, true), // consumed; must not contribute to total weight
+        ];
+        let dist = g.calculate_reward_distribution(&make_block(2), 100).await.unwrap();
+        let exp_1 = ((u64::MAX - 1) as u128 * 100u128 / u64::MAX as u128) as u64;
+        let exp_2 = (1u128 * 100u128 / u64::MAX as u128) as u64;
+        assert_eq!(dist.distributions[&make_addr(1)], exp_1);
+        assert_eq!(dist.distributions[&make_addr(2)], exp_2);
+        assert!(!dist.distributions.contains_key(&make_addr(3)));
+    }
+
+    #[tokio::test]
+    async fn zero_reward_and_zero_individual_weight_with_positive_total() {
+        let g = gen();
+        *g.contributions.write().await = vec![make_contrib(1, 1, 0, false), make_contrib(2, 2, 10, false)];
+        let d_zero = g.calculate_reward_distribution(&make_block(2), 0).await.unwrap();
+        assert_eq!(d_zero.distributions[&make_addr(1)], 0);
+        assert_eq!(d_zero.distributions[&make_addr(2)], 0);
+
+        let d_pos = g.calculate_reward_distribution(&make_block(2), 77).await.unwrap();
+        assert_eq!(d_pos.distributions[&make_addr(1)], 0);
+        assert_eq!(d_pos.distributions[&make_addr(2)], 77);
+    }
+
+    #[tokio::test]
+    async fn repeated_contributor_truncation_matches_exact_floor() {
+        let g = gen();
+        *g.contributions.write().await = vec![
+            make_contrib(1, 11, 1, false),
+            make_contrib(1, 12, 2, false),
+            make_contrib(2, 13, 3, false),
+        ];
+        let total_reward = 101u64;
+        let dist = g.calculate_reward_distribution(&make_block(2), total_reward).await.unwrap();
+        // Per-entry floor toward zero: floor(101/6) + floor(202/6) = 16 + 33 = 49; addr(2) = 50; remainder = 2.
+        assert_eq!(dist.distributions[&make_addr(1)], 49);
+        assert_eq!(dist.distributions[&make_addr(2)], 50);
+        let allocated: u64 = dist.distributions.values().sum();
+        assert_eq!(total_reward - allocated, 2);
     }
 }

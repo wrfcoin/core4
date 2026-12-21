@@ -2493,3 +2493,42 @@ mod process_start_tests {
         assert!(process_uptime_secs() >= 1, "uptime must advance once the start is recorded");
     }
 }
+
+#[cfg(all(test, feature = "p2p"))]
+mod p2p_consumer_readiness_tests {
+    use super::readyz_p2p_consumer_check;
+    use crate::state::P2pConsumerHealth;
+
+    #[test]
+    fn readyz_p2p_consumer_blocks_when_starting_or_failed_and_hides_raw_detail() {
+        let health = P2pConsumerHealth::new(true);
+        let (starting_body, starting_blocks) = readyz_p2p_consumer_check(&health);
+        assert!(starting_blocks);
+        assert_eq!(starting_body["status"], "starting");
+        assert_eq!(starting_body["readiness_gate"], true);
+
+        health.mark_running();
+        let (running_body, running_blocks) = readyz_p2p_consumer_check(&health);
+        assert!(!running_blocks);
+        assert_eq!(running_body["status"], "running");
+        assert_eq!(running_body["detail"], serde_json::Value::Null);
+
+        health.finish(Some("PRIVATE_PANIC_MARKER".to_string()));
+        let (failed_body, failed_blocks) = readyz_p2p_consumer_check(&health);
+        assert!(failed_blocks);
+        assert_eq!(failed_body["status"], "failed");
+        assert_eq!(failed_body["detail"], "inbound P2P consumer is unavailable");
+        assert!(
+            !failed_body.to_string().contains("PRIVATE_PANIC_MARKER"),
+            "public /readyz body must never expose raw failure detail"
+        );
+
+        let stopping = P2pConsumerHealth::new(true);
+        stopping.mark_running();
+        stopping.begin_shutdown();
+        stopping.finish(None);
+        let (stop_body, stop_blocks) = readyz_p2p_consumer_check(&stopping);
+        assert!(!stop_blocks);
+        assert_eq!(stop_body["status"], "graceful_stop");
+    }
+}
