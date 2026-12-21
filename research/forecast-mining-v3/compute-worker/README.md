@@ -19,3 +19,7 @@ python3 worker.py run --job sample_job.json --out-dir /tmp/wc-demo --miner-id ri
 
 ## Phase 1 GPU Backend Hook
 Replace `compute_chunk()` in `worker.py` with a native CUDA / ROCm / PyTorch / WRF kernel while keeping the exact same `wrfcoin-job-v1` envelope, quantized `p10/p50/p90` artifact, SHA-256 commit receipt, and integer scorer.
+
+## Scoring contract notes
+`score_submissions` checks scheduled tile, variable, and lead-hour membership arithmetically (without allocating the full grid or its Cartesian product), including rows that are never scored. Observation keys must be scheduled, `lead_hours` rejects booleans, and `entry_count` must be a strict integer equal to the entry list length. Whether a miner covered every scheduled key is checked only against the observation keys supplied for scoring, so exact target coverage beyond the observed keys cannot be established from these inputs.
+In `pool-proto/super_ensemble.py`, pass `expected_member_ids` to refuse members outside the caller-supplied selection; without an external job commitment, the aggregator cannot prove the supplied selection equals the full scheduled ensemble. Every counted member requires a non-spot-check primary (orphaned spot checks are ignored); conflicting primaries are rejected; identical duplicate primaries earn no extra credit; and only distinct qualified matching checkers (different rig, matching seed and value) receive credit.

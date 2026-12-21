@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,7 +50,79 @@ def sha256_hex(data: bytes) -> str:
 
 
 def is_tenth_degree(val: Any) -> bool:
-    return isinstance(val, (int, float)) and abs(round(val * 10) - val * 10) < 1e-9
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+        and abs(round(val * 10) - val * 10) < 1e-9
+    )
+
+
+_TENTH_STR_RE = re.compile(r"^-?\d+\.\d$")
+
+
+def _parse_tenth_str(text: str) -> int | None:
+    if not _TENTH_STR_RE.fullmatch(text):
+        return None
+    neg = text.startswith("-")
+    body = text[1:] if neg else text
+    whole, frac = body.split(".", 1)
+    mag = int(whole) * 10 + int(frac)
+    return -mag if neg else mag
+
+
+def _grid_params(job: dict[str, Any]) -> tuple[int, int, int, int, int]:
+    rb = job["region_bounds"]
+    step_i = max(1, round(rb["grid_step_deg"] * 10))
+    lat0, lat1 = round(rb["lat_min"] * 10), round(rb["lat_max"] * 10)
+    lon0, lon1 = round(rb["lon_min"] * 10), round(rb["lon_max"] * 10)
+    return lat0, lat1, lon0, lon1, step_i
+
+
+def is_scheduled_tile(tile: Any, grid: tuple[int, int, int, int, int]) -> bool:
+    """Check 0.1-degree grid membership arithmetically without enumerating tiles."""
+    if not isinstance(tile, str):
+        return False
+    parts = tile.split(",")
+    if len(parts) != 2:
+        return False
+    lat_i = _parse_tenth_str(parts[0])
+    lon_i = _parse_tenth_str(parts[1])
+    if lat_i is None or lon_i is None:
+        return False
+    if f"{lat_i / 10:.1f},{lon_i / 10:.1f}" != tile:
+        return False
+    lat0, lat1, lon0, lon1, step_i = grid
+    return (
+        lat0 <= lat_i <= lat1
+        and lon0 <= lon_i <= lon1
+        and (lat_i - lat0) % step_i == 0
+        and (lon_i - lon0) % step_i == 0
+    )
+
+
+def is_scheduled_key(
+    key: Any,
+    grid: tuple[int, int, int, int, int],
+    scheduled_leads: set[int],
+    scheduled_vars: set[str],
+) -> bool:
+    """Check `<tile>|h<lead>|<variable>` membership arithmetically in O(1) memory."""
+    if not isinstance(key, str):
+        return False
+    parts = key.split("|")
+    if len(parts) != 3:
+        return False
+    tile, lead_part, var = parts
+    if not lead_part.startswith("h"):
+        return False
+    digits = lead_part[1:]
+    if not digits or not digits.isascii() or not digits.isdigit():
+        return False
+    lead_h = int(digits)
+    if lead_part != f"h{lead_h}":
+        return False
+    return var in scheduled_vars and lead_h in scheduled_leads and is_scheduled_tile(tile, grid)
 
 
 def validate_job(job: dict[str, Any]) -> None:
@@ -85,7 +159,11 @@ def validate_job(job: dict[str, Any]) -> None:
     for v in job["variables"]:
         if v not in ALLOWED_VARS:
             raise ValueError(f"unsupported variable {v!r}; allowed: {ALLOWED_VARS}")
-    if not job["lead_hours"] or any(not isinstance(h, int) or h <= 0 for h in job["lead_hours"]):
+    if (
+        not isinstance(job["lead_hours"], list)
+        or not job["lead_hours"]
+        or any(type(h) is not int or h <= 0 for h in job["lead_hours"])
+    ):
         raise ValueError("lead_hours must be non-empty positive integers")
 
     cutoff = parse_utc(job["commit_cutoff_utc"])
@@ -102,7 +180,7 @@ def validate_job(job: dict[str, Any]) -> None:
 
     mult = job.get("scarcity_multiplier_bps", 10_000)
     cap = job.get("max_multiplier_bps", MAX_MULTIPLIER_BPS)
-    if not isinstance(mult, int) or not isinstance(cap, int):
+    if type(mult) is not int or type(cap) is not int:
         raise ValueError("multiplier fields must be integer basis points")
     if cap > MAX_MULTIPLIER_BPS or mult < 10_000 or mult > cap:
         raise ValueError(f"scarcity_multiplier_bps must be in [10000, {MAX_MULTIPLIER_BPS}] and <= max_multiplier_bps")
@@ -405,6 +483,15 @@ def score_submissions(
     obs_map: dict[str, int] = obs_doc["observations"]
     regime_map: dict[str, dict[str, Any]] = obs_doc.get("regimes", {})
 
+    # Validate scheduled membership arithmetically without materializing the full
+    # tile grid or its Cartesian product with leads and variables.
+    grid = _grid_params(job)
+    scheduled_vars = set(job["variables"])
+    scheduled_leads = set(job["lead_hours"])
+    for key in obs_map:
+        if not is_scheduled_key(key, grid, scheduled_leads, scheduled_vars):
+            raise ValueError(f"OBSERVATION_NOT_SCHEDULED for key {key!r}")
+
     verified: list[dict[str, Any]] = []
     seen_miners: set[str] = set()
     cutoff_dt = parse_utc(job["commit_cutoff_utc"])
@@ -473,7 +560,10 @@ def score_submissions(
         raw_entries = artifact.get("entries")
         if not isinstance(raw_entries, list) or not raw_entries:
             raise ValueError(f"ARTIFACT_ENTRIES_INVALID for miner {miner_id!r}")
-        if commit.get("entry_count") != len(raw_entries):
+        declared_count = commit.get("entry_count")
+        if isinstance(declared_count, bool) or not isinstance(declared_count, int):
+            raise ValueError(f"ARTIFACT_ENTRY_COUNT_INVALID for miner {miner_id!r}: entry_count must be an integer")
+        if declared_count != len(raw_entries):
             raise ValueError(
                 f"ARTIFACT_ENTRY_COUNT_MISMATCH for miner {miner_id!r}: "
                 f"commit={commit.get('entry_count')} != len={len(raw_entries)}"
@@ -498,6 +588,10 @@ def score_submissions(
                 qv = e.get(qf)
                 if isinstance(qv, bool) or not isinstance(qv, int):
                     raise ValueError(f"NON_INTEGER_QUANTILE for miner {miner_id!r}: {ekey!r}.{qf}")
+            # Every row (scored or not) must belong to the scheduled job: a locally
+            # consistent key is not enough.
+            if not is_scheduled_tile(etile, grid) or evar not in scheduled_vars or elead not in scheduled_leads:
+                raise ValueError(f"ENTRY_NOT_SCHEDULED for miner {miner_id!r}: {ekey!r}")
             entries[ekey] = e
 
         losses: list[int] = []

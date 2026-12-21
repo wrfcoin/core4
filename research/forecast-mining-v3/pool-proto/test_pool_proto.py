@@ -49,6 +49,94 @@ class PoolPrototypesTests(unittest.TestCase):
         self.assertLessEqual(out["p10"], out["p50"])
         self.assertLessEqual(out["p50"], out["p90"])
 
+    def _honest_rows(self, n=5):
+        return [
+            super_ensemble.run_perturbed_member("cyc-2", "35.0,-97.6", 6, "wind_speed_10m", m, f"rig-{m}", 1200, 250)
+            for m in range(n)
+        ]
+
+    def test_duplicate_member_entries_earn_no_credit(self) -> None:
+        base_rows = self._honest_rows()
+        base = super_ensemble.aggregate_super_ensemble(base_rows)
+        # Exact idempotent duplicate for the same rig earns no extra credit.
+        same_rig_dup = base_rows[2]
+        out_same = super_ensemble.aggregate_super_ensemble(base_rows + [same_rig_dup])
+        self.assertEqual(out_same["payouts"], base["payouts"])
+        self.assertEqual((out_same["p10"], out_same["p50"], out_same["p90"]), (base["p10"], base["p50"], base["p90"]))
+
+        # Identical output under a second primary rig ID is an ambiguous beneficiary
+        # and MUST be rejected irrespective of arrival order.
+        other_rig_dup = super_ensemble.MemberResult(
+            same_rig_dup.member_id, "rig-dup", same_rig_dup.perturbation_seed, same_rig_dup.value, is_spot_check=False
+        )
+        with self.assertRaisesRegex(ValueError, "AMBIGUOUS_PRIMARY"):
+            super_ensemble.aggregate_super_ensemble(base_rows + [other_rig_dup])
+        with self.assertRaisesRegex(ValueError, "AMBIGUOUS_PRIMARY"):
+            super_ensemble.aggregate_super_ensemble([other_rig_dup] + base_rows)
+
+    def test_non_selected_members_are_refused_when_the_selection_is_known(self) -> None:
+        rows = self._honest_rows()
+        rows.append(
+            super_ensemble.run_perturbed_member("cyc-2", "35.0,-97.6", 6, "wind_speed_10m", 99, "rig-x", 1200, 250)
+        )
+        with self.assertRaisesRegex(ValueError, "NON_SELECTED_MEMBER"):
+            super_ensemble.aggregate_super_ensemble(rows, expected_member_ids=range(5))
+        # Control: the same rows without the extra member aggregate normally under the same selection.
+        out = super_ensemble.aggregate_super_ensemble(self._honest_rows(), expected_member_ids=range(5))
+        self.assertEqual(sum(out["payouts"].values()) <= 100_000, True)
+        self.assertEqual(len(out["payouts"]), 5)
+
+    def test_non_integer_member_fields_are_rejected(self) -> None:
+        for bad in (
+            super_ensemble.MemberResult(5, "rig-5", "seed", 1200.0),
+            super_ensemble.MemberResult(5, "rig-5", "seed", True),
+            super_ensemble.MemberResult(5.0, "rig-5", "seed", 1200),
+            super_ensemble.MemberResult(5, "", "seed", 1200),
+        ):
+            with self.assertRaisesRegex(ValueError, "INVALID_MEMBER_RESULT"):
+                super_ensemble.aggregate_super_ensemble(self._honest_rows() + [bad])
+
+    def test_checkers_only_orphaned_checks_ambiguous_primaries_and_checker_qualification(self) -> None:
+        # Ensemble made entirely of spot-checkers MUST be rejected.
+        only_checks = [
+            super_ensemble.run_perturbed_member(
+                "cyc-c", "35.0,-97.6", 6, "wind_speed_10m", m, f"chk-{m}", 1200, 200, is_spot_check=True
+            )
+            for m in range(4)
+        ]
+        with self.assertRaisesRegex(ValueError, "insufficient clean ensemble members"):
+            super_ensemble.aggregate_super_ensemble(only_checks)
+
+        # Orphaned spot-check without a primary MUST NOT influence quantiles or payouts.
+        base = super_ensemble.aggregate_super_ensemble(self._honest_rows())
+        with_orphan = self._honest_rows() + [
+            super_ensemble.MemberResult(99, "orphan-chk", "seed-99", 99_999, is_spot_check=True)
+        ]
+        out_orphan = super_ensemble.aggregate_super_ensemble(with_orphan)
+        self.assertEqual(out_orphan["payouts"], base["payouts"])
+        self.assertEqual(out_orphan["spot_checks_passed"], 0)
+        self.assertEqual((out_orphan["p10"], out_orphan["p50"], out_orphan["p90"]), (base["p10"], base["p50"], base["p90"]))
+
+        # Self-check and mismatched-seed checker earn NO credit; distinct matching checker credited once.
+        primary_0 = self._honest_rows()[0]
+        rows = self._honest_rows() + [
+            super_ensemble.MemberResult(0, primary_0.rig_id, primary_0.perturbation_seed, primary_0.value, is_spot_check=True),
+            super_ensemble.MemberResult(0, "wrong-seed-chk", "other-seed", primary_0.value, is_spot_check=True),
+            super_ensemble.MemberResult(0, "good-chk", primary_0.perturbation_seed, primary_0.value, is_spot_check=True),
+            super_ensemble.MemberResult(0, "good-chk", primary_0.perturbation_seed, primary_0.value, is_spot_check=True),
+        ]
+        out_chk = super_ensemble.aggregate_super_ensemble(rows)
+        self.assertEqual(out_chk["spot_checks_passed"], 1)
+        self.assertNotIn("wrong-seed-chk", out_chk["payouts"])
+        self.assertEqual(out_chk["payouts"]["good-chk"], out_chk["payouts"]["rig-1"])
+
+        # Conflicting primaries for the same member MUST be rejected as ambiguous.
+        conflict = self._honest_rows() + [
+            super_ensemble.MemberResult(0, "rig-alt", primary_0.perturbation_seed, primary_0.value + 1, is_spot_check=False)
+        ]
+        with self.assertRaisesRegex(ValueError, "AMBIGUOUS_PRIMARY"):
+            super_ensemble.aggregate_super_ensemble(conflict)
+
     def test_tile_sharding_merge_is_order_independent_and_rejects_gaps(self) -> None:
         job = json.loads(SAMPLE_JOB.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory() as tmp:

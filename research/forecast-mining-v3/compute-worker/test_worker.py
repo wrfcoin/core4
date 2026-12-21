@@ -261,6 +261,121 @@ class ComputeWorkerTests(unittest.TestCase):
                     allow_synthetic_offline=True,
                 )
 
+    def _score_mutated(self, root: Path, mutate, *, entry_count=None, extra_obs=None):
+        """Build a validly committed artifact after `mutate(artifact)` and score it offline."""
+        run = worker.run_job(SAMPLE_JOB, root / "base", miner_id="rig-m", salt="sm", now_utc="2027-02-01T03:00:00Z")
+        art = json.loads(Path(run["artifact_path"]).read_text(encoding="utf-8"))
+        obs = {e["key"]: e["p50"] for e in art["entries"]}
+        if extra_obs:
+            obs.update(extra_obs)
+        mutate(art)
+        data = worker.canonical_json(art)
+        apath = root / "m.artifact.json"
+        apath.write_bytes(data)
+        commit = json.loads(Path(run["commit_path"]).read_text(encoding="utf-8"))
+        commit["artifact_sha256"] = worker.sha256_hex(data)
+        commit["commit_hash"] = worker.make_commitment(commit["job_id"], "rig-m", "sm", data)
+        commit["entry_count"] = len(art["entries"]) if entry_count is None else entry_count(len(art["entries"]))
+        cpath = root / "m.commit.json"
+        cpath.write_text(json.dumps(commit), encoding="utf-8")
+        opath = root / "m.obs.json"
+        opath.write_text(json.dumps({"observations": obs, "regimes": {}}), encoding="utf-8")
+        return worker.score_submissions(
+            SAMPLE_JOB, opath, [(apath, cpath, "sm")],
+            reveal_now_utc="2027-02-01T04:10:00Z", allow_synthetic_offline=True,
+        )
+
+    def _extra_entry(self, art, *, tile=None, lead=None, variable=None):
+        e = dict(art["entries"][0])
+        e["tile"] = tile or e["tile"]
+        e["lead_h"] = lead if lead is not None else e["lead_h"]
+        e["variable"] = variable or e["variable"]
+        e["unit"] = worker.UNITS[e["variable"]]
+        e["key"] = f"{e['tile']}|h{e['lead_h']}|{e['variable']}"
+        art["entries"].append(e)
+
+    def test_unscored_rows_must_belong_to_the_scheduled_job(self) -> None:
+        # Operational-shape control: the unmodified artifact still scores.
+        with tempfile.TemporaryDirectory() as tmp:
+            ok = self._score_mutated(Path(tmp), lambda a: None)
+            self.assertEqual(ok["results"][0]["matched_obs"], 16)  # 4 tiles x 2 leads x 2 vars
+        cases = {
+            "tile": lambda a: self._extra_entry(a, tile="99.9,99.9"),
+            "lead": lambda a: self._extra_entry(a, lead=2),
+            "variable": lambda a: self._extra_entry(a, variable="mslp"),
+        }
+        for name, mut in cases.items():
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ValueError, "ENTRY_NOT_SCHEDULED", msg=name):
+                    self._score_mutated(Path(tmp), mut)
+
+    def test_observation_keys_must_be_scheduled_and_counts_must_be_integers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "OBSERVATION_NOT_SCHEDULED"):
+                self._score_mutated(Path(tmp), lambda a: None, extra_obs={"99.9,99.9|h1|wind_speed_10m": 5})
+        for name, fn in {"float": lambda n: float(n), "bool": lambda n: True, "str": lambda n: str(n)}.items():
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ValueError, "ENTRY_COUNT_INVALID", msg=name):
+                    self._score_mutated(Path(tmp), lambda a: None, entry_count=fn)
+
+    def test_bool_lead_hours_rejected_and_arithmetic_grid_bounds_huge_jobs(self) -> None:
+        job = json.loads(SAMPLE_JOB.read_text(encoding="utf-8"))
+        job["lead_hours"] = [True]
+        with self.assertRaisesRegex(ValueError, "lead_hours"):
+            worker.validate_job(job)
+
+        # Arithmetic check handles a huge global grid without enumerating tiles or Cartesian product.
+        huge = json.loads(SAMPLE_JOB.read_text(encoding="utf-8"))
+        huge["region_bounds"] = {"lat_min": -90.0, "lat_max": 90.0, "lon_min": -180.0, "lon_max": 180.0, "grid_step_deg": 0.1}
+        huge["lead_hours"] = [1, 6, 12, 24]
+        worker.validate_job(huge)
+        grid = worker._grid_params(huge)
+        leads = set(huge["lead_hours"])
+        vars_ = set(huge["variables"])
+        self.assertTrue(worker.is_scheduled_key("0.0,0.0|h6|wind_speed_10m", grid, leads, vars_))
+        self.assertFalse(worker.is_scheduled_key("-0.0,0.0|h6|wind_speed_10m", grid, leads, vars_))
+        self.assertFalse(worker.is_scheduled_key("90.1,0.0|h6|wind_speed_10m", grid, leads, vars_))
+        self.assertFalse(worker.is_scheduled_key("0.0,0.0|h06|wind_speed_10m", grid, leads, vars_))
+        self.assertFalse(worker.is_scheduled_key("0.0,0.0|h6|mslp", grid, leads, vars_))
+
+        # Scoring with a single observation on a huge grid does not enumerate the grid.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job_path = root / "huge.json"
+            job_path.write_text(json.dumps(huge), encoding="utf-8")
+            entry = worker.compute_chunk(huge["job_id"], huge["input_dataset_sha256"], "35.0,-97.6", 6, "wind_speed_10m", 8)
+            art = {
+                "schema": worker.SCHEMA_ARTIFACT,
+                "job_id": huge["job_id"],
+                "input_dataset_sha256": huge["input_dataset_sha256"],
+                "backend": "cpu-analog-sim",
+                "ensemble_members": 8,
+                "entries": [entry],
+            }
+            data = worker.canonical_json(art)
+            apath = root / "h.artifact.json"
+            apath.write_bytes(data)
+            cpath = root / "h.commit.json"
+            cpath.write_text(
+                json.dumps({
+                    "schema": worker.SCHEMA_COMMIT,
+                    "job_id": huge["job_id"],
+                    "miner_id": "rig-h",
+                    "commit_hash": worker.make_commitment(huge["job_id"], "rig-h", "sh", data),
+                    "artifact_sha256": worker.sha256_hex(data),
+                    "committed_at_utc": "2027-02-01T03:00:00Z",
+                    "entry_count": 1,
+                }),
+                encoding="utf-8",
+            )
+            opath = root / "h.obs.json"
+            opath.write_text(json.dumps({"observations": {entry["key"]: entry["p50"]}, "regimes": {}}), encoding="utf-8")
+            rep = worker.score_submissions(
+                job_path, opath, [(apath, cpath, "sh")],
+                reveal_now_utc="2027-02-01T04:10:00Z", allow_synthetic_offline=True,
+            )
+            self.assertEqual(rep["results"][0]["matched_obs"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

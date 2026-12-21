@@ -12,7 +12,7 @@ import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "compute-worker"))
 import worker  # noqa: E402
@@ -63,8 +63,43 @@ def aggregate_super_ensemble(
     results: list[MemberResult],
     *,
     total_pool_reward_units: int = 100_000,
+    expected_member_ids: Iterable[int] | None = None,
 ) -> dict[str, Any]:
-    """Audit spot checks, quarantine failing rigs, emit combined p10/p50/p90 and shares."""
+    """Audit spot checks, quarantine failing rigs, emit combined p10/p50/p90 and shares.
+
+    `expected_member_ids` is the caller-supplied member selection. When given, any
+    result for another member is refused; without an external job commitment, this
+    function cannot prove the supplied selection equals the full scheduled ensemble.
+    Every counted member requires a non-spot-check primary (orphaned spot checks are
+    ignored and cannot shape quantiles or payouts). Conflicting primaries — including
+    identical outputs under different primary rig IDs — are rejected irrespective of
+    order; exact idempotent duplicates for the same rig earn no extra credit. Only
+    distinct qualified matching checkers (different rig, matching perturbation seed
+    and value) receive checker credit.
+    """
+    selection: set[int] | None = None
+    if expected_member_ids is not None:
+        selection = set()
+        for mid in expected_member_ids:
+            if type(mid) is not int:
+                raise ValueError("INVALID_EXPECTED_MEMBER_ID: expected_member_ids must contain strict integers")
+            selection.add(mid)
+    for r in results:
+        if (
+            type(r.member_id) is not int
+            or type(r.value) is not int
+            or type(r.is_spot_check) is not bool
+            or not isinstance(r.rig_id, str)
+            or not r.rig_id
+            or not isinstance(r.perturbation_seed, str)
+            or not r.perturbation_seed
+        ):
+            raise ValueError(
+                "INVALID_MEMBER_RESULT: member_id/value must be strict ints, "
+                "is_spot_check a bool, and rig_id/perturbation_seed non-empty strings"
+            )
+        if selection is not None and r.member_id not in selection:
+            raise ValueError(f"NON_SELECTED_MEMBER: {r.member_id}")
     by_member: dict[int, list[MemberResult]] = {}
     for r in results:
         by_member.setdefault(r.member_id, []).append(r)
@@ -73,24 +108,50 @@ def aggregate_super_ensemble(
     spot_checks_passed = 0
     spot_checks_failed = 0
     accepted: list[MemberResult] = []
+    # (rig_id, member_id) credits for SELECTED entries only: the accepted primary of each
+    # member plus distinct qualified matching checkers. Orphaned checks, self-checks,
+    # mismatched seeds, and extra/duplicate entries are never credited.
+    credited: list[tuple[str, int]] = []
 
     for mid in sorted(by_member):
         group = by_member[mid]
-        if len(group) >= 2:
-            # Spot-check comparison: primary vs independent checker.
-            primary = next((x for x in group if not x.is_spot_check), group[0])
-            checker = next((x for x in group if x.is_spot_check and x.rig_id != primary.rig_id), None)
-            if checker is not None:
-                if primary.value == checker.value:
-                    spot_checks_passed += 1
-                    accepted.append(primary)
-                else:
-                    spot_checks_failed += 1
-                    # Quarantine both until arbitration (fail-closed; never silently accept poisoned output).
-                    flagged_rigs.add(primary.rig_id)
-                    flagged_rigs.add(checker.rig_id)
+        primaries = [x for x in group if not x.is_spot_check]
+        checkers = [x for x in group if x.is_spot_check]
+        if not primaries:
+            # Orphaned spot-check(s) without a primary must not influence quantiles or payouts.
+            continue
+        primary = primaries[0]
+        if any(
+            p.rig_id != primary.rig_id
+            or p.perturbation_seed != primary.perturbation_seed
+            or p.value != primary.value
+            for p in primaries[1:]
+        ):
+            raise ValueError(f"AMBIGUOUS_PRIMARY: conflicting primary submissions for member {mid}")
+
+        matching_checker_rigs: set[str] = set()
+        member_failed = False
+        for checker in checkers:
+            if checker.rig_id == primary.rig_id:
                 continue
-        accepted.append(group[0])
+            if checker.perturbation_seed != primary.perturbation_seed:
+                continue
+            if checker.value == primary.value:
+                matching_checker_rigs.add(checker.rig_id)
+            else:
+                member_failed = True
+                spot_checks_failed += 1
+                # Quarantine both until arbitration (fail-closed; never silently accept poisoned output).
+                flagged_rigs.add(primary.rig_id)
+                flagged_rigs.add(checker.rig_id)
+
+        if member_failed:
+            continue
+        accepted.append(primary)
+        credited.append((primary.rig_id, mid))
+        for crig in sorted(matching_checker_rigs):
+            spot_checks_passed += 1
+            credited.append((crig, mid))
 
     # Drop ALL outputs from any flagged rig (not just the single caught member).
     clean = [r for r in accepted if r.rig_id not in flagged_rigs]
@@ -104,18 +165,12 @@ def aggregate_super_ensemble(
     p90 = values[(n - 1) * 90 // 100]
     assert p10 <= p50 <= p90
 
-    # Pro-rata payout across UNIQUE (rig_id, member_id, is_spot_check) contributions
-    # so duplicate submissions cannot inflate payout shares.
+    # Pro-rata payout across the selected, unique credits of non-quarantined rigs.
     credit_counts: dict[str, int] = {}
-    seen_credits: set[tuple[str, int, bool]] = set()
-    for r in results:
-        if r.rig_id in flagged_rigs:
+    for rig, _mid in dict.fromkeys(credited):
+        if rig in flagged_rigs:
             continue
-        ck = (r.rig_id, r.member_id, r.is_spot_check)
-        if ck in seen_credits:
-            continue
-        seen_credits.add(ck)
-        credit_counts[r.rig_id] = credit_counts.get(r.rig_id, 0) + 1
+        credit_counts[rig] = credit_counts.get(rig, 0) + 1
     total_credits = sum(credit_counts.values())
     payouts = {
         rig: (total_pool_reward_units * count) // total_credits
