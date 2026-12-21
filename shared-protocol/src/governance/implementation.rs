@@ -394,16 +394,22 @@ impl<I: GovernanceImplementor> GovernanceImplementor for DelayedImplementation<I
     }
 
     async fn check_implementation_status(&self, proposal_id: &str) -> Result<ImplementationStatus> {
-        // First check if it's in the inner implementation's status
-        if let Ok(status) = self.inner.check_implementation_status(proposal_id).await {
-            return Ok(status);
+        // Only definitive inner outcomes short-circuit the queue check. If the
+        // inner implementor reports NotImplemented (or errors), a queued proposal
+        // must still report InProgress without mutating the queue.
+        match self.inner.check_implementation_status(proposal_id).await {
+            Ok(ImplementationStatus::Implemented) => return Ok(ImplementationStatus::Implemented),
+            Ok(ImplementationStatus::Failed(reason)) => {
+                return Ok(ImplementationStatus::Failed(reason));
+            }
+            Ok(ImplementationStatus::InProgress) => return Ok(ImplementationStatus::InProgress),
+            Ok(ImplementationStatus::NotImplemented) | Err(_) => {}
         }
 
-        // Then check if it's in the queue
-        if let Some((_, height)) = self
+        if self
             .implementation_queue
             .iter()
-            .find(|(p, _)| p.id == proposal_id)
+            .any(|(p, _)| p.id == proposal_id)
         {
             return Ok(ImplementationStatus::InProgress);
         }
@@ -543,9 +549,146 @@ mod delayed_queue_tests {
 
     #[tokio::test]
     async fn enqueue_still_uses_literal_100_delay_characterization() {
-        let mut d = DelayedImplementation::new(7); // delay_blocks=7 is ignored today
-        d.update_height(10);
-        d.implement_proposal(&prop("a")).await.unwrap();
-        assert_eq!(d.queued(), vec![("a".to_string(), 110)]);
+        for requested_delay in [0u64, 1, 100] {
+            let mut d = DelayedImplementation::new(requested_delay);
+            d.update_height(10);
+            d.implement_proposal(&prop("a")).await.unwrap();
+            assert_eq!(
+                d.queued(),
+                vec![("a".to_string(), 110)],
+                "requested delay_blocks={requested_delay} is currently ignored in favor of +100"
+            );
+        }
+        // Boundary characterization: u64::MAX - 50 + 100 overflows u64 (checked_add returns None).
+        let boundary = u64::MAX - 50;
+        assert_eq!(boundary.checked_add(100), None);
+    }
+
+    #[tokio::test]
+    async fn status_distinguishes_queued_failed_and_completed_without_mutating_queue() {
+        use std::collections::HashMap;
+        #[derive(Default)]
+        struct StatusMock {
+            statuses: HashMap<String, ImplementationStatus>,
+        }
+        #[async_trait]
+        impl GovernanceImplementor for StatusMock {
+            async fn implement_proposal(&mut self, _p: &Proposal) -> Result<()> {
+                Ok(())
+            }
+            async fn check_implementation_status(&self, id: &str) -> Result<ImplementationStatus> {
+                Ok(self
+                    .statuses
+                    .get(id)
+                    .cloned()
+                    .unwrap_or(ImplementationStatus::NotImplemented))
+            }
+        }
+        let mut inner = StatusMock::default();
+        inner
+            .statuses
+            .insert("done".to_string(), ImplementationStatus::Implemented);
+        inner
+            .statuses
+            .insert("bad".to_string(), ImplementationStatus::Failed("boom".to_string()));
+        let mut d = DelayedImplementation::with_inner(0, inner);
+        d.implement_proposal(&prop("queued")).await.unwrap();
+        let before = d.queued();
+
+        assert_eq!(
+            d.check_implementation_status("queued").await.unwrap(),
+            ImplementationStatus::InProgress
+        );
+        assert_eq!(
+            d.check_implementation_status("done").await.unwrap(),
+            ImplementationStatus::Implemented
+        );
+        assert_eq!(
+            d.check_implementation_status("bad").await.unwrap(),
+            ImplementationStatus::Failed("boom".to_string())
+        );
+        assert_eq!(
+            d.check_implementation_status("unknown").await.unwrap(),
+            ImplementationStatus::NotImplemented
+        );
+        assert_eq!(d.queued(), before, "status queries must not mutate queue");
+    }
+
+    #[tokio::test]
+    async fn duplicate_proposal_ids_enqueue_both_and_preserve_order_on_failed_retry() {
+        let mut d = DelayedImplementation::with_inner(0, Flaky::default());
+        let p_first = prop("dup");
+        let now = chrono::TimeZone::timestamp_opt(&Utc, 1_700_000_000, 0).unwrap();
+        let p_diff = Proposal::new(
+            "dup".to_string(),
+            "other-proposer".to_string(),
+            "different".to_string(),
+            "different payload".to_string(),
+            ProposalType::ParameterChange {
+                parameter: "k".to_string(),
+                value: "v".to_string(),
+            },
+            now,
+            now + chrono::Duration::days(7),
+            0,
+        );
+        d.implement_proposal(&p_first).await.unwrap();
+        d.implement_proposal(&p_first).await.unwrap();
+        d.implement_proposal(&p_diff).await.unwrap();
+        assert_eq!(d.queued().len(), 3);
+        d.update_height(100);
+
+        d.inner.fail.insert("dup".to_string());
+        let before = d.queued();
+        assert!(d.process_queue().await.is_err());
+        assert_eq!(d.queued(), before, "failed retry must preserve all entries and eligibility");
+
+        d.inner.fail.clear();
+        let drained = d.process_queue().await.unwrap();
+        assert_eq!(drained, vec!["dup", "dup", "dup"]);
+        assert!(d.queued().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_after_durable_receipt_replays_side_effect_twice_if_inner_not_idempotent() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        struct NonIdempotentAfterReceipt {
+            receipts: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl GovernanceImplementor for NonIdempotentAfterReceipt {
+            async fn implement_proposal(&mut self, p: &Proposal) -> Result<()> {
+                // Simulate persisting a durable effect receipt before yielding/dropping.
+                self.receipts.lock().unwrap().push(p.id.clone());
+                if self.receipts.lock().unwrap().len() == 1 {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                }
+                Ok(())
+            }
+            async fn check_implementation_status(&self, _id: &str) -> Result<ImplementationStatus> {
+                Ok(ImplementationStatus::NotImplemented)
+            }
+        }
+
+        let receipts = Arc::new(Mutex::new(Vec::new()));
+        let mut d = DelayedImplementation::with_inner(
+            0,
+            NonIdempotentAfterReceipt {
+                receipts: Arc::clone(&receipts),
+            },
+        );
+        d.implement_proposal(&prop("p-receipt")).await.unwrap();
+        d.update_height(100);
+
+        let r = tokio::time::timeout(Duration::from_millis(20), d.process_queue()).await;
+        assert!(r.is_err(), "first attempt cancelled after recording receipt");
+        assert_eq!(d.queued_ids(), vec!["p-receipt"], "item stays queued after cancellation");
+
+        // Replaying the queue without inner idempotency applies the effect a second time.
+        let done = d.process_queue().await.unwrap();
+        assert_eq!(done, vec!["p-receipt"]);
+        assert_eq!(receipts.lock().unwrap().len(), 2);
     }
 }
