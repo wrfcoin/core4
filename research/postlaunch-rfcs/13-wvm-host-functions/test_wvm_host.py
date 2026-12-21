@@ -86,10 +86,20 @@ class TestWvmHostFunctions(unittest.TestCase):
         self.assertEqual(res, (200_000, 20_100))
         self.assertEqual(fuel, 40 + 20_100)
 
-        # Native hybrid tag 0x14 must be rejected by pure WVM charge_pq_verify.
-        ok_hyb, err_hyb, _ = execute_atomic(self.world, "policy-1", 25_000, lambda ctx: ctx.charge_pq_verify(0x14))
-        self.assertFalse(ok_hyb)
-        self.assertIsInstance(err_hyb, HostTrap)
+        # Native hybrid tags (0x10, 0x11, 0x14) and unknown tags must be rejected
+        # by pure WVM charge_pq_verify; pure tags (0x12, 0x13, 0xF4) match Rust.
+        for tag, expected_cost in ((0x12, 600), (0x13, 900), (0xF4, 20_100)):
+            ok_pure, cost, fuel_pure = execute_atomic(
+                self.world, "policy-1", 25_000, lambda ctx, t=tag: ctx.charge_pq_verify(t)
+            )
+            self.assertTrue(ok_pure, msg=f"0x{tag:02x}")
+            self.assertEqual((cost, fuel_pure), (expected_cost, expected_cost))
+        for bad_tag in (0x10, 0x11, 0x14, 0x01, 0x99):
+            ok_bad, err_bad, _ = execute_atomic(
+                self.world, "policy-1", 25_000, lambda ctx, t=bad_tag: ctx.charge_pq_verify(t)
+            )
+            self.assertFalse(ok_bad, msg=f"0x{bad_tag:02x}")
+            self.assertIsInstance(err_bad, HostTrap)
 
     def test_rejected_nested_reentrancy_preserves_parent_lock(self) -> None:
         shared: set[str] = set()
