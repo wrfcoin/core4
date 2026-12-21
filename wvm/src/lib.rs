@@ -742,8 +742,15 @@ mod tests {
     fn out_of_fuel_rolls_back_storage_and_escrow_atomically() {
         let vm = WvmEngine::new();
         let mut world = sample_world();
-        let out = vm.execute_call(&mut world, 1, WIND_POLICY_WAT.as_bytes(), "settle", 230);
+        // `wasmi` charges 343 fuel to enter `settle()`, plus host calls:
+        // storage_get (20) + read_attested_obs (100) + storage_put (50) = 170
+        // => 540 executes storage_put MUTATION and leaves < 80 for transfer_escrow!
+        let compile_cost = WIND_POLICY_WAT.len() as u64;
+        let out = vm.execute_call(&mut world, 1, WIND_POLICY_WAT.as_bytes(), "settle", compile_cost + 540);
         assert!(!out.succeeded);
+        let err = out.error.unwrap_or_default();
+        assert!(err.contains("out of fuel (need 80,"), "expected trap inside transfer_escrow after storage_put, got: {err}");
+        assert!(out.fuel_used > compile_cost, "expected execution past compile stage (used={})", out.fuel_used);
         assert_eq!(world.storage.get(&(1, 1)), None);
         assert_eq!(world.balances.get(&1), Some(&10_000));
         assert_eq!(world.balances.get(&2), Some(&0));
