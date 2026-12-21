@@ -605,13 +605,16 @@ pub async fn get_mining_stats(state: web::Data<AppState>) -> impl Responder {
 
     // Derive average block time from the most recent blocks (up to 20).
     let recent: Vec<_> = blocks.values().rev().take(20).collect();
-    let avg_block_time_secs = if recent.len() >= 2 {
-        let newest = recent.first().unwrap().timestamp;
-        let oldest = recent.last().unwrap().timestamp;
-        let span = newest.signed_duration_since(oldest).num_seconds().max(1);
-        span as f64 / (recent.len() - 1) as f64
-    } else {
-        0.0
+    let avg_block_time_secs = match recent.as_slice() {
+        [newest, .., oldest] => {
+            let span = newest
+                .timestamp
+                .signed_duration_since(oldest.timestamp)
+                .num_seconds()
+                .max(1);
+            span as f64 / (recent.len() - 1) as f64
+        }
+        _ => 0.0,
     };
 
     // Total transactions across all in-memory blocks, memoized per block
