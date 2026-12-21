@@ -37,19 +37,26 @@ def _run_openssl(args: list[str], *, input_bytes: bytes | None = None) -> bytes:
 
 
 def generate_forecaster_keypair(priv_pem_path: Path) -> str:
-    """Create a new mode-0600 Ed25519 private key PEM (refuses to overwrite existing files)."""
+    """Create a new mode-0600 Ed25519 private key PEM keeping the O_EXCL fd open."""
     priv_pem_path.parent.mkdir(parents=True, exist_ok=True)
-    # Fail closed with O_EXCL so we never truncate/clobber an existing signing key.
-    fd = os.open(priv_pem_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    os.close(fd)
+    # Keep the exclusively created fd open through generation & write so the inode cannot be swapped.
+    fd = os.open(priv_pem_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
+        st = os.fstat(fd)
+        if not os.path.samestat(st, os.fstat(fd)) or (st.st_mode & 0o170000) != 0o100000:
+            raise ValueError("refusing non-regular key file descriptor")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise ValueError("refusing key file not owned by current user")
         pem = _run_openssl(["genpkey", "-algorithm", "ED25519"])
-        with os.fdopen(
-            os.open(priv_pem_path, os.O_WRONLY | os.O_NOFOLLOW, 0o600), "wb"
-        ) as fh:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1  # ownership transferred to file object
             fh.write(pem)
-        os.chmod(priv_pem_path, 0o600)
+            fh.flush()
+            os.fsync(fh.fileno())
     except Exception:
+        if fd >= 0:
+            os.close(fd)
         priv_pem_path.unlink(missing_ok=True)
         raise
     return public_key_hex_from_private(priv_pem_path)
@@ -74,9 +81,19 @@ def sign_commit_receipt_ed25519(commit_doc: dict[str, Any], priv_pem_path: Path)
     """Return a copy of `commit_doc` carrying a real Ed25519 `forecaster` signature."""
     if "signature" in commit_doc:
         raise ValueError("commit_doc already contains a signature block")
-    mode = priv_pem_path.stat().st_mode & 0o777
-    if mode & 0o077:
-        raise ValueError(f"refusing key file {priv_pem_path} with overly open mode {oct(mode)} (require 0600)")
+    # Validate ownership, file type, and mode on the opened descriptor before reading.
+    key_fd = os.open(priv_pem_path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(key_fd)
+        if (st.st_mode & 0o170000) != 0o100000:
+            raise ValueError(f"refusing non-regular key file {priv_pem_path}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise ValueError(f"refusing key file {priv_pem_path} not owned by current user")
+        mode = st.st_mode & 0o777
+        if mode & 0o077:
+            raise ValueError(f"refusing key file {priv_pem_path} with overly open mode {oct(mode)} (require 0600)")
+    finally:
+        os.close(key_fd)
 
     payload = worker.canonical_json(commit_doc)
     pubkey_hex = public_key_hex_from_private(priv_pem_path)

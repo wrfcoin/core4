@@ -362,10 +362,18 @@ def score_submissions(
     job = json.loads(job_path.read_text(encoding="utf-8"))
     validate_job(job)
 
-    if reveal_now_utc is not None:
+    if clone_tolerance < 0:
+        raise ValueError("clone_tolerance must be non-negative")
+    if reveal_now_utc is None:
+        if not allow_synthetic_offline:
+            raise ValueError("MISSING_REVEAL_TIME: reveal_now_utc is required")
+    else:
         now = parse_utc(reveal_now_utc)
         if now < parse_utc(job["reveal_open_utc"]):
             raise ValueError("anti-leak refusal: reveal attempted before reveal_open_utc")
+        reveal_close = job.get("reveal_close_utc")
+        if reveal_close is not None and now > parse_utc(reveal_close):
+            raise ValueError("late reveal refusal: reveal attempted after reveal_close_utc")
 
     obs_doc = json.loads(obs_path.read_text(encoding="utf-8"))
     obs_map: dict[str, int] = obs_doc["observations"]
@@ -431,11 +439,18 @@ def score_submissions(
             }
         )
 
-    # Anti-clone grouping: count miners whose quantile vector matches within clone_tolerance,
-    # and pick ONE representative per clone group so clones cannot skew the ensemble median.
+    # Anti-clone grouping: sort canonically by quantile vector + miner_id BEFORE grouping
+    # so clone membership and ensemble medians are 100% permutation-invariant.
+    keys_sorted = sorted(obs_map.keys())
+    verified.sort(
+        key=lambda v: (
+            tuple((v["entries"][k]["p10"], v["entries"][k]["p50"], v["entries"][k]["p90"]) for k in keys_sorted),
+            v["miner_id"],
+            v["artifact_sha256"],
+        )
+    )
     group_ids: list[int] = []
     rep_indices: list[int] = []
-    keys_sorted = sorted(obs_map.keys())
     for i, a in enumerate(verified):
         assigned = None
         for g_idx, rep_i in enumerate(rep_indices):

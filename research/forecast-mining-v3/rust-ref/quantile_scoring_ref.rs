@@ -16,31 +16,34 @@ pub struct ObsRegime {
 
 pub const MAX_MULTIPLIER_BPS: i64 = 30_000;
 
-/// Exact integer pinball loss scaled by 10,000 (`tau_bps` in `0..=10_000`).
-/// Fails closed on out-of-range `tau_bps` or `i64` overflow (no silent narrowing).
-pub fn pinball_loss_scaled(obs: i64, q: i64, tau_bps: i64) -> Result<i64, &'static str> {
+fn pinball_loss_i128(obs: i64, q: i64, tau_bps: i64) -> Result<i128, &'static str> {
     if !(0..=10_000).contains(&tau_bps) {
         return Err("tau_bps out of range 0..=10000");
     }
     let diff = (obs as i128) - (q as i128);
-    let loss = if diff >= 0 {
+    if diff >= 0 {
         diff.checked_mul(tau_bps as i128)
     } else {
         (-diff).checked_mul(10_000 - (tau_bps as i128))
     }
-    .ok_or("pinball loss overflow")?;
-    i64::try_from(loss).map_err(|_| "pinball loss exceeds i64 range")
+    .ok_or("pinball loss overflow")
+}
+
+/// Exact integer pinball loss scaled by 10,000 (`tau_bps` in `0..=10_000`).
+/// Fails closed on out-of-range `tau_bps` or `i64` overflow (no silent narrowing).
+pub fn pinball_loss_scaled(obs: i64, q: i64, tau_bps: i64) -> Result<i64, &'static str> {
+    i64::try_from(pinball_loss_i128(obs, q, tau_bps)?).map_err(|_| "pinball loss exceeds i64 range")
 }
 
 /// Exact integer average pinball loss across p10/p50/p90 (scaled by 10,000).
-/// Fails closed if `p10 <= p50 <= p90` is violated or arithmetic overflows.
+/// Preserves full `i128` precision through averaging before narrowing to `i64`.
 pub fn crps_proxy_scaled(obs: i64, p10: i64, p50: i64, p90: i64) -> Result<i64, &'static str> {
     if !(p10 <= p50 && p50 <= p90) {
         return Err("quantile ordering violated");
     }
-    let l1 = pinball_loss_scaled(obs, p10, 1_000)? as i128;
-    let l2 = pinball_loss_scaled(obs, p50, 5_000)? as i128;
-    let l3 = pinball_loss_scaled(obs, p90, 9_000)? as i128;
+    let l1 = pinball_loss_i128(obs, p10, 1_000)?;
+    let l2 = pinball_loss_i128(obs, p50, 5_000)?;
+    let l3 = pinball_loss_i128(obs, p90, 9_000)?;
     let total = l1
         .checked_add(l2)
         .and_then(|s| s.checked_add(l3))
