@@ -403,13 +403,18 @@ fn parse_nc_header(bytes: &[u8], path_label: &str) -> Result<NcHeader, Execution
     let num_records = r.read_u32()?;
     let dimensions = r.read_dimensions()?;
     let global_attrs = r.read_attributes()?;
-    let variables = r.read_variables(format)?;
+    let variables = r.read_variables(format, dimensions.len())?;
 
-    let record_size = variables
-        .iter()
-        .filter(|v| is_record_variable(v, &dimensions))
-        .map(|v| padded(v.per_record_bytes(&dimensions, num_records)))
-        .sum();
+    let mut record_size = 0_usize;
+    for v in variables.iter().filter(|v| is_record_variable(v, &dimensions)) {
+        let per_rec = v.per_record_bytes(&dimensions, num_records)?;
+        let padded_rec = padded_checked(per_rec).ok_or_else(|| {
+            ExecutionError::OutputParsing(format!("record size overflow for variable {}", v.name))
+        })?;
+        record_size = record_size.checked_add(padded_rec).ok_or_else(|| {
+            ExecutionError::OutputParsing("total record size overflow".to_string())
+        })?;
+    }
 
     Ok((format, num_records, dimensions, global_attrs, variables, record_size))
 }
@@ -520,10 +525,12 @@ impl NcDataset {
         let mut stats = AggregateStats::new(units.clone(), dimensions.clone());
 
         if is_record_variable(var, &self.dimensions) {
-            let per_record_bytes = var.per_record_bytes(&self.dimensions, self.num_records);
+            let per_record_bytes = var.per_record_bytes(&self.dimensions, self.num_records)?;
             for record in 0..self.num_records as usize {
-                let record_offset = u64::try_from(record.saturating_mul(self.record_size))
-                    .map_err(|_| {
+                let record_offset = record
+                    .checked_mul(self.record_size)
+                    .and_then(|off| u64::try_from(off).ok())
+                    .ok_or_else(|| {
                         ExecutionError::OutputParsing(format!(
                             "offset overflow while parsing {name}"
                         ))
@@ -536,7 +543,7 @@ impl NcDataset {
                 update_stats(var.xtype, &self.bytes[begin_idx..end_idx], &mut stats)?;
             }
         } else {
-            let bytes_len = var.total_bytes(&self.dimensions, self.num_records);
+            let bytes_len = var.total_bytes(&self.dimensions, self.num_records)?;
             let (begin_idx, end_idx) = slice_bounds(var.begin, bytes_len, self.bytes.len(), name)?;
             update_stats(var.xtype, &self.bytes[begin_idx..end_idx], &mut stats)?;
         }
@@ -564,39 +571,58 @@ impl NcDataset {
 }
 
 impl NcVariable {
-    fn total_elements(&self, dims: &[NcDimension], num_records: u32) -> usize {
-        self.dim_ids.iter().fold(1_usize, |acc, idx| {
-            let dim = &dims[*idx];
+    fn total_elements(&self, dims: &[NcDimension], num_records: u32) -> Result<usize, ExecutionError> {
+        self.dim_ids.iter().try_fold(1_usize, |acc, idx| {
+            let dim = dims.get(*idx).ok_or_else(|| {
+                ExecutionError::OutputParsing(format!(
+                    "variable {} references out-of-bounds dimension id {idx}",
+                    self.name
+                ))
+            })?;
             let len = if dim.unlimited {
                 usize::max(num_records as usize, 1)
             } else {
                 dim.len as usize
             };
-            acc.saturating_mul(len)
+            acc.checked_mul(len).ok_or_else(|| {
+                ExecutionError::OutputParsing(format!("element count overflow for variable {}", self.name))
+            })
         })
     }
 
-    fn total_bytes(&self, dims: &[NcDimension], num_records: u32) -> usize {
-        self.total_elements(dims, num_records)
-            .saturating_mul(self.xtype.width())
+    fn total_bytes(&self, dims: &[NcDimension], num_records: u32) -> Result<usize, ExecutionError> {
+        self.total_elements(dims, num_records)?
+            .checked_mul(self.xtype.width())
+            .ok_or_else(|| {
+                ExecutionError::OutputParsing(format!("byte size overflow for variable {}", self.name))
+            })
     }
 
-    fn per_record_bytes(&self, dims: &[NcDimension], num_records: u32) -> usize {
+    fn per_record_bytes(&self, dims: &[NcDimension], num_records: u32) -> Result<usize, ExecutionError> {
         if !is_record_variable(self, dims) {
             return self.total_bytes(dims, num_records);
         }
 
-        let elems = self.dim_ids.iter().skip(1).fold(1_usize, |acc, idx| {
-            let dim = &dims[*idx];
+        let elems = self.dim_ids.iter().skip(1).try_fold(1_usize, |acc, idx| {
+            let dim = dims.get(*idx).ok_or_else(|| {
+                ExecutionError::OutputParsing(format!(
+                    "variable {} references out-of-bounds dimension id {idx}",
+                    self.name
+                ))
+            })?;
             let len = if dim.unlimited {
                 usize::max(num_records as usize, 1)
             } else {
                 dim.len as usize
             };
-            acc.saturating_mul(len)
-        });
+            acc.checked_mul(len).ok_or_else(|| {
+                ExecutionError::OutputParsing(format!("record element overflow for variable {}", self.name))
+            })
+        })?;
 
-        elems.saturating_mul(self.xtype.width())
+        elems.checked_mul(self.xtype.width()).ok_or_else(|| {
+            ExecutionError::OutputParsing(format!("record byte size overflow for variable {}", self.name))
+        })
     }
 }
 
@@ -703,17 +729,21 @@ impl<'a> NcReader<'a> {
         min_bytes_each: usize,
         label: &str,
     ) -> Result<usize, ExecutionError> {
+        const MAX_NC_HEADER_COUNT: usize = 1_000_000;
         let remaining = self.bytes.len().saturating_sub(self.offset);
-        if count > remaining / min_bytes_each {
+        if count > MAX_NC_HEADER_COUNT || count > remaining / min_bytes_each {
             return Err(ExecutionError::OutputParsing(format!(
-                "{label} count {count} exceeds remaining input bytes ({remaining})"
+                "{label} count {count} exceeds limit or remaining input bytes ({remaining})"
             )));
         }
         Ok(count)
     }
 
     fn read_u32(&mut self) -> Result<u32, ExecutionError> {
-        if self.offset + 4 > self.bytes.len() {
+        let end = self.offset.checked_add(4).ok_or_else(|| {
+            ExecutionError::OutputParsing("offset overflow while reading u32".to_string())
+        })?;
+        if end > self.bytes.len() {
             return Err(ExecutionError::OutputParsing(
                 "unexpected EOF while reading u32".to_string(),
             ));
@@ -724,12 +754,15 @@ impl<'a> NcReader<'a> {
             self.bytes[self.offset + 2],
             self.bytes[self.offset + 3],
         ]);
-        self.offset += 4;
+        self.offset = end;
         Ok(v)
     }
 
     fn read_u64(&mut self) -> Result<u64, ExecutionError> {
-        if self.offset + 8 > self.bytes.len() {
+        let end = self.offset.checked_add(8).ok_or_else(|| {
+            ExecutionError::OutputParsing("offset overflow while reading u64".to_string())
+        })?;
+        if end > self.bytes.len() {
             return Err(ExecutionError::OutputParsing(
                 "unexpected EOF while reading u64".to_string(),
             ));
@@ -744,18 +777,21 @@ impl<'a> NcReader<'a> {
             self.bytes[self.offset + 6],
             self.bytes[self.offset + 7],
         ]);
-        self.offset += 8;
+        self.offset = end;
         Ok(v)
     }
 
     fn read_bytes(&mut self, len: usize) -> Result<Vec<u8>, ExecutionError> {
-        if self.offset + len > self.bytes.len() {
+        let end = self.offset.checked_add(len).ok_or_else(|| {
+            ExecutionError::OutputParsing("offset overflow while reading bytes".to_string())
+        })?;
+        if end > self.bytes.len() {
             return Err(ExecutionError::OutputParsing(
                 "unexpected EOF while reading bytes".to_string(),
             ));
         }
-        let out = self.bytes[self.offset..self.offset + len].to_vec();
-        self.offset += len;
+        let out = self.bytes[self.offset..end].to_vec();
+        self.offset = end;
         Ok(out)
     }
 
@@ -770,7 +806,10 @@ impl<'a> NcReader<'a> {
     }
 
     fn skip_padding(&mut self, size: usize) -> Result<(), ExecutionError> {
-        let pad = padded(size).saturating_sub(size);
+        let padded_len = padded_checked(size).ok_or_else(|| {
+            ExecutionError::OutputParsing("padding size overflow".to_string())
+        })?;
+        let pad = padded_len.saturating_sub(size);
         if pad > 0 {
             self.read_bytes(pad)?;
         }
@@ -791,7 +830,10 @@ impl<'a> NcReader<'a> {
 
         let raw_count = self.read_u32()? as usize;
         let count = self.check_count(raw_count, 8, "dimension")?;
-        let mut dims = Vec::with_capacity(count);
+        let mut dims = Vec::new();
+        dims.try_reserve_exact(count).map_err(|_| {
+            ExecutionError::OutputParsing(format!("failed to reserve {count} dimensions"))
+        })?;
 
         for _ in 0..count {
             let name = self.read_nc_string()?;
@@ -826,7 +868,9 @@ impl<'a> NcReader<'a> {
             let name = self.read_nc_string()?;
             let xtype = NcType::from_u32(self.read_u32()?)?;
             let nelems = self.read_u32()? as usize;
-            let bytes_len = nelems.saturating_mul(xtype.width());
+            let bytes_len = nelems.checked_mul(xtype.width()).ok_or_else(|| {
+                ExecutionError::OutputParsing(format!("attribute {name} byte length overflow"))
+            })?;
             let data = self.read_bytes(bytes_len)?;
             self.skip_padding(bytes_len)?;
 
@@ -890,7 +934,11 @@ impl<'a> NcReader<'a> {
         Ok(attrs)
     }
 
-    fn read_variables(&mut self, format: NcFormat) -> Result<Vec<NcVariable>, ExecutionError> {
+    fn read_variables(
+        &mut self,
+        format: NcFormat,
+        dim_count: usize,
+    ) -> Result<Vec<NcVariable>, ExecutionError> {
         let tag = self.read_u32()?;
         if tag == 0 {
             let _ = self.read_u32()?;
@@ -904,16 +952,28 @@ impl<'a> NcReader<'a> {
 
         let raw_count = self.read_u32()? as usize;
         let count = self.check_count(raw_count, 28, "variable")?;
-        let mut vars = Vec::with_capacity(count);
+        let mut vars = Vec::new();
+        vars.try_reserve_exact(count).map_err(|_| {
+            ExecutionError::OutputParsing(format!("failed to reserve {count} variables"))
+        })?;
 
         for _ in 0..count {
             let name = self.read_nc_string()?;
             let raw_ndims = self.read_u32()? as usize;
             let ndims = self.check_count(raw_ndims, 4, "variable ndims")?;
 
-            let mut dim_ids = Vec::with_capacity(ndims);
+            let mut dim_ids = Vec::new();
+            dim_ids.try_reserve_exact(ndims).map_err(|_| {
+                ExecutionError::OutputParsing(format!("failed to reserve {ndims} dimension refs"))
+            })?;
             for _ in 0..ndims {
-                dim_ids.push(self.read_u32()? as usize);
+                let dim_id = self.read_u32()? as usize;
+                if dim_id >= dim_count {
+                    return Err(ExecutionError::OutputParsing(format!(
+                        "variable {name} references invalid dimension id {dim_id} (dim_count={dim_count})"
+                    )));
+                }
+                dim_ids.push(dim_id);
             }
 
             let attrs = self.read_attributes()?;
@@ -937,8 +997,8 @@ impl<'a> NcReader<'a> {
     }
 }
 
-fn padded(n: usize) -> usize {
-    (n + 3) & !3
+fn padded_checked(n: usize) -> Option<usize> {
+    n.checked_add(3).map(|v| v & !3)
 }
 
 #[cfg(test)]
@@ -1200,17 +1260,23 @@ mod tests {
         let mut bad_dims = Vec::new();
         bad_dims.extend_from_slice(&10u32.to_be_bytes());
         bad_dims.extend_from_slice(&u32::MAX.to_be_bytes());
-        assert!(NcReader::new(&bad_dims).read_dimensions().is_err());
+        let err = NcReader::new(&bad_dims).read_dimensions().unwrap_err().to_string();
+        assert!(err.contains("dimension count"), "unexpected error: {err}");
 
         let mut bad_attrs = Vec::new();
         bad_attrs.extend_from_slice(&12u32.to_be_bytes());
         bad_attrs.extend_from_slice(&u32::MAX.to_be_bytes());
-        assert!(NcReader::new(&bad_attrs).read_attributes().is_err());
+        let err = NcReader::new(&bad_attrs).read_attributes().unwrap_err().to_string();
+        assert!(err.contains("attribute count"), "unexpected error: {err}");
 
         let mut bad_vars = Vec::new();
         bad_vars.extend_from_slice(&11u32.to_be_bytes());
         bad_vars.extend_from_slice(&u32::MAX.to_be_bytes());
-        assert!(NcReader::new(&bad_vars).read_variables(NcFormat::Classic32).is_err());
+        let err = NcReader::new(&bad_vars)
+            .read_variables(NcFormat::Classic32, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("variable count"), "unexpected error: {err}");
 
         let mut bad_ndims = Vec::new();
         bad_ndims.extend_from_slice(&11u32.to_be_bytes());
@@ -1219,6 +1285,23 @@ mod tests {
         bad_ndims.extend_from_slice(&u32::MAX.to_be_bytes());
         // Pad to >= 28 bytes past var count so it reaches the ndims check.
         bad_ndims.resize(bad_ndims.len() + 32, 0);
-        assert!(NcReader::new(&bad_ndims).read_variables(NcFormat::Classic32).is_err());
+        let err = NcReader::new(&bad_ndims)
+            .read_variables(NcFormat::Classic32, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("variable ndims count"), "unexpected error: {err}");
+
+        let mut bad_dim_ref = Vec::new();
+        bad_dim_ref.extend_from_slice(&11u32.to_be_bytes());
+        bad_dim_ref.extend_from_slice(&1u32.to_be_bytes());
+        push_nc_string(&mut bad_dim_ref, "T2");
+        bad_dim_ref.extend_from_slice(&1u32.to_be_bytes()); // ndims = 1
+        bad_dim_ref.extend_from_slice(&5u32.to_be_bytes()); // invalid dim_id = 5 >= dim_count(1)
+        bad_dim_ref.resize(bad_dim_ref.len() + 32, 0);
+        let err = NcReader::new(&bad_dim_ref)
+            .read_variables(NcFormat::Classic32, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid dimension id"), "unexpected error: {err}");
     }
 }
