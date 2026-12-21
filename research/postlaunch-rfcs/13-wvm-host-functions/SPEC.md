@@ -23,7 +23,7 @@
 | `wrf_storage_put(key, val)` | `50` | Buffered; rolled back atomically on trap/OOF |
 | `wrf_read_attested_obs(station_id, max_age_blocks)` | `100` | Rejects stale readings using **block height**, never wall clock |
 | `wrf_score_crps_i128(obs, p10, p50, p90)` | `40` | Exact Forecast Mining v3 integer CRPS |
-| `wrf_verify_pq_sig(suite_tag, pk, msg, sig)` | `400` (`0x10`) / `600` (`0x11`) / `2,000` (`0x14`) | Rejects classical-only if policy requires PQ |
+| `wrf_verify_pq_sig(suite_tag, pk, msg, sig)` | `600` (`0x10`) / `900` (`0x11`) / `20,100` (`0x14`) | Provisional native verify-cost units pending benchmark calibration; rejects classical-only if policy requires PQ |
 | `wrf_transfer_escrow(to, amount)` | `80` | Reentrancy-locked; rolls back if contract traps |
 
 ## Hard Determinism Rules

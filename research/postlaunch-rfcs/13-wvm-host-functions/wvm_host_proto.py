@@ -55,14 +55,22 @@ class ChainWorld:
 
 
 class WvmHostContext:
-    def __init__(self, world: ChainWorld, contract_id: str, fuel_limit: int) -> None:
+    def __init__(
+        self,
+        world: ChainWorld,
+        contract_id: str,
+        fuel_limit: int,
+        *,
+        active_lock: Set[str] | None = None,
+    ) -> None:
         if fuel_limit <= 0:
             raise ValueError("fuel_limit must be positive")
         self._world = world
         self.contract_id = contract_id
         self.fuel_limit = fuel_limit
         self.fuel_used = 0
-        self._active_lock: Set[str] = set()
+        # Share the active call-frame lock set across nested execution contexts.
+        self._active_lock: Set[str] = active_lock if active_lock is not None else set()
 
     def _charge(self, cost: int) -> None:
         if self.fuel_used + cost > self.fuel_limit:
@@ -139,6 +147,7 @@ def execute_atomic(
         result = fn(ctx)
         return True, result, ctx.fuel_used
     except BaseException as exc:
+        world.height = snapshot.height
         world.balances = snapshot.balances
         world.storage = snapshot.storage
         world.observations = snapshot.observations
