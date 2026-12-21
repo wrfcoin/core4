@@ -319,4 +319,52 @@ mod tests {
         assert_eq!(BondedFetchRefusal::RateLimited(Duration::from_millis(1500)).retry_after_ms(), 1500);
         assert_eq!(BondedFetchRefusal::RateLimited(Duration::ZERO).code(), "RATE_LIMITED");
     }
+
+    #[test]
+    fn rollover_keeps_in_flight_ceiling_and_trace_reconciles_metrics() {
+        let mut g = BondedFetchGovernor::new(BondedFetchLimits {
+            per_peer_per_window: 2,
+            window: Duration::from_secs(10),
+            per_peer_in_flight: 1,
+            global_in_flight: 2,
+            max_tracked_peers: 4,
+        });
+        let a = PeerId::random();
+        let t0 = Instant::now();
+
+        // Step 1: admit one request; second refused Busy (in_flight == 1).
+        assert_eq!(g.admit(a, t0), Ok(()));
+        assert_eq!(g.in_flight(), 1);
+        assert_eq!(g.admit(a, t0), Err(BondedFetchRefusal::Busy));
+        assert_eq!(g.in_flight(), 1);
+
+        // Step 2: window rolls over while request is still in flight; occupancy stays enforced.
+        let t_roll = t0 + Duration::from_secs(10);
+        assert_eq!(g.admit(a, t_roll), Err(BondedFetchRefusal::Busy));
+        assert_eq!(g.in_flight(), 1);
+
+        // Step 3: local cancel/release frees occupancy without refunding window count.
+        g.release(&a);
+        assert_eq!(g.in_flight(), 0);
+        assert_eq!(g.admit(a, t_roll + Duration::from_secs(1)), Ok(()));
+        g.release(&a);
+        assert_eq!(g.admit(a, t_roll + Duration::from_secs(2)), Ok(()));
+        g.release(&a);
+
+        // Window exhausted; retry hint rounds down sub-ms remainder.
+        let t_mid = t_roll + Duration::from_millis(2500);
+        assert_eq!(
+            g.admit(a, t_mid),
+            Err(BondedFetchRefusal::RateLimited(Duration::from_millis(7500)))
+        );
+        assert_eq!(
+            BondedFetchRefusal::RateLimited(Duration::from_millis(7500)).retry_after_ms(),
+            7500
+        );
+        assert_eq!(
+            BondedFetchRefusal::RateLimited(Duration::from_micros(999)).retry_after_ms(),
+            0
+        );
+        assert_eq!(g.in_flight(), 0);
+    }
 }

@@ -831,4 +831,27 @@ mod tests {
         assert_eq!(set.prune_stale_reservations(Duration::ZERO), 1, "aged holds are reclaimed");
         assert_eq!(set.reserved_len(), 0);
     }
+
+    #[test]
+    fn convert_then_prune_keeps_peer_and_source_change_reconciles_totals() {
+        let mut set = OutboundPeerSet::new(policy());
+        let id = ConnectionId::new_unchecked(42);
+        let p1 = peer(10);
+        set.try_reserve(id, &addr("203.0.113.5"), DiscoverySource::Bootstrap).unwrap();
+        assert!(set.convert_reservation(&id, p1));
+        assert_eq!(set.prune_stale_reservations(Duration::ZERO), 0);
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.count_from_source(DiscoverySource::Bootstrap), 1);
+
+        // Changing discovery source updates existing peer record without inflating total.
+        set.record(p1, &addr("203.0.113.5"), DiscoverySource::Kademlia);
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.count_from_source(DiscoverySource::Bootstrap), 0);
+        assert_eq!(set.count_from_source(DiscoverySource::Kademlia), 1);
+        assert_eq!(
+            set.count_from_source(DiscoverySource::Bootstrap)
+                + set.count_from_source(DiscoverySource::Kademlia),
+            set.len()
+        );
+    }
 }
