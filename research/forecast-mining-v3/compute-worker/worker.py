@@ -414,7 +414,9 @@ def run_job(
 
 
 def pinball_loss_scaled(obs: int, q: int, tau_bps: int) -> int:
-    """Exact integer pinball loss scaled by 10,000 (tau_bps in {1000, 5000, 9000})."""
+    """Exact integer pinball loss scaled by 10,000 (tau_bps in 0..=10,000)."""
+    if type(tau_bps) is not int or not (0 <= tau_bps <= 10_000):
+        raise ValueError(f"tau_bps out of range 0..=10000: {tau_bps!r}")
     diff = obs - q
     if diff >= 0:
         return diff * tau_bps

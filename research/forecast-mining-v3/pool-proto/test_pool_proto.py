@@ -137,6 +137,26 @@ class PoolPrototypesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "AMBIGUOUS_PRIMARY"):
             super_ensemble.aggregate_super_ensemble(conflict)
 
+    def test_checker_for_quarantined_primary_member_earns_no_selected_work_credit(self) -> None:
+        # rig-bad submits member 0 (honest) and member 1 (poisoned).
+        # checker-0 agrees on member 0; checker-1 catches member 1 and quarantines rig-bad.
+        # Because member 0 is dropped from the ensemble, checker-0 must not earn selected-work credit.
+        base = [
+            super_ensemble.run_perturbed_member("cyc-q", "35.0,-97.6", 6, "wind_speed_10m", 0, "rig-bad", 1200, 250),
+            super_ensemble.run_perturbed_member("cyc-q", "35.0,-97.6", 6, "wind_speed_10m", 1, "rig-bad", 1200, 250, poison_offset=999),
+            super_ensemble.run_perturbed_member("cyc-q", "35.0,-97.6", 6, "wind_speed_10m", 2, "rig-2", 1200, 250),
+            super_ensemble.run_perturbed_member("cyc-q", "35.0,-97.6", 6, "wind_speed_10m", 3, "rig-3", 1200, 250),
+            super_ensemble.run_perturbed_member("cyc-q", "35.0,-97.6", 6, "wind_speed_10m", 4, "rig-4", 1200, 250),
+        ]
+        chk0 = super_ensemble.run_perturbed_member("cyc-q", "35.0,-97.6", 6, "wind_speed_10m", 0, "checker-0", 1200, 250, is_spot_check=True)
+        chk1 = super_ensemble.run_perturbed_member("cyc-q", "35.0,-97.6", 6, "wind_speed_10m", 1, "checker-1", 1200, 250, is_spot_check=True)
+        for rows in (base + [chk0, chk1], list(reversed(base + [chk0, chk1]))):
+            out = super_ensemble.aggregate_super_ensemble(rows, total_pool_reward_units=120)
+            self.assertEqual(out["clean_members"], 3)
+            self.assertEqual(out["quarantined_rigs"], ["checker-1", "rig-bad"])
+            self.assertNotIn("checker-0", out["payouts"])
+            self.assertEqual(out["payouts"], {"rig-2": 40, "rig-3": 40, "rig-4": 40})
+
     def test_tile_sharding_merge_is_order_independent_and_rejects_gaps(self) -> None:
         job = json.loads(SAMPLE_JOB.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory() as tmp:

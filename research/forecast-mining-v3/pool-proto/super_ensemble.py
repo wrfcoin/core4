@@ -157,6 +157,7 @@ def aggregate_super_ensemble(
     clean = [r for r in accepted if r.rig_id not in flagged_rigs]
     if len(clean) < 3:
         raise ValueError("insufficient clean ensemble members after spot-check audit")
+    surviving_member_ids = {r.member_id for r in clean}
 
     values = sorted(r.value for r in clean)
     n = len(values)
@@ -165,10 +166,12 @@ def aggregate_super_ensemble(
     p90 = values[(n - 1) * 90 // 100]
     assert p10 <= p50 <= p90
 
-    # Pro-rata payout across the selected, unique credits of non-quarantined rigs.
+    # Pro-rata payout across selected, unique credits for SURVIVING members and
+    # non-quarantined rigs only. (Separate audit fees for excluded work require
+    # an explicit budget outside this selected-work pool.)
     credit_counts: dict[str, int] = {}
-    for rig, _mid in dict.fromkeys(credited):
-        if rig in flagged_rigs:
+    for rig, mid in dict.fromkeys(credited):
+        if rig in flagged_rigs or mid not in surviving_member_ids:
             continue
         credit_counts[rig] = credit_counts.get(rig, 0) + 1
     total_credits = sum(credit_counts.values())

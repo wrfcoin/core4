@@ -28,6 +28,13 @@ class GoldenAndEd25519Tests(unittest.TestCase):
         self.assertGreaterEqual(len(doc["crps_proxy_scaled"]), 6)
         self.assertEqual(doc["end_to_end_score"]["multiplier_bps"], 25_000)
 
+    def test_pinball_tau_domain_matches_rust_ref(self) -> None:
+        self.assertEqual(worker.pinball_loss_scaled(10, 5, 0), 0)
+        self.assertEqual(worker.pinball_loss_scaled(10, 5, 10_000), 50_000)
+        for bad_tau in (-1, 10_001, True, 5_000.0):
+            with self.assertRaisesRegex(ValueError, "tau_bps out of range"):
+                worker.pinball_loss_scaled(10, 5, bad_tau)  # type: ignore[arg-type]
+
     def test_ed25519_sign_verify_and_refusals(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

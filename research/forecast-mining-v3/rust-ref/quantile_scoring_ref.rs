@@ -91,6 +91,9 @@ mod tests {
         }
         // Extreme i64 values return Err instead of silently wrapping/narrowing.
         assert!(pinball_loss_scaled(i64::MAX, i64::MIN, 5_000).is_err());
+        assert_eq!(pinball_loss_scaled(10, 5, 0), Ok(0));
+        assert_eq!(pinball_loss_scaled(10, 5, 10_000), Ok(50_000));
+        assert!(pinball_loss_scaled(10, 5, -1).is_err());
         assert!(pinball_loss_scaled(10, 5, 10_001).is_err());
     }
 
