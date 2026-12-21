@@ -123,13 +123,28 @@ impl SensorAccuracyMetrics {
         let mae = sum_abs_err / n;
         let rmse = (sum_sq_err / n).sqrt();
         let bias = sum_err / n;
+        if !mae.is_finite() || mae < 0.0 {
+            return Err(IoTAccuracyError::InvalidMae);
+        }
+        if !rmse.is_finite() || rmse < 0.0 {
+            return Err(IoTAccuracyError::InvalidRmse);
+        }
+        if !bias.is_finite() {
+            return Err(IoTAccuracyError::InvalidBias);
+        }
 
         // Reference statistics for correlation and accuracy_score using first-element
         // shift to avoid catastrophic cancellation under large common offsets.
         let ref0 = pairs[0].reference_value;
         let sen0 = pairs[0].sensor_value;
+        if !ref0.is_finite() || !sen0.is_finite() {
+            return Err(IoTAccuracyError::InvalidCorrelation);
+        }
         let mean_dref: f64 = pairs.iter().map(|p| p.reference_value - ref0).sum::<f64>() / n;
         let mean_dsen: f64 = pairs.iter().map(|p| p.sensor_value - sen0).sum::<f64>() / n;
+        if !mean_dref.is_finite() || !mean_dsen.is_finite() {
+            return Err(IoTAccuracyError::InvalidCorrelation);
+        }
 
         let var_ref: f64 = pairs
             .iter()
@@ -151,10 +166,22 @@ impl SensorAccuracyMetrics {
 
         let std_ref = var_ref.sqrt();
         let std_sen = var_sen.sqrt();
+        if !var_ref.is_finite()
+            || !var_sen.is_finite()
+            || !cov.is_finite()
+            || !std_ref.is_finite()
+            || !std_sen.is_finite()
+        {
+            return Err(IoTAccuracyError::InvalidCorrelation);
+        }
 
         // Pearson correlation — 0.0 for degenerate (zero variance) cases
         let correlation = if std_ref > 0.0 && std_sen > 0.0 {
-            (cov / (std_ref * std_sen)).clamp(-1.0, 1.0)
+            let r = cov / (std_ref * std_sen);
+            if !r.is_finite() {
+                return Err(IoTAccuracyError::InvalidCorrelation);
+            }
+            r.clamp(-1.0, 1.0)
         } else {
             0.0
         };
@@ -404,5 +431,24 @@ mod tests {
         assert_eq!(SensorAccuracyBand::from_score(0.50).to_quality_band(), DataQualityBand::WarningOnly);
         assert_eq!(SensorAccuracyBand::from_score(0.50 - f64::EPSILON), SensorAccuracyBand::Poor);
         assert_eq!(SensorAccuracyBand::from_score(0.50 - f64::EPSILON).to_quality_band(), DataQualityBand::Low);
+    }
+
+    #[test]
+    fn finite_extreme_shift_overflow_fails_instead_of_excellent() {
+        let extremes = [
+            SensorReferencePair::new(-f64::MAX, -f64::MAX),
+            SensorReferencePair::new(f64::MAX, f64::MAX),
+        ];
+        assert!(SensorAccuracyMetrics::from_pairs(&extremes).is_err());
+
+        // Genuine constant matching pairs still succeed cleanly.
+        let constant = [
+            SensorReferencePair::new(20.0, 20.0),
+            SensorReferencePair::new(20.0, 20.0),
+        ];
+        let m = SensorAccuracyMetrics::from_pairs(&constant).unwrap();
+        assert_eq!(m.correlation, 0.0);
+        assert_eq!(m.accuracy_score, 1.0);
+        assert_eq!(m.try_band(), Ok(SensorAccuracyBand::Excellent));
     }
 }
