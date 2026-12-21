@@ -1,0 +1,177 @@
+{
+  "commitment": {
+    "artifact_utf8": "{\"entries\":[],\"job_id\":\"golden-job-01\"}",
+    "expected_sha256": "0ee99a1a336cfb2284b8b000376bcfa04bd1465c1da4534e319bf93986ccb916",
+    "job_id": "golden-job-01",
+    "miner_id": "miner-01",
+    "salt": "golden-salt"
+  },
+  "crps_proxy_scaled": [
+    {
+      "expected": 0,
+      "obs": 1500,
+      "p10": 1500,
+      "p50": 1500,
+      "p90": 1500
+    },
+    {
+      "expected": 200000,
+      "obs": 1500,
+      "p10": 1200,
+      "p50": 1500,
+      "p90": 1800
+    },
+    {
+      "expected": 1450000,
+      "obs": 1950,
+      "p10": 1200,
+      "p50": 1500,
+      "p90": 1800
+    },
+    {
+      "expected": 2200000,
+      "obs": 900,
+      "p10": 1200,
+      "p50": 1500,
+      "p90": 1800
+    },
+    {
+      "expected": 260000,
+      "obs": -100,
+      "p10": -450,
+      "p50": -120,
+      "p90": 230
+    },
+    {
+      "expected": 275000,
+      "obs": 101325,
+      "p10": 100950,
+      "p50": 101300,
+      "p90": 101650
+    }
+  ],
+  "end_to_end_score": {
+    "ensemble_crps_scaled": 633562,
+    "job_id": "synthetic-sp-wind-20270201T00Z",
+    "multiplier_bps": 25000,
+    "results": [
+      {
+        "artifact_sha256": "ae33f84a4fc1dae6",
+        "clone_group_size": 2,
+        "marginal_improvement_scaled": 0,
+        "matched_obs": 16,
+        "mean_crps_scaled": 633562,
+        "miner_id": "clone-1",
+        "multiplier_bps": 25000,
+        "weighted_points": 18
+      },
+      {
+        "artifact_sha256": "ae33f84a4fc1dae6",
+        "clone_group_size": 2,
+        "marginal_improvement_scaled": 0,
+        "matched_obs": 16,
+        "mean_crps_scaled": 633562,
+        "miner_id": "clone-2",
+        "multiplier_bps": 25000,
+        "weighted_points": 18
+      },
+      {
+        "artifact_sha256": "cd9676b8a755d0e6",
+        "clone_group_size": 1,
+        "marginal_improvement_scaled": 0,
+        "matched_obs": 16,
+        "mean_crps_scaled": 51895,
+        "miner_id": "diverse-1",
+        "multiplier_bps": 25000,
+        "weighted_points": 480
+      }
+    ]
+  },
+  "pinball_loss_scaled": [
+    {
+      "expected": 0,
+      "obs": 1500,
+      "q": 1500,
+      "tau_bps": 5000
+    },
+    {
+      "expected": 300000,
+      "obs": 1800,
+      "q": 1500,
+      "tau_bps": 1000
+    },
+    {
+      "expected": 2700000,
+      "obs": 1200,
+      "q": 1500,
+      "tau_bps": 1000
+    },
+    {
+      "expected": 2700000,
+      "obs": 1800,
+      "q": 1500,
+      "tau_bps": 9000
+    },
+    {
+      "expected": 300000,
+      "obs": 1200,
+      "q": 1500,
+      "tau_bps": 9000
+    },
+    {
+      "expected": 1500000,
+      "obs": -200,
+      "q": -500,
+      "tau_bps": 5000
+    }
+  ],
+  "schema": "wrfcoin-golden-vectors-v1",
+  "severe_weather_bonus_bps": [
+    {
+      "expected_bonus_bps": 0,
+      "name": "calm",
+      "obs": {
+        "delta_mslp_3h": 100,
+        "delta_temp_6h": 200,
+        "wind_speed_10m": 400
+      }
+    },
+    {
+      "expected_bonus_bps": 5000,
+      "name": "wind_threshold",
+      "obs": {
+        "delta_mslp_3h": 0,
+        "delta_temp_6h": 0,
+        "wind_speed_10m": 1500
+      }
+    },
+    {
+      "expected_bonus_bps": 5000,
+      "name": "pressure_drop",
+      "obs": {
+        "delta_mslp_3h": -600,
+        "delta_temp_6h": 0,
+        "wind_speed_10m": 500
+      }
+    },
+    {
+      "expected_bonus_bps": 5000,
+      "name": "temp_swing",
+      "obs": {
+        "delta_mslp_3h": 0,
+        "delta_temp_6h": -800,
+        "wind_speed_10m": 500
+      }
+    },
+    {
+      "expected_bonus_bps": 15000,
+      "name": "triple_extreme",
+      "obs": {
+        "delta_mslp_3h": -900,
+        "delta_temp_6h": 1100,
+        "wind_speed_10m": 2200
+      }
+    }
+  ],
+  "source": "docs/plans/2026-12-20-forecast-mining-v2/compute-worker/worker.py"
+}

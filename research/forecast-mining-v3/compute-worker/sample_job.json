@@ -1,0 +1,21 @@
+{
+  "schema": "wrfcoin-job-v1",
+  "job_id": "synthetic-sp-wind-20270201T00Z",
+  "class": "live",
+  "workload": "regional_ensemble",
+  "input_dataset_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "region_bounds": {
+    "lat_min": 35.0,
+    "lat_max": 35.2,
+    "lon_min": -97.6,
+    "lon_max": -97.4,
+    "grid_step_deg": 0.2
+  },
+  "variables": ["wind_speed_10m", "temp_2m"],
+  "lead_hours": [1, 6],
+  "commit_cutoff_utc": "2027-02-01T04:00:00Z",
+  "reveal_open_utc": "2027-02-01T04:05:00Z",
+  "valid_window_utc": ["2027-02-01T05:00:00Z", "2027-02-01T12:00:00Z"],
+  "scarcity_multiplier_bps": 15000,
+  "max_multiplier_bps": 30000
+}
