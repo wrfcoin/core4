@@ -19,3 +19,12 @@
 
 ## Prototype
 - [`dispute_game.py`](dispute_game.py) + [`test_dispute_game.py`](test_dispute_game.py) (reusing exact Forecast Mining v3 integer `crps_proxy_scaled` math!).
+
+## Availability gate (prototype)
+A well-formed `artifact_root` alone does not show that challengers can obtain the committed tiles, so payment is fail-closed:
+- The job issuer binds a canonical **authorized tile set** to the job (`authorize_job_tiles`: non-empty, no duplicates, set once).
+- The full artifact must be published (`publish_artifact`) **before** authoritative observation registration: exact authorized tiles (no missing, no extra), integer values, integer non-negative `height` and `retain_until` (`retain_until >= height`), rebuilt Merkle root equal to the committed root, stored as an immutable snapshot (no overwrite, no backdated or late disclosure after observation registration).
+- `finalize` re-validates the stored snapshot and requires it to have been published no later than the observation publication that opens the challenge window and retained through `challenge_deadline`. Otherwise payment is withheld; late disclosure cannot earn a reward.
+- Fraudulent committed values stay challengeable through `dispute_tile` whether or not the artifact was published.
+
+Trust assumptions (miniature model): the ledger trusts caller-supplied block heights as a monotonic clock, trusts the job issuer's tile set (`authorize_job_tiles`), and treats `publish_artifact` as an immediately readable data-availability store. This models neither real dissemination, network propagation, on-chain timestamps, nor cryptographic proofs of retention, and gives no guarantee about who actually held the data.

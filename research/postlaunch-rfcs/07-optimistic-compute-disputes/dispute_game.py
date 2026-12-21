@@ -6,6 +6,7 @@ import dataclasses
 import hashlib
 import hmac
 import struct
+import types
 from typing import Dict, List, Optional, Sequence, Tuple
 
 
@@ -208,6 +209,42 @@ class ComputeSubmission:
     slashed: bool = False
 
 
+@dataclasses.dataclass(frozen=True)
+class PublishedArtifact:
+    """Immutable snapshot of the full artifact held by the (modelled) availability store."""
+
+    tiles: "types.MappingProxyType[str, Tuple[int, int, int, int]]"
+    published_height: int
+    retain_until: int
+
+
+def _canonical_tile_ids(tile_ids: Sequence[str]) -> Tuple[str, ...]:
+    ids = list(tile_ids)
+    if not ids:
+        raise ValueError("authorized tile set must not be empty")
+    if any(not isinstance(t, str) or not t for t in ids):
+        raise ValueError("tile ids must be non-empty strings")
+    if len(set(ids)) != len(ids):
+        raise ValueError("authorized tile set contains duplicates")
+    return tuple(sorted(ids))
+
+
+def _checked_height(value: object, field: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{field} must be a non-negative integer")
+    return value
+
+
+def _checked_tile_values(values: object) -> Tuple[int, int, int, int]:
+    if (
+        not isinstance(values, (tuple, list))
+        or len(values) != 4
+        or any(type(v) is not int for v in values)
+    ):
+        raise ValueError("tile values must be four integers (p10, p50, p90, claimed_crps)")
+    return (values[0], values[1], values[2], values[3])
+
+
 class DisputeGameLedger:
     def __init__(
         self,
@@ -231,6 +268,90 @@ class DisputeGameLedger:
         self.authoritative_obs: Dict[str, AuthoritativeObsRecord] = {}
         self.burned: int = 0
         self.payouts: Dict[str, int] = {}
+        # Canonical, job-bound authorized tile sets and the published artifacts.
+        # Model assumptions: this ledger trusts caller-supplied block heights as a
+        # monotonic clock, trusts whoever calls `authorize_job_tiles` (the job
+        # issuer), and treats `publish_artifact` as an immediately readable
+        # data-availability store; it does not model real dissemination, network
+        # propagation, on-chain timestamps, or cryptographic proofs of retention.
+        self.job_tiles: Dict[str, Tuple[str, ...]] = {}
+        self.artifacts: Dict[str, PublishedArtifact] = {}
+
+    def authorize_job_tiles(self, job_id: str, tile_ids: Sequence[str]) -> Tuple[str, ...]:
+        """Bind the exact set of tiles a job must deliver. Set once, before settlement."""
+        sub = self.submissions.get(job_id)
+        if sub is None:
+            raise ValueError(f"unknown job {job_id!r}")
+        if sub.settled:
+            raise ValueError("submission already settled")
+        if job_id in self.job_tiles:
+            raise ValueError(f"tile set already authorized for {job_id!r}")
+        canonical = _canonical_tile_ids(tile_ids)
+        self.job_tiles[job_id] = canonical
+        return canonical
+
+    def publish_artifact(
+        self,
+        job_id: str,
+        artifact: Dict[str, Tuple[int, int, int, int]],
+        height: int,
+        retain_until: int,
+    ) -> PublishedArtifact:
+        """Store the full artifact so challengers can obtain every committed tile.
+
+        Requires the authorized tile set, exact key equality (no missing/extra tile),
+        integer values, and a rebuilt Merkle root equal to the committed root. The
+        stored copy is an immutable snapshot, so later mutation of `artifact` by the
+        caller changes nothing. One publication per job; no overwrite.
+        """
+        height = _checked_height(height, "height")
+        retain_until = _checked_height(retain_until, "retain_until")
+        sub = self.submissions.get(job_id)
+        if sub is None:
+            raise ValueError(f"unknown job {job_id!r}")
+        if sub.settled:
+            raise ValueError("submission already settled")
+        if job_id in self.authoritative_obs:
+            raise ValueError("artifact cannot be published after authoritative observation registration")
+        authorized = self.job_tiles.get(job_id)
+        if authorized is None:
+            raise ValueError("no authorized tile set for this job")
+        if job_id in self.artifacts:
+            raise ValueError("artifact already published; no overwrite")
+        if height < sub.submit_height:
+            raise ValueError("artifact cannot be published before submission")
+        if retain_until < height:
+            raise ValueError("retain_until cannot precede publication height")
+        if set(artifact.keys()) != set(authorized):
+            raise ValueError("artifact tile set differs from the authorized tile set")
+        snapshot = {k: _checked_tile_values(v) for k, v in artifact.items()}
+        root, _ = build_artifact_tree(snapshot)
+        if not hmac.compare_digest(root, sub.artifact_root):
+            raise ValueError("artifact does not match the committed artifact_root")
+        stored = PublishedArtifact(types.MappingProxyType(snapshot), height, retain_until)
+        self.artifacts[job_id] = stored
+        return stored
+
+    def _require_available(self, job_id: str, sub: ComputeSubmission, rec: AuthoritativeObsRecord) -> None:
+        authorized = self.job_tiles.get(job_id)
+        art = self.artifacts.get(job_id)
+        if authorized is None or art is None:
+            raise ValueError("artifact availability not established; payment withheld")
+        # Re-validate at settlement: the stored snapshot must still be the authorized,
+        # committed artifact.
+        if set(art.tiles.keys()) != set(authorized):
+            raise ValueError("stored artifact differs from the authorized tile set")
+        root, _ = build_artifact_tree(dict(art.tiles))
+        if not hmac.compare_digest(root, sub.artifact_root):
+            raise ValueError("stored artifact does not match the committed artifact_root")
+        if type(art.published_height) is not int or art.published_height < 0:
+            raise ValueError("stored artifact publication height is invalid")
+        if type(art.retain_until) is not int or art.retain_until < art.published_height:
+            raise ValueError("stored artifact retention bound is invalid")
+        if art.published_height > rec.publication_height:
+            raise ValueError("artifact was not available when the challenge window opened")
+        if sub.challenge_deadline is None or art.retain_until < sub.challenge_deadline:
+            raise ValueError("artifact not retained for the full challenge period")
 
     def register_authoritative_obs_root(
         self,
@@ -245,6 +366,7 @@ class DisputeGameLedger:
         oracle_sig: str,
     ) -> AuthoritativeObsRecord:
         """Authenticated oracle commitment registration strictly AFTER worker submission."""
+        publication_height = _checked_height(publication_height, "publication_height")
         if len(obs_root) != 32:
             raise ValueError("authoritative obs_root must be 32 bytes")
         if window_end_utc <= window_start_utc:
@@ -313,6 +435,7 @@ class DisputeGameLedger:
         window_end_utc: int = 13_600,
         tee_attestation_hash: Optional[str] = None,
     ) -> ComputeSubmission:
+        height = _checked_height(height, "height")
         if job_id in self.submissions:
             raise ValueError(f"duplicate job_id {job_id!r} cannot overwrite active submission")
         if job_id in self.authoritative_obs:
@@ -353,6 +476,7 @@ class DisputeGameLedger:
         *,
         obs_proof: Optional[Sequence[bytes]] = None,
     ) -> str:
+        height = _checked_height(height, "height")
         sub = self.submissions[job_id]
         rec = self.authoritative_obs.get(job_id)
         if sub.settled:
@@ -404,6 +528,7 @@ class DisputeGameLedger:
         return "CHALLENGER_SLASHED"
 
     def finalize(self, job_id: str, height: int, reward: int) -> None:
+        height = _checked_height(height, "height")
         sub = self.submissions[job_id]
         rec = self.authoritative_obs.get(job_id)
         if sub.settled:
@@ -412,5 +537,6 @@ class DisputeGameLedger:
             raise ValueError("cannot finalize submission without matching authoritative obs_root")
         if height <= sub.challenge_deadline:
             raise ValueError("challenge window still open")
+        self._require_available(job_id, sub, rec)
         sub.settled = True
         self.payouts[sub.worker] = self.payouts.get(sub.worker, 0) + sub.worker_bond + reward
