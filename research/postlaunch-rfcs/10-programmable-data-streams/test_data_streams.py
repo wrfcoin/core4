@@ -51,6 +51,22 @@ class TestProgrammableDataStreams(unittest.TestCase):
         self.assertEqual(hub.publish_attested("kdfw-gust", 3_000, obs_utc=300, now_utc=310), [])
         self.assertEqual(hub.payouts["farm-a"], 50_000)
 
+    @unittest.expectedFailure
+    def test_trigger_must_remain_pending_before_dispute_window_closes(self) -> None:
+        # RFC-10 SPEC.md requires an attested reading to pass both freshness AND
+        # dispute delay before settlement. Current prototype pays immediately at
+        # obs_utc == now_utc with no pending state or dispute-close event.
+        hub = DataStreamHub()
+        hub.register_feed("s1", price_per_pull=10, max_staleness_secs=600)
+        hub.deposit("sponsor", 10)
+        hub.register_trigger(
+            ParametricTrigger("t1", "s1", threshold=100, beneficiary="b1", escrow_amount=10),
+            sponsor="sponsor",
+        )
+        hub.publish_attested("s1", value=100, obs_utc=1_000, now_utc=1_000)
+        self.assertEqual(hub.payouts.get("b1", 0), 0)
+        self.assertFalse(hub.triggers["t1"].settled)
+
 
 if __name__ == "__main__":
     unittest.main()
