@@ -32,7 +32,9 @@ pub const WRFCOIN_SLHDSA_CONTEXT: &[u8] = b"wrfcoin.slhdsa.v1|";
 
 pub const SUITE_MLDSA65: i32 = 0x12;
 pub const SUITE_MLDSA87: i32 = 0x13;
-pub const SUITE_SLHDSA192S: i32 = 0x14;
+// Experimental pure FIPS 205 SLH-DSA-SHA2-192s tag — DISTINCT from canonical core
+// hybrid tag 0x14 (HybridEd25519SlhDsa192s, 80 B pk / 16,288 B sig).
+pub const SUITE_SLHDSA192S: i32 = 0xF4;
 
 pub const FUEL_STORAGE_GET: u64 = 20;
 pub const FUEL_STORAGE_PUT: u64 = 50;
@@ -87,9 +89,9 @@ pub struct CallOutcome {
 }
 
 /// Verify a real portable PURE post-quantum signature: FIPS 204 ML-DSA-65 (`0x12`),
-/// ML-DSA-87 (`0x13`), or FIPS 205 SLH-DSA-SHA2-192s (`0x14`).
-/// Hybrid tags (`0x10`, `0x11`) are explicitly REJECTED here because both classical
-/// and PQ halves must verify together — never accept a PQ-only check under a hybrid tag.
+/// ML-DSA-87 (`0x13`), or experimental pure FIPS 205 SLH-DSA-SHA2-192s (`0xF4`).
+/// Hybrid tags (`0x10`, `0x11`, `0x14`) are explicitly REJECTED here because both
+/// classical and PQ halves must verify together — never accept a PQ-only check under a hybrid tag.
 pub fn verify_pq_signature(
     suite_tag: i32,
     pk: &[u8],
@@ -123,7 +125,7 @@ pub fn verify_pq_signature(
             framed.extend_from_slice(msg);
             Ok(vk.verify(&framed, &s).is_ok())
         }
-        0x10 | 0x11 => Err("hybrid suite tags require dual verification (not pure-PQ verify_pq_sig)"),
+        0x10 | 0x11 | 0x14 => Err("hybrid suite tags require dual verification (not pure-PQ verify_pq_sig)"),
         _ => Err("unsupported or classical suite tag"),
     }
 }
@@ -266,6 +268,19 @@ impl WvmEngine {
                 }
             }
         }
+        // Charge root-module compilation BEFORE validating/compiling it.
+        let root_compile_cost = (wasm_bytes.len() as u64).max(1);
+        remaining_fuel = match remaining_fuel.checked_sub(root_compile_cost) {
+            Some(f) => f,
+            None => {
+                return CallOutcome {
+                    succeeded: false,
+                    return_value: None,
+                    fuel_used: fuel_limit,
+                    error: Some("out of fuel compiling root module".into()),
+                };
+            }
+        };
         let module = match self.compile(wasm_bytes) {
             Ok(m) => m,
             Err(e) => {
@@ -278,6 +293,7 @@ impl WvmEngine {
             }
         };
         compiled.entry(contract_id).or_insert_with(|| module.clone());
+        let compile_fuel_used = fuel_limit.saturating_sub(remaining_fuel);
 
         let snapshot_balances = world.balances.clone();
         let snapshot_storage = world.storage.clone();
@@ -297,22 +313,22 @@ impl WvmEngine {
         );
 
         match result {
-            Ok((val, updated_world, fuel_used)) => {
+            Ok((val, updated_world, exec_fuel_used)) => {
                 *world = updated_world;
                 CallOutcome {
                     succeeded: true,
                     return_value: Some(val),
-                    fuel_used,
+                    fuel_used: compile_fuel_used.saturating_add(exec_fuel_used),
                     error: None,
                 }
             }
-            Err((err, fuel_used)) => {
+            Err((err, exec_fuel_used)) => {
                 world.balances = snapshot_balances;
                 world.storage = snapshot_storage;
                 CallOutcome {
                     succeeded: false,
                     return_value: None,
-                    fuel_used,
+                    fuel_used: compile_fuel_used.saturating_add(exec_fuel_used),
                     error: Some(err.to_string()),
                 }
             }
@@ -335,6 +351,7 @@ impl WvmEngine {
             .memory_size(MAX_MEMORY_BYTES)
             .instances(1)
             .tables(2)
+            .table_elements(1_024)
             .build();
         let ctx = HostContext {
             world,
@@ -784,7 +801,7 @@ mod tests {
         let sig87 = ml_dsa_87::portable::sign(&kp87.signing_key, msg, WRFCOIN_MLDSA_CONTEXT, [0u8; 32]).unwrap();
         assert_eq!(run_pq_guest(engine, &module, SUITE_MLDSA87, kp87.verification_key.as_slice(), msg, sig87.as_slice()), Ok(1));
 
-        // 3. Real SLH-DSA-SHA2-192s (0x14)
+        // 3. Real pure SLH-DSA-SHA2-192s (experimental pure tag 0xF4, distinct from hybrid 0x14)
         let mut s1 = [0u8; 24];
         let mut s2 = [0u8; 24];
         let mut s3 = [0u8; 24];
@@ -1006,9 +1023,17 @@ mod tests {
         assert!(out.error.unwrap_or_default().contains("self-transfer"));
         assert_eq!(world.balances.get(&1), Some(&10_000));
 
-        // 2. Hybrid tags (0x10, 0x11) must be rejected by pure-PQ verify_pq_signature!
-        assert!(verify_pq_signature(0x10, &[], b"m", &[]).is_err());
-        assert!(verify_pq_signature(0x11, &[], b"m", &[]).is_err());
+        // 2. Hybrid tags (0x10, 0x11, 0x14) must be rejected by pure-PQ verify_pq_signature
+        //    EVEN when given properly sized non-empty component payloads!
+        let fake_pk_1952 = vec![0x01u8; 1_952];
+        let fake_sig_3309 = vec![0x02u8; 3_309];
+        let fake_pk_2592 = vec![0x01u8; 2_592];
+        let fake_sig_4627 = vec![0x02u8; 4_627];
+        let fake_pk_48 = vec![0x01u8; 48];
+        let fake_sig_16224 = vec![0x02u8; 16_224];
+        assert!(verify_pq_signature(0x10, &fake_pk_1952, b"m", &fake_sig_3309).is_err());
+        assert!(verify_pq_signature(0x11, &fake_pk_2592, b"m", &fake_sig_4627).is_err());
+        assert!(verify_pq_signature(0x14, &fake_pk_48, b"m", &fake_sig_16224).is_err());
 
         // 3. Future observation (obs.height > world.height) must trap!
         world.observations.insert(
