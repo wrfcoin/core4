@@ -19,10 +19,11 @@ FUEL_READ_OBS = 100
 FUEL_SCORE_CRPS = 40
 FUEL_TRANSFER_ESCROW = 80
 FUEL_PQ_VERIFY: Dict[int, int] = {
-    # Aligned with native verify-cost units (provisional pending benchmarks).
-    0x10: 600,    # HybridEd25519MlDsa65
-    0x11: 900,    # HybridEd25519MlDsa87
-    0x14: 20_100, # HybridEd25519SlhDsa192s
+    # Pure WVM identifiers aligned with wvm/src/lib.rs (provisional pending benchmarks).
+    # Native hybrid tags (0x10, 0x11, 0x14) require dual verification in native core4.
+    0x12: 600,    # pure ML-DSA-65
+    0x13: 900,    # pure ML-DSA-87
+    0xF4: 20_100, # experimental pure SLH-DSA-192s
 }
 
 
@@ -141,11 +142,13 @@ def execute_atomic(
     *,
     active_lock: Set[str] | None = None,
 ) -> tuple[bool, object, int]:
-    """Executes contract call atomically; any trap or OutOfFuel rolls back ALL state."""
+    """Executes contract call atomically; releases lock ONLY if this frame acquired it."""
     snapshot = copy.deepcopy(world)
     ctx = WvmHostContext(world, contract_id, fuel_limit, active_lock=active_lock)
+    acquired = False
     try:
         ctx.enter(contract_id)
+        acquired = True
         result = fn(ctx)
         return True, result, ctx.fuel_used
     except BaseException as exc:
@@ -157,7 +160,8 @@ def execute_atomic(
             return False, exc, ctx.fuel_used
         raise
     finally:
-        ctx.exit(contract_id)
+        if acquired:
+            ctx.exit(contract_id)
 
 
 def parametric_wind_policy(

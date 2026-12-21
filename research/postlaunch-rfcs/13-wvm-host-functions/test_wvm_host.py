@@ -78,13 +78,36 @@ class TestWvmHostFunctions(unittest.TestCase):
     def test_native_crps_and_pq_fuel_pricing(self) -> None:
         def call(ctx: WvmHostContext) -> tuple[int, int]:
             score = ctx.score_crps_i128(1_500, 1_200, 1_500, 1_800)
-            slh_cost = ctx.charge_pq_verify(0x14)
+            slh_cost = ctx.charge_pq_verify(0xF4)  # experimental pure SLH-DSA-192s
             return score, slh_cost
 
         ok, res, fuel = execute_atomic(self.world, "policy-1", 25_000, call)
         self.assertTrue(ok)
         self.assertEqual(res, (200_000, 20_100))
         self.assertEqual(fuel, 40 + 20_100)
+
+        # Native hybrid tag 0x14 must be rejected by pure WVM charge_pq_verify.
+        ok_hyb, err_hyb, _ = execute_atomic(self.world, "policy-1", 25_000, lambda ctx: ctx.charge_pq_verify(0x14))
+        self.assertFalse(ok_hyb)
+        self.assertIsInstance(err_hyb, HostTrap)
+
+    def test_rejected_nested_reentrancy_preserves_parent_lock(self) -> None:
+        shared: set[str] = set()
+
+        def parent(ctx: WvmHostContext) -> str:
+            ok1, err1, _ = execute_atomic(self.world, "policy-1", 100, lambda _: "bad", active_lock=shared)
+            self.assertFalse(ok1)
+            self.assertIsInstance(err1, ReentrancyBlocked)
+            self.assertIn("policy-1", shared)  # parent lock MUST still be held!
+            ok2, err2, _ = execute_atomic(self.world, "policy-1", 100, lambda _: "bad2", active_lock=shared)
+            self.assertFalse(ok2)
+            self.assertIsInstance(err2, ReentrancyBlocked)
+            return "safe"
+
+        ok, res, _ = execute_atomic(self.world, "policy-1", 500, parent, active_lock=shared)
+        self.assertTrue(ok)
+        self.assertEqual(res, "safe")
+        self.assertNotIn("policy-1", shared)
 
 
 if __name__ == "__main__":
