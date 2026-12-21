@@ -33,6 +33,7 @@ struct AggregateStats {
     min: f64,
     max: f64,
     sum: f64,
+    mean: f64,
     count: u64,
     units: String,
     dimensions: Vec<String>,
@@ -44,6 +45,7 @@ impl AggregateStats {
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
             sum: 0.0,
+            mean: 0.0,
             count: 0,
             units,
             dimensions,
@@ -61,13 +63,19 @@ impl AggregateStats {
         if value > self.max {
             self.max = value;
         }
+        let next_count = self.count + 1;
+        let w_prev = self.count as f64 / next_count as f64;
+        let w_val = 1.0 / next_count as f64;
+        // Overflow-safe convex combination: stays finite for any finite inputs,
+        // including repeated f64::MAX and mixed +/-f64::MAX.
+        self.mean = self.mean * w_prev + value * w_val;
         self.sum += value;
-        self.count += 1;
+        self.count = next_count;
     }
 
     /// Combine two aggregate statistics. min/max are exact regardless of merge
-    /// order. sum (and therefore mean) may differ by a few ULPs when files are
-    /// processed in parallel, since floating-point addition is not associative.
+    /// order. mean uses a sample-count-weighted convex combination so finite
+    /// extremes do not overflow.
     fn merge(&mut self, other: &AggregateStats) {
         if other.count == 0 {
             return;
@@ -78,14 +86,27 @@ impl AggregateStats {
         if other.max > self.max {
             self.max = other.max;
         }
+        let total = self.count + other.count;
+        let w_self = self.count as f64 / total as f64;
+        let w_other = other.count as f64 / total as f64;
+        self.mean = if self.count == 0 {
+            other.mean
+        } else {
+            self.mean * w_self + other.mean * w_other
+        };
         self.sum += other.sum;
-        self.count += other.count;
+        self.count = total;
     }
 
     fn to_wrf_variable(&self, name: &str) -> Option<WrfVariable> {
         if self.count == 0 {
             return None;
         }
+        let mean = if self.sum.is_finite() {
+            self.sum / self.count as f64
+        } else {
+            self.mean
+        };
 
         Some(WrfVariable {
             name: name.to_string(),
@@ -93,7 +114,7 @@ impl AggregateStats {
             dimensions: self.dimensions.clone(),
             min: self.min,
             max: self.max,
-            mean: self.sum / self.count as f64,
+            mean,
         })
     }
 }
@@ -1101,6 +1122,46 @@ mod tests {
         assert!((a.sum - 100.0).abs() < 1e-9);
         let var = a.to_wrf_variable("test").unwrap();
         assert!((var.mean - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn aggregate_stats_handles_extreme_finite_values_and_unequal_chunks() {
+        let mut max_pair = AggregateStats::new("K".into(), vec!["x".into()]);
+        max_pair.update(f64::MAX);
+        max_pair.update(f64::MAX);
+        let var_max = max_pair.to_wrf_variable("t").unwrap();
+        assert!(var_max.mean.is_finite(), "two f64::MAX must yield finite mean");
+        assert_eq!(var_max.mean, f64::MAX);
+
+        let mut mixed = AggregateStats::new("K".into(), vec!["x".into()]);
+        mixed.update(f64::MAX);
+        mixed.update(-f64::MAX);
+        let var_mixed = mixed.to_wrf_variable("t").unwrap();
+        assert!(var_mixed.mean.is_finite());
+        assert_eq!(var_mixed.mean, 0.0);
+
+        let mut empty = AggregateStats::new("K".into(), vec!["x".into()]);
+        empty.update(f64::NAN);
+        empty.update(f64::INFINITY);
+        assert!(empty.to_wrf_variable("t").is_none());
+
+        // Unequal chunk splits must produce matching weighted mean.
+        let samples = [280.0, 285.5, 290.0, 295.5, 300.0, 302.0];
+        let mut single = AggregateStats::new("K".into(), vec!["x".into()]);
+        for &v in &samples {
+            single.update(v);
+        }
+        let mut c1 = AggregateStats::new("K".into(), vec!["x".into()]);
+        c1.update(samples[0]);
+        let mut c2 = AggregateStats::new("K".into(), vec!["x".into()]);
+        for &v in &samples[1..] {
+            c2.update(v);
+        }
+        c1.merge(&c2);
+        let vs = single.to_wrf_variable("t").unwrap();
+        let vm = c1.to_wrf_variable("t").unwrap();
+        assert!((vs.mean - vm.mean).abs() < 1e-12);
+        assert_eq!((vs.min, vs.max), (vm.min, vm.max));
     }
 
     #[test]
