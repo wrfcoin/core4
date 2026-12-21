@@ -544,6 +544,7 @@ impl NcDataset {
             .collect::<Vec<_>>();
 
         let mut stats = AggregateStats::new(units.clone(), dimensions.clone());
+        let fills = fill_values(var);
 
         if is_record_variable(var, &self.dimensions) {
             let per_record_bytes = var.per_record_bytes(&self.dimensions, self.num_records)?;
@@ -561,12 +562,14 @@ impl NcDataset {
                 })?;
                 let (begin_idx, end_idx) =
                     slice_bounds(begin, per_record_bytes, self.bytes.len(), name)?;
-                update_stats(var.xtype, &self.bytes[begin_idx..end_idx], &mut stats)?;
+                let data = self.checked_slice(begin_idx, end_idx, name)?;
+                update_stats(var.xtype, data, &fills, &mut stats)?;
             }
         } else {
             let bytes_len = var.total_bytes(&self.dimensions, self.num_records)?;
             let (begin_idx, end_idx) = slice_bounds(var.begin, bytes_len, self.bytes.len(), name)?;
-            update_stats(var.xtype, &self.bytes[begin_idx..end_idx], &mut stats)?;
+            let data = self.checked_slice(begin_idx, end_idx, name)?;
+            update_stats(var.xtype, data, &fills, &mut stats)?;
         }
 
         Ok(Some(VariableSample {
@@ -574,6 +577,12 @@ impl NcDataset {
             dimensions,
             stats,
         }))
+    }
+
+    fn checked_slice(&self, begin: usize, end: usize, name: &str) -> Result<&[u8], ExecutionError> {
+        self.bytes.get(begin..end).ok_or_else(|| {
+            ExecutionError::OutputParsing(format!("data range out of bounds while parsing {name}"))
+        })
     }
 
     fn find_dimension_len(&self, candidates: &[&str]) -> Option<u32> {
@@ -684,9 +693,27 @@ fn slice_bounds(
     Ok((begin_idx, end_idx))
 }
 
+/// NetCDF's default fill for float and double: "never written". It is finite,
+/// so the finiteness check in [`AggregateStats::update`] does not catch it.
+const DEFAULT_FLOAT_FILL: f64 = 9.969_209_968_386_869e36;
+
+/// Values that mean "no data" for `var`: its `_FillValue`, or the NetCDF
+/// default for a float or double that declares none, plus `missing_value`.
+/// Attributes are read as one number, so only the first entry of a
+/// `missing_value` list is known here.
+fn fill_values(var: &NcVariable) -> Vec<f64> {
+    let declared = |name: &str| match var.attrs.get(name) {
+        Some(NcAttrValue::Number(value)) => Some(*value),
+        _ => None,
+    };
+    let default = matches!(var.xtype, NcType::Float | NcType::Double).then_some(DEFAULT_FLOAT_FILL);
+    declared("_FillValue").or(default).into_iter().chain(declared("missing_value")).collect()
+}
+
 fn update_stats(
     xtype: NcType,
     bytes: &[u8],
+    fills: &[f64],
     stats: &mut AggregateStats,
 ) -> Result<(), ExecutionError> {
     let width = xtype.width();
@@ -696,28 +723,33 @@ fn update_stats(
         ));
     }
 
+    let mut add = |value: f64| {
+        if !fills.contains(&value) {
+            stats.update(value);
+        }
+    };
     match xtype {
         NcType::Byte => {
             for b in bytes {
-                stats.update(*b as i8 as f64);
+                add(*b as i8 as f64);
             }
         },
         NcType::Short => {
             for chunk in bytes.chunks_exact(2) {
                 let v = i16::from_be_bytes([chunk[0], chunk[1]]) as f64;
-                stats.update(v);
+                add(v);
             }
         },
         NcType::Int => {
             for chunk in bytes.chunks_exact(4) {
                 let v = i32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64;
-                stats.update(v);
+                add(v);
             }
         },
         NcType::Float => {
             for chunk in bytes.chunks_exact(4) {
                 let bits = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                stats.update(f32::from_bits(bits) as f64);
+                add(f32::from_bits(bits) as f64);
             }
         },
         NcType::Double => {
@@ -725,7 +757,7 @@ fn update_stats(
                 let bits = u64::from_be_bytes([
                     chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
                 ]);
-                stats.update(f64::from_bits(bits));
+                add(f64::from_bits(bits));
             }
         },
         NcType::Char => {},
@@ -1244,6 +1276,10 @@ mod tests {
     }
 
     fn build_test_netcdf(format: NcFormat) -> Vec<u8> {
+        build_test_netcdf_with(format, [280.0, 281.0, 282.0, 283.0], &[])
+    }
+
+    fn build_test_netcdf_with(format: NcFormat, t2: [f32; 4], t2_attrs: &[(&str, f32)]) -> Vec<u8> {
         // Minimal CDF-1 file with dimensions Time=1 (unlimited), south_north=2, west_east=2
         // and two float variables (T2, PSFC), both shaped [Time, south_north, west_east].
 
@@ -1286,12 +1322,18 @@ mod tests {
         bytes.extend_from_slice(&1_u32.to_be_bytes()); // south_north
         bytes.extend_from_slice(&2_u32.to_be_bytes()); // west_east
         bytes.extend_from_slice(&12_u32.to_be_bytes()); // attrs present
-        bytes.extend_from_slice(&1_u32.to_be_bytes());
+        bytes.extend_from_slice(&(1 + t2_attrs.len() as u32).to_be_bytes());
         push_nc_string(&mut bytes, "units");
         bytes.extend_from_slice(&2_u32.to_be_bytes()); // char
         bytes.extend_from_slice(&1_u32.to_be_bytes());
         bytes.extend_from_slice(b"K");
         pad4(&mut bytes, 1);
+        for (name, value) in t2_attrs {
+            push_nc_string(&mut bytes, name);
+            bytes.extend_from_slice(&5_u32.to_be_bytes()); // float
+            bytes.extend_from_slice(&1_u32.to_be_bytes());
+            bytes.extend_from_slice(&value.to_bits().to_be_bytes());
+        }
         bytes.extend_from_slice(&5_u32.to_be_bytes()); // float
         bytes.extend_from_slice(&16_u32.to_be_bytes()); // vsize (4 values * 4)
         let t2_begin_pos = bytes.len();
@@ -1317,7 +1359,7 @@ mod tests {
 
         // data section starts here
         let t2_begin = bytes.len() as u64;
-        for v in [280.0_f32, 281.0, 282.0, 283.0] {
+        for v in t2 {
             bytes.extend_from_slice(&v.to_bits().to_be_bytes());
         }
 
@@ -1405,5 +1447,50 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("invalid dimension id"), "unexpected error: {err}");
+    }
+
+    /// The usual test file with these T2 values and numeric T2 attributes.
+    fn sample_t2(format: NcFormat, values: [f32; 4], attrs: &[(&str, f32)]) -> Option<(f64, f64, f64, u64)> {
+        let bytes = build_test_netcdf_with(format, values, attrs);
+        let sample = NcDataset::from_bytes(bytes).unwrap().sample_variable("T2").unwrap().unwrap();
+        sample.stats.to_wrf_variable("T2").map(|s| (s.min, s.max, s.mean, sample.stats.count))
+    }
+
+    #[test]
+    fn fill_values_never_enter_the_statistics() {
+        let fill = f32::from_bits(0x7cf0_0000);
+        let good = Some((280.0, 282.0, 281.0, 2));
+        for format in [NcFormat::Classic32, NcFormat::Classic64] {
+            assert_eq!(sample_t2(format, [280.0, fill, fill, 282.0], &[]), good);
+            let declared = [("_FillValue", -999.0), ("missing_value", -888.0)];
+            assert_eq!(sample_t2(format, [280.0, -999.0, -888.0, 282.0], &declared), good);
+            // `missing_value` alone does not replace the default fill.
+            assert_eq!(sample_t2(format, [280.0, fill, -888.0, 282.0], &[("missing_value", -888.0)]), good);
+            // All fill is no data, not a mean of 1e37.
+            assert_eq!(sample_t2(format, [fill; 4], &[]), None);
+        }
+    }
+
+    #[test]
+    fn a_declared_fill_value_replaces_the_default() {
+        let default_fill = f32::from_bits(0x7cf0_0000);
+        let (min, max, _, count) =
+            sample_t2(NcFormat::Classic32, [280.0, default_fill, -999.0, 282.0], &[("_FillValue", -999.0)]).unwrap();
+        assert_eq!((min, max, count), (280.0, f64::from(default_fill), 3));
+    }
+
+    #[test]
+    fn a_declared_integer_fill_is_skipped() {
+        let var = NcVariable {
+            name: "T2".into(),
+            dim_ids: vec![],
+            attrs: [("_FillValue".to_string(), NcAttrValue::Number(-32767.0))].into_iter().collect(),
+            xtype: NcType::Short,
+            begin: 0,
+        };
+        let bytes: Vec<u8> = [280i16, -32767, 282].iter().flat_map(|v| v.to_be_bytes()).collect();
+        let mut stats = AggregateStats::new("K".into(), vec![]);
+        update_stats(var.xtype, &bytes, &fill_values(&var), &mut stats).unwrap();
+        assert_eq!((stats.min, stats.max, stats.count), (280.0, 282.0, 2));
     }
 }
