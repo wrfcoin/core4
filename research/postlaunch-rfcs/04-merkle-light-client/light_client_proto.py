@@ -8,7 +8,8 @@ import hmac
 import json
 import pathlib
 import struct
-from typing import Dict, List, Optional, Sequence, Tuple
+from types import MappingProxyType
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 
 def bft_quorum(n: int) -> int:
@@ -101,7 +102,15 @@ class CommitteeEpoch:
     epoch: int
     effective_height: int
     # maps producer_id -> shared demo verifier secret (pub-key stand-in)
-    members: Dict[str, str]
+    members: Mapping[str, str]
+
+    def __post_init__(self) -> None:
+        if not self.members:
+            raise ValueError("empty committee")
+        vals = list(self.members.values())
+        if len(set(vals)) != len(vals):
+            raise ValueError("duplicate verification key across committee members")
+        object.__setattr__(self, "members", MappingProxyType(dict(self.members)))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -192,6 +201,8 @@ class LightClientVerifier:
                 raise ValueError("non-monotonic producer epoch")
             if hdr.next_committee.effective_height <= hdr.height:
                 raise ValueError("non-causal effective_height")
+            if hdr.next_committee.effective_height <= latest.effective_height:
+                raise ValueError("non-monotonic committee effective_height schedule")
             if not hdr.next_committee.members:
                 raise ValueError("empty rotated committee")
             self.history.append(hdr.next_committee)

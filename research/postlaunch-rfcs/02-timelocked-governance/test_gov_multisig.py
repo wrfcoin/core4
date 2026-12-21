@@ -39,7 +39,7 @@ class TestTimelockedGovernance(unittest.TestCase):
             self.gov.approve(prop.proposal_id, "g1", height=1001)  # guardian cannot approve!
 
         self.assertEqual(self.gov.approve(prop.proposal_id, "s2", height=1010), ProposalStatus.QUEUED)
-        self.assertEqual(prop.eta_height, 1110)
+        self.assertEqual(self.gov.get_proposal(prop.proposal_id).eta_height, 1110)
 
         with self.assertRaises(ValueError):
             self.gov.execute(prop.proposal_id, height=1109)  # timelock not elapsed
@@ -59,7 +59,7 @@ class TestTimelockedGovernance(unittest.TestCase):
         self.gov.approve(prop.proposal_id, "s2", height=100)
         with self.assertRaises(TimeoutError):
             self.gov.execute(prop.proposal_id, height=701)  # > 100 + 100 + 500
-        self.assertEqual(prop.status, ProposalStatus.EXPIRED)
+        self.assertEqual(self.gov.get_proposal(prop.proposal_id).status, ProposalStatus.EXPIRED)
         with self.assertRaises(ValueError):
             self.gov.propose("s1", ActionKind.PARAMETER_UPDATE, {"k": "v2"}, height=702, nonce=1)
 

@@ -8,7 +8,8 @@ import enum
 import hashlib
 import json
 import struct
-from typing import Dict, FrozenSet, List, Optional, Set
+from types import MappingProxyType
+from typing import Dict, FrozenSet, List, Mapping, Optional, Set
 
 
 class ProposalStatus(str, enum.Enum):
@@ -49,6 +50,28 @@ class GovernancePolicy:
             raise ValueError("expiry_blocks must be >= 1")
 
 
+@dataclasses.dataclass(frozen=True)
+class ProposalView:
+    """Immutable external view of a governance proposal."""
+
+    proposal_id: str
+    chain_id: str
+    nonce: int
+    policy_epoch: int
+    action_kind: ActionKind
+    payload_bytes: bytes
+    created_height: int
+    status: ProposalStatus
+    approvals: FrozenSet[str]
+    vetoes: FrozenSet[str]
+    eta_height: Optional[int]
+    expires_height: Optional[int]
+
+    @property
+    def payload(self) -> Mapping[str, object]:
+        return MappingProxyType(json.loads(self.payload_bytes.decode("utf-8")))
+
+
 @dataclasses.dataclass
 class Proposal:
     proposal_id: str
@@ -58,11 +81,28 @@ class Proposal:
     action_kind: ActionKind
     payload: Dict[str, object]
     created_height: int
+    approved_payload_bytes: bytes = b""
     status: ProposalStatus = ProposalStatus.PENDING
     approvals: Set[str] = dataclasses.field(default_factory=set)
     vetoes: Set[str] = dataclasses.field(default_factory=set)
     eta_height: Optional[int] = None
     expires_height: Optional[int] = None
+
+    def view(self) -> ProposalView:
+        return ProposalView(
+            proposal_id=self.proposal_id,
+            chain_id=self.chain_id,
+            nonce=self.nonce,
+            policy_epoch=self.policy_epoch,
+            action_kind=self.action_kind,
+            payload_bytes=self.approved_payload_bytes,
+            created_height=self.created_height,
+            status=self.status,
+            approvals=frozenset(self.approvals),
+            vetoes=frozenset(self.vetoes),
+            eta_height=self.eta_height,
+            expires_height=self.expires_height,
+        )
 
 
 def compute_proposal_id(
@@ -130,6 +170,7 @@ class TimelockedGovernance:
         pid = compute_proposal_id(self.chain_id, use_nonce, self.policy.epoch, action_kind, payload)
         if pid in self.proposals:
             raise ValueError("duplicate proposal id")
+        payload_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         prop = Proposal(
             proposal_id=pid,
             chain_id=self.chain_id,
@@ -138,12 +179,13 @@ class TimelockedGovernance:
             action_kind=action_kind,
             payload=copy.deepcopy(dict(payload)),
             created_height=height,
+            approved_payload_bytes=payload_bytes,
             approvals={proposer},
         )
         self.next_nonce += 1
         self.proposals[pid] = prop
         self._maybe_queue(prop, height)
-        return prop
+        return prop.view()  # type: ignore[return-value]
 
     def _maybe_queue(self, prop: Proposal, height: int) -> None:
         if prop.status == ProposalStatus.PENDING and len(prop.approvals) >= self.policy.threshold:
@@ -193,21 +235,40 @@ class TimelockedGovernance:
         if height < prop.eta_height:
             raise ValueError(f"timelock active until height {prop.eta_height} (now {height})")
 
-        prop.status = ProposalStatus.EXECUTED
-        self.executed_actions.append(prop)
+        # Recompute and verify commitment over canonical approved payload bytes BEFORE mutating state.
+        recomputed_id = compute_proposal_id(
+            prop.chain_id,
+            prop.nonce,
+            prop.policy_epoch,
+            prop.action_kind,
+            json.loads(prop.approved_payload_bytes.decode("utf-8")),
+        )
+        if recomputed_id != prop.proposal_id:
+            raise ValueError("proposal payload commitment mismatch")
+        if compute_proposal_id(prop.chain_id, prop.nonce, prop.policy_epoch, prop.action_kind, prop.payload) != prop.proposal_id:
+            raise ValueError("proposal payload mutated after approval")
+
+        new_policy: Optional[GovernancePolicy] = None
         if prop.action_kind == ActionKind.ROTATE_GOV_POLICY:
-            p = prop.payload
+            p = json.loads(prop.approved_payload_bytes.decode("utf-8"))
             new_policy = GovernancePolicy(
                 epoch=self.policy.epoch + 1,
-                signers=frozenset(p["signers"]),  # type: ignore[arg-type]
-                threshold=int(p["threshold"]),  # type: ignore[arg-type]
-                guardians=frozenset(p.get("guardians", [])),  # type: ignore[arg-type]
-                veto_threshold=int(p.get("veto_threshold", 0)),  # type: ignore[arg-type]
-                timelock_blocks=int(p["timelock_blocks"]),  # type: ignore[arg-type]
-                expiry_blocks=int(p["expiry_blocks"]),  # type: ignore[arg-type]
+                signers=frozenset(p["signers"]),
+                threshold=int(p["threshold"]),
+                guardians=frozenset(p.get("guardians", [])),
+                veto_threshold=int(p.get("veto_threshold", 0)),
+                timelock_blocks=int(p["timelock_blocks"]),
+                expiry_blocks=int(p["expiry_blocks"]),
             )
+
+        prop.status = ProposalStatus.EXECUTED
+        self.executed_actions.append(prop)
+        if new_policy is not None:
             self.policy = new_policy
-        return prop
+        return prop.view()  # type: ignore[return-value]
+
+    def get_proposal(self, proposal_id: str) -> ProposalView:
+        return self.proposals[proposal_id].view()
 
     def _get_open(self, proposal_id: str) -> Proposal:
         if proposal_id not in self.proposals:
