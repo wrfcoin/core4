@@ -178,11 +178,10 @@ impl JsonSchemaValidator {
 
 impl SchemaValidator for JsonSchemaValidator {
     fn validate(&self, _data: &[u8]) -> Result<bool> {
-        // In a real implementation, this would use a JSON Schema validator
-        // like jsonschema or valico to validate the data against the schema
-
-        // For now, we'll just return true
-        Ok(true)
+        Err(anyhow::anyhow!(
+            "JSON schema validation is not supported for schema '{}'",
+            self.schema_id
+        ))
     }
 
     fn get_validation_errors(&self) -> Vec<String> {
@@ -213,11 +212,10 @@ impl XmlSchemaValidator {
 
 impl SchemaValidator for XmlSchemaValidator {
     fn validate(&self, _data: &[u8]) -> Result<bool> {
-        // In a real implementation, this would use an XML Schema validator
-        // like xml-rs with an XSD validator to check the data
-
-        // For now, we'll just return true
-        Ok(true)
+        Err(anyhow::anyhow!(
+            "XML schema validation is not supported for schema '{}'",
+            self.schema_id
+        ))
     }
 
     fn get_validation_errors(&self) -> Vec<String> {
@@ -259,11 +257,10 @@ impl CsvSchemaValidator {
 
 impl SchemaValidator for CsvSchemaValidator {
     fn validate(&self, _data: &[u8]) -> Result<bool> {
-        // In a real implementation, this would parse the CSV data
-        // and validate it against the field definitions
-
-        // For now, we'll just return true
-        Ok(true)
+        Err(anyhow::anyhow!(
+            "CSV schema validation is not supported for schema '{}'",
+            self.schema_id
+        ))
     }
 
     fn get_validation_errors(&self) -> Vec<String> {
@@ -301,11 +298,10 @@ impl BinarySchemaValidator {
 
 impl SchemaValidator for BinarySchemaValidator {
     fn validate(&self, _data: &[u8]) -> Result<bool> {
-        // In a real implementation, this would interpret the binary data
-        // according to the field layouts and validate each field
-
-        // For now, we'll just return true
-        Ok(true)
+        Err(anyhow::anyhow!(
+            "binary schema validation is not supported for schema '{}'",
+            self.schema_id
+        ))
     }
 
     fn get_validation_errors(&self) -> Vec<String> {
@@ -1351,3 +1347,69 @@ pub fn create_gunshot_detection_schema() -> DataSchema {
 }
 
 // Additional schemas would be defined similarly
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_validators_return_unsupported_errors() {
+        let validators: Vec<(&str, Box<dyn SchemaValidator>)> = vec![
+            (
+                "json",
+                Box::new(JsonSchemaValidator::new(
+                    "weather-json".to_string(),
+                    "{}".to_string(),
+                )),
+            ),
+            (
+                "xml",
+                Box::new(XmlSchemaValidator::new(
+                    "weather-xml".to_string(),
+                    "<xs:schema/>".to_string(),
+                )),
+            ),
+            (
+                "csv",
+                Box::new(CsvSchemaValidator::new(
+                    "weather-csv".to_string(),
+                    Vec::new(),
+                    true,
+                    ',',
+                )),
+            ),
+            (
+                "binary",
+                Box::new(BinarySchemaValidator::new(
+                    "weather-bin".to_string(),
+                    Vec::new(),
+                    true,
+                )),
+            ),
+        ];
+
+        for (name, validator) in validators {
+            let example: &[u8] = match name {
+                "json" => br#"{"ok":true}"#,
+                "xml" => b"<weather/>",
+                "csv" => b"station,reading\nA,12\n",
+                "binary" => &12_u32.to_le_bytes(),
+                _ => unreachable!(),
+            };
+            for payload in [b"".as_slice(), b"not-valid".as_slice(), example] {
+                let err = validator
+                    .validate(payload)
+                    .expect_err(&format!("{name} validator must refuse unsupported validation"));
+                let msg = err.to_string().to_lowercase();
+                assert!(
+                    msg.contains("unsupported") || msg.contains("not supported"),
+                    "unexpected {name} error message: {msg}"
+                );
+                assert!(
+                    !msg.contains("not-valid"),
+                    "error message must not echo raw payload bytes"
+                );
+            }
+        }
+    }
+}

@@ -372,4 +372,21 @@ mod tests {
             "should contain weather error"
         );
     }
+
+    #[test]
+    fn missing_vs_real_zero_preserved_and_radio_cannot_mask_invalid_weather() {
+        let mut p = valid_payload();
+        p.temperature_c = Some(0.0);
+        p.humidity_percent = None;
+        p.pressure_hpa = Some(0.0);
+        let obs = to_weather_observation(&p);
+        assert_eq!(obs.temperature_c, Some(0.0));
+        assert_eq!(obs.humidity_percent, None);
+        assert_eq!(obs.pressure_hpa, Some(0.0));
+
+        let mut bad = valid_payload();
+        bad.temperature_c = Some(250.0);
+        assert!(validate_lorawan_payload(&bad).is_empty());
+        assert!(!validate_full(&bad).is_empty());
+    }
 }

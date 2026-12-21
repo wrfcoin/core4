@@ -171,3 +171,33 @@ where
         )),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::body::to_bytes;
+
+    #[actix_web::test]
+    async fn cursor_rejected_returns_bad_cursor_envelope_without_echoing_input() {
+        let req = actix_web::test::TestRequest::default()
+            .insert_header(("x-request-id", "request-example"))
+            .to_http_request();
+        let resp = cursor_rejected(&req, CursorError("raw-bad-token-marker".into()));
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let header_req_id = resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("x-request-id header must be present")
+            .to_string();
+        let bytes = to_bytes(resp.into_body()).await.unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(!text.contains("raw-bad-token-marker"));
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["ok"], false);
+        assert!(json["data"].is_null());
+        assert_eq!(json["error"]["code"], "BAD_CURSOR");
+        assert_eq!(json["meta"]["request_id"].as_str(), Some(header_req_id.as_str()));
+        assert_eq!(header_req_id, "request-example");
+    }
+}

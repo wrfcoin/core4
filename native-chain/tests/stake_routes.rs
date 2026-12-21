@@ -183,3 +183,64 @@ async fn stake_routes_return_state_backed_fields_and_consistent_metrics() {
         Some(expected_metrics.4.to_string().as_str())
     );
 }
+
+#[actix_web::test]
+async fn stake_status_distinguishes_absent_account_from_measured_maturity() {
+    let state = test_state(None);
+    let zero_req = test_address(0x55);
+    let full = test_address(0x66);
+    {
+        let mut blockchain = state.blockchain.write().await;
+        blockchain.state.create_account(zero_req, Balance::new(10));
+        blockchain.state.create_account(full, Balance::new(100));
+        if let Some(a) = blockchain.state.accounts.get_mut(&full) {
+            a.stake_required = Balance::new(100);
+            a.stake_locked = Balance::new(100);
+        }
+    }
+    let app = test::init_service(test_app(state)).await;
+
+    let absent: serde_json::Value = test::read_body_json(
+        test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/transactions/stake/0x7777777777777777777777777777777777777777")
+                .insert_header(bearer(TEST_READER_TOKEN))
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(absent.get("account_initialized").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(absent.get("maturity_measured").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(absent.get("maturity_percent").and_then(|v| v.as_f64()), Some(100.0));
+
+    let present_zero: serde_json::Value = test::read_body_json(
+        test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/transactions/stake/0x5555555555555555555555555555555555555555")
+                .insert_header(bearer(TEST_READER_TOKEN))
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(present_zero.get("account_initialized").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(present_zero.get("maturity_measured").and_then(|v| v.as_bool()), Some(false));
+
+    let present_full: serde_json::Value = test::read_body_json(
+        test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/transactions/stake/0x6666666666666666666666666666666666666666")
+                .insert_header(bearer(TEST_READER_TOKEN))
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(present_full.get("account_initialized").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(present_full.get("maturity_measured").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(present_full.get("maturity_percent").and_then(|v| v.as_f64()), Some(100.0));
+}
