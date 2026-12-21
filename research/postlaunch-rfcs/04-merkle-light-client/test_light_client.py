@@ -111,10 +111,10 @@ class TestMerkleLightClient(unittest.TestCase):
         self.client.verify_and_advance(h12_ok, hh12o)
         self.assertEqual(self.client.finalized_height, 12)
 
-    def test_golden_vectors_match(self) -> None:
-        gpath = pathlib.Path(__file__).with_name("golden-light-client-v1.json")
-        export_golden_vectors(gpath)
-        data = json.loads(gpath.read_text(encoding="utf-8"))
+    def _verify_golden_file(self, gpath: pathlib.Path) -> None:
+        raw_bytes = gpath.read_bytes()
+        data = json.loads(raw_bytes.decode("utf-8"))
+        self.assertEqual(data["schema"], "wrfcoin-light-client-golden-v1")
         root = bytes.fromhex(data["state_root"])
         for case in data["proofs"]:
             got = verify_merkle_proof(
@@ -124,6 +124,37 @@ class TestMerkleLightClient(unittest.TestCase):
                 [bytes.fromhex(s) for s in case["siblings"]],
             )
             self.assertEqual(got, case["expected_valid"])
+
+    def test_golden_vectors_match(self) -> None:
+        import tempfile
+
+        gpath = pathlib.Path(__file__).with_name("golden-light-client-v1.json")
+        original_bytes = gpath.read_bytes()
+        checked_in = json.loads(original_bytes.decode("utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exported = pathlib.Path(tmp) / "exported-golden.json"
+            export_golden_vectors(exported)
+            exported_bytes = exported.read_bytes()
+            self.assertEqual(json.loads(exported_bytes.decode("utf-8")), checked_in)
+            self.assertEqual(exported_bytes, original_bytes)
+
+            # Synthetic corruption on a disposable copy MUST be detected.
+            corrupt_path = pathlib.Path(tmp) / "corrupt-golden.json"
+            corrupt_doc = json.loads(original_bytes.decode("utf-8"))
+            corrupt_doc["proofs"][0]["expected_valid"] = False
+            corrupt_path.write_text(json.dumps(corrupt_doc), encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                self._verify_golden_file(corrupt_path)
+
+            corrupt_bytes_path = pathlib.Path(tmp) / "corrupt-bytes.json"
+            corrupt_bytes_path.write_bytes(b"CORRUPTED")
+            with self.assertRaises(ValueError):
+                self._verify_golden_file(corrupt_bytes_path)
+
+        # Verify committed fixture directly and assert it stayed byte-identical.
+        self._verify_golden_file(gpath)
+        self.assertEqual(gpath.read_bytes(), original_bytes)
 
     def test_warp_snapshot_manifest_verification(self) -> None:
         import hashlib
