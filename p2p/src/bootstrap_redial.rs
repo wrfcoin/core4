@@ -269,4 +269,23 @@ mod tests {
         assert!(state.next_attempt >= now + Duration::from_secs(60));
         assert!(state.next_attempt <= now + Duration::from_secs(75));
     }
+
+    #[test]
+    fn obsolete_dial_failure_does_not_reschedule_connected_peer() {
+        use libp2p::swarm::ConnectionId;
+        let now = Instant::now();
+        let mut state = BootstrapPeerRedial::new(
+            Multiaddr::empty().with(libp2p::multiaddr::Protocol::Memory(1)),
+            None,
+            now,
+            Duration::from_secs(30),
+        );
+        let stale_dial = ConnectionId::new_unchecked(42);
+        state.pending_dial = Some(stale_dial);
+        let scheduled_before = state.next_attempt;
+        state.mark_connected();
+        assert!(!state.owns_failure(stale_dial));
+        assert_eq!(state.consecutive_failures, 0);
+        assert_eq!(state.next_attempt, scheduled_before);
+    }
 }

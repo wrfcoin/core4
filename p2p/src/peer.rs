@@ -627,4 +627,30 @@ mod tests {
         info.remove_connection(quic);
         assert!(info.redundant_non_quic_after_identify(quic).is_empty());
     }
+
+    #[test]
+    fn duplicate_peer_lifecycle_events_keep_counts_and_subnets_consistent() {
+        let mut mgr = PeerManager::new();
+        let p = PeerId::random();
+        let cid = ConnectionId::new_unchecked(7);
+        let a = addr(&std::net::Ipv4Addr::LOCALHOST.to_string(), 8555);
+        let key = subnet_prefix(&a).unwrap();
+
+        assert!(mgr.peer_connected(p, cid, a.clone()));
+        assert_eq!(mgr.connected_count(), 1);
+        assert_eq!(mgr.subnet_count(&key), 1);
+
+        // Duplicate connect for the same (peer, connection_id) keeps subnet count at 1.
+        mgr.peer_connected(p, cid, a);
+        assert_eq!(mgr.connected_count(), 1);
+        assert_eq!(mgr.subnet_count(&key), 1);
+
+        // Closing removes peer and subnet once; duplicate close is a no-op.
+        assert!(mgr.peer_connection_closed(&p, cid));
+        assert_eq!(mgr.connected_count(), 0);
+        assert_eq!(mgr.subnet_count(&key), 0);
+        assert!(!mgr.peer_connection_closed(&p, cid));
+        assert_eq!(mgr.connected_count(), 0);
+        assert_eq!(mgr.subnet_count(&key), 0);
+    }
 }

@@ -468,4 +468,30 @@ mod tests {
         );
         assert_eq!(tight.len(), 1);
     }
+
+    #[test]
+    fn burst_enqueue_respects_item_and_byte_bounds() {
+        let now = Instant::now();
+        let mut queue = PendingBroadcasts::default();
+        let mut queued = 0usize;
+        let mut overflow = 0usize;
+        for i in 0..200u32 {
+            let payload = i.to_le_bytes().to_vec();
+            let item = PendingBroadcast::new(
+                libp2p::gossipsub::IdentTopic::new("wrfcoin/blocks/1").hash(),
+                MessageKind::NewBlock,
+                payload,
+                now,
+            );
+            match queue.enqueue(item) {
+                EnqueueOutcome::Queued => queued += 1,
+                EnqueueOutcome::Overflow => overflow += 1,
+                EnqueueOutcome::Deduplicated => panic!("distinct payloads"),
+            }
+            assert!(queue.len() <= MAX_PENDING_BROADCAST_ITEMS);
+            assert!(queue.total_bytes() <= MAX_PENDING_BROADCAST_BYTES);
+        }
+        assert_eq!(queued, MAX_PENDING_BROADCAST_ITEMS);
+        assert_eq!(overflow, 200 - MAX_PENDING_BROADCAST_ITEMS);
+    }
 }
