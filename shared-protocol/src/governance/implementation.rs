@@ -260,12 +260,13 @@ impl<I: GovernanceImplementor> DelayedImplementation<I> {
             .map(|(proposal, _)| proposal.id.clone())
             .collect::<Vec<_>>();
 
-        // Implement each ready proposal
+        // Implement each ready proposal, matching eligibility height during lookup
+        // so an earlier-enqueued but later-due duplicate ID cannot run prematurely.
         for proposal_id in &ready_proposals {
             if let Some(pos) = self
                 .implementation_queue
                 .iter()
-                .position(|(p, _)| p.id == *proposal_id)
+                .position(|(p, h)| p.id == *proposal_id && *h <= self.current_height)
             {
                 let proposal = self.implementation_queue[pos].0.clone();
                 self.inner.implement_proposal(&proposal).await?;
@@ -690,5 +691,57 @@ mod delayed_queue_tests {
         let done = d.process_queue().await.unwrap();
         assert_eq!(done, vec!["p-receipt"]);
         assert_eq!(receipts.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn duplicate_id_only_executes_eligible_entry_and_keeps_later_due_entry_queued() {
+        use std::sync::{Arc, Mutex};
+        struct Recording {
+            titles: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl GovernanceImplementor for Recording {
+            async fn implement_proposal(&mut self, p: &Proposal) -> Result<()> {
+                self.titles.lock().unwrap().push(p.title.clone());
+                Ok(())
+            }
+            async fn check_implementation_status(&self, _id: &str) -> Result<ImplementationStatus> {
+                Ok(ImplementationStatus::NotImplemented)
+            }
+        }
+        let titles = Arc::new(Mutex::new(Vec::new()));
+        let mut d = DelayedImplementation::with_inner(
+            0,
+            Recording {
+                titles: Arc::clone(&titles),
+            },
+        );
+        let now = chrono::TimeZone::timestamp_opt(&Utc, 1_700_000_000, 0).unwrap();
+        let make = |title: &str| {
+            Proposal::new(
+                "same-id".to_string(),
+                "proposer".to_string(),
+                title.to_string(),
+                "desc".to_string(),
+                ProposalType::Text {
+                    content: title.to_string(),
+                },
+                now,
+                now + chrono::Duration::days(7),
+                0,
+            )
+        };
+        // Enqueue A at height 100 -> eligible at 200.
+        d.update_height(100);
+        d.implement_proposal(&make("entry-A-due-200")).await.unwrap();
+        // Roll back to 90 and enqueue B -> eligible at 190.
+        d.update_height(90);
+        d.implement_proposal(&make("entry-B-due-190")).await.unwrap();
+
+        d.update_height(190);
+        let done = d.process_queue().await.unwrap();
+        assert_eq!(done, vec!["same-id"]);
+        assert_eq!(*titles.lock().unwrap(), vec!["entry-B-due-190"]);
+        assert_eq!(d.queued(), vec![("same-id".to_string(), 200)]);
     }
 }
