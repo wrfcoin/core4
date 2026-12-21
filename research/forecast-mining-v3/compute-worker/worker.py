@@ -369,11 +369,19 @@ def score_submissions(
             raise ValueError("MISSING_REVEAL_TIME: reveal_now_utc is required")
     else:
         now = parse_utc(reveal_now_utc)
-        if now < parse_utc(job["reveal_open_utc"]):
+        reveal_open = parse_utc(job["reveal_open_utc"])
+        if now < reveal_open:
             raise ValueError("anti-leak refusal: reveal attempted before reveal_open_utc")
         reveal_close = job.get("reveal_close_utc")
-        if reveal_close is not None and now > parse_utc(reveal_close):
-            raise ValueError("late reveal refusal: reveal attempted after reveal_close_utc")
+        if reveal_close is None:
+            if not allow_synthetic_offline:
+                raise ValueError("MISSING_REVEAL_CLOSE: reveal_close_utc is required in job")
+        else:
+            close_dt = parse_utc(reveal_close)
+            if close_dt < reveal_open:
+                raise ValueError("invalid reveal window: reveal_close_utc < reveal_open_utc")
+            if now > close_dt:
+                raise ValueError("late reveal refusal: reveal attempted after reveal_close_utc")
 
     obs_doc = json.loads(obs_path.read_text(encoding="utf-8"))
     obs_map: dict[str, int] = obs_doc["observations"]

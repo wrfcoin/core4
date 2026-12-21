@@ -50,6 +50,7 @@
     },
     "commit_cutoff_utc": { "type": "string", "format": "date-time" },
     "reveal_open_utc": { "type": "string", "format": "date-time" },
+    "reveal_close_utc": { "type": "string", "format": "date-time" },
     "valid_window_utc": {
       "type": "array",
       "minItems": 2,

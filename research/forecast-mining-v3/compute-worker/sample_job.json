@@ -15,6 +15,7 @@
   "lead_hours": [1, 6],
   "commit_cutoff_utc": "2027-02-01T04:00:00Z",
   "reveal_open_utc": "2027-02-01T04:05:00Z",
+  "reveal_close_utc": "2027-02-01T04:55:00Z",
   "valid_window_utc": ["2027-02-01T05:00:00Z", "2027-02-01T12:00:00Z"],
   "scarcity_multiplier_bps": 15000,
   "max_multiplier_bps": 30000

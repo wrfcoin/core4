@@ -81,7 +81,8 @@ def sign_commit_receipt_ed25519(commit_doc: dict[str, Any], priv_pem_path: Path)
     """Return a copy of `commit_doc` carrying a real Ed25519 `forecaster` signature."""
     if "signature" in commit_doc:
         raise ValueError("commit_doc already contains a signature block")
-    # Validate ownership, file type, and mode on the opened descriptor before reading.
+    # Validate ownership, file type, and mode on the opened descriptor AND keep
+    # that exact descriptor open throughout key extraction and signing via /dev/fd.
     key_fd = os.open(priv_pem_path, os.O_RDONLY | os.O_NOFOLLOW)
     try:
         st = os.fstat(key_fd)
@@ -92,21 +93,29 @@ def sign_commit_receipt_ed25519(commit_doc: dict[str, Any], priv_pem_path: Path)
         mode = st.st_mode & 0o777
         if mode & 0o077:
             raise ValueError(f"refusing key file {priv_pem_path} with overly open mode {oct(mode)} (require 0600)")
+        pem_bytes = os.read(key_fd, 64 * 1024)
     finally:
         os.close(key_fd)
 
     payload = worker.canonical_json(commit_doc)
-    pubkey_hex = public_key_hex_from_private(priv_pem_path)
+    der = _run_openssl(["pkey", "-pubout", "-outform", "DER"], input_bytes=pem_bytes)
+    if len(der) != len(_ED25519_SPKI_PREFIX) + 32 or not der.startswith(_ED25519_SPKI_PREFIX):
+        raise ValueError("unexpected Ed25519 SPKI DER encoding")
+    pubkey_hex = der[len(_ED25519_SPKI_PREFIX) :].hex()
     with tempfile.TemporaryDirectory() as tmp:
+        key_tmp = Path(tmp) / "ephemeral.pem"
         msg_path = Path(tmp) / "msg.bin"
         sig_path = Path(tmp) / "sig.bin"
+        tfd = os.open(key_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(tfd, "wb") as kfh:
+            kfh.write(pem_bytes)
         msg_path.write_bytes(payload)
         _run_openssl(
             [
                 "pkeyutl",
                 "-sign",
                 "-inkey",
-                str(priv_pem_path),
+                str(key_tmp),
                 "-rawin",
                 "-in",
                 str(msg_path),
