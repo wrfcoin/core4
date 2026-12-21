@@ -411,9 +411,21 @@ pub fn parse_trust_weights_metadata(
         let (key, value_raw) = item.trim().split_once('=')?;
         let value = value_raw.trim().parse::<f64>().ok()?;
         match key.trim() {
-            "unverified" => unverified = Some(value),
-            "verified_station" => verified = Some(value),
-            "trusted_provider" => trusted = Some(value),
+            "unverified" => {
+                if unverified.replace(value).is_some() {
+                    return None;
+                }
+            },
+            "verified_station" => {
+                if verified.replace(value).is_some() {
+                    return None;
+                }
+            },
+            "trusted_provider" => {
+                if trusted.replace(value).is_some() {
+                    return None;
+                }
+            },
             _ => {},
         }
     }
@@ -1273,4 +1285,54 @@ pub async fn get_trust_reward_impact_summary(
             &default_quality_multipliers,
         ),
     })
+}
+
+#[cfg(test)]
+mod trust_weights_tests {
+    use super::parse_trust_weights_metadata;
+
+    #[test]
+    fn parse_trust_weights_rejects_duplicate_keys_and_preserves_valid_and_unknown() {
+        let valid = parse_trust_weights_metadata(
+            " unverified = 0.2 , verified_station = 0.6 , trusted_provider = 1.0 ",
+        )
+        .expect("valid metadata with whitespace");
+        assert_eq!(valid.unverified_weight, 0.2);
+        assert_eq!(valid.verified_station_weight, 0.6);
+        assert_eq!(valid.trusted_provider_weight, 1.0);
+
+        // Existing unknown-field policy preserved.
+        assert!(
+            parse_trust_weights_metadata(
+                "unverified=0.2,extra=9.9,verified_station=0.6,trusted_provider=1.0"
+            )
+            .is_some()
+        );
+
+        // Duplicate required keys MUST be refused.
+        for dup in [
+            "unverified=0.2,unverified=0.3,verified_station=0.6,trusted_provider=1.0",
+            "unverified=0.2, verified_station = 0.6 , verified_station=0.7,trusted_provider=1.0",
+            "unverified=0.2,verified_station=0.6,trusted_provider=0.8,trusted_provider=1.0",
+        ] {
+            assert!(
+                parse_trust_weights_metadata(dup).is_none(),
+                "expected duplicate key rejection for {dup:?}"
+            );
+        }
+
+        // Ordering and finite bounds still enforced.
+        assert!(
+            parse_trust_weights_metadata(
+                "unverified=0.7,verified_station=0.6,trusted_provider=1.0"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_trust_weights_metadata(
+                "unverified=NaN,verified_station=0.6,trusted_provider=1.0"
+            )
+            .is_none()
+        );
+    }
 }
