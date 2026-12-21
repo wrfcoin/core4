@@ -9,7 +9,7 @@ fn panic(_: &PanicInfo) -> ! { loop {} }
 extern "C" {
     fn storage_get_i64(key: i64) -> i64;
     fn storage_put_i64(key: i64, val: i64) -> i32;
-    fn read_attested_wind_cm_s(station_id: i64, max_age_blocks: i64) -> i64;
+    fn read_attested_wind_at_height_cm_s(station_id: i64, target_height: i64) -> i64;
     fn score_crps_i128(obs: i64, p10: i64, p50: i64, p90: i64) -> i64;
     fn get_block_height() -> i64;
     fn transfer_escrow(to_id: i64, amount: i64) -> i32;
@@ -19,6 +19,7 @@ const KEY_SETTLED: i64 = 1;
 const KEY_WINNER: i64 = 2;
 const KEY_WIN_CRPS: i64 = 3;
 const STATION_ID: i64 = 101;
+const TARGET_OBS_HEIGHT: i64 = 495;
 const SETTLE_HEIGHT: i64 = 500;
 const BOUNTY_POOL: i64 = 10_000;
 
@@ -34,7 +35,7 @@ pub extern "C" fn settle_tournament() -> i64 {
         if get_block_height() < SETTLE_HEIGHT {
             return -2;
         }
-        let obs = read_attested_wind_cm_s(STATION_ID, 20);
+        let obs = read_attested_wind_at_height_cm_s(STATION_ID, TARGET_OBS_HEIGHT);
         let crps_a = score_crps_i128(obs, 2_300, 2_600, 2_900);
         let crps_b = score_crps_i128(obs, 1_800, 2_000, 2_200);
         storage_put_i64(KEY_SETTLED, 1);

@@ -457,6 +457,34 @@ impl WvmEngine {
             )
             .expect("register read_attested_temp_c_x100");
 
+        linker
+            .func_wrap(
+                "wrf",
+                "read_attested_temp_at_height_c_x100",
+                |mut caller: Caller<'_, HostContext>, station_id: i64, target_height: i64| -> Result<i64, Error> {
+                    Self::charge_host_fuel(&mut caller, FUEL_READ_OBS)?;
+                    if target_height < 0 {
+                        return Err(Error::new("negative target_height"));
+                    }
+                    let world = &caller.data().world;
+                    let obs = world
+                        .observations
+                        .get(&station_id)
+                        .ok_or_else(|| Error::new("missing attested observation"))?;
+                    if obs.station_id != station_id {
+                        return Err(Error::new("observation station mismatch"));
+                    }
+                    if obs.height > world.height {
+                        return Err(Error::new("future attested observation rejected"));
+                    }
+                    if obs.height != target_height as u64 {
+                        return Err(Error::new("observation height mismatch"));
+                    }
+                    Ok(obs.temp_c_x100)
+                },
+            )
+            .expect("register read_attested_temp_at_height_c_x100");
+
         // Multi-station median quorum read: requires >= 3 stations, charges fuel per station,
         // checks block-height freshness on every single station, returns exact deterministic median.
         linker
@@ -528,6 +556,34 @@ impl WvmEngine {
                 },
             )
             .expect("register read_attested_wind_cm_s");
+
+        linker
+            .func_wrap(
+                "wrf",
+                "read_attested_wind_at_height_cm_s",
+                |mut caller: Caller<'_, HostContext>, station_id: i64, target_height: i64| -> Result<i64, Error> {
+                    Self::charge_host_fuel(&mut caller, FUEL_READ_OBS)?;
+                    if target_height < 0 {
+                        return Err(Error::new("negative target_height"));
+                    }
+                    let world = &caller.data().world;
+                    let obs = world
+                        .observations
+                        .get(&station_id)
+                        .ok_or_else(|| Error::new("missing attested observation"))?;
+                    if obs.station_id != station_id {
+                        return Err(Error::new("observation station mismatch"));
+                    }
+                    if obs.height > world.height {
+                        return Err(Error::new("future attested observation rejected"));
+                    }
+                    if obs.height != target_height as u64 {
+                        return Err(Error::new("observation height mismatch"));
+                    }
+                    Ok(obs.wind_cm_s)
+                },
+            )
+            .expect("register read_attested_wind_at_height_cm_s");
 
         linker
             .func_wrap(
@@ -841,8 +897,9 @@ mod tests {
         let mut framed = Vec::from(WRFCOIN_SLHDSA_CONTEXT);
         framed.extend_from_slice(msg);
         let sig_slh = sk_slh.sign(&framed);
+        let public_slh = sk_slh.verifying_key().to_bytes();
         assert_eq!(
-            run_pq_guest(engine, &module, SUITE_SLHDSA192S, sk_slh.verifying_key().to_bytes().as_slice(), msg, sig_slh.to_bytes().as_slice()),
+            run_pq_guest(engine, &module, SUITE_SLHDSA192S, public_slh.as_slice(), msg, sig_slh.to_bytes().as_slice()),
             Ok(1)
         );
     }
@@ -993,13 +1050,42 @@ mod tests {
         assert_eq!(o1b.return_value, Some(0));
         assert_eq!(w1b.balances.get(&2), Some(&0));
 
-        // 02: Forecast tournament bounty (obs wind=2600 -> Forecaster A id=10 wins 10_000)
+        // 02: Forecast tournament bounty (pinned station=101, obs height=495, settle height=500)
         let mut w2 = sample_world();
         w2.balances.insert(1, 10_000);
         let w2_bin = load("02-forecast-bounty/target/wasm32-unknown-unknown/release/wrfcoin_contract_forecast_bounty.wasm");
+        // Too early (height=499 < 500) returns -2 with world unchanged.
+        let mut w2_early = w2.clone();
+        w2_early.height = 499;
+        let w2_early_before = w2_early.clone();
+        let o2_early = vm.execute_call(&mut w2_early, 1, &w2_bin, "settle_tournament", 5_000);
+        assert!(o2_early.succeeded, "{:?}", o2_early.error);
+        assert_eq!(o2_early.return_value, Some(-2));
+        assert_eq!(w2_early, w2_early_before);
+        // Wrong period (fresh height=496 != 495) traps with world unchanged.
+        let mut w2_period = w2.clone();
+        w2_period.observations.insert(101, AttestedObs { station_id: 101, height: 496, wind_cm_s: 2_600, temp_c_x100: 1_900 });
+        let w2_period_before = w2_period.clone();
+        let o2_period = vm.execute_call(&mut w2_period, 1, &w2_bin, "settle_tournament", 5_000);
+        assert!(!o2_period.succeeded);
+        assert!(o2_period.error.unwrap_or_default().contains("height mismatch"));
+        assert_eq!(w2_period, w2_period_before);
+        // Wrong embedded station (map key 101, station_id=999) traps with world unchanged.
+        let mut w2_station = w2.clone();
+        w2_station.observations.insert(101, AttestedObs { station_id: 999, height: 495, wind_cm_s: 2_600, temp_c_x100: 1_900 });
+        let w2_station_before = w2_station.clone();
+        let o2_station = vm.execute_call(&mut w2_station, 1, &w2_bin, "settle_tournament", 5_000);
+        assert!(!o2_station.succeeded);
+        assert!(o2_station.error.unwrap_or_default().contains("station mismatch"));
+        assert_eq!(w2_station, w2_station_before);
+        // Valid winner (obs wind=2600 -> Forecaster A id=10 wins 10_000) and replay (-1).
         let o2 = vm.execute_call(&mut w2, 1, &w2_bin, "settle_tournament", 5_000);
         assert!(o2.succeeded, "{:?}", o2.error);
         assert_eq!(o2.return_value, Some(10));
+        assert_eq!(w2.balances.get(&10), Some(&10_000));
+        let o2_replay = vm.execute_call(&mut w2, 1, &w2_bin, "settle_tournament", 5_000);
+        assert!(o2_replay.succeeded);
+        assert_eq!(o2_replay.return_value, Some(-1));
         assert_eq!(w2.balances.get(&10), Some(&10_000));
 
         // 03: Energy CDD hedge (obs temp=25.00C = 2500 -> cdd=700 -> payout=1400 to id=20)
@@ -1030,13 +1116,173 @@ mod tests {
             (Some(&401), Some(&401), Some(&201))
         );
 
-        // 06: Weather duel (obs temp=19.00C -> Player A id=50 wins full 2000 pot)
+        // 06: Weather duel (pinned station=101, obs height=495, settle height=500)
         let mut w6 = sample_world();
         let w6_bin = load("06-weather-duel/target/wasm32-unknown-unknown/release/wrfcoin_contract_weather_duel.wasm");
+        // Too early (height=499 < 500) returns -2 with world unchanged.
+        let mut w6_early = w6.clone();
+        w6_early.height = 499;
+        let w6_early_before = w6_early.clone();
+        let o6_early = vm.execute_call(&mut w6_early, 1, &w6_bin, "settle_duel", 5_000);
+        assert!(o6_early.succeeded, "{:?}", o6_early.error);
+        assert_eq!(o6_early.return_value, Some(-2));
+        assert_eq!(w6_early, w6_early_before);
+        // Wrong period (fresh height=496 != 495) traps with world unchanged.
+        let mut w6_period = w6.clone();
+        w6_period.observations.insert(101, AttestedObs { station_id: 101, height: 496, wind_cm_s: 2_600, temp_c_x100: 1_900 });
+        let w6_period_before = w6_period.clone();
+        let o6_period = vm.execute_call(&mut w6_period, 1, &w6_bin, "settle_duel", 5_000);
+        assert!(!o6_period.succeeded);
+        assert!(o6_period.error.unwrap_or_default().contains("height mismatch"));
+        assert_eq!(w6_period, w6_period_before);
+        // Wrong embedded station (map key 101, station_id=999) traps with world unchanged.
+        let mut w6_station = w6.clone();
+        w6_station.observations.insert(101, AttestedObs { station_id: 999, height: 495, wind_cm_s: 2_600, temp_c_x100: 1_900 });
+        let w6_station_before = w6_station.clone();
+        let o6_station = vm.execute_call(&mut w6_station, 1, &w6_bin, "settle_duel", 5_000);
+        assert!(!o6_station.succeeded);
+        assert!(o6_station.error.unwrap_or_default().contains("station mismatch"));
+        assert_eq!(w6_station, w6_station_before);
+        // Valid winner (obs temp=19.00C -> Player A id=50 wins full 2000 pot) and replay (-1).
         let o6 = vm.execute_call(&mut w6, 1, &w6_bin, "settle_duel", 5_000);
         assert!(o6.succeeded, "{:?}", o6.error);
         assert_eq!(o6.return_value, Some(50));
         assert_eq!(w6.balances.get(&50), Some(&2_000));
+        let o6_replay = vm.execute_call(&mut w6, 1, &w6_bin, "settle_duel", 5_000);
+        assert!(o6_replay.succeeded);
+        assert_eq!(o6_replay.return_value, Some(-1));
+        assert_eq!(w6.balances.get(&50), Some(&2_000));
+    }
+
+    #[test]
+    fn nested_failed_child_accounts_exact_fuel_and_rolls_back() {
+        let parent_wat = r#"
+            (module
+                (import "wrf" "storage_put_i64" (func $sput (param i64 i64) (result i32)))
+                (import "wrf" "call_contract" (func $cc (param i64 i32 i32 i64) (result i64)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "fail")
+                (func (export "start") (result i64)
+                    (drop (call $sput (i64.const 1) (i64.const 777)))
+                    (call $cc (i64.const 20) (i32.const 0) (i32.const 4) (i64.const 5000))
+                )
+            )
+        "#;
+        let child_wat = r#"
+            (module
+                (import "wrf" "storage_put_i64" (func $sput (param i64 i64) (result i32)))
+                (import "wrf" "transfer_escrow" (func $xfer (param i64 i64) (result i32)))
+                (func (export "fail") (result i64)
+                    (drop (call $sput (i64.const 2) (i64.const 999)))
+                    (drop (call $xfer (i64.const 99) (i64.const 250)))
+                    (unreachable)
+                )
+            )
+        "#;
+        let vm = WvmEngine::new();
+        let mut reg = BTreeMap::new();
+        reg.insert(20, child_wat.as_bytes().to_vec());
+
+        // Measure standalone child execution fuel on the exact post-parent-write world.
+        let mut world_small = sample_world();
+        world_small.balances.insert(20, 1_000);
+        let small_entries = (world_small.balances.len() + world_small.storage.len() + world_small.observations.len()) as u64;
+        let mut child_world = world_small.clone();
+        child_world.storage.insert((10, 1), 777);
+        let child_compile = child_wat.len() as u64;
+        let child_clone = (child_world.balances.len() + child_world.storage.len() + child_world.observations.len()) as u64;
+        let child_only = vm.execute_call(&mut child_world, 20, child_wat.as_bytes(), "fail", 10_000);
+        assert!(!child_only.succeeded);
+        assert!(child_only.error.as_deref().unwrap_or("").contains("unreachable"));
+        // Rollback verified for child standalone call too.
+        assert_eq!(child_world.storage.get(&(20, 2)), None);
+        assert_eq!(child_world.balances.get(&20), Some(&1_000));
+        assert_eq!(child_world.balances.get(&99), None);
+        let child_exec_fuel = child_only.fuel_used - child_compile - child_clone;
+        assert!(
+            child_exec_fuel > FUEL_STORAGE_PUT + FUEL_TRANSFER_ESCROW,
+            "child must execute write and transfer before trapping (child_exec_fuel={child_exec_fuel})"
+        );
+
+        // Execute parent -> child on small world; verify full rollback and exact fuel accounting.
+        let world_small_before = world_small.clone();
+        let out_small = vm.execute_call_with_registry(&mut world_small, &reg, 10, parent_wat.as_bytes(), "start", 20_000);
+        assert!(!out_small.succeeded);
+        assert!(out_small.error.as_deref().unwrap_or("").contains("unreachable"));
+        assert_eq!(world_small, world_small_before);
+
+        // Execute parent -> child on a world with 50 extra observations to prove exact
+        // proportional clone fuel at both root (+50) and child (+50) = +100 exact delta.
+        let mut world_large = world_small_before.clone();
+        for i in 0..50i64 {
+            world_large.observations.insert(
+                10_000 + i,
+                AttestedObs { station_id: 10_000 + i, height: 495, wind_cm_s: 1_000, temp_c_x100: 1_500 },
+            );
+        }
+        let world_large_before = world_large.clone();
+        let out_large = vm.execute_call_with_registry(&mut world_large, &reg, 10, parent_wat.as_bytes(), "start", 20_000);
+        assert!(!out_large.succeeded);
+        assert_eq!(world_large, world_large_before);
+        assert_eq!(
+            out_large.fuel_used,
+            out_small.fuel_used + 100,
+            "expected exact +100 proportional clone fuel (+50 root + +50 child)"
+        );
+
+        // Measure parent Wasm toll independently using a minimal trapping child
+        // whose own execution fuel is measured standalone (no shared code with `child_wat`).
+        let probe_child_wat = r#"(module (func (export "fail") (result i64) (unreachable)))"#;
+        let mut probe_child_world = world_small.clone();
+        probe_child_world.storage.insert((10, 1), 777);
+        let probe_child_compile = probe_child_wat.len() as u64;
+        let probe_child_clone = (probe_child_world.balances.len() + probe_child_world.storage.len() + probe_child_world.observations.len()) as u64;
+        let probe_child_only = vm.execute_call(&mut probe_child_world, 20, probe_child_wat.as_bytes(), "fail", 10_000);
+        assert!(!probe_child_only.succeeded);
+        let probe_child_exec_fuel = probe_child_only.fuel_used - probe_child_compile - probe_child_clone;
+
+        let mut probe_reg = BTreeMap::new();
+        probe_reg.insert(20, probe_child_wat.as_bytes().to_vec());
+        let mut probe_parent_world = world_small.clone();
+        let probe_parent_out = vm.execute_call_with_registry(&mut probe_parent_world, &probe_reg, 10, parent_wat.as_bytes(), "start", 20_000);
+        assert!(!probe_parent_out.succeeded);
+        assert_eq!(probe_parent_world, world_small);
+        let parent_fixed_without_wasm = (probe_child_wat.len() as u64)
+            + (parent_wat.len() as u64)
+            + small_entries
+            + probe_child_clone
+            + FUEL_STORAGE_PUT
+            + FUEL_CALL_CONTRACT_BASE
+            + probe_child_exec_fuel;
+        let parent_wasm_fuel = probe_parent_out
+            .fuel_used
+            .checked_sub(parent_fixed_without_wasm)
+            .expect("parent control fuel must cover fixed costs + child");
+
+        // Under the locked interpreter this parent executes the same instructions
+        // in both runs. Pin its cost so shared changes in the nested failure
+        // path cannot cancel out of the two totals.
+        assert_eq!(parent_wasm_fuel, 156);
+
+        // Verify exact equality for both small and large failed nested calls.
+        let expected_small = (child_wat.len() as u64)
+            + (parent_wat.len() as u64)
+            + small_entries
+            + child_clone
+            + FUEL_STORAGE_PUT
+            + FUEL_CALL_CONTRACT_BASE
+            + parent_wasm_fuel
+            + child_exec_fuel;
+        assert_eq!(
+            out_small.fuel_used, expected_small,
+            "exact fuel mismatch on small failed nested call (used={}, expected={}, parent_wasm={parent_wasm_fuel}, child_exec={child_exec_fuel})",
+            out_small.fuel_used, expected_small
+        );
+        assert_eq!(
+            out_large.fuel_used,
+            expected_small + 100,
+            "exact fuel mismatch on large failed nested call (expected +100 clone fuel)"
+        );
     }
 
     #[test]
