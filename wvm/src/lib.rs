@@ -34,6 +34,7 @@ pub const SUITE_SLHDSA192S: i32 = 0x14;
 
 pub const FUEL_STORAGE_GET: u64 = 20;
 pub const FUEL_STORAGE_PUT: u64 = 50;
+pub const FUEL_GET_HEIGHT: u64 = 5;
 pub const FUEL_READ_OBS: u64 = 100;
 pub const FUEL_SCORE_CRPS: u64 = 40;
 pub const FUEL_TRANSFER_ESCROW: u64 = 80;
@@ -349,6 +350,79 @@ impl WvmEngine {
                 Ok(1)
             })
             .expect("register storage_put_i64");
+
+        linker
+            .func_wrap("wrf", "get_block_height", |mut caller: Caller<'_, HostContext>| -> Result<i64, Error> {
+                Self::charge_host_fuel(&mut caller, FUEL_GET_HEIGHT)?;
+                i64::try_from(caller.data().world.height).map_err(|_| Error::new("height overflow"))
+            })
+            .expect("register get_block_height");
+
+        linker
+            .func_wrap(
+                "wrf",
+                "read_attested_temp_c_x100",
+                |mut caller: Caller<'_, HostContext>, station_id: i64, max_age_blocks: i64| -> Result<i64, Error> {
+                    Self::charge_host_fuel(&mut caller, FUEL_READ_OBS)?;
+                    if max_age_blocks < 0 {
+                        return Err(Error::new("negative max_age_blocks"));
+                    }
+                    let world = &caller.data().world;
+                    let obs = world
+                        .observations
+                        .get(&station_id)
+                        .ok_or_else(|| Error::new("missing attested observation"))?;
+                    if world.height.saturating_sub(obs.height) > max_age_blocks as u64 {
+                        return Err(Error::new("stale attested observation"));
+                    }
+                    Ok(obs.temp_c_x100)
+                },
+            )
+            .expect("register read_attested_temp_c_x100");
+
+        // Multi-station median quorum read: requires >= 3 stations, charges fuel per station,
+        // checks block-height freshness on every single station, returns exact deterministic median.
+        linker
+            .func_wrap(
+                "wrf",
+                "read_attested_median_wind_cm_s",
+                |mut caller: Caller<'_, HostContext>, ids_ptr: i32, count: i32, max_age_blocks: i64| -> Result<i64, Error> {
+                    if !(3..=32).contains(&count) {
+                        return Err(Error::new("median quorum requires 3..=32 stations"));
+                    }
+                    if max_age_blocks < 0 {
+                        return Err(Error::new("negative max_age_blocks"));
+                    }
+                    let cost = FUEL_READ_OBS
+                        .checked_mul(count as u64)
+                        .ok_or_else(|| Error::new("fuel overflow"))?;
+                    Self::charge_host_fuel(&mut caller, cost)?;
+                    let byte_len = count
+                        .checked_mul(8)
+                        .ok_or_else(|| Error::new("station id slice overflow"))?;
+                    let raw = read_guest_bytes(&caller, ids_ptr, byte_len, 32 * 8)?;
+                    let world = &caller.data().world;
+                    let mut values = Vec::with_capacity(count as usize);
+                    let mut seen = BTreeSet::new();
+                    for chunk in raw.chunks_exact(8) {
+                        let sid = i64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+                        if !seen.insert(sid) {
+                            return Err(Error::new("duplicate station id in quorum read"));
+                        }
+                        let obs = world
+                            .observations
+                            .get(&sid)
+                            .ok_or_else(|| Error::new("missing attested observation in quorum"))?;
+                        if world.height.saturating_sub(obs.height) > max_age_blocks as u64 {
+                            return Err(Error::new("stale attested observation in quorum"));
+                        }
+                        values.push(obs.wind_cm_s);
+                    }
+                    values.sort_unstable();
+                    Ok(values[values.len() / 2])
+                },
+            )
+            .expect("register read_attested_median_wind_cm_s");
 
         linker
             .func_wrap(
@@ -781,5 +855,80 @@ mod tests {
         assert!(out2.succeeded);
         assert_eq!(out2.return_value, Some(2));
         assert_eq!(world.balances.get(&2), Some(&5_000));
+    }
+
+    #[test]
+    fn executes_all_six_compiled_rust_contracts() {
+        let base = std::path::Path::new("contracts");
+        if !base.join("01-quorum-wind-insurance/target/wasm32-unknown-unknown/release/wrfcoin_contract_quorum_wind.wasm").exists() {
+            return;
+        }
+        let vm = WvmEngine::new();
+        let load = |rel: &str| std::fs::read(base.join(rel)).expect("read compiled contract wasm");
+
+        // 01: 3-station median quorum (station 103 spoofed at 9000, 101=2400, 102=2600 -> median 2600 >= 2500 -> PAID)
+        let mut w1 = sample_world();
+        w1.observations.insert(101, AttestedObs { station_id: 101, height: 498, wind_cm_s: 2_400, temp_c_x100: 1_900 });
+        w1.observations.insert(102, AttestedObs { station_id: 102, height: 498, wind_cm_s: 2_600, temp_c_x100: 1_900 });
+        w1.observations.insert(103, AttestedObs { station_id: 103, height: 498, wind_cm_s: 9_000, temp_c_x100: 1_900 });
+        let w1_bin = load("01-quorum-wind-insurance/target/wasm32-unknown-unknown/release/wrfcoin_contract_quorum_wind.wasm");
+        let o1 = vm.execute_call(&mut w1, 1, &w1_bin, "settle", 5_000);
+        assert!(o1.succeeded, "{:?}", o1.error);
+        assert_eq!(o1.return_value, Some(1));
+        assert_eq!(w1.storage.get(&(1, 2)), Some(&2_600)); // median ignores 9000 outlier!
+        assert_eq!(w1.balances.get(&2), Some(&5_000));
+        // If only 1 station spikes (101=2000, 102=2100, 103=9000 -> median 2100 < 2500), NO payout!
+        let mut w1b = sample_world();
+        w1b.observations.insert(101, AttestedObs { station_id: 101, height: 498, wind_cm_s: 2_000, temp_c_x100: 1_900 });
+        w1b.observations.insert(102, AttestedObs { station_id: 102, height: 498, wind_cm_s: 2_100, temp_c_x100: 1_900 });
+        w1b.observations.insert(103, AttestedObs { station_id: 103, height: 498, wind_cm_s: 9_000, temp_c_x100: 1_900 });
+        let o1b = vm.execute_call(&mut w1b, 1, &w1_bin, "settle", 5_000);
+        assert_eq!(o1b.return_value, Some(0));
+        assert_eq!(w1b.balances.get(&2), Some(&0));
+
+        // 02: Forecast tournament bounty (obs wind=2600 -> Forecaster A id=10 wins 10_000)
+        let mut w2 = sample_world();
+        w2.balances.insert(1, 10_000);
+        let w2_bin = load("02-forecast-bounty/target/wasm32-unknown-unknown/release/wrfcoin_contract_forecast_bounty.wasm");
+        let o2 = vm.execute_call(&mut w2, 1, &w2_bin, "settle_tournament", 5_000);
+        assert!(o2.succeeded, "{:?}", o2.error);
+        assert_eq!(o2.return_value, Some(10));
+        assert_eq!(w2.balances.get(&10), Some(&10_000));
+
+        // 03: Energy CDD hedge (obs temp=25.00C = 2500 -> cdd=700 -> payout=1400 to id=20)
+        let mut w3 = sample_world();
+        w3.observations.insert(101, AttestedObs { station_id: 101, height: 498, wind_cm_s: 1_000, temp_c_x100: 2_500 });
+        let w3_bin = load("03-energy-cdd-hedge/target/wasm32-unknown-unknown/release/wrfcoin_contract_energy_cdd.wasm");
+        let o3 = vm.execute_call(&mut w3, 1, &w3_bin, "settle_cdd", 5_000);
+        assert!(o3.succeeded, "{:?}", o3.error);
+        assert_eq!(o3.return_value, Some(1_400));
+        assert_eq!(w3.balances.get(&20), Some(&1_400));
+
+        // 04: MRV milestone escrow (height=500, temp=19.00C in [0C,40C] -> releases 3000 to id=30)
+        let mut w4 = sample_world();
+        let w4_bin = load("04-mrv-water-escrow/target/wasm32-unknown-unknown/release/wrfcoin_contract_mrv_escrow.wasm");
+        let o4 = vm.execute_call(&mut w4, 1, &w4_bin, "release_tranche", 5_000);
+        assert!(o4.succeeded, "{:?}", o4.error);
+        assert_eq!(o4.return_value, Some(1));
+        assert_eq!(w4.balances.get(&30), Some(&3_000));
+
+        // 05: Station revenue split (1003 -> 401 + 401 + 201 = 1003 exact conservation!)
+        let mut w5 = sample_world();
+        let w5_bin = load("05-station-revenue-split/target/wasm32-unknown-unknown/release/wrfcoin_contract_revenue_split.wasm");
+        let o5 = vm.execute_call(&mut w5, 1, &w5_bin, "distribute", 5_000);
+        assert!(o5.succeeded, "{:?}", o5.error);
+        assert_eq!(o5.return_value, Some(1_003));
+        assert_eq!(
+            (w5.balances.get(&40), w5.balances.get(&41), w5.balances.get(&42)),
+            (Some(&401), Some(&401), Some(&201))
+        );
+
+        // 06: Weather duel (obs temp=19.00C -> Player A id=50 wins full 2000 pot)
+        let mut w6 = sample_world();
+        let w6_bin = load("06-weather-duel/target/wasm32-unknown-unknown/release/wrfcoin_contract_weather_duel.wasm");
+        let o6 = vm.execute_call(&mut w6, 1, &w6_bin, "settle_duel", 5_000);
+        assert!(o6.succeeded, "{:?}", o6.error);
+        assert_eq!(o6.return_value, Some(50));
+        assert_eq!(w6.balances.get(&50), Some(&2_000));
     }
 }
