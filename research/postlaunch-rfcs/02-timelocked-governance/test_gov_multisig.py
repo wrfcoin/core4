@@ -89,8 +89,16 @@ class TestTimelockedGovernance(unittest.TestCase):
     def test_emergency_pause_auto_expires_and_requires_quorum_to_unpause(self) -> None:
         until = self.gov.emergency_pause("g1", height=500, duration_blocks=50, reason="paymaster anomaly")
         self.assertEqual(until, 550)
-        self.assertTrue(self.gov.is_paused(549))
-        self.assertFalse(self.gov.is_paused(550))  # auto-expires so it can't brick chain!
+        # Repeated unilateral pause within cooldown must be refused!
+        with self.assertRaises(PermissionError):
+            self.gov.emergency_pause("g1", height=540, duration_blocks=50, reason="renew")
+        # Extending with k-of-n signer quorum IS allowed.
+        self.assertEqual(
+            self.gov.emergency_pause("s1", height=540, duration_blocks=50, reason="quorum ext", co_signers={"s2"}),
+            590,
+        )
+        self.assertTrue(self.gov.is_paused(589))
+        self.assertFalse(self.gov.is_paused(590))  # auto-expires so it can't brick chain!
         with self.assertRaises(PermissionError):
             self.gov.unpause({"s1"})
         self.gov.unpause({"s1", "s2"})

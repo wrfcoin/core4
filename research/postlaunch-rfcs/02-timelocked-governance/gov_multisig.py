@@ -131,15 +131,35 @@ class TimelockedGovernance:
         self.next_nonce: int = 1
         self.proposals: Dict[str, Proposal] = {}
         self.executed_actions: List[Proposal] = []
-        # Emergency circuit breaker: pauses only non-safety-critical flows (e.g. paymaster, forecast payouts).
+        # Emergency circuit breaker: unilateral pause permitted once per cooldown window;
+        # extending beyond requires k-of-n signer quorum so no single actor can perpetually halt.
         self.paused_until: int = 0
         self.paused_reason: str = ""
+        self.last_unilateral_pause_height: Optional[int] = None
+        self.pause_cooldown_blocks: int = policy.timelock_blocks * 2
 
-    def emergency_pause(self, actor: str, height: int, duration_blocks: int, reason: str) -> int:
+    def emergency_pause(
+        self,
+        actor: str,
+        height: int,
+        duration_blocks: int,
+        reason: str,
+        *,
+        co_signers: Optional[Set[str]] = None,
+    ) -> int:
         if actor not in self.policy.guardians and actor not in self.policy.signers:
             raise PermissionError("only guardians or signers may trigger emergency pause")
         if duration_blocks <= 0 or duration_blocks > self.policy.timelock_blocks:
             raise ValueError("pause duration must be bounded within timelock_blocks")
+        supporters = ({actor} | (co_signers or set())) & self.policy.signers
+        has_quorum = len(supporters) >= self.policy.threshold
+        if not has_quorum and self.last_unilateral_pause_height is not None:
+            if height < self.last_unilateral_pause_height + self.pause_cooldown_blocks:
+                raise PermissionError(
+                    "unilateral pause cooldown active — extending pause requires k-of-n signer quorum"
+                )
+        if not has_quorum:
+            self.last_unilateral_pause_height = height
         self.paused_until = max(self.paused_until, height + duration_blocks)
         self.paused_reason = reason
         return self.paused_until
