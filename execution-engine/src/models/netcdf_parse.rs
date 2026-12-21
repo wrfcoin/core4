@@ -785,12 +785,13 @@ impl<'a> NcReader<'a> {
         let end = self.offset.checked_add(len).ok_or_else(|| {
             ExecutionError::OutputParsing("offset overflow while reading bytes".to_string())
         })?;
-        if end > self.bytes.len() {
-            return Err(ExecutionError::OutputParsing(
-                "unexpected EOF while reading bytes".to_string(),
-            ));
-        }
-        let out = self.bytes[self.offset..end].to_vec();
+        let out = self
+            .bytes
+            .get(self.offset..end)
+            .ok_or_else(|| {
+                ExecutionError::OutputParsing("unexpected EOF while reading bytes".to_string())
+            })?
+            .to_vec();
         self.offset = end;
         Ok(out)
     }
