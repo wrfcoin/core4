@@ -47,6 +47,21 @@ class TestPermissionlessStakingSlashing(unittest.TestCase):
         self.assertEqual(reg.select_committee(height=25), [])
         self.assertEqual([x.operator_id for x in reg.select_committee(height=225)], ["op-1"])
 
+    def test_unbonding_slash_is_order_independent_and_proportional(self) -> None:
+        from staking_slashing import UnbondingEntry, Validator
+
+        def run(amounts: list[tuple[str, int]]) -> dict[str, int]:
+            v = Validator("op", commission_bps=500, dual_role=False)
+            v.unbonding = [UnbondingEntry(d, a, a, a, unlock_height=100) for d, a in amounts]
+            burned = v.slash(500, height=10, is_equivocation=True)
+            self.assertEqual(burned, 5)
+            return {e.delegator: e.slashed_amount for e in v.unbonding}
+
+        a = run([("a", 1), ("b", 1), ("c", 1), ("d", 1), ("e", 1), ("whale", 95)])
+        b = run([("whale", 95), ("e", 1), ("d", 1), ("c", 1), ("b", 1), ("a", 1)])
+        self.assertEqual(a, b)
+        self.assertEqual(a["whale"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()
