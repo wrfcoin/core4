@@ -402,6 +402,49 @@ async fn unavailable_data_prevents_acceptance() {
     assert_eq!(client.stats().headers_without_commitment, 2);
 }
 
+#[tokio::test]
+async fn failed_follow_after_advancing_rolls_back_only_failing_header() {
+    let a = Producer::new(1, "a");
+    let (checkpoint, genesis) = genesis_checkpoint(&[&a]);
+    let mut chain = FakeChain::new();
+    build_chain(&mut chain, genesis, 0, 4, &[&a], true);
+    let expected_hash_2 = chain.headers.get(&2).unwrap().0.hash();
+
+    let mut client =
+        LightClient::new(checkpoint, SECRET.to_vec(), cfg(DaPolicy::Required)).unwrap();
+    assert_eq!(
+        client
+            .follow(&chain, &chain, &NoPenalty, &FakeChain::peers(), 2)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(client.trusted_height(), 2);
+    assert_eq!(client.trusted_hash(), expected_hash_2);
+
+    // Withhold the sampled chunks for height 3 so follow fails after advancing to 2.
+    let indices = wrfcoin_da::choose_indices(
+        3,
+        SECRET,
+        &chain.commitment,
+        &cfg(DaPolicy::Required).sampling,
+    )
+    .unwrap();
+    chain.withheld = indices.iter().copied().collect();
+    let err = client
+        .follow(&chain, &chain, &NoPenalty, &FakeChain::peers(), 2)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SyncError::DataUnavailable { height: 3, .. }),
+        "{err:?}"
+    );
+    assert_eq!(client.trusted_height(), 2);
+    assert_eq!(client.trusted_hash(), expected_hash_2);
+    assert_eq!(client.stats().headers_verified, 2);
+    assert_eq!(client.stats().headers_rejected, 1);
+}
+
 /// Review of core4#3128, finding 1: set {a, b, c}; `a` ALONE signs a change
 /// to {evil} and the server attaches it to b's honest header 2. Before the fix
 /// the client accepted evil's headers 3 and 4 and then refused honest `c` at 5.

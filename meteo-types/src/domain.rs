@@ -702,4 +702,46 @@ mod tests {
         let rt: EnvironmentalReport = serde_json::from_str(&json).unwrap();
         assert!(rt.validate().is_err());
     }
+
+    #[test]
+    fn domain_mismatch_fails_validate_and_provenance_len_is_consistent() {
+        let report = EnvironmentalReport {
+            report_id: "r-mismatch".into(),
+            domain: EnvironmentalDomain::Soil,
+            station_id: "s-1".into(),
+            location: GeoLocation::new(0.0, 0.0),
+            observed_at: 1_700_000_000,
+            submitted_at: 1_700_000_001,
+            payload: ReportPayload::Ocean(OceanPayload {
+                sea_surface_temperature_c: Some(20.0),
+                salinity_psu: None,
+                wave_height_m: None,
+                wave_period_s: None,
+                current_speed_ms: None,
+                current_direction_deg: None,
+                chlorophyll_a_mgl: None,
+                dissolved_oxygen_mgl: None,
+                depth_m: None,
+            }),
+            quality_score: Some(0.5),
+            provenance: None,
+        };
+        assert!(report.validate().is_err());
+        assert!(!report.is_valid());
+
+        let empty = ProvenanceChain::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        let one = ProvenanceChain::new(vec![ProvenanceEntry {
+            attester_id: "a1".into(),
+            timestamp: 1,
+        }]);
+        assert!(!one.is_empty());
+        assert_eq!(one.len(), 1);
+        let two = ProvenanceChain::new(vec![
+            ProvenanceEntry { attester_id: "a1".into(), timestamp: 1 },
+            ProvenanceEntry { attester_id: "a2".into(), timestamp: 2 },
+        ]);
+        assert_eq!(two.len(), 2);
+    }
 }

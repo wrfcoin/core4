@@ -325,6 +325,15 @@ impl SensorAccuracyBand {
         }
     }
 
+    /// Checked classification rejecting non-finite or out-of-domain scores
+    /// instead of mapping them to [`Self::Poor`].
+    pub fn try_from_score(accuracy_score: f64) -> Result<Self, IoTAccuracyError> {
+        if !accuracy_score.is_finite() || !(0.0..=1.0).contains(&accuracy_score) {
+            return Err(IoTAccuracyError::InvalidAccuracyScore);
+        }
+        Ok(Self::from_score(accuracy_score))
+    }
+
     /// Convert to the corresponding [`DataQualityBand`].
     pub fn to_quality_band(self) -> DataQualityBand {
         match self {
@@ -450,5 +459,27 @@ mod tests {
         assert_eq!(m.correlation, 0.0);
         assert_eq!(m.accuracy_score, 1.0);
         assert_eq!(m.try_band(), Ok(SensorAccuracyBand::Excellent));
+    }
+}
+
+#[cfg(test)]
+mod checked_band_tests {
+    use super::*;
+
+    #[test]
+    fn try_from_score_distinguishes_invalid_from_valid_poor() {
+        assert_eq!(SensorAccuracyBand::try_from_score(0.0), Ok(SensorAccuracyBand::Poor));
+        assert_eq!(SensorAccuracyBand::try_from_score(0.49), Ok(SensorAccuracyBand::Poor));
+        assert_eq!(SensorAccuracyBand::try_from_score(0.50), Ok(SensorAccuracyBand::Marginal));
+        assert_eq!(SensorAccuracyBand::try_from_score(0.75), Ok(SensorAccuracyBand::Good));
+        assert_eq!(SensorAccuracyBand::try_from_score(0.90), Ok(SensorAccuracyBand::Excellent));
+        assert_eq!(SensorAccuracyBand::try_from_score(1.0), Ok(SensorAccuracyBand::Excellent));
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] {
+            assert_eq!(
+                SensorAccuracyBand::try_from_score(bad),
+                Err(IoTAccuracyError::InvalidAccuracyScore)
+            );
+        }
     }
 }
