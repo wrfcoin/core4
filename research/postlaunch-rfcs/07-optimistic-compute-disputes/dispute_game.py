@@ -529,6 +529,7 @@ class DisputeGameLedger:
 
     def finalize(self, job_id: str, height: int, reward: int) -> None:
         height = _checked_height(height, "height")
+        reward = _checked_height(reward, "reward")
         sub = self.submissions[job_id]
         rec = self.authoritative_obs.get(job_id)
         if sub.settled:
@@ -538,5 +539,9 @@ class DisputeGameLedger:
         if height <= sub.challenge_deadline:
             raise ValueError("challenge window still open")
         self._require_available(job_id, sub, rec)
+        bond = _checked_height(sub.worker_bond, "worker_bond")
+        existing = _checked_height(self.payouts.get(sub.worker, 0), "existing_payout")
+        total_credit = bond + reward
+        new_payout = existing + total_credit
         sub.settled = True
-        self.payouts[sub.worker] = self.payouts.get(sub.worker, 0) + sub.worker_bond + reward
+        self.payouts[sub.worker] = new_payout

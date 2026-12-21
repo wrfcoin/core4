@@ -440,6 +440,25 @@ class TestArtifactAvailabilityGate(unittest.TestCase):
                                   proofs["tile-02"], self.OBS, height=155, obs_proof=obs_proofs["tile-02"])
         self.assertEqual(res, "WORKER_SLASHED")
 
+    def test_invalid_reward_leaves_submission_open_and_allows_single_valid_retry(self) -> None:
+        ledger, art, obs_root = self._setup(register_obs=False)
+        ledger.authorize_job_tiles("job-av", self.TILES)
+        ledger.publish_artifact("job-av", art, height=120, retain_until=160)
+        self._register_obs(ledger, "job-av", obs_root, 150)
+
+        for bad_reward in (None, -1_001, -1, True, 1.5, "10"):
+            with self.assertRaises(ValueError, msg=bad_reward):
+                ledger.finalize("job-av", height=161, reward=bad_reward)  # type: ignore[arg-type]
+            self.assertFalse(ledger.submissions["job-av"].settled)
+            self.assertEqual(ledger.payouts, {})
+
+        # Exactly one valid retry succeeds with bond (1,000) + reward (250).
+        ledger.finalize("job-av", height=161, reward=250)
+        self.assertTrue(ledger.submissions["job-av"].settled)
+        self.assertEqual(ledger.payouts, {"worker-a": 1_250})
+        with self.assertRaisesRegex(ValueError, "already settled"):
+            ledger.finalize("job-av", height=162, reward=250)
+
 
 if __name__ == "__main__":
     unittest.main()
