@@ -57,10 +57,20 @@ class BatchLedger:
         self.balances: Dict[str, int] = dict(balances)
         self.used_nonces: Set[Tuple[str, int]] = set()
 
-    def apply_atomic_batch(self, payer: str, payouts: Sequence[Tuple[str, int]]) -> str:
+    def apply_atomic_batch(
+        self,
+        payer: str,
+        payouts: Sequence[Tuple[str, int]],
+        *,
+        batch_nonce: int | None = None,
+    ) -> str:
         """All-or-nothing batch settlement returning a canonical SHA-256 batch root."""
         if not payouts:
             raise ValueError("empty batch")
+        if batch_nonce is not None:
+            bkey = (payer, batch_nonce)
+            if bkey in self.used_nonces:
+                raise ValueError("replayed batch nonce")
         total = 0
         for rcpt, amt in payouts:
             if not rcpt or amt <= 0:
@@ -69,11 +79,17 @@ class BatchLedger:
         if self.balances.get(payer, 0) < total:
             raise ValueError("insufficient payer balance — entire batch rolled back")
 
+        if batch_nonce is not None:
+            self.used_nonces.add((payer, batch_nonce))
         self.balances[payer] -= total
         for rcpt, amt in payouts:
             self.balances[rcpt] = self.balances.get(rcpt, 0) + amt
 
-        canonical = json.dumps(sorted(payouts), separators=(",", ":")).encode("utf-8")
+        canonical = json.dumps(
+            {"payer": payer, "batch_nonce": batch_nonce, "payouts": sorted(payouts)},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
         return hashlib.sha256(b"wrfcoin.batch_payout.v1|" + canonical).hexdigest()
 
     def fill_intent(self, intent: IntentOrder, solver: str, actual_receive: int, height: int) -> None:
