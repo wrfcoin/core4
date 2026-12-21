@@ -697,6 +697,21 @@ impl<'a> NcReader<'a> {
         Self { bytes, offset: 0 }
     }
 
+    fn check_count(
+        &self,
+        count: usize,
+        min_bytes_each: usize,
+        label: &str,
+    ) -> Result<usize, ExecutionError> {
+        let remaining = self.bytes.len().saturating_sub(self.offset);
+        if count > remaining / min_bytes_each {
+            return Err(ExecutionError::OutputParsing(format!(
+                "{label} count {count} exceeds remaining input bytes ({remaining})"
+            )));
+        }
+        Ok(count)
+    }
+
     fn read_u32(&mut self) -> Result<u32, ExecutionError> {
         if self.offset + 4 > self.bytes.len() {
             return Err(ExecutionError::OutputParsing(
@@ -774,7 +789,8 @@ impl<'a> NcReader<'a> {
             )));
         }
 
-        let count = self.read_u32()? as usize;
+        let raw_count = self.read_u32()? as usize;
+        let count = self.check_count(raw_count, 8, "dimension")?;
         let mut dims = Vec::with_capacity(count);
 
         for _ in 0..count {
@@ -802,7 +818,8 @@ impl<'a> NcReader<'a> {
             )));
         }
 
-        let count = self.read_u32()? as usize;
+        let raw_count = self.read_u32()? as usize;
+        let count = self.check_count(raw_count, 12, "attribute")?;
         let mut attrs = FxHashMap::with_capacity_and_hasher(count, Default::default());
 
         for _ in 0..count {
@@ -885,12 +902,14 @@ impl<'a> NcReader<'a> {
             )));
         }
 
-        let count = self.read_u32()? as usize;
+        let raw_count = self.read_u32()? as usize;
+        let count = self.check_count(raw_count, 28, "variable")?;
         let mut vars = Vec::with_capacity(count);
 
         for _ in 0..count {
             let name = self.read_nc_string()?;
-            let ndims = self.read_u32()? as usize;
+            let raw_ndims = self.read_u32()? as usize;
+            let ndims = self.check_count(raw_ndims, 4, "variable ndims")?;
 
             let mut dim_ids = Vec::with_capacity(ndims);
             for _ in 0..ndims {
@@ -1174,5 +1193,32 @@ mod tests {
         for _ in 0..pad {
             buf.push(0);
         }
+    }
+
+    #[test]
+    fn rejects_adversarial_unbounded_header_counts() {
+        let mut bad_dims = Vec::new();
+        bad_dims.extend_from_slice(&10u32.to_be_bytes());
+        bad_dims.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(NcReader::new(&bad_dims).read_dimensions().is_err());
+
+        let mut bad_attrs = Vec::new();
+        bad_attrs.extend_from_slice(&12u32.to_be_bytes());
+        bad_attrs.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(NcReader::new(&bad_attrs).read_attributes().is_err());
+
+        let mut bad_vars = Vec::new();
+        bad_vars.extend_from_slice(&11u32.to_be_bytes());
+        bad_vars.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(NcReader::new(&bad_vars).read_variables(NcFormat::Classic32).is_err());
+
+        let mut bad_ndims = Vec::new();
+        bad_ndims.extend_from_slice(&11u32.to_be_bytes());
+        bad_ndims.extend_from_slice(&1u32.to_be_bytes());
+        push_nc_string(&mut bad_ndims, "T2");
+        bad_ndims.extend_from_slice(&u32::MAX.to_be_bytes());
+        // Pad to >= 28 bytes past var count so it reaches the ndims check.
+        bad_ndims.resize(bad_ndims.len() + 32, 0);
+        assert!(NcReader::new(&bad_ndims).read_variables(NcFormat::Classic32).is_err());
     }
 }
