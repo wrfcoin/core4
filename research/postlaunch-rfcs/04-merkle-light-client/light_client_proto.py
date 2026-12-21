@@ -126,7 +126,9 @@ class HeaderPacket:
             h.update(struct.pack("<QQ", self.next_committee.epoch, self.next_committee.effective_height))
             for pid in sorted(self.next_committee.members.keys()):
                 pb = pid.encode("utf-8")
+                kb = hashlib.sha256(self.next_committee.members[pid].encode("utf-8")).digest()
                 h.update(struct.pack("<Q", len(pb)) + pb)
+                h.update(kb)
         else:
             h.update(b"\x00")
         return h.hexdigest()

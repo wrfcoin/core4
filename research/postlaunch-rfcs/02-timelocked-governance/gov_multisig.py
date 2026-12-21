@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import enum
 import hashlib
@@ -135,7 +136,7 @@ class TimelockedGovernance:
             nonce=use_nonce,
             policy_epoch=self.policy.epoch,
             action_kind=action_kind,
-            payload=dict(payload),
+            payload=copy.deepcopy(dict(payload)),
             created_height=height,
             approvals={proposer},
         )
@@ -184,7 +185,8 @@ class TimelockedGovernance:
             raise ValueError("stale policy_epoch cannot execute after rotation")
         if prop.status != ProposalStatus.QUEUED:
             raise ValueError(f"cannot execute proposal in status {prop.status.value}")
-        assert prop.eta_height is not None and prop.expires_height is not None
+        if prop.eta_height is None or prop.expires_height is None:
+            raise ValueError("queued proposal missing eta_height/expires_height")
         if height > prop.expires_height:
             prop.status = ProposalStatus.EXPIRED
             raise TimeoutError("proposal expired")

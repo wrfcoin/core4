@@ -87,7 +87,7 @@ class ProducerSetChange:
             buf += struct.pack("<Q", len(id_b)) + id_b
             buf += struct.pack("<Q", len(addr_b)) + addr_b
             buf += m.public_key
-        return hashlib.sha256(buf).digest()
+        return hashlib.sha3_256(buf).digest()
 
 
 @dataclasses.dataclass(frozen=True)
