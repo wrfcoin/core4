@@ -293,6 +293,20 @@ impl WvmEngine {
             }
         };
         compiled.entry(contract_id).or_insert_with(|| module.clone());
+        // Meter proportional whole-world snapshot cloning BEFORE cloning state.
+        let world_entries = (world.balances.len() + world.storage.len() + world.observations.len()) as u64;
+        let clone_cost = world_entries.max(1);
+        remaining_fuel = match remaining_fuel.checked_sub(clone_cost) {
+            Some(f) => f,
+            None => {
+                return CallOutcome {
+                    succeeded: false,
+                    return_value: None,
+                    fuel_used: fuel_limit,
+                    error: Some("out of fuel snapshotting world state".into()),
+                };
+            }
+        };
         let compile_fuel_used = fuel_limit.saturating_sub(remaining_fuel);
 
         let snapshot_balances = world.balances.clone();
@@ -917,6 +931,9 @@ mod tests {
             "guest-wind-bounty/target/wasm32-unknown-unknown/release/wrfcoin_guest_wind_bounty.wasm",
         );
         if !wasm_path.exists() {
+            if std::env::var("WVM_REQUIRE_GUEST_WASM").as_deref() == Ok("1") {
+                panic!("required guest wasm missing: {}", wasm_path.display());
+            }
             return;
         }
         let wasm_bytes = std::fs::read(wasm_path).expect("read compiled rust wasm32 guest");
@@ -940,6 +957,9 @@ mod tests {
     fn executes_all_six_compiled_rust_contracts() {
         let base = std::path::Path::new("contracts");
         if !base.join("01-quorum-wind-insurance/target/wasm32-unknown-unknown/release/wrfcoin_contract_quorum_wind.wasm").exists() {
+            if std::env::var("WVM_REQUIRE_GUEST_WASM").as_deref() == Ok("1") {
+                panic!("required compiled rust wasm32 guest contracts missing");
+            }
             return;
         }
         let vm = WvmEngine::new();
