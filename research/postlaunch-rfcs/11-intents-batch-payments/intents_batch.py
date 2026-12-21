@@ -32,6 +32,8 @@ class LocalFeeScheduler:
         self.fees: Dict[str, int] = {lane: BASE_FEE_MIN for lane in LANE_CAPS}
 
     def update(self, usage: Dict[str, int]) -> Dict[str, int]:
+        # Validate ALL lanes before mutating any lane fee (atomic update).
+        next_fees: Dict[str, int] = {}
         for lane, cap in LANE_CAPS.items():
             used = usage.get(lane, 0)
             if used < 0 or used > cap:
@@ -40,10 +42,13 @@ class LocalFeeScheduler:
             cur = self.fees[lane]
             if used > target:
                 delta = used - target
-                self.fees[lane] = cur + max((cur * delta) // target // 8, 1)
+                next_fees[lane] = cur + max((cur * delta) // target // 8, 1)
             elif used < target:
                 delta = target - used
-                self.fees[lane] = max(BASE_FEE_MIN, cur - (cur * delta) // target // 8)
+                next_fees[lane] = max(BASE_FEE_MIN, cur - (cur * delta) // target // 8)
+            else:
+                next_fees[lane] = cur
+        self.fees = next_fees
         return dict(self.fees)
 
 

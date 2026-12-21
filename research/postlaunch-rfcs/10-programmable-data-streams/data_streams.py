@@ -58,9 +58,9 @@ class DataStreamHub:
             raise ValueError("deposit must be positive")
         self.credits[consumer] = self.credits.get(consumer, 0) + amount
 
-    def publish_attested(self, stream_id: str, value: int, obs_utc: int, now_utc: Optional[int] = None) -> List[str]:
+    def publish_attested(self, stream_id: str, value: int, obs_utc: int, now_utc: int) -> List[str]:
         feed = self.feeds[stream_id]
-        if now_utc is not None and (obs_utc > now_utc or (now_utc - obs_utc) > feed.max_staleness_secs):
+        if obs_utc > now_utc or (now_utc - obs_utc) > feed.max_staleness_secs:
             raise ValueError("stale or future observation rejected")
         if obs_utc < feed.latest_obs_utc:
             raise ValueError("out-of-order observation rejected")
@@ -76,22 +76,29 @@ class DataStreamHub:
                 fired.append(evt)
         return fired
 
-    def register_trigger(self, trigger: ParametricTrigger, sponsor: Optional[str] = None) -> None:
+    def register_trigger(self, trigger: ParametricTrigger, sponsor: str) -> None:
         if trigger.stream_id not in self.feeds:
             raise KeyError("unknown stream_id")
+        if trigger.trigger_id in self.triggers:
+            raise ValueError(f"duplicate trigger_id {trigger.trigger_id!r}")
+        if not sponsor:
+            raise ValueError("authenticated sponsor required to fund escrow")
         if trigger.escrow_amount <= 0:
             raise ValueError("escrow must be positive")
-        if sponsor is not None:
-            bal = self.credits.get(sponsor, 0)
-            if bal < trigger.escrow_amount:
-                raise ValueError("insufficient credits to fund parametric trigger escrow")
-            self.credits[sponsor] = bal - trigger.escrow_amount
-        self.triggers[trigger.trigger_id] = trigger
+        bal = self.credits.get(sponsor, 0)
+        if bal < trigger.escrow_amount:
+            raise ValueError("insufficient credits to fund parametric trigger escrow")
+        self.credits[sponsor] = bal - trigger.escrow_amount
+        self.triggers[trigger.trigger_id] = dataclasses.replace(trigger, settled=False)
 
     def pull(self, consumer: str, stream_id: str, now_utc: int) -> PullReceipt:
         feed = self.feeds[stream_id]
-        if feed.latest_obs_utc == 0 or (now_utc - feed.latest_obs_utc) > feed.max_staleness_secs:
-            raise ValueError("stale stream observation — refusing paid pull")
+        if (
+            feed.latest_obs_utc == 0
+            or feed.latest_obs_utc > now_utc
+            or (now_utc - feed.latest_obs_utc) > feed.max_staleness_secs
+        ):
+            raise ValueError("stale or future stream observation — refusing paid pull")
         bal = self.credits.get(consumer, 0)
         if bal < feed.price_per_pull:
             raise ValueError("insufficient prepaid stream credits")

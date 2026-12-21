@@ -120,38 +120,41 @@ def sample_availability(
     indices: Sequence[int],
     peer_responses: Sequence[Dict[int, Optional[bytes]]],
     distinct_peers_required: int = 2,
+    *,
+    peer_ids: Optional[Sequence[str]] = None,
 ) -> SampleOutcome:
     """Three-valued verdict: timeout (key absent) != missing/bad proof (withholding).
 
-    Rejects empty sample lists and deduplicates identical peer response dicts so a
-    single peer cannot be counted twice toward withholding corroboration.
+    Aggregates outcomes across ALL requested indices so an inconclusive index never
+    hides a later confirmed withholding. Deduplicates by authenticated peer_id (or
+    canonical response content fingerprint when peer_ids are not supplied).
     """
     if not indices:
         raise ValueError("indices cannot be empty")
     if distinct_peers_required < 1:
         raise ValueError("distinct_peers_required must be >= 1")
+    if peer_ids is not None and len(peer_ids) != len(peer_responses):
+        raise ValueError("peer_ids length must match peer_responses")
+
+    saw_inconclusive = False
     for idx in indices:
         verified = False
-        bad_peer_ids: Set[int] = set()
-        seen_resp_fps: Set[tuple] = set()
+        bad_peer_keys: Set[str] = set()
         for p_idx, resp in enumerate(peer_responses):
             if idx not in resp:
                 continue
             chunk = resp[idx]
-            if chunk is None:
-                fp = (None,)
-            else:
-                fp = (hashlib.sha256(chunk).digest(),)
-            if verify_chunk_proof(commitment.root, idx, chunk, commitment.proofs[idx]) if chunk is not None else False:
+            if chunk is not None and verify_chunk_proof(commitment.root, idx, chunk, commitment.proofs[idx]):
                 verified = True
                 break
-            # Deduplicate identical peer-object references / duplicate dict ids
-            if id(resp) not in seen_resp_fps:
-                seen_resp_fps.add(id(resp))
-                bad_peer_ids.add(p_idx)
+            if peer_ids is not None:
+                bad_peer_keys.add(f"peer:{peer_ids[p_idx]}")
+            else:
+                fp = "none" if chunk is None else hashlib.sha256(chunk).hexdigest()
+                bad_peer_keys.add(f"fp:{fp}")
         if verified:
             continue
-        if len(bad_peer_ids) >= distinct_peers_required:
+        if len(bad_peer_keys) >= distinct_peers_required:
             return SampleOutcome.UNAVAILABLE
-        return SampleOutcome.INCONCLUSIVE
-    return SampleOutcome.AVAILABLE
+        saw_inconclusive = True
+    return SampleOutcome.INCONCLUSIVE if saw_inconclusive else SampleOutcome.AVAILABLE

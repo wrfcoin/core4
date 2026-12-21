@@ -8,12 +8,15 @@ class TestProgrammableDataStreams(unittest.TestCase):
         hub = DataStreamHub()
         hub.register_feed("sp-wind-500", price_per_pull=1_000, max_staleness_secs=600)
         hub.deposit("energy-desk", 2_500)
-        hub.publish_attested("sp-wind-500", value=2_150, obs_utc=10_000)
+        hub.publish_attested("sp-wind-500", value=2_150, obs_utc=10_000, now_utc=10_050)
 
         r = hub.pull("energy-desk", "sp-wind-500", now_utc=10_200)
         self.assertEqual((r.contributor_share, r.attester_share, r.producer_share, r.burned_share), (700, 150, 100, 50))
         self.assertEqual(hub.credits["energy-desk"], 1_500)
         self.assertEqual(hub.burned_total, 50)
+        # Future observation refuses paid pull
+        with self.assertRaises(ValueError):
+            hub.pull("energy-desk", "sp-wind-500", now_utc=9_999)
         # Stale observation refuses paid pull (no charging consumer for bad data!)
         with self.assertRaises(ValueError):
             hub.pull("energy-desk", "sp-wind-500", now_utc=10_601)
@@ -22,15 +25,30 @@ class TestProgrammableDataStreams(unittest.TestCase):
     def test_parametric_insurance_push_trigger_fires_once(self) -> None:
         hub = DataStreamHub()
         hub.register_feed("kdfw-gust", price_per_pull=100)
+        # Unfunded sponsor must be rejected
+        with self.assertRaises(ValueError):
+            hub.register_trigger(
+                ParametricTrigger("pol-1", "kdfw-gust", threshold=2_500, beneficiary="farm-a", escrow_amount=50_000),
+                sponsor="insurer",
+            )
+        hub.deposit("insurer", 50_000)
         hub.register_trigger(
-            ParametricTrigger("pol-1", "kdfw-gust", threshold=2_500, beneficiary="farm-a", escrow_amount=50_000)
+            ParametricTrigger("pol-1", "kdfw-gust", threshold=2_500, beneficiary="farm-a", escrow_amount=50_000),
+            sponsor="insurer",
         )
-        self.assertEqual(hub.publish_attested("kdfw-gust", 2_100, obs_utc=100), [])
-        fired = hub.publish_attested("kdfw-gust", 2_600, obs_utc=200)
+        self.assertEqual(hub.credits["insurer"], 0)
+        # Duplicate trigger_id cannot overwrite funded obligation
+        with self.assertRaises(ValueError):
+            hub.register_trigger(
+                ParametricTrigger("pol-1", "kdfw-gust", threshold=1, beneficiary="eve", escrow_amount=1),
+                sponsor="insurer",
+            )
+        self.assertEqual(hub.publish_attested("kdfw-gust", 2_100, obs_utc=100, now_utc=110), [])
+        fired = hub.publish_attested("kdfw-gust", 2_600, obs_utc=200, now_utc=210)
         self.assertEqual(len(fired), 1)
         self.assertEqual(hub.payouts["farm-a"], 50_000)
         # Second storm reading does NOT double-pay policy
-        self.assertEqual(hub.publish_attested("kdfw-gust", 3_000, obs_utc=300), [])
+        self.assertEqual(hub.publish_attested("kdfw-gust", 3_000, obs_utc=300, now_utc=310), [])
         self.assertEqual(hub.payouts["farm-a"], 50_000)
 
 
