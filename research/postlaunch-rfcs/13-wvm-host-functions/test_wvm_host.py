@@ -81,10 +81,10 @@ class TestWvmHostFunctions(unittest.TestCase):
             slh_cost = ctx.charge_pq_verify(0x14)
             return score, slh_cost
 
-        ok, res, fuel = execute_atomic(self.world, "policy-1", 5_000, call)
+        ok, res, fuel = execute_atomic(self.world, "policy-1", 25_000, call)
         self.assertTrue(ok)
-        self.assertEqual(res, (200_000, 2_000))
-        self.assertEqual(fuel, 40 + 2_000)
+        self.assertEqual(res, (200_000, 20_100))
+        self.assertEqual(fuel, 40 + 20_100)
 
 
 if __name__ == "__main__":

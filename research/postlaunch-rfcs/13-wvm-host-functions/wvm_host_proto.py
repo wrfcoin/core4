@@ -19,9 +19,10 @@ FUEL_READ_OBS = 100
 FUEL_SCORE_CRPS = 40
 FUEL_TRANSFER_ESCROW = 80
 FUEL_PQ_VERIFY: Dict[int, int] = {
-    0x10: 400,   # HybridEd25519MlDsa65
-    0x11: 600,   # HybridEd25519MlDsa87
-    0x14: 2_000, # HybridEd25519SlhDsa192s
+    # Aligned with native verify-cost units (provisional pending benchmarks).
+    0x10: 600,    # HybridEd25519MlDsa65
+    0x11: 900,    # HybridEd25519MlDsa87
+    0x14: 20_100, # HybridEd25519SlhDsa192s
 }
 
 
@@ -81,6 +82,8 @@ class WvmHostContext:
         obs = self._world.observations.get(station_id)
         if obs is None:
             raise HostTrap(f"no attested observation for {station_id}")
+        if obs.height > self._world.height:
+            raise HostTrap(f"future observation for {station_id}: {obs.height} > {self._world.height}")
         if self._world.height - obs.height > max_age_blocks:
             raise HostTrap(f"stale observation for {station_id}: age > {max_age_blocks} blocks")
         return obs
@@ -135,10 +138,13 @@ def execute_atomic(
         ctx.enter(contract_id)
         result = fn(ctx)
         return True, result, ctx.fuel_used
-    except (OutOfFuel, ReentrancyBlocked, HostTrap) as exc:
+    except BaseException as exc:
         world.balances = snapshot.balances
         world.storage = snapshot.storage
-        return False, exc, ctx.fuel_used
+        world.observations = snapshot.observations
+        if isinstance(exc, (OutOfFuel, ReentrancyBlocked, HostTrap)):
+            return False, exc, ctx.fuel_used
+        raise
     finally:
         ctx.exit(contract_id)
 
