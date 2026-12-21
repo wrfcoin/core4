@@ -125,6 +125,83 @@ class V3SuiteTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             farm_queue.derive_blind_holdout_seed("hind-1", "not-a-hash")
 
+    def test_report_rejects_mismatched_artifact_and_score_job_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            art = json.loads(SAMPLE_JOB.read_text(encoding="utf-8"))
+            r1 = worker.run_job(SAMPLE_JOB, root / "o1", "rig-a", "s1", ensemble_members=4)
+            other_job = dict(art, job_id="other-job-2")
+            other_path = root / "other.json"
+            other_path.write_text(json.dumps(other_job), encoding="utf-8")
+            r2 = worker.run_job(other_path, root / "o2", "rig-a", "s2", ensemble_members=4)
+            art2 = json.loads(Path(r2["artifact_path"]).read_text(encoding="utf-8"))
+            obs_path = root / "obs.json"
+            obs_path.write_text(
+                json.dumps({"observations": {e["key"]: e["p50"] for e in art2["entries"]}, "regimes": {}}),
+                encoding="utf-8",
+            )
+            scored2 = worker.score_submissions(
+                other_path,
+                obs_path,
+                [(Path(r2["artifact_path"]), Path(r2["commit_path"]), "s2")],
+                reveal_now_utc="2027-02-01T04:10:00Z",
+                allow_synthetic_offline=True,
+            )
+            score_path = root / "score2.json"
+            score_path.write_text(json.dumps(scored2), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "JOB_ID_MISMATCH"):
+                report.write_reports(Path(r1["artifact_path"]), score_path, root / "rep")
+
+    def test_stale_lease_and_pause_resume_completion_refused_and_file_change_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jp = self._write_job(root / "j.json", "job-stale", "live", 15_000, "2027-02-01T03:00:00Z")
+            q = farm_queue.FarmQueue(lease_secs=30.0)
+            q.enqueue(jp)
+
+            # 134: lease reassigned after expiry; stale completion rejected, new lease intact.
+            first = q.claim_next("rig-old", now=100.0)
+            old_attempt = first.attempts
+            second = q.claim_next("rig-new", now=131.0)
+            self.assertEqual(second.claimed_by, "rig-new")
+            with self.assertRaisesRegex(ValueError, "STALE_LEASE"):
+                q.complete_lease("job-stale", "rig-old", old_attempt, {"status": "complete"})
+            self.assertEqual(q.items["job-stale"].status, "leased")
+            self.assertEqual(q.items["job-stale"].claimed_by, "rig-new")
+
+            # 136: pause + resume invalidates prior lease completion attempt.
+            new_attempt = second.attempts
+            q.pause("job-stale")
+            with self.assertRaisesRegex(ValueError, "STALE_LEASE"):
+                q.complete_lease("job-stale", "rig-new", new_attempt, {"status": "complete"})
+            q.resume("job-stale")
+            with self.assertRaisesRegex(ValueError, "STALE_LEASE"):
+                q.complete_lease("job-stale", "rig-new", new_attempt, {"status": "complete"})
+            self.assertEqual(q.items["job-stale"].status, "queued")
+
+            # 135: replacing job file between enqueue and run_next is refused.
+            mutated = json.loads(jp.read_text(encoding="utf-8"))
+            mutated["scarcity_multiplier_bps"] = 29_999
+            jp.write_text(json.dumps(mutated), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "JOB_FILE_CHANGED_AFTER_ENQUEUE"):
+                q.run_next("rig-new", root / "out", "salt", ensemble_members=4, now=200.0)
+            self.assertNotEqual(q.items["job-stale"].status, "complete")
+
+    def test_max_workers_is_telemetry_only_not_enforced_by_claim_next(self) -> None:
+        # 140 Evidence: FarmQueue(max_workers=2) still allows a 3rd concurrent lease.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            q = farm_queue.FarmQueue(lease_secs=60.0, max_workers=2)
+            for i in range(3):
+                q.enqueue(self._write_job(root / f"j{i}.json", f"job-{i}", "live", 15_000, "2027-02-01T03:00:00Z"))
+            c1 = q.claim_next("w1", now=10.0)
+            c2 = q.claim_next("w2", now=10.0)
+            c3 = q.claim_next("w3", now=10.0)
+            self.assertIsNotNone(c1)
+            self.assertIsNotNone(c2)
+            self.assertIsNotNone(c3)
+            self.assertEqual(sum(1 for it in q.items.values() if it.status == "leased"), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

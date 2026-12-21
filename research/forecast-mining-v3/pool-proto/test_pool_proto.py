@@ -178,6 +178,39 @@ class PoolPrototypesTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing"):
                 tile_sharding.merge_tile_artifacts(job, done[:-1])
 
+            # 137: shard from a different parent job with identical grid dimensions is refused.
+            other_parent = dict(job, job_id="other-parent-same-grid")
+            other_shards = tile_sharding.split_job_into_tile_shards(other_parent, root / "other_shards")
+            q2 = farm_queue.FarmQueue(lease_secs=60.0)
+            q2.enqueue(other_shards[0])
+            other_res = q2.run_next("rig-x", root / "other_out", "sx", ensemble_members=8)
+            mixed = done[:-1] + [("rig-x", Path(other_res["artifact_path"]))]
+            with self.assertRaisesRegex(ValueError, "SHARD_PARENT_JOB_MISMATCH"):
+                tile_sharding.merge_tile_artifacts(job, mixed)
+
+            # 138: overlap + gap that cancel in total entry count must both fail merge.
+            # Replace last shard with a duplicate of first shard (same total count, 1 overlap + 1 gap).
+            overlap_gap = list(reversed(done[:-1] + [done[0]]))
+            with self.assertRaisesRegex(ValueError, "overlapping shard entry"):
+                tile_sharding.merge_tile_artifacts(job, overlap_gap)
+
+    def test_checker_also_acting_as_primary_keeps_only_surviving_role(self) -> None:
+        # 139 Evidence: rig-dual is primary on member 2 (clean) and checker on member 0 (clean).
+        # Also test when rig-dual is quarantined on another member: both roles are dropped.
+        base = [
+            super_ensemble.run_perturbed_member("cyc-d", "35.0,-97.6", 6, "wind_speed_10m", 0, "rig-0", 1200, 250),
+            super_ensemble.run_perturbed_member("cyc-d", "35.0,-97.6", 6, "wind_speed_10m", 1, "rig-1", 1200, 250),
+            super_ensemble.run_perturbed_member("cyc-d", "35.0,-97.6", 6, "wind_speed_10m", 2, "rig-dual", 1200, 250),
+            super_ensemble.run_perturbed_member("cyc-d", "35.0,-97.6", 6, "wind_speed_10m", 3, "rig-3", 1200, 250),
+        ]
+        chk_dual = super_ensemble.run_perturbed_member("cyc-d", "35.0,-97.6", 6, "wind_speed_10m", 0, "rig-dual", 1200, 250, is_spot_check=True)
+        # Drop member 0's primary via quarantine of rig-0 -> rig-dual loses checker credit on 0, keeps primary on 2.
+        poison = super_ensemble.run_perturbed_member("cyc-d", "35.0,-97.6", 6, "wind_speed_10m", 4, "rig-0", 1200, 250, poison_offset=999)
+        catcher = super_ensemble.run_perturbed_member("cyc-d", "35.0,-97.6", 6, "wind_speed_10m", 4, "rig-catch", 1200, 250, is_spot_check=True)
+        out = super_ensemble.aggregate_super_ensemble(base + [chk_dual, poison, catcher], total_pool_reward_units=90)
+        self.assertEqual(out["clean_members"], 3)
+        self.assertEqual(out["payouts"], {"rig-1": 30, "rig-3": 30, "rig-dual": 30})
+
     def test_diloco_converges_with_massive_bandwidth_reduction(self) -> None:
         res = diloco_trainer.run_diloco_training(num_workers=4, outer_rounds=8, local_steps=50)
         self.assertLess(res["final_holdout_mse"], res["initial_holdout_mse"] * 0.1)

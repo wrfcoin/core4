@@ -315,6 +315,12 @@ def run_job(
 
     run_config = {
         "input_dataset_sha256": job["input_dataset_sha256"],
+        "region_bounds": job["region_bounds"],
+        "lead_hours": job["lead_hours"],
+        "variables": job["variables"],
+        "commit_cutoff_utc": job["commit_cutoff_utc"],
+        "class": job["class"],
+        "scarcity_multiplier_bps": job.get("scarcity_multiplier_bps", 10_000),
         "ensemble_members": ensemble_members,
         "model_bias_offset": model_bias_offset,
         "backend": backend,
@@ -590,6 +596,8 @@ def score_submissions(
                 qv = e.get(qf)
                 if isinstance(qv, bool) or not isinstance(qv, int):
                     raise ValueError(f"NON_INTEGER_QUANTILE for miner {miner_id!r}: {ekey!r}.{qf}")
+            if not (e["p10"] <= e["p50"] <= e["p90"]):
+                raise ValueError(f"QUANTILE_ORDER_VIOLATED for miner {miner_id!r}: {ekey!r}")
             # Every row (scored or not) must belong to the scheduled job: a locally
             # consistent key is not enough.
             if not is_scheduled_tile(etile, grid) or evar not in scheduled_vars or elead not in scheduled_leads:

@@ -32,6 +32,7 @@ import worker  # noqa: E402
 class QueueItem:
     job_path: Path
     job: dict[str, Any]
+    job_sha256: str = ""
     status: str = "queued"  # queued | leased | paused | complete
     claimed_by: str | None = None
     lease_expires_at: float | None = None
@@ -80,12 +81,17 @@ class FarmQueue:
         self.items: dict[str, QueueItem] = {}
 
     def enqueue(self, job_path: Path) -> str:
-        job = json.loads(job_path.read_text(encoding="utf-8"))
+        raw = job_path.read_bytes()
+        job = json.loads(raw.decode("utf-8"))
         worker.validate_job(job)
         job_id = job["job_id"]
         if job_id in self.items:
             raise ValueError(f"duplicate job_id {job_id!r}")
-        self.items[job_id] = QueueItem(job_path=job_path, job=job)
+        self.items[job_id] = QueueItem(
+            job_path=job_path,
+            job=job,
+            job_sha256=worker.sha256_hex(raw),
+        )
         return job_id
 
     def reclaim_expired(self, now: float) -> list[str]:
@@ -124,6 +130,23 @@ class FarmQueue:
         chosen.attempts += 1
         return chosen
 
+    def complete_lease(
+        self,
+        job_id: str,
+        miner_id: str,
+        lease_attempt: int,
+        result: dict[str, Any],
+    ) -> None:
+        """Complete a job only if the caller still holds its active lease."""
+        item = self.items[job_id]
+        if item.status != "leased" or item.claimed_by != miner_id or item.attempts != lease_attempt:
+            raise ValueError(
+                f"STALE_LEASE for {job_id!r}: holder={item.claimed_by!r} status={item.status!r} attempt={item.attempts}"
+            )
+        item.status = "complete"
+        item.lease_expires_at = None
+        item.result = result
+
     def run_next(
         self,
         miner_id: str,
@@ -140,6 +163,12 @@ class FarmQueue:
         item = self.claim_next(miner_id, stamp)
         if item is None:
             return None
+        lease_attempt = item.attempts
+
+        if item.job_sha256:
+            current_raw = item.job_path.read_bytes()
+            if worker.sha256_hex(current_raw) != item.job_sha256:
+                raise ValueError(f"JOB_FILE_CHANGED_AFTER_ENQUEUE: {item.job['job_id']!r}")
 
         res = worker.run_job(
             item.job_path,
@@ -158,8 +187,6 @@ class FarmQueue:
                 signed = sign_commit_receipt_offline(commit_doc, role_secret_hex)
                 commit_path.write_text(json.dumps(signed, sort_keys=True, indent=2), encoding="utf-8")
                 res["signature_alg"] = signed["signature"]["alg"]
-            item.status = "complete"
-            item.lease_expires_at = None
             chunks = int(res["completed_chunks"])
             res["telemetry"] = {
                 "elapsed_secs": round(elapsed, 6),
@@ -168,5 +195,5 @@ class FarmQueue:
                 "max_vram_gb_cap": self.max_vram_gb,
                 "max_workers_cap": self.max_workers,
             }
-            item.result = res
+            self.complete_lease(item.job["job_id"], miner_id, lease_attempt, res)
         return res

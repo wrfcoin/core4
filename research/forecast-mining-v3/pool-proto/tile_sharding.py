@@ -57,11 +57,20 @@ def merge_tile_artifacts(
         for h in parent_job["lead_hours"]
         for v in parent_job["variables"]
     ]
+    expected_shard_ids = {
+        f"{parent_job['job_id']}.t{t.replace(',', '_')}".replace("-", "m")
+        for t in expected_tiles
+    }
     by_key: dict[str, dict[str, Any]] = {}
     rig_counts: dict[str, int] = {}
 
     for rig_id, art_path in shard_results:
         art = json.loads(art_path.read_text(encoding="utf-8"))
+        art_job_id = art.get("job_id")
+        if not isinstance(art_job_id, str) or art_job_id not in expected_shard_ids:
+            raise ValueError(
+                f"SHARD_PARENT_JOB_MISMATCH: shard job_id {art_job_id!r} does not belong to {parent_job['job_id']!r}"
+            )
         for entry in art["entries"]:
             k = entry["key"]
             if k in by_key:

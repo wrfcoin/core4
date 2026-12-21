@@ -75,12 +75,20 @@ def _build_region_svg(entries: list[dict[str, Any]]) -> str:
     )
 
 
+def _check_matching_job_id(artifact: dict[str, Any], score_report: dict[str, Any]) -> None:
+    art_job = artifact.get("job_id")
+    score_job = score_report.get("job_id")
+    if not art_job or not score_job or art_job != score_job:
+        raise ValueError(f"JOB_ID_MISMATCH: artifact={art_job!r} != score_report={score_job!r}")
+
+
 def generate_report_markdown(
     artifact: dict[str, Any],
     score_report: dict[str, Any],
     *,
     title: str = "WRFCoin Regional Probabilistic Briefing",
 ) -> str:
+    _check_matching_job_id(artifact, score_report)
     entries = artifact["entries"]
     severe_wind = [e for e in entries if e["variable"] == "wind_speed_10m" and e["p90"] >= 1_500]
 
@@ -146,6 +154,7 @@ def generate_report_html(
     *,
     title: str = "WRFCoin Regional Probabilistic Briefing",
 ) -> str:
+    _check_matching_job_id(artifact, score_report)
     esc = html.escape
     entries = artifact["entries"]
     svg = _build_region_svg(entries)
@@ -223,6 +232,7 @@ def generate_report_html(
 def write_reports(artifact_path: Path, score_json_path: Path, out_dir: Path, *, title: str | None = None) -> tuple[Path, Path]:
     artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
     score_report = json.loads(score_json_path.read_text(encoding="utf-8"))
+    _check_matching_job_id(artifact, score_report)
     import worker as _worker
 
     job_id = _worker.validate_path_segment(score_report["job_id"], "job_id")

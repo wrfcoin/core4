@@ -376,6 +376,57 @@ class ComputeWorkerTests(unittest.TestCase):
             )
             self.assertEqual(rep["results"][0]["matched_obs"], 1)
 
+    def test_unobserved_inverted_quantile_row_is_rejected(self) -> None:
+        # 131: An inverted row with no matching observation must fail alongside its observed twin.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = worker.run_job(SAMPLE_JOB, root / "ok", miner_id="rig-q", salt="sq", now_utc="2027-02-01T03:00:00Z")
+            art = json.loads(Path(run["artifact_path"]).read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(art["entries"]), 2)
+            # Keep entry 0 observed & valid; invert entry 1 (unobserved).
+            observed_key = art["entries"][0]["key"]
+            art["entries"][1]["p10"] = 900
+            art["entries"][1]["p50"] = 500
+            art["entries"][1]["p90"] = 600
+            art_bytes = worker.canonical_json(art)
+            apath = root / "inv.artifact.json"
+            apath.write_bytes(art_bytes)
+            commit = json.loads(Path(run["commit_path"]).read_text(encoding="utf-8"))
+            commit["artifact_sha256"] = worker.sha256_hex(art_bytes)
+            commit["commit_hash"] = worker.make_commitment(commit["job_id"], "rig-q", "sq", art_bytes)
+            cpath = root / "inv.commit.json"
+            cpath.write_text(json.dumps(commit), encoding="utf-8")
+            opath = root / "obs.json"
+            opath.write_text(json.dumps({"observations": {observed_key: art["entries"][0]["p50"]}, "regimes": {}}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "QUANTILE_ORDER_VIOLATED"):
+                worker.score_submissions(
+                    SAMPLE_JOB, opath, [(apath, cpath, "sq")],
+                    reveal_now_utc="2027-02-01T04:10:00Z", allow_synthetic_offline=True,
+                )
+
+    def test_resume_rejects_changed_scoring_config_under_same_job_id(self) -> None:
+        # 133: Changing scarcity_multiplier_bps or lead_hours under an unchanged job_id must refuse resume.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "resumed"
+            j1 = json.loads(SAMPLE_JOB.read_text(encoding="utf-8"))
+            jp1 = root / "j1.json"
+            jp1.write_text(json.dumps(j1), encoding="utf-8")
+            part = worker.run_job(
+                jp1, out_dir, miner_id="rig-r", salt="sr", ensemble_members=8, max_chunks=2,
+                now_utc="2027-02-01T03:00:00Z",
+            )
+            self.assertEqual(part["status"], "checkpointed")
+
+            j2 = dict(j1, scarcity_multiplier_bps=int(j1.get("scarcity_multiplier_bps", 10_000)) + 1)
+            jp2 = root / "j2.json"
+            jp2.write_text(json.dumps(j2), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "run_config"):
+                worker.run_job(
+                    jp2, out_dir, miner_id="rig-r", salt="sr", ensemble_members=8,
+                    now_utc="2027-02-01T03:05:00Z",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
