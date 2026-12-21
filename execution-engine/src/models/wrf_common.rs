@@ -473,26 +473,50 @@ fn parse_start_time(spec: &ModelRunSpec) -> Result<NaiveDateTime, ExecutionError
         });
     }
 
-    let start_year = spec
-        .params
-        .get("start_year")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(DEFAULT_START.0 as i64) as i32;
-    let start_month = spec
-        .params
-        .get("start_month")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(DEFAULT_START.1 as u64) as u32;
-    let start_day = spec
-        .params
-        .get("start_day")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(DEFAULT_START.2 as u64) as u32;
-    let start_hour = spec
-        .params
-        .get("start_hour")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(DEFAULT_START.3 as u64) as u32;
+    let start_year = match spec.params.get("start_year") {
+        Some(v) => {
+            let raw = v.as_i64().ok_or_else(|| {
+                ExecutionError::Model(format!("invalid start_year {v}: expected integer"))
+            })?;
+            i32::try_from(raw).map_err(|_| {
+                ExecutionError::Model(format!("start_year {raw} out of range"))
+            })?
+        },
+        None => DEFAULT_START.0,
+    };
+    let start_month = match spec.params.get("start_month") {
+        Some(v) => {
+            let raw = v.as_u64().ok_or_else(|| {
+                ExecutionError::Model(format!("invalid start_month {v}: expected unsigned integer"))
+            })?;
+            u32::try_from(raw).map_err(|_| {
+                ExecutionError::Model(format!("start_month {raw} out of range"))
+            })?
+        },
+        None => DEFAULT_START.1,
+    };
+    let start_day = match spec.params.get("start_day") {
+        Some(v) => {
+            let raw = v.as_u64().ok_or_else(|| {
+                ExecutionError::Model(format!("invalid start_day {v}: expected unsigned integer"))
+            })?;
+            u32::try_from(raw).map_err(|_| {
+                ExecutionError::Model(format!("start_day {raw} out of range"))
+            })?
+        },
+        None => DEFAULT_START.2,
+    };
+    let start_hour = match spec.params.get("start_hour") {
+        Some(v) => {
+            let raw = v.as_u64().ok_or_else(|| {
+                ExecutionError::Model(format!("invalid start_hour {v}: expected unsigned integer"))
+            })?;
+            u32::try_from(raw).map_err(|_| {
+                ExecutionError::Model(format!("start_hour {raw} out of range"))
+            })?
+        },
+        None => DEFAULT_START.3,
+    };
 
     let date = NaiveDate::from_ymd_opt(start_year, start_month, start_day).ok_or_else(|| {
         ExecutionError::Model(format!(
@@ -831,5 +855,34 @@ mod tests {
         assert!(domain.bottomlat < domain.toplat);
         assert!(domain.leftlon >= -180.0);
         assert!(domain.rightlon <= 180.0);
+    }
+
+    #[test]
+    fn parse_start_time_rejects_narrowing_negative_and_handles_leap_and_defaults() {
+        let mut s = sample_spec();
+        s.params = serde_json::json!({});
+        let def = parse_start_time(&s).unwrap();
+        assert_eq!((def.year(), def.month(), def.day(), def.hour()), (2026, 1, 1, 0));
+
+        // Leap date accepted; non-leap Feb 29 rejected.
+        s.params = serde_json::json!({"start_year": 2024, "start_month": 2, "start_day": 29, "start_hour": 18});
+        let leap = parse_start_time(&s).unwrap();
+        assert_eq!((leap.year(), leap.month(), leap.day(), leap.hour()), (2024, 2, 29, 18));
+        s.params = serde_json::json!({"start_year": 2026, "start_month": 2, "start_day": 29, "start_hour": 0});
+        assert!(parse_start_time(&s).is_err());
+
+        // Huge numbers that would truncate to valid values via `as u32` / `as i32` MUST fail.
+        let alias_month = (1_u64 << 32) + 1;
+        s.params = serde_json::json!({"start_year": 2026, "start_month": alias_month, "start_day": 1, "start_hour": 0});
+        assert!(parse_start_time(&s).is_err());
+        let alias_year = (1_i64 << 32) + 2026;
+        s.params = serde_json::json!({"start_year": alias_year, "start_month": 1, "start_day": 1, "start_hour": 0});
+        assert!(parse_start_time(&s).is_err());
+        s.params = serde_json::json!({"start_year": 2026, "start_month": -1, "start_day": 1, "start_hour": 0});
+        assert!(parse_start_time(&s).is_err());
+        s.params = serde_json::json!({"start_year": 2026, "start_month": 1, "start_day": (1_u64 << 32) + 1, "start_hour": 0});
+        assert!(parse_start_time(&s).is_err());
+        s.params = serde_json::json!({"start_year": 2026, "start_month": 1, "start_day": 1, "start_hour": (1_u64 << 32) + 6});
+        assert!(parse_start_time(&s).is_err());
     }
 }
