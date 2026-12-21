@@ -215,6 +215,24 @@ pub async fn submit_run(
         return resp;
     }
 
+    // 1b. Reject unsupported work before quota, model lookup, date arithmetic,
+    //     allocation or any job launch: horizon outside the manifest contract
+    //     (1..=720 h) or an unrepresentable explicit forecast_hours entry.
+    {
+        let limits_spec = ModelRunSpec {
+            run_id: String::new(),
+            model_id: request.model_id.clone(),
+            region: request.region.clone(),
+            horizon_hours: request.horizon_hours,
+            resource_limits: ResourceLimits::default(),
+            params: request.params.clone().unwrap_or(serde_json::json!({})),
+        };
+        if let Err(e) = wrfcoin_execution_engine::models::wrf_common::validate_run_limits(&limits_spec)
+        {
+            return envelope_error(&req, StatusCode::BAD_REQUEST, "BAD_REQUEST", e.to_string());
+        }
+    }
+
     let token_key = match bearer_token_from_request(&req) {
         Some(t) => t.to_string(),
         None => {
