@@ -208,26 +208,37 @@ mod tests {
         let kp = MlKem768KeyPair::generate();
         assert_eq!(kp.public_key_bytes().len(), ML_KEM_768_PUBLIC_KEY_LEN);
         let ss_x = [0x11u8; 32];
+        let payload = b"wrfcoin-fips203-hybrid-payload";
         let env = HybridKemEnvelopeV1::seal_with_mlkem768(
             &ss_x,
             vec![0xaa; 32],
             &kp.public_key,
-            b"wrfcoin-fips203-hybrid-payload",
+            payload,
         )
         .unwrap();
         assert_eq!(env.ct_mlkem768.len(), ML_KEM_768_CIPHERTEXT_LEN);
-        assert_eq!(
-            env.open_with_mlkem768(&ss_x, &kp.private_key).unwrap(),
-            b"wrfcoin-fips203-hybrid-payload"
-        );
+        let roundtrip_ok = match env.open_with_mlkem768(&ss_x, &kp.private_key) {
+            Ok(opened) => opened.as_slice() == payload,
+            Err(_) => false,
+        };
+        assert!(roundtrip_ok, "valid hybrid open must recover plaintext");
         // Wrong classical secret fails.
-        assert!(env.open_with_mlkem768(&[0x99u8; 32], &kp.private_key).is_err());
+        let wrong_classical_rejected = env
+            .open_with_mlkem768(&[0x99u8; 32], &kp.private_key)
+            .is_err();
+        assert!(wrong_classical_rejected, "wrong classical secret must fail");
         // Wrong ML-KEM private key triggers implicit rejection -> AEAD fails.
         let other_kp = MlKem768KeyPair::generate();
-        assert!(env.open_with_mlkem768(&ss_x, &other_kp.private_key).is_err());
+        let wrong_mlkem_rejected = env
+            .open_with_mlkem768(&ss_x, &other_kp.private_key)
+            .is_err();
+        assert!(wrong_mlkem_rejected, "wrong ML-KEM private key must fail");
         // Tampered ML-KEM ciphertext fails.
         let mut tampered = env.clone();
         tampered.ct_mlkem768[0] ^= 1;
-        assert!(tampered.open_with_mlkem768(&ss_x, &kp.private_key).is_err());
+        let tampered_rejected = tampered
+            .open_with_mlkem768(&ss_x, &kp.private_key)
+            .is_err();
+        assert!(tampered_rejected, "tampered ML-KEM ciphertext must fail");
     }
 }
