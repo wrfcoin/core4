@@ -618,22 +618,7 @@ pub async fn get_mining_stats(state: web::Data<AppState>) -> impl Responder {
 
     // Total transactions across all in-memory blocks, memoized per block
     // height to avoid rescanning every block on every scrape (#1385).
-    let total_transactions: usize = {
-        let mut cache = state
-            .mining_tx_count_cache
-            .lock()
-            .expect("mining_tx_count_cache poisoned");
-        cache.retain(|block_height, _| blocks.contains_key(block_height));
-
-        let mut total = 0usize;
-        for (block_height, block) in blocks {
-            let tx_count = *cache
-                .entry(*block_height)
-                .or_insert_with(|| block.transactions.len());
-            total = total.saturating_add(tx_count);
-        }
-        total
-    };
+    let total_transactions: usize = total_transactions_cached(blocks, &state.mining_tx_count_cache);
 
     // Latest block difficulty.
     let difficulty = blocks.values().next_back().map(|b| b.difficulty).unwrap_or(0);
@@ -645,6 +630,85 @@ pub async fn get_mining_stats(state: web::Data<AppState>) -> impl Responder {
         "difficulty": difficulty,
         "avg_block_time_secs": avg_block_time_secs,
     }))
+}
+
+pub(crate) fn total_transactions_cached(
+    blocks: &std::collections::BTreeMap<u64, wrfcoin_native_chain::blockchain::block::Block>,
+    cache: &std::sync::Mutex<
+        rustc_hash::FxHashMap<u64, (Option<wrfcoin_native_chain::crypto::hash::Hash>, usize)>,
+    >,
+) -> usize {
+    let mut cache = crate::state::lock_metrics_cache(cache);
+    cache.retain(|block_height, (cached_hash, _)| {
+        blocks
+            .get(block_height)
+            .is_some_and(|block| cached_hash.is_some() && *cached_hash == block.hash)
+    });
+
+    let mut total = 0usize;
+    for (block_height, block) in blocks {
+        let tx_count = match cache.get(block_height) {
+            Some((cached_hash, count)) if cached_hash.is_some() && *cached_hash == block.hash => {
+                *count
+            },
+            _ => {
+                let count = block.transactions.len();
+                if block.hash.is_some() {
+                    cache.insert(*block_height, (block.hash, count));
+                }
+                count
+            },
+        };
+        total = total.saturating_add(tx_count);
+    }
+    total
+}
+
+#[cfg(test)]
+mod mining_cache_tests {
+    use super::total_transactions_cached;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use wrfcoin_native_chain::blockchain::{block::Block, transaction::Transaction};
+    use wrfcoin_native_chain::crypto::hash::Hash;
+
+    fn block_with_txs(height: u64, hash_byte: u8, n: usize) -> Block {
+        let txs = (0..n).map(|_| Transaction::new(vec![], vec![])).collect();
+        let mut b = Block::new(1, Hash::default(), txs, 1, height);
+        b.set_hash(Hash::from_bytes([hash_byte; 32]));
+        b
+    }
+
+    #[test]
+    fn same_height_block_replacement_matches_cold_tx_count() {
+        let mut blocks_a = BTreeMap::new();
+        blocks_a.insert(1, block_with_txs(1, 1, 1));
+        blocks_a.insert(2, block_with_txs(2, 2, 2));
+
+        let cache = Mutex::new(rustc_hash::FxHashMap::default());
+        assert_eq!(total_transactions_cached(&blocks_a, &cache), 3);
+        // Consecutive hit on unchanged blocks.
+        assert_eq!(total_transactions_cached(&blocks_a, &cache), 3);
+        // Same-height replacement at height 2 (hash 2 -> 9, 2 txs -> 5 txs).
+        let mut blocks_b = BTreeMap::new();
+        blocks_b.insert(1, block_with_txs(1, 1, 1));
+        blocks_b.insert(2, block_with_txs(2, 9, 5));
+
+        let cold = total_transactions_cached(&blocks_b, &Mutex::new(rustc_hash::FxHashMap::default()));
+        let hot = total_transactions_cached(&blocks_b, &cache);
+        assert_eq!(hot, cold, "stale tx count on same-height replacement");
+        assert_eq!(cache.lock().unwrap().len(), 2);
+
+        // Partial rollback prunes height 2.
+        blocks_b.remove(&2);
+        assert_eq!(total_transactions_cached(&blocks_b, &cache), 1);
+        assert_eq!(cache.lock().unwrap().len(), 1);
+
+        // Forward append reuses height 1 and adds height 3.
+        blocks_b.insert(3, block_with_txs(3, 3, 4));
+        assert_eq!(total_transactions_cached(&blocks_b, &cache), 5);
+        assert_eq!(cache.lock().unwrap().len(), 2);
+    }
 }
 
 #[cfg(test)]
