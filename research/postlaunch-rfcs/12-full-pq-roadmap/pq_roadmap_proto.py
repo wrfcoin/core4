@@ -80,12 +80,28 @@ class CryptoSubsystemStatus:
     active_on_mainnet: bool
 
 
-def check_pq_claim(subsystems: Tuple[CryptoSubsystemStatus, ...], require_fully_pq: bool) -> bool:
-    """Fail-closed audit helper: refuses empty inventory or any active classical subsystem."""
+REQUIRED_PQ_SUBSYSTEMS = frozenset({
+    "hybrid_user_accounts",
+    "producer_hybrid_mldsa87",
+    "p2p_x25519_mlkem768",
+})
+
+
+def check_pq_claim(
+    subsystems: Tuple[CryptoSubsystemStatus, ...],
+    require_fully_pq: bool,
+    *,
+    required_names: frozenset[str] = REQUIRED_PQ_SUBSYSTEMS,
+) -> bool:
+    """Fail-closed audit helper: refuses incomplete inventory or any active classical subsystem."""
     if not require_fully_pq:
         return True
     if not subsystems:
         raise ValueError("cannot claim fully PQ: empty subsystem inventory")
+    present = {s.name for s in subsystems}
+    missing = sorted(required_names - present)
+    if missing:
+        raise ValueError(f"cannot claim fully PQ: missing subsystem status for {missing}")
     for s in subsystems:
         if s.active_on_mainnet and not s.quantum_safe:
             raise ValueError(f"cannot claim fully PQ: active subsystem {s.name!r} is not quantum-safe")

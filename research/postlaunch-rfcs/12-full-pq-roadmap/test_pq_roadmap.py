@@ -60,6 +60,9 @@ class TestFullPqRoadmap(unittest.TestCase):
             CryptoSubsystemStatus("bn254_groth16_zk", False, False),  # inactive!
         )
         self.assertTrue(check_pq_claim(migrated, require_fully_pq=True))
+        # Incomplete non-empty inventory must still fail closed.
+        with self.assertRaises(ValueError):
+            check_pq_claim((CryptoSubsystemStatus("hybrid_user_accounts", True, True),), require_fully_pq=True)
 
 
 if __name__ == "__main__":
