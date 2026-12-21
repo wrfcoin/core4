@@ -1637,4 +1637,25 @@ mod tests {
         local.apply_snapshot_entries(&export_state_entries(&State::default()).unwrap()).unwrap();
         assert!(std::sync::Arc::ptr_eq(&verifier, &local.zk_verifier), "runtime zk verifier is the importing node's");
     }
+
+    #[test]
+    fn snapshot_value_round_trip_preserves_encoding() {
+        let values = vec![0_u64, 23, 24, 255, 256, 400_000, u64::MAX];
+        let bytes = encode_snapshot_value(&values).unwrap();
+        let decoded = decode_snapshot_value::<Vec<u64>>(&bytes).unwrap();
+        assert_eq!(decoded, values);
+        assert_eq!(encode_snapshot_value(&decoded).unwrap(), bytes);
+    }
+
+    #[test]
+    fn snapshot_value_rejects_every_truncated_prefix() {
+        let bytes = encode_snapshot_value(&vec![1_u64, 2, 3, 400_000]).unwrap();
+        assert!(decode_snapshot_value::<Vec<u64>>(&bytes).is_ok());
+        for cut in 0..bytes.len() {
+            assert!(
+                decode_snapshot_value::<Vec<u64>>(&bytes[..cut]).is_err(),
+                "accepted a truncated snapshot value at byte {cut}"
+            );
+        }
+    }
 }

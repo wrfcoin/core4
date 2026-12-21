@@ -1331,6 +1331,14 @@
     {
       "package": "wrfcoin-native-chain",
       "target": "producer_equivocation_v1_parity"
+    },
+    {
+      "package": "wrfcoin-forecast-score",
+      "target": "airport_profile"
+    },
+    {
+      "package": "wrfcoin-forecast-score",
+      "target": "batch_cli"
     }
   ],
   "external_coverage": [

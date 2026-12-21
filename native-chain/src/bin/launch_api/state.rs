@@ -459,6 +459,40 @@ impl Default for ExecutionQuotaConfig {
     }
 }
 
+/// Rebuild disposable reporting data after an interrupted cache update.
+/// This is only for derived metrics and must never guard authoritative state.
+pub(crate) fn lock_metrics_cache<T: Default>(
+    cache: &std::sync::Mutex<T>,
+) -> std::sync::MutexGuard<'_, T> {
+    cache.lock().unwrap_or_else(|error| {
+        let mut guard = error.into_inner();
+        *guard = T::default();
+        cache.clear_poison();
+        guard
+    })
+}
+
+#[cfg(test)]
+mod metrics_cache_tests {
+    #[test]
+    fn interrupted_update_discards_partial_metrics_and_recovers() {
+        let cache = std::sync::Mutex::new(Some(100_u64));
+        let interrupted = std::panic::catch_unwind(|| {
+            let mut guard = cache.lock().unwrap();
+            *guard = Some(50);
+            panic!("synthetic interruption");
+        });
+        assert!(interrupted.is_err() && cache.is_poisoned());
+        {
+            let mut guard = super::lock_metrics_cache(&cache);
+            assert_eq!(*guard, None);
+            *guard = Some(25);
+        }
+        assert!(!cache.is_poisoned());
+        assert_eq!(*super::lock_metrics_cache(&cache), Some(25));
+    }
+}
+
 /// Snapshot of stake aggregate metrics, cached at a specific chain height (#1385).
 /// Avoids re-iterating all accounts on every `/stake/metrics` scrape.
 /// When the current blockchain height matches `computed_at_height`, the cached
@@ -466,6 +500,7 @@ impl Default for ExecutionQuotaConfig {
 #[derive(Debug, Clone)]
 pub struct StakeMetricsSnapshot {
     pub computed_at_height: u64,
+    pub computed_at_tip: wrfcoin_native_chain::crypto::hash::Hash,
     pub account_count: usize,
     pub total_stake_required: u128,
     pub total_stake_locked: u128,
@@ -715,25 +750,35 @@ pub struct AppState {
     /// Counts transactions that failed validation or were rejected at submission.
     pub failed_transactions_total: Arc<AtomicU64>,
     /// Per-block ZK-proof count memoization for the Prometheus
-    /// `zk_proofs_observed_total` metric (#1377). Maps block height to the
-    /// proof count for that block. Entries are inserted on first scrape that
-    /// observes a height, and pruned to the current in-memory window on each
-    /// subsequent scrape so the cache cannot grow beyond
-    /// `Blockchain::blocks()`. Held under `std::sync::Mutex` because the
-    /// hold is brief (memoize + sum) with no `.await` between lock and drop.
-    pub zk_proofs_per_block_cache: Arc<std::sync::Mutex<FxHashMap<u64, u64>>>,
+    /// `zk_proofs_observed_total` metric (#1377). Maps block height to
+    /// `(block hash, proof count)` for that block. Entries are inserted on
+    /// first scrape when a block hash is present, and pruned to matching
+    /// in-memory `(height, hash)` entries on each subsequent scrape so
+    /// same-height replacements invalidate stale rows and the cache cannot
+    /// grow beyond `Blockchain::blocks()`. Held under `std::sync::Mutex`
+    /// because the hold is brief (memoize + sum) with no `.await` between
+    /// lock and drop.
+    pub zk_proofs_per_block_cache: Arc<
+        std::sync::Mutex<FxHashMap<u64, (Option<wrfcoin_native_chain::crypto::hash::Hash>, u64)>>,
+    >,
     /// Per-block trust-reward aggregation cache for `/chain/metrics` (#1392, #1476).
-    /// Maps block height → parsed trust/quality metadata. Populated lazily on first
-    /// scrape, pruned to the in-memory window on each call. Same pattern as
-    /// `zk_proofs_per_block_cache` from #1469.
-    pub trust_reward_metrics_cache: Arc<std::sync::Mutex<FxHashMap<u64, TrustRewardCacheEntry>>>,
+    /// Maps block height → (block hash, parsed trust/quality metadata). Populated
+    /// lazily on first scrape and pruned to matching in-memory `(height, hash)`
+    /// entries on each call so same-height reorgs invalidate stale rows.
+    pub trust_reward_metrics_cache: Arc<
+        std::sync::Mutex<
+            FxHashMap<u64, (Option<wrfcoin_native_chain::crypto::hash::Hash>, TrustRewardCacheEntry)>,
+        >,
+    >,
     /// Address index for `GET /addresses/{address}/credits`. API read only: it
     /// is outside `Blockchain` and nothing in consensus can reach it.
     pub reward_address_index: Arc<reward_index::RewardAddressIndex>,
     /// Per-block tx-count memoization for `/mining/stats` (#1385).
-    /// Maps block height → transaction count. Same lazy-populate + prune pattern
-    /// as `zk_proofs_per_block_cache`.
-    pub mining_tx_count_cache: Arc<std::sync::Mutex<FxHashMap<u64, usize>>>,
+    /// Maps block height → (block hash, transaction count). Same lazy-populate + prune pattern
+    /// as `zk_proofs_per_block_cache`, keyed by block identity to invalidate same-height reorgs.
+    pub mining_tx_count_cache: Arc<
+        std::sync::Mutex<FxHashMap<u64, (Option<wrfcoin_native_chain::crypto::hash::Hash>, usize)>>,
+    >,
     /// Stake aggregate snapshot for `/stake/metrics` (#1385).
     /// Invalidated when `blockchain.height` advances; avoids re-iterating all
     /// accounts on every scrape.

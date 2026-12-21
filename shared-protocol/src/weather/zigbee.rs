@@ -420,4 +420,28 @@ mod tests {
             Some(ZigbeeHaCluster::SoilMoisture)
         );
     }
+
+    #[test]
+    fn all_known_clusters_round_trip_and_missing_vs_zero_matches_lora_fields() {
+        for &id in ZigbeeHaCluster::all_known_ids() {
+            let cluster = ZigbeeHaCluster::from_id(id).expect("known cluster must decode");
+            assert_eq!(cluster as u16, id);
+        }
+        assert_eq!(ZigbeeHaCluster::from_id(0x0404), None);
+
+        let mut p = valid_payload();
+        p.temperature_c = Some(0.0);
+        p.humidity_percent = None;
+        p.pressure_hpa = Some(0.0);
+        let obs = to_weather_observation(&p);
+        assert_eq!(obs.temperature_c, Some(0.0));
+        assert_eq!(obs.humidity_percent, None);
+        assert_eq!(obs.pressure_hpa, Some(0.0));
+        assert_eq!(obs.radio_metadata.unwrap().source_type, RadioSourceType::Zigbee);
+
+        let mut bad = valid_payload();
+        bad.temperature_c = Some(250.0);
+        assert!(validate_zigbee_payload(&bad).is_empty());
+        assert!(!validate_full(&bad).is_empty());
+    }
 }

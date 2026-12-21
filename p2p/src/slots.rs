@@ -517,6 +517,28 @@ mod tests {
     }
 
     #[test]
+    fn exhaustive_small_limits_preserve_outbound_reserve_boundaries() {
+        for total in 0u32..=6 {
+            for inbound in 0u32..=8 {
+                let res = PeerSlots::from_limits(Some(total), Some(inbound));
+                if inbound >= total {
+                    assert!(res.is_err(), "total={total} inbound={inbound} must fail");
+                } else {
+                    let slots = res.unwrap();
+                    assert_eq!(slots.outbound_reserved(), total - inbound);
+                    assert_eq!(slots.inbound_max(), inbound);
+                    for load in [0u32, inbound, inbound.saturating_add(10), u32::MAX] {
+                        assert_eq!(
+                            slots.outbound_capacity_under_inbound_load(load),
+                            total - inbound
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn an_inbound_ceiling_at_the_total_is_refused() {
         // This is the silent-dissolution case: it looks like a bigger inbound
         // allowance, and it actually removes the reservation entirely.
@@ -830,5 +852,28 @@ mod tests {
         assert_eq!(set.prune_stale_reservations(Duration::from_secs(60)), 0, "fresh holds stay");
         assert_eq!(set.prune_stale_reservations(Duration::ZERO), 1, "aged holds are reclaimed");
         assert_eq!(set.reserved_len(), 0);
+    }
+
+    #[test]
+    fn convert_then_prune_keeps_peer_and_source_change_reconciles_totals() {
+        let mut set = OutboundPeerSet::new(policy());
+        let id = ConnectionId::new_unchecked(42);
+        let p1 = peer(10);
+        set.try_reserve(id, &addr("203.0.113.5"), DiscoverySource::Bootstrap).unwrap();
+        assert!(set.convert_reservation(&id, p1));
+        assert_eq!(set.prune_stale_reservations(Duration::ZERO), 0);
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.count_from_source(DiscoverySource::Bootstrap), 1);
+
+        // Changing discovery source updates existing peer record without inflating total.
+        set.record(p1, &addr("203.0.113.5"), DiscoverySource::Kademlia);
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.count_from_source(DiscoverySource::Bootstrap), 0);
+        assert_eq!(set.count_from_source(DiscoverySource::Kademlia), 1);
+        assert_eq!(
+            set.count_from_source(DiscoverySource::Bootstrap)
+                + set.count_from_source(DiscoverySource::Kademlia),
+            set.len()
+        );
     }
 }
