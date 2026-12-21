@@ -77,4 +77,14 @@ mod tests {
         let loc = GeoLocation::with_altitude(0.0, 0.0, f64::INFINITY);
         assert!(!loc.is_valid());
     }
+
+    #[test]
+    fn elevation_and_coordinate_endpoints_validate_consistently() {
+        assert!(GeoLocation::with_altitude(-90.0, -180.0, 0.0).is_valid());
+        assert!(GeoLocation::with_altitude(90.0, 180.0, -430.0).is_valid());
+        assert!(!GeoLocation::with_altitude(90.1, 0.0, 10.0).is_valid());
+        assert!(!GeoLocation::with_altitude(0.0, -180.1, 10.0).is_valid());
+        assert!(!GeoLocation::with_altitude(0.0, 0.0, f64::NEG_INFINITY).is_valid());
+        assert!(!GeoLocation::with_altitude(0.0, 0.0, f64::NAN).is_valid());
+    }
 }
