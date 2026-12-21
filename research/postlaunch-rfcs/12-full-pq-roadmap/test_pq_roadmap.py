@@ -107,6 +107,50 @@ class TestFullPqRoadmap(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "exact booleans"):
                     check_pq_claim(inv, require_fully_pq=True)
 
+    def test_variable_width_lengths_and_active_vs_planned_producer_roots(self) -> None:
+        from pq_roadmap_proto import (
+            ACTIVE_PRODUCER_ROOT_SUITES,
+            PLANNED_PRODUCER_ROOT_SUITES,
+            validate_tagged_signature_length,
+        )
+
+        # 168: match agility.rs ranges for 0x02, 0x03, and 0x20 including outside neighbors.
+        self.assertEqual(validate_tagged_signature_length(bytes([0x02]) + b"\x01" * 64)[0], 0x02)
+        self.assertEqual(validate_tagged_signature_length(bytes([0x02]) + b"\x01" * 72)[0], 0x02)
+        with self.assertRaises(ValueError):
+            validate_tagged_signature_length(bytes([0x02]) + b"\x01" * 63)
+        with self.assertRaises(ValueError):
+            validate_tagged_signature_length(bytes([0x02]) + b"\x01" * 73)
+
+        self.assertEqual(validate_tagged_key_length(bytes([0x03]) + b"\x01" * 33)[0], 0x03)
+        self.assertEqual(validate_tagged_key_length(bytes([0x03]) + b"\x01" * 65)[0], 0x03)
+        with self.assertRaises(ValueError):
+            validate_tagged_key_length(bytes([0x03]) + b"\x01" * 34)
+        self.assertEqual(validate_tagged_signature_length(bytes([0x03]) + b"\x01" * 64)[0], 0x03)
+        self.assertEqual(validate_tagged_signature_length(bytes([0x03]) + b"\x01" * 65)[0], 0x03)
+        with self.assertRaises(ValueError):
+            validate_tagged_signature_length(bytes([0x03]) + b"\x01" * 63)
+        with self.assertRaises(ValueError):
+            validate_tagged_signature_length(bytes([0x03]) + b"\x01" * 66)
+
+        self.assertEqual(validate_tagged_signature_length(bytes([0x20]) + b"\x01" * (64 + 3_309))[0], 0x20)
+        self.assertEqual(validate_tagged_signature_length(bytes([0x20]) + b"\x01" * (72 + 3_309))[0], 0x20)
+        with self.assertRaises(ValueError):
+            validate_tagged_signature_length(bytes([0x20]) + b"\x01" * (63 + 3_309))
+        with self.assertRaises(ValueError):
+            validate_tagged_signature_length(bytes([0x20]) + b"\x01" * (73 + 3_309))
+
+        # 169: active producer root is 0x11 alone; planned suites cannot satisfy include_planned=False.
+        self.assertEqual(ACTIVE_PRODUCER_ROOT_SUITES, frozenset({0x11}))
+        self.assertEqual(PLANNED_PRODUCER_ROOT_SUITES, frozenset({0x13, 0x14}))
+        self.assertEqual(
+            enforce_suite_policy(0x11, "producer", require_pq=True, include_planned=False),
+            "HybridEd25519MlDsa87",
+        )
+        for planned in (0x13, 0x14):
+            with self.assertRaises(PermissionError):
+                enforce_suite_policy(planned, "producer", require_pq=True, include_planned=False)
+
 
 if __name__ == "__main__":
     unittest.main()
