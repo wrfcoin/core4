@@ -51,7 +51,7 @@ impl AggregateStats {
     }
 
     fn update(&mut self, value: f64) {
-        if value.is_nan() {
+        if !value.is_finite() {
             return;
         }
 
@@ -1111,6 +1111,46 @@ mod tests {
         a.merge(&b);
         assert_eq!(a.count, 1);
         assert_eq!(a.min, 42.0);
+    }
+
+    #[test]
+    fn aggregate_stats_omits_non_finite_and_handles_all_invalid() {
+        let mut forward = AggregateStats::new("K".to_string(), vec![]);
+        for v in [10.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 20.0] {
+            forward.update(v);
+        }
+        let mut reverse = AggregateStats::new("K".to_string(), vec![]);
+        for v in [20.0, f64::NAN, f64::NEG_INFINITY, f64::INFINITY, 10.0] {
+            reverse.update(v);
+        }
+        assert_eq!(forward.count, 2);
+        assert_eq!(forward.min, 10.0);
+        assert_eq!(forward.max, 20.0);
+        assert!((forward.to_wrf_variable("t").unwrap().mean - 15.0).abs() < 1e-9);
+        assert_eq!(forward.count, reverse.count);
+        assert_eq!(forward.min, reverse.min);
+        assert_eq!(forward.max, reverse.max);
+
+        let mut all_invalid = AggregateStats::new("K".to_string(), vec![]);
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            all_invalid.update(v);
+        }
+        assert_eq!(all_invalid.count, 0);
+        assert!(all_invalid.to_wrf_variable("t").is_none());
+
+        // Chunk-aggregation equivalence with invalid chunk merged in.
+        let mut c1 = AggregateStats::new("K".to_string(), vec![]);
+        c1.update(10.0);
+        c1.update(f64::INFINITY);
+        c1.merge(&all_invalid);
+        let mut c2 = AggregateStats::new("K".to_string(), vec![]);
+        c2.update(f64::NEG_INFINITY);
+        c2.update(20.0);
+        c1.merge(&c2);
+        assert_eq!(c1.count, 2);
+        assert_eq!(c1.min, 10.0);
+        assert_eq!(c1.max, 20.0);
+        assert!((c1.to_wrf_variable("t").unwrap().mean - 15.0).abs() < 1e-9);
     }
 
     #[test]
