@@ -9030,17 +9030,15 @@ mod tests {
                 &app,
                 test::TestRequest::post()
                     .uri("/execution/run")
-                    .insert_header(("Authorization", format!("Bearer {TEST_CONTRIBUTOR_TOKEN}")))
+                    .insert_header(("Authorization", ["Bearer ", TEST_CONTRIBUTOR_TOKEN].concat()))
                     .set_json(&body)
                     .to_request(),
             )
             .await;
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "horizon {horizon}");
         }
-        assert!(
-            state.execution_token_quotas.read().await.is_empty(),
-            "rejected requests must not reserve or leak quota"
-        );
+        let quota_map_empty = state.execution_token_quotas.read().await.is_empty();
+        assert!(quota_map_empty, "rejected requests must not reserve or leak quota");
 
         // Boundary values pass the limits check and reach the model lookup.
         for horizon in [1u64, 720] {
@@ -9048,7 +9046,7 @@ mod tests {
                 &app,
                 test::TestRequest::post()
                     .uri("/execution/run")
-                    .insert_header(("Authorization", format!("Bearer {TEST_CONTRIBUTOR_TOKEN}")))
+                    .insert_header(("Authorization", ["Bearer ", TEST_CONTRIBUTOR_TOKEN].concat()))
                     .set_json(&json!({
                         "model_id": "model-does-not-exist",
                         "region": "us-west-1",
