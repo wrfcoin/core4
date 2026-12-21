@@ -67,6 +67,88 @@ class TestProgrammableDataStreams(unittest.TestCase):
         self.assertEqual(hub.payouts.get("b1", 0), 0)
         self.assertFalse(hub.triggers["t1"].settled)
 
+    def test_equal_timestamp_replay_is_idempotent_and_conflict_preserves_first(self) -> None:
+        # 152: identical retry has no second effect; conflict raises and preserves first record.
+        hub = DataStreamHub()
+        hub.register_feed("s-eq", price_per_pull=100, max_staleness_secs=600)
+        hub.deposit("sp", 100)
+        hub.register_trigger(
+            ParametricTrigger("t-eq", "s-eq", threshold=100, beneficiary="b1", escrow_amount=100),
+            sponsor="sp",
+        )
+        first = hub.publish_attested("s-eq", value=150, obs_utc=1_000, now_utc=1_010)
+        self.assertEqual(len(first), 1)
+        self.assertEqual(hub.payouts, {"b1": 100})
+        retry_same = hub.publish_attested("s-eq", value=150, obs_utc=1_000, now_utc=1_020)
+        self.assertEqual(retry_same, [])
+        self.assertEqual(hub.payouts, {"b1": 100})
+        with self.assertRaisesRegex(ValueError, "conflicting observation"):
+            hub.publish_attested("s-eq", value=200, obs_utc=1_000, now_utc=1_020)
+        self.assertEqual(hub.feeds["s-eq"].latest_value, 150)
+        self.assertEqual(hub.payouts, {"b1": 100})
+
+    def test_multi_trigger_settlement_failure_rolls_back_atomically_and_retry_pays_once(self) -> None:
+        # 154: fault injected on second trigger must leave first trigger, payouts, feed, and events untouched.
+        hub = DataStreamHub()
+        hub.register_feed("s-multi", price_per_pull=100, max_staleness_secs=600)
+        hub.deposit("sp", 200)
+        hub.register_trigger(
+            ParametricTrigger("t1", "s-multi", threshold=100, beneficiary="b1", escrow_amount=100),
+            sponsor="sp",
+        )
+        hub.register_trigger(
+            ParametricTrigger("t2", "s-multi", threshold=100, beneficiary="b2", escrow_amount=100),
+            sponsor="sp",
+        )
+        hub.triggers["t2"].escrow_amount = -1  # type: ignore[assignment]
+        with self.assertRaisesRegex(ValueError, "invalid escrow_amount"):
+            hub.publish_attested("s-multi", value=150, obs_utc=1_000, now_utc=1_010)
+        self.assertFalse(hub.triggers["t1"].settled)
+        self.assertFalse(hub.triggers["t2"].settled)
+        self.assertEqual(hub.payouts, {})
+        self.assertEqual(hub.events, [])
+        self.assertEqual(hub.feeds["s-multi"].latest_obs_utc, 0)
+
+        hub.triggers["t2"].escrow_amount = 100
+        fired = hub.publish_attested("s-multi", value=150, obs_utc=1_000, now_utc=1_010)
+        self.assertEqual(len(fired), 2)
+        self.assertTrue(hub.triggers["t1"].settled)
+        self.assertTrue(hub.triggers["t2"].settled)
+        self.assertEqual(hub.payouts, {"b1": 100, "b2": 100})
+
+    def test_feed_reregistration_refused_while_escrow_is_pending(self) -> None:
+        # 155: pending trigger escrow blocks silent price/staleness replacement of an existing feed.
+        hub = DataStreamHub()
+        hub.register_feed("s-lock", price_per_pull=100, max_staleness_secs=600)
+        hub.deposit("sp", 500)
+        hub.register_trigger(
+            ParametricTrigger("t-lock", "s-lock", threshold=100, beneficiary="b1", escrow_amount=200),
+            sponsor="sp",
+        )
+        with self.assertRaisesRegex(ValueError, "unsettled escrow"):
+            hub.register_feed("s-lock", price_per_pull=9_999, max_staleness_secs=1)
+        self.assertEqual(hub.feeds["s-lock"].price_per_pull, 100)
+        self.assertEqual(hub.feeds["s-lock"].max_staleness_secs, 600)
+        self.assertEqual(hub.credits["sp"], 300)
+        self.assertEqual(hub.payouts, {})
+
+    def test_retroactive_trigger_registration_does_not_pay_past_obs_until_replayed(self) -> None:
+        # 153 Evidence: registering after a qualifying observation does not pay automatically,
+        # and replaying the same timestamp is an idempotent no-op returning [].
+        hub = DataStreamHub()
+        hub.register_feed("s-retro", price_per_pull=100, max_staleness_secs=600)
+        hub.publish_attested("s-retro", value=200, obs_utc=1_000, now_utc=1_010)
+        hub.deposit("sp", 50)
+        hub.register_trigger(
+            ParametricTrigger("t-retro", "s-retro", threshold=100, beneficiary="b1", escrow_amount=50),
+            sponsor="sp",
+        )
+        self.assertFalse(hub.triggers["t-retro"].settled)
+        self.assertEqual(hub.payouts, {})
+        self.assertEqual(hub.publish_attested("s-retro", value=200, obs_utc=1_000, now_utc=1_020), [])
+        self.assertFalse(hub.triggers["t-retro"].settled)
+        self.assertEqual(hub.payouts, {})
+
 
 if __name__ == "__main__":
     unittest.main()

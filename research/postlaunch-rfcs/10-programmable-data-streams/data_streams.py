@@ -49,8 +49,16 @@ class DataStreamHub:
         self.events: List[str] = []
 
     def register_feed(self, stream_id: str, price_per_pull: int, max_staleness_secs: int = 900) -> None:
-        if price_per_pull <= 0:
+        if type(price_per_pull) is not int or price_per_pull <= 0:
             raise ValueError("price_per_pull must be positive")
+        if stream_id in self.feeds:
+            has_pending_escrow = any(
+                not t.settled and t.stream_id == stream_id for t in self.triggers.values()
+            )
+            if has_pending_escrow:
+                raise ValueError(
+                    f"cannot replace feed {stream_id!r} while unsettled escrow obligations exist"
+                )
         self.feeds[stream_id] = StreamFeed(stream_id, price_per_pull, max_staleness_secs)
 
     def deposit(self, consumer: str, amount: int) -> None:
@@ -62,19 +70,36 @@ class DataStreamHub:
         feed = self.feeds[stream_id]
         if obs_utc > now_utc or (now_utc - obs_utc) > feed.max_staleness_secs:
             raise ValueError("stale or future observation rejected")
+        if feed.latest_obs_utc != 0 and obs_utc == feed.latest_obs_utc:
+            if value != feed.latest_value:
+                raise ValueError(
+                    f"conflicting observation at obs_utc={obs_utc}: "
+                    f"existing={feed.latest_value} != got={value}"
+                )
+            return []
         if obs_utc < feed.latest_obs_utc:
             raise ValueError("out-of-order observation rejected")
-        feed.latest_value = value
-        feed.latest_obs_utc = obs_utc
-        fired: List[str] = []
+
+        # Stage all matching trigger settlements before mutating feed, triggers, payouts, or events.
+        staged_triggers: List[ParametricTrigger] = []
+        staged_payouts = dict(self.payouts)
+        staged_events: List[str] = []
         for trig in self.triggers.values():
             if not trig.settled and trig.stream_id == stream_id and value >= trig.threshold:
-                trig.settled = True
-                self.payouts[trig.beneficiary] = self.payouts.get(trig.beneficiary, 0) + trig.escrow_amount
-                evt = f"TRIGGER_PAID:{trig.trigger_id}:{trig.beneficiary}:{trig.escrow_amount}"
-                self.events.append(evt)
-                fired.append(evt)
-        return fired
+                if type(trig.escrow_amount) is not int or trig.escrow_amount <= 0:
+                    raise ValueError(f"invalid escrow_amount for trigger {trig.trigger_id!r}")
+                staged_payouts[trig.beneficiary] = staged_payouts.get(trig.beneficiary, 0) + trig.escrow_amount
+                staged_triggers.append(trig)
+                staged_events.append(f"TRIGGER_PAID:{trig.trigger_id}:{trig.beneficiary}:{trig.escrow_amount}")
+
+        # Commit atomically once staging succeeds.
+        feed.latest_value = value
+        feed.latest_obs_utc = obs_utc
+        for trig in staged_triggers:
+            trig.settled = True
+        self.payouts = staged_payouts
+        self.events.extend(staged_events)
+        return staged_events
 
     def register_trigger(self, trigger: ParametricTrigger, sponsor: str) -> None:
         if trigger.stream_id not in self.feeds:
