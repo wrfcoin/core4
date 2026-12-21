@@ -62,6 +62,24 @@ class TestPermissionlessStakingSlashing(unittest.TestCase):
         self.assertEqual(a, b)
         self.assertEqual(a["whale"], 5)
 
+    def test_splitting_entries_cannot_shift_individual_delegator_liability(self) -> None:
+        from staking_slashing import UnbondingEntry, Validator
+
+        def agg(entries: list[tuple[str, int]]) -> dict[str, int]:
+            v = Validator("op", commission_bps=500, dual_role=False)
+            v.unbonding = [UnbondingEntry(d, a, a, a, unlock_height=100) for d, a in entries]
+            self.assertEqual(v.slash(500, height=10, is_equivocation=True), 1)
+            totals: dict[str, int] = {}
+            for e in v.unbonding:
+                totals[e.delegator] = totals.get(e.delegator, 0) + e.slashed_amount
+            return totals
+
+        unsplit = agg([("A", 12), ("B", 8)])
+        split = agg([("A", 6), ("A", 6), ("B", 8)])
+        self.assertEqual(unsplit, split)
+        self.assertEqual(unsplit["A"], 1)
+        self.assertEqual(unsplit["B"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

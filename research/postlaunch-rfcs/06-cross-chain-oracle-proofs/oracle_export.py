@@ -180,26 +180,33 @@ class ExternalChainOracleVerifier:
         committee: Dict[str, str],
         max_age_secs: int = 3_600,
         epoch: int = 0,
+        last_finalized_height: int = -1,
     ) -> None:
+        if not committee or len(set(committee.values())) != len(committee):
+            raise ValueError("committee must be non-empty with unique keys")
         self.expected_chain_id = expected_chain_id
         self.committee = dict(committee)
         self.epoch = epoch
+        self.last_finalized_height = last_finalized_height
         self.max_age_secs = max_age_secs
         self.consumed: Set[str] = set()
 
     def advance_epoch(self, header: FinalizedHeader, next_committee: Dict[str, str]) -> None:
+        if not next_committee or len(set(next_committee.values())) != len(next_committee):
+            raise ValueError("next_committee must be non-empty with unique keys")
+        if header.height < self.last_finalized_height:
+            raise ValueError("non-monotonic epoch transition header height")
         verify_finalized_header(header, self.expected_chain_id, self.epoch, self.committee)
         if not hmac.compare_digest(committee_hash(next_committee), header.next_committee_hash):
             raise ValueError("next committee does not match header.next_committee_hash")
         self.committee = dict(next_committee)
         self.epoch += 1
+        self.last_finalized_height = header.height
 
     def verify_and_consume(
         self,
         bundle: OracleExportBundle,
         now_utc: int,
-        *,
-        require_header: bool = True,
     ) -> Dict[str, object]:
         if bundle.source_chain_id != self.expected_chain_id:
             raise ValueError(f"wrong source chain: {bundle.source_chain_id}")
@@ -209,12 +216,11 @@ class ExternalChainOracleVerifier:
         if eid in self.consumed:
             raise ValueError("replayed oracle economic event rejected")
 
-        if require_header:
-            if bundle.header is None:
-                raise ValueError("missing finalized header")
-            verify_finalized_header(bundle.header, self.expected_chain_id, self.epoch, self.committee)
-            if bundle.header.height != bundle.height or bundle.header.state_root != bundle.state_root:
-                raise ValueError("bundle does not match finalized header height/state_root")
+        if bundle.header is None:
+            raise ValueError("missing finalized header")
+        verify_finalized_header(bundle.header, self.expected_chain_id, self.epoch, self.committee)
+        if bundle.header.height != bundle.height or bundle.header.state_root != bundle.state_root:
+            raise ValueError("bundle does not match finalized header height/state_root")
 
         need = (2 * len(self.committee)) // 3 + 1
         digest = bytes.fromhex(bundle.replay_id())

@@ -133,13 +133,15 @@ class DisputeGameLedger:
         artifact_root: bytes,
         worker_bond: int,
         height: int,
-        obs_root: Optional[bytes] = None,
+        obs_root: bytes,
         tee_attestation_hash: Optional[str] = None,
     ) -> ComputeSubmission:
         if job_id in self.submissions:
             raise ValueError(f"duplicate job_id {job_id!r} cannot overwrite active submission")
         if worker_bond < self.min_worker_bond:
             raise ValueError("worker_bond below minimum")
+        if not obs_root or len(obs_root) != 32:
+            raise ValueError("authoritative 32-byte obs_root required for challengeable submission")
         sub = ComputeSubmission(
             job_id=job_id,
             worker=worker,
@@ -205,6 +207,8 @@ class DisputeGameLedger:
         sub = self.submissions[job_id]
         if sub.settled:
             raise ValueError("already settled")
+        if sub.obs_root is None:
+            raise ValueError("cannot finalize submission without authoritative obs_root")
         if height <= sub.challenge_deadline:
             raise ValueError("challenge window still open")
         sub.settled = True

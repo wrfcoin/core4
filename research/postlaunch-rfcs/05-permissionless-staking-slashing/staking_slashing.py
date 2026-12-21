@@ -114,41 +114,46 @@ class Validator:
             raise ValueError("invalid slash bps")
         active_cut = (self.total_stake * bps) // BPS
         self.total_stake -= active_cut
-        # Slash unbonding pool proportionally in AGGREGATE using largest-remainder allocation
-        # so splitting cannot dodge slashing AND distribution is order-independent.
+        # Aggregate eligible pending exposure PER DELEGATOR first so splitting a
+        # withdrawal into multiple entries never changes individual slash liability.
         pending = [e for e in self.unbonding if height < e.unlock_height and (e.original_amount - e.slashed_amount) > 0]
         pool_total = sum(e.original_amount - e.slashed_amount for e in pending)
         target_unbond_cut = (pool_total * bps + BPS - 1) // BPS if pool_total > 0 else 0
         unbond_cut = 0
         if pool_total > 0 and target_unbond_cut > 0:
-            floors: List[Tuple[int, int, str, int, int]] = []
+            by_del: Dict[str, List[UnbondingEntry]] = {}
+            for entry in pending:
+                by_del.setdefault(entry.delegator, []).append(entry)
+            del_totals: List[Tuple[str, int, int, int]] = []
             assigned = 0
-            for idx, entry in enumerate(pending):
-                rem = entry.original_amount - entry.slashed_amount
-                num = rem * target_unbond_cut
-                base = min(rem, num // pool_total)
+            for delegator in sorted(by_del.keys()):
+                del_rem = sum(e.original_amount - e.slashed_amount for e in by_del[delegator])
+                num = del_rem * target_unbond_cut
+                base = min(del_rem, num // pool_total)
                 frac = num % pool_total
-                floors.append((idx, base, entry.delegator, entry.unlock_height, frac))
+                del_totals.append((delegator, del_rem, base, frac))
                 assigned += base
             leftover = target_unbond_cut - assigned
-            # Deterministic tie-break: largest fractional remainder, then delegator, then unlock_height, then original index.
-            order = sorted(
-                range(len(floors)),
-                key=lambda i: (-floors[i][4], floors[i][2], floors[i][3], floors[i][0]),
-            )
-            extras: Dict[int, int] = {}
+            order = sorted(range(len(del_totals)), key=lambda i: (-del_totals[i][3], del_totals[i][0]))
+            extras: Dict[str, int] = {}
             for i in order:
                 if leftover <= 0:
                     break
-                entry_idx = floors[i][0]
-                rem = pending[entry_idx].original_amount - pending[entry_idx].slashed_amount
-                if floors[i][1] < rem:
-                    extras[entry_idx] = 1
+                delegator, del_rem, base, _ = del_totals[i]
+                if base < del_rem:
+                    extras[delegator] = 1
                     leftover -= 1
-            for idx, base, _, _, _ in floors:
-                cut = base + extras.get(idx, 0)
-                pending[idx].slashed_amount += cut
-                unbond_cut += cut
+            for delegator, _, base, _ in del_totals:
+                del_cut = base + extras.get(delegator, 0)
+                rem_del_cut = del_cut
+                for entry in sorted(by_del[delegator], key=lambda e: (e.unlock_height, e.original_amount - e.slashed_amount)):
+                    if rem_del_cut <= 0:
+                        break
+                    erem = entry.original_amount - entry.slashed_amount
+                    ecut = min(erem, rem_del_cut)
+                    entry.slashed_amount += ecut
+                    rem_del_cut -= ecut
+                    unbond_cut += ecut
         total_burned = active_cut + unbond_cut
         self.slashed_burn_total += total_burned
         duration = JAIL_DURATION_EQUIVOCATION if is_equivocation else JAIL_DURATION_DOWNTIME
