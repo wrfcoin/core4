@@ -88,6 +88,18 @@ pub struct CallOutcome {
     pub error: Option<String>,
 }
 
+/// Pure post-quantum suite fuel price table shared by `charge_pq_verify` and
+/// `verify_pq_sig`. Native hybrid tags (`0x10`, `0x11`, `0x14`) are excluded so
+/// neither import advertises or prices a hybrid suite as pure WVM verification.
+fn pure_pq_verify_cost(suite_tag: i32) -> Option<u64> {
+    match suite_tag {
+        SUITE_MLDSA65 => Some(FUEL_PQ_MLDSA65),
+        SUITE_MLDSA87 => Some(FUEL_PQ_MLDSA87),
+        SUITE_SLHDSA192S => Some(FUEL_PQ_SLHDSA192S),
+        _ => None,
+    }
+}
+
 /// Verify a real portable PURE post-quantum signature: FIPS 204 ML-DSA-65 (`0x12`),
 /// ML-DSA-87 (`0x13`), or experimental pure FIPS 205 SLH-DSA-SHA2-192s (`0xF4`).
 /// Hybrid tags (`0x10`, `0x11`, `0x14`) are explicitly REJECTED here because both
@@ -606,12 +618,8 @@ impl WvmEngine {
 
         linker
             .func_wrap("wrf", "charge_pq_verify", |mut caller: Caller<'_, HostContext>, suite_tag: i32| -> Result<i32, Error> {
-                let cost = match suite_tag {
-                    0x10 | SUITE_MLDSA65 => FUEL_PQ_MLDSA65,
-                    0x11 | SUITE_MLDSA87 => FUEL_PQ_MLDSA87,
-                    SUITE_SLHDSA192S => FUEL_PQ_SLHDSA192S,
-                    _ => return Err(Error::new("unsupported or classical suite tag")),
-                };
+                let cost = pure_pq_verify_cost(suite_tag)
+                    .ok_or_else(|| Error::new("unsupported, classical, or hybrid suite tag"))?;
                 Self::charge_host_fuel(&mut caller, cost)?;
                 Ok(cost as i32)
             })
@@ -632,12 +640,8 @@ impl WvmEngine {
                  sig_ptr: i32,
                  sig_len: i32|
                  -> Result<i32, Error> {
-                    let cost = match suite_tag {
-                        SUITE_MLDSA65 => FUEL_PQ_MLDSA65,
-                        SUITE_MLDSA87 => FUEL_PQ_MLDSA87,
-                        SUITE_SLHDSA192S => FUEL_PQ_SLHDSA192S,
-                        _ => return Err(Error::new("unsupported, classical, or hybrid suite tag")),
-                    };
+                    let cost = pure_pq_verify_cost(suite_tag)
+                        .ok_or_else(|| Error::new("unsupported, classical, or hybrid suite tag"))?;
                     // Charge BEFORE reading/verifying so malformed inputs still cost fuel.
                     Self::charge_host_fuel(&mut caller, cost)?;
                     let pk = read_guest_bytes(&caller, pk_ptr, pk_len, 4_096)?;
@@ -1332,5 +1336,42 @@ mod tests {
         let fut = vm.execute_call(&mut world, 1, read_wind.as_bytes(), "go", 5_000);
         assert!(!fut.succeeded);
         assert!(fut.error.unwrap_or_default().contains("future"));
+    }
+
+    #[test]
+    fn charge_pq_verify_matches_pure_verifier_suite_table() {
+        let vm = WvmEngine::new();
+        let mut world = ChainWorld {
+            height: 100,
+            balances: BTreeMap::new(),
+            storage: BTreeMap::new(),
+            observations: BTreeMap::new(),
+        };
+        for (tag, expected_cost) in [(0x12, 600i64), (0x13, 900i64), (0xF4, 20_100i64)] {
+            let wat = format!(
+                r#"(module
+                    (import "wrf" "charge_pq_verify" (func $c (param i32) (result i32)))
+                    (func (export "go") (result i64) (i64.extend_i32_s (call $c (i32.const {tag}))))
+                )"#
+            );
+            let out = vm.execute_call(&mut world, 1, wat.as_bytes(), "go", 25_000);
+            assert!(out.succeeded, "expected tag 0x{tag:02x} to succeed: {:?}", out.error);
+            assert_eq!(out.return_value, Some(expected_cost));
+            assert!(
+                out.fuel_used >= expected_cost as u64,
+                "expected total fuel ({}) to include charge cost ({expected_cost})",
+                out.fuel_used
+            );
+        }
+        for bad_tag in [0x10, 0x11, 0x14, 0x01, 0x99] {
+            let wat = format!(
+                r#"(module
+                    (import "wrf" "charge_pq_verify" (func $c (param i32) (result i32)))
+                    (func (export "go") (result i64) (i64.extend_i32_s (call $c (i32.const {bad_tag}))))
+                )"#
+            );
+            let out = vm.execute_call(&mut world, 1, wat.as_bytes(), "go", 25_000);
+            assert!(!out.succeeded, "expected tag 0x{bad_tag:02x} to fail");
+        }
     }
 }
