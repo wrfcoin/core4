@@ -750,13 +750,17 @@ pub struct AppState {
     /// Counts transactions that failed validation or were rejected at submission.
     pub failed_transactions_total: Arc<AtomicU64>,
     /// Per-block ZK-proof count memoization for the Prometheus
-    /// `zk_proofs_observed_total` metric (#1377). Maps block height to the
-    /// proof count for that block. Entries are inserted on first scrape that
-    /// observes a height, and pruned to the current in-memory window on each
-    /// subsequent scrape so the cache cannot grow beyond
-    /// `Blockchain::blocks()`. Held under `std::sync::Mutex` because the
-    /// hold is brief (memoize + sum) with no `.await` between lock and drop.
-    pub zk_proofs_per_block_cache: Arc<std::sync::Mutex<FxHashMap<u64, u64>>>,
+    /// `zk_proofs_observed_total` metric (#1377). Maps block height to
+    /// `(block hash, proof count)` for that block. Entries are inserted on
+    /// first scrape when a block hash is present, and pruned to matching
+    /// in-memory `(height, hash)` entries on each subsequent scrape so
+    /// same-height replacements invalidate stale rows and the cache cannot
+    /// grow beyond `Blockchain::blocks()`. Held under `std::sync::Mutex`
+    /// because the hold is brief (memoize + sum) with no `.await` between
+    /// lock and drop.
+    pub zk_proofs_per_block_cache: Arc<
+        std::sync::Mutex<FxHashMap<u64, (Option<wrfcoin_native_chain::crypto::hash::Hash>, u64)>>,
+    >,
     /// Per-block trust-reward aggregation cache for `/chain/metrics` (#1392, #1476).
     /// Maps block height → (block hash, parsed trust/quality metadata). Populated
     /// lazily on first scrape and pruned to matching in-memory `(height, hash)`
