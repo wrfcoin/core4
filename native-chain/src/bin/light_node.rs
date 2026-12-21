@@ -1177,6 +1177,6 @@ mod secret_file_tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let link_err = load_or_create_secret_at(&link).unwrap_err(); // secret-leak-ok: test; checks symlink refusal only
         assert!(link_err.contains("not a regular file"), "symlink: {link_err}");
-        assert!(load_or_create_secret_at(&path).unwrap() == payload);
+        assert!(load_or_create_secret_at(&path).unwrap() == payload); // secret-leak-ok: test; message-free assert! never prints the compared bytes
     }
 }
