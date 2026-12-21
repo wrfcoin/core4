@@ -3,7 +3,7 @@ name = "wrfcoin-wvm"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Isolated post-launch prototype of WRFCoin Virtual Machine (deterministic fuel-metered wasmi host runtime)."
+description = "Isolated post-launch prototype of WRFCoin Virtual Machine (deterministic fuel-metered wasmi host runtime with real FIPS 204/205 verification & cross-contract calls)."
 
 [dependencies]
 wasmi = { version = "=2.0.6", default-features = false, features = [
@@ -14,3 +14,9 @@ wasmi = { version = "=2.0.6", default-features = false, features = [
     "portable-dispatch",
     "wat",
 ] }
+# Exact same portable FIPS 204 / FIPS 205 pins as core4 (zero SIMD divergence).
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65", "mldsa87"] }
+slh-dsa = { version = "=0.2.0", features = ["zeroize"] }
+
+[dev-dependencies]
+rand_core = { version = "0.6", features = ["std"] }
