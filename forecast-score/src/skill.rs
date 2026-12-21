@@ -377,11 +377,12 @@ pub fn select_capped(
         for c in group {
             let reason = if c.skill <= baseline {
                 "below_baseline"
-            } else if !forecasters.insert(c.forecaster.as_str()) {
+            } else if forecasters.contains(c.forecaster.as_str()) {
                 "forecaster_already_selected"
             } else if taken >= cap_per_cell_lead {
                 "cell_lead_cap"
             } else {
+                forecasters.insert(c.forecaster.as_str());
                 taken += 1;
                 "selected"
             };
@@ -589,5 +590,137 @@ mod tests {
         reversed.reverse();
         assert_eq!(reasons(&reversed), got);
         assert_eq!(CapKey::of(&cand("x", "w", "s", 7, 0, 0.5)).lead_window, 2);
+    }
+
+    #[test]
+    fn exhausted_cap_reports_cell_lead_cap_for_later_rows_of_unselected_forecaster() {
+        let day = 1_700_006_400;
+        let cs = vec![
+            cand("a1", "w1", "s1", 6, day + 3600, 0.9),
+            cand("b1", "w2", "s1", 6, day + 3600, 0.8),
+            cand("b2", "w2", "s1", 6, day + 7200, 0.7),
+            cand("a2", "w1", "s1", 6, day + 7200, 0.6),
+        ];
+        let got: Vec<_> = select_capped(&cs, 1, 0.1)
+            .into_iter()
+            .map(|d| (d.commit_id, d.selected, d.reason))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("a1".into(), true, "selected".into()),
+                ("a2".into(), false, "forecaster_already_selected".into()),
+                ("b1".into(), false, "cell_lead_cap".into()),
+                ("b2".into(), false, "cell_lead_cap".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_commit_ids_in_select_capped_overwrite_by_later_group() {
+        // Documents current library contract: BTreeMap keyed by commit_id retains last group.
+        let day = 1_700_006_400;
+        let cs = vec![
+            cand("dup", "w1", "s1", 6, day + 3600, 0.9),       // selected in s1
+            cand("dup", "w2", "s2", 6, day + 3600, 0.05),      // below_baseline in s2
+        ];
+        let out = select_capped(&cs, 1, 0.1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].commit_id, "dup");
+        assert!(!out[0].selected);
+        assert_eq!(out[0].reason, "below_baseline");
+    }
+
+    #[test]
+    fn tied_forecasts_across_last_slot_are_order_independent() {
+        let day = 1_700_006_400;
+        let base = vec![
+            cand("c_a", "w1", "s1", 6, day + 3600, 0.9),
+            cand("c_b", "w2", "s1", 6, day + 3600, 0.7),
+            cand("c_c", "w3", "s1", 6, day + 3600, 0.7),
+            cand("c_d", "w4", "s1", 6, day + 3600, 0.7),
+        ];
+        let expected: Vec<_> = select_capped(&base, 2, 0.1)
+            .into_iter()
+            .map(|d| (d.commit_id, d.selected, d.reason))
+            .collect();
+        assert_eq!(
+            expected,
+            vec![
+                ("c_a".into(), true, "selected".into()),
+                ("c_b".into(), true, "selected".into()),
+                ("c_c".into(), false, "cell_lead_cap".into()),
+                ("c_d".into(), false, "cell_lead_cap".into()),
+            ]
+        );
+        let perms = [
+            vec![base[3].clone(), base[2].clone(), base[1].clone(), base[0].clone()],
+            vec![base[2].clone(), base[0].clone(), base[3].clone(), base[1].clone()],
+            vec![base[1].clone(), base[3].clone(), base[0].clone(), base[2].clone()],
+        ];
+        for p in perms {
+            let mut got: Vec<_> = select_capped(&p, 2, 0.1)
+                .into_iter()
+                .map(|d| (d.commit_id, d.selected, d.reason))
+                .collect();
+            got.sort();
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn cap_key_groups_cell_lead_window_and_utc_day() {
+        let day = 1_700_006_400; // UTC midnight
+        let cs = vec![
+            cand("base", "w1", "s1", 6, day + 3600, 0.9),
+            cand("same_window", "w1", "s1", 1, day + 86_399, 0.8),
+            cand("diff_cell", "w1", "s2", 6, day + 3600, 0.8),
+            cand("diff_lead", "w1", "s1", 7, day + 3600, 0.8),
+            cand("diff_day", "w1", "s1", 6, day + 86_400, 0.8),
+            cand("prev_day", "w1", "s1", 6, day - 1, 0.8),
+        ];
+        let got: BTreeMap<_, _> = select_capped(&cs, 1, 0.1)
+            .into_iter()
+            .map(|d| (d.commit_id, d.reason))
+            .collect();
+        assert_eq!(got["base"], "selected");
+        assert_eq!(got["same_window"], "forecaster_already_selected");
+        assert_eq!(got["diff_cell"], "selected");
+        assert_eq!(got["diff_lead"], "selected");
+        assert_eq!(got["diff_day"], "selected");
+        assert_eq!(got["prev_day"], "selected");
+        assert_eq!(CapKey::of(&cand("h0", "w1", "s1", 0, day, 0.5)).lead_window, 1);
+    }
+
+    #[test]
+    fn cap_sizes_and_baseline_equality_boundaries() {
+        let day = 1_700_006_400;
+        let baseline = 0.5_f64;
+        let next_above = f64::from_bits(baseline.to_bits() + 1);
+        let cs = vec![
+            cand("eq_base", "w1", "s1", 6, day + 1, baseline),
+            cand("above_1", "w2", "s1", 6, day + 1, next_above),
+            cand("above_2", "w3", "s1", 6, day + 1, 0.9),
+        ];
+        let map_of = |cap: usize| -> BTreeMap<_, _> {
+            select_capped(&cs, cap, baseline)
+                .into_iter()
+                .map(|d| (d.commit_id, d.reason))
+                .collect()
+        };
+        let cap0 = map_of(0);
+        assert_eq!(cap0["eq_base"], "below_baseline");
+        assert_eq!(cap0["above_1"], "cell_lead_cap");
+        assert_eq!(cap0["above_2"], "cell_lead_cap");
+
+        let cap1 = map_of(1);
+        assert_eq!(cap1["eq_base"], "below_baseline");
+        assert_eq!(cap1["above_2"], "selected");
+        assert_eq!(cap1["above_1"], "cell_lead_cap");
+
+        let cap_big = map_of(10);
+        assert_eq!(cap_big["eq_base"], "below_baseline");
+        assert_eq!(cap_big["above_2"], "selected");
+        assert_eq!(cap_big["above_1"], "selected");
     }
 }

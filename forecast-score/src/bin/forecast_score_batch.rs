@@ -74,12 +74,22 @@ fn main() {
     };
     let mut outs = Vec::with_capacity(request.forecasts.len());
     let mut candidates = Vec::new();
+    let mut candidate_out_indices = Vec::new();
+    let mut seen_valid_ids = std::collections::BTreeSet::new();
     for f in &request.forecasts {
         // The window is hourly, so the persistence reference's lag is the lead in hours.
         let mut anti = request.anti_gaming.clone();
         anti.persistence_lag_steps = f.horizon_hours.max(1) as usize;
         match score_forecast(&f.variables, request.skill_definition, &anti) {
             Ok(score) => {
+                if !seen_valid_ids.insert(f.commit_id.as_str()) {
+                    eprintln!(
+                        "forecast-score-batch: duplicate valid commit_id {:?}; refusing ambiguous selection",
+                        f.commit_id
+                    );
+                    std::process::exit(2);
+                }
+                candidate_out_indices.push(outs.len());
                 candidates.push(CapCandidate {
                     commit_id: f.commit_id.clone(),
                     forecaster: f.forecaster.clone(),
@@ -103,7 +113,8 @@ fn main() {
             .into_iter()
             .map(|d| (d.commit_id.clone(), d))
             .collect();
-    for out in &mut outs {
+    for idx in candidate_out_indices {
+        let out = &mut outs[idx];
         out.decision = decisions.get(&out.commit_id).cloned();
     }
     let response = serde_json::json!({
