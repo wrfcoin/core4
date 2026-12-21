@@ -24,6 +24,8 @@ use wasmi::{Caller, Config, Engine, Error, Linker, Module, Store, StoreLimits, S
 pub const MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 pub const MAX_CALL_DEPTH: usize = 16;
 pub const MAX_GUEST_MSG_BYTES: usize = 64 * 1024; // 64 KiB
+pub const MAX_REGISTRY_MODULES: usize = 16;
+pub const MAX_MODULE_BYTES: usize = 256 * 1024; // 256 KiB
 
 pub const WRFCOIN_MLDSA_CONTEXT: &[u8] = b"wrfcoin.mldsa.v1";
 pub const WRFCOIN_SLHDSA_CONTEXT: &[u8] = b"wrfcoin.slhdsa.v1|";
@@ -39,9 +41,10 @@ pub const FUEL_READ_OBS: u64 = 100;
 pub const FUEL_SCORE_CRPS: u64 = 40;
 pub const FUEL_TRANSFER_ESCROW: u64 = 80;
 pub const FUEL_CALL_CONTRACT_BASE: u64 = 100;
-pub const FUEL_PQ_MLDSA65: u64 = 400;
-pub const FUEL_PQ_MLDSA87: u64 = 600;
-pub const FUEL_PQ_SLHDSA192S: u64 = 2_000;
+// Aligned with native verify-cost units (provisional pending benchmark calibration).
+pub const FUEL_PQ_MLDSA65: u64 = 600;
+pub const FUEL_PQ_MLDSA87: u64 = 900;
+pub const FUEL_PQ_SLHDSA192S: u64 = 20_100;
 
 /// One consensus-attested weather observation readable by contracts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,8 +86,10 @@ pub struct CallOutcome {
     pub error: Option<String>,
 }
 
-/// Verify a real portable FIPS 204 ML-DSA-65/87 or FIPS 205 SLH-DSA-SHA2-192s signature.
-/// Returns `Ok(true)` if valid, `Ok(false)` if signature check fails, or `Err` on malformed length/suite.
+/// Verify a real portable PURE post-quantum signature: FIPS 204 ML-DSA-65 (`0x12`),
+/// ML-DSA-87 (`0x13`), or FIPS 205 SLH-DSA-SHA2-192s (`0x14`).
+/// Hybrid tags (`0x10`, `0x11`) are explicitly REJECTED here because both classical
+/// and PQ halves must verify together — never accept a PQ-only check under a hybrid tag.
 pub fn verify_pq_signature(
     suite_tag: i32,
     pk: &[u8],
@@ -92,14 +97,14 @@ pub fn verify_pq_signature(
     sig: &[u8],
 ) -> Result<bool, &'static str> {
     match suite_tag {
-        0x10 | SUITE_MLDSA65 => {
+        SUITE_MLDSA65 => {
             let pk_arr: [u8; 1_952] = pk.try_into().map_err(|_| "invalid ML-DSA-65 pubkey len")?;
             let sig_arr: [u8; 3_309] = sig.try_into().map_err(|_| "invalid ML-DSA-65 sig len")?;
             let vk = ml_dsa_65::MLDSA65VerificationKey::new(pk_arr);
             let s = ml_dsa_65::MLDSA65Signature::new(sig_arr);
             Ok(ml_dsa_65::portable::verify(&vk, msg, WRFCOIN_MLDSA_CONTEXT, &s).is_ok())
         }
-        0x11 | SUITE_MLDSA87 => {
+        SUITE_MLDSA87 => {
             let pk_arr: [u8; 2_592] = pk.try_into().map_err(|_| "invalid ML-DSA-87 pubkey len")?;
             let sig_arr: [u8; 4_627] = sig.try_into().map_err(|_| "invalid ML-DSA-87 sig len")?;
             let vk = ml_dsa_87::MLDSA87VerificationKey::new(pk_arr);
@@ -118,6 +123,7 @@ pub fn verify_pq_signature(
             framed.extend_from_slice(msg);
             Ok(vk.verify(&framed, &s).is_ok())
         }
+        0x10 | 0x11 => Err("hybrid suite tags require dual verification (not pure-PQ verify_pq_sig)"),
         _ => Err("unsupported or classical suite tag"),
     }
 }
@@ -207,8 +213,45 @@ impl WvmEngine {
         export_name: &str,
         fuel_limit: u64,
     ) -> CallOutcome {
+        if registry.len() > MAX_REGISTRY_MODULES {
+            return CallOutcome {
+                succeeded: false,
+                return_value: None,
+                fuel_used: 0,
+                error: Some("registry exceeds MAX_REGISTRY_MODULES".into()),
+            };
+        }
+        if wasm_bytes.len() > MAX_MODULE_BYTES {
+            return CallOutcome {
+                succeeded: false,
+                return_value: None,
+                fuel_used: 0,
+                error: Some("module exceeds MAX_MODULE_BYTES".into()),
+            };
+        }
+        let mut remaining_fuel = fuel_limit;
         let mut compiled = BTreeMap::new();
         for (id, bytes) in registry {
+            if bytes.len() > MAX_MODULE_BYTES {
+                return CallOutcome {
+                    succeeded: false,
+                    return_value: None,
+                    fuel_used: fuel_limit.saturating_sub(remaining_fuel),
+                    error: Some(format!("registry module {id} exceeds MAX_MODULE_BYTES")),
+                };
+            }
+            let compile_cost = (bytes.len() as u64).max(1);
+            remaining_fuel = match remaining_fuel.checked_sub(compile_cost) {
+                Some(f) => f,
+                None => {
+                    return CallOutcome {
+                        succeeded: false,
+                        return_value: None,
+                        fuel_used: fuel_limit,
+                        error: Some("out of fuel compiling registry module".into()),
+                    };
+                }
+            };
             match self.compile(bytes) {
                 Ok(m) => {
                     compiled.insert(*id, m);
@@ -217,7 +260,7 @@ impl WvmEngine {
                     return CallOutcome {
                         succeeded: false,
                         return_value: None,
-                        fuel_used: 0,
+                        fuel_used: fuel_limit.saturating_sub(remaining_fuel),
                         error: Some(format!("registry module {id} invalid: {e}")),
                     };
                 }
@@ -229,7 +272,7 @@ impl WvmEngine {
                 return CallOutcome {
                     succeeded: false,
                     return_value: None,
-                    fuel_used: 0,
+                    fuel_used: fuel_limit.saturating_sub(remaining_fuel),
                     error: Some(format!("module validation failed: {e}")),
                 };
             }
@@ -248,7 +291,7 @@ impl WvmEngine {
             contract_id,
             &module,
             export_name,
-            fuel_limit,
+            remaining_fuel,
             active,
             1,
         );
@@ -372,6 +415,9 @@ impl WvmEngine {
                         .observations
                         .get(&station_id)
                         .ok_or_else(|| Error::new("missing attested observation"))?;
+                    if obs.height > world.height {
+                        return Err(Error::new("future attested observation rejected"));
+                    }
                     if world.height.saturating_sub(obs.height) > max_age_blocks as u64 {
                         return Err(Error::new("stale attested observation"));
                     }
@@ -413,6 +459,9 @@ impl WvmEngine {
                             .observations
                             .get(&sid)
                             .ok_or_else(|| Error::new("missing attested observation in quorum"))?;
+                        if obs.height > world.height {
+                            return Err(Error::new("future attested observation in quorum"));
+                        }
                         if world.height.saturating_sub(obs.height) > max_age_blocks as u64 {
                             return Err(Error::new("stale attested observation in quorum"));
                         }
@@ -438,6 +487,9 @@ impl WvmEngine {
                         .observations
                         .get(&station_id)
                         .ok_or_else(|| Error::new("missing attested observation"))?;
+                    if obs.height > world.height {
+                        return Err(Error::new("future attested observation rejected"));
+                    }
                     if world.height.saturating_sub(obs.height) > max_age_blocks as u64 {
                         return Err(Error::new("stale attested observation"));
                     }
@@ -494,10 +546,10 @@ impl WvmEngine {
                  sig_len: i32|
                  -> Result<i32, Error> {
                     let cost = match suite_tag {
-                        0x10 | SUITE_MLDSA65 => FUEL_PQ_MLDSA65,
-                        0x11 | SUITE_MLDSA87 => FUEL_PQ_MLDSA87,
+                        SUITE_MLDSA65 => FUEL_PQ_MLDSA65,
+                        SUITE_MLDSA87 => FUEL_PQ_MLDSA87,
                         SUITE_SLHDSA192S => FUEL_PQ_SLHDSA192S,
-                        _ => return Err(Error::new("unsupported or classical suite tag")),
+                        _ => return Err(Error::new("unsupported, classical, or hybrid suite tag")),
                     };
                     // Charge BEFORE reading/verifying so malformed inputs still cost fuel.
                     Self::charge_host_fuel(&mut caller, cost)?;
@@ -523,6 +575,9 @@ impl WvmEngine {
                         return Err(Error::new("transfer amount must be positive"));
                     }
                     let cid = caller.data().contract_id;
+                    if cid == to_id {
+                        return Err(Error::new("self-transfer not allowed"));
+                    }
                     let bal = *caller.data().world.balances.get(&cid).unwrap_or(&0);
                     if bal < amount {
                         return Err(Error::new("insufficient contract escrow"));
@@ -767,7 +822,7 @@ mod tests {
         };
         let mut store = Store::new(engine, ctx);
         store.limiter(|c| &mut c.limits);
-        store.set_fuel(20_000).unwrap();
+        store.set_fuel(30_000).unwrap();
         let mut linker = Linker::<HostContext>::new(engine);
         WvmEngine::register_host_functions(&mut linker);
         let inst = linker.instantiate_and_start(&mut store, module).unwrap();
@@ -930,5 +985,46 @@ mod tests {
         assert!(o6.succeeded, "{:?}", o6.error);
         assert_eq!(o6.return_value, Some(50));
         assert_eq!(w6.balances.get(&50), Some(&2_000));
+    }
+
+    #[test]
+    fn rejects_self_transfer_hybrid_tag_on_pure_pq_and_future_obs() {
+        let vm = WvmEngine::new();
+        let mut world = sample_world();
+
+        // 1. Self-transfer must trap without minting free balance!
+        let self_xfer = r#"
+            (module
+                (import "wrf" "transfer_escrow" (func $xfer (param i64 i64) (result i32)))
+                (func (export "mint") (result i64)
+                    (i64.extend_i32_s (call $xfer (i64.const 1) (i64.const 5000)))
+                )
+            )
+        "#;
+        let out = vm.execute_call(&mut world, 1, self_xfer.as_bytes(), "mint", 5_000);
+        assert!(!out.succeeded);
+        assert!(out.error.unwrap_or_default().contains("self-transfer"));
+        assert_eq!(world.balances.get(&1), Some(&10_000));
+
+        // 2. Hybrid tags (0x10, 0x11) must be rejected by pure-PQ verify_pq_signature!
+        assert!(verify_pq_signature(0x10, &[], b"m", &[]).is_err());
+        assert!(verify_pq_signature(0x11, &[], b"m", &[]).is_err());
+
+        // 3. Future observation (obs.height > world.height) must trap!
+        world.observations.insert(
+            101,
+            AttestedObs { station_id: 101, height: 999, wind_cm_s: 3_000, temp_c_x100: 2_000 },
+        );
+        let read_wind = r#"
+            (module
+                (import "wrf" "read_attested_wind_cm_s" (func $obs (param i64 i64) (result i64)))
+                (func (export "go") (result i64)
+                    (call $obs (i64.const 101) (i64.const 10))
+                )
+            )
+        "#;
+        let fut = vm.execute_call(&mut world, 1, read_wind.as_bytes(), "go", 5_000);
+        assert!(!fut.succeeded);
+        assert!(fut.error.unwrap_or_default().contains("future"));
     }
 }
