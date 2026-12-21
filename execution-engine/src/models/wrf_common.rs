@@ -55,14 +55,24 @@ pub fn domain_config_from_spec(
         .or_else(|| p.get("dy"))
         .and_then(|v| v.as_f64())
         .unwrap_or(dx_meters);
-    if !dx_meters.is_finite() || dx_meters < 0.5 {
+    let rendered_dx = format!("{dx_meters:.0}");
+    let rendered_dy = format!("{dy_meters:.0}");
+    if !dx_meters.is_finite()
+        || dx_meters <= 0.0
+        || rendered_dx == "0"
+        || rendered_dx == "-0"
+    {
         return Err(ExecutionError::Model(format!(
-            "invalid grid spacing dx_meters={dx_meters}: must be finite and >= 0.5 m"
+            "invalid grid spacing dx_meters={dx_meters}: must be finite, positive, and render >= 1 m"
         )));
     }
-    if !dy_meters.is_finite() || dy_meters < 0.5 {
+    if !dy_meters.is_finite()
+        || dy_meters <= 0.0
+        || rendered_dy == "0"
+        || rendered_dy == "-0"
+    {
         return Err(ExecutionError::Model(format!(
-            "invalid grid spacing dy_meters={dy_meters}: must be finite and >= 0.5 m"
+            "invalid grid spacing dy_meters={dy_meters}: must be finite, positive, and render >= 1 m"
         )));
     }
 
@@ -701,16 +711,26 @@ mod tests {
 
     #[test]
     fn invalid_and_sub_half_meter_grid_spacing_rejected() {
-        for bad in [0.0, -100.0, -0.1, 0.4] {
-            let mut spec = sample_spec();
-            let mut params = serde_json::Map::new();
-            params.insert("dx_meters".into(), serde_json::json!(bad));
-            spec.params = serde_json::Value::Object(params);
-            assert!(
-                domain_config_from_spec(&spec, PhysicsSuite::Midlatitude).is_err(),
-                "expected dx_meters={bad} to fail"
-            );
+        for key in ["dx_meters", "dy_meters"] {
+            for bad in [0.0, -100.0, -0.1, 0.4, 0.5] {
+                let mut spec = sample_spec();
+                let mut params = serde_json::Map::new();
+                params.insert(key.into(), serde_json::json!(bad));
+                spec.params = serde_json::Value::Object(params);
+                assert!(
+                    domain_config_from_spec(&spec, PhysicsSuite::Midlatitude).is_err(),
+                    "expected {key}={bad} to fail (round-half-to-even at 0.5 renders 0)"
+                );
+            }
         }
+        // First value above the 0.5 tie renders as 1 in both namelist.input and namelist.wps.
+        let mut spec_ok = sample_spec();
+        spec_ok.params = serde_json::json!({"dx_meters": 0.51, "dy_meters": 0.51});
+        let cfg_ok = domain_config_from_spec(&spec_ok, PhysicsSuite::Midlatitude).unwrap();
+        let nl = generate_namelist(&cfg_ok);
+        let wps = generate_namelist_wps(&cfg_ok);
+        assert!(nl.contains("dx = 1,") && nl.contains("dy = 1,"));
+        assert!(wps.contains("dx = 1,") && wps.contains("dy = 1,"));
         // Note: serde_json::json!(NaN/Inf) produces JSON null, treated as omitted default.
         let mut omitted = sample_spec();
         omitted.params = serde_json::json!({});

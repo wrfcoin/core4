@@ -51,10 +51,16 @@ impl WeatherModel for WrfFire {
         work_dir: &str,
     ) -> Result<PreparedInputs, ExecutionError> {
         let config = domain_config_from_spec(spec, PhysicsSuite::Fire)?;
-        let raw_lon = spec.params.get("fire_ignition_start_lon1").and_then(|v| v.as_f64());
-        let raw_lat = spec.params.get("fire_ignition_start_lat1").and_then(|v| v.as_f64());
+        let raw_lon = spec.params.get("fire_ignition_start_lon1");
+        let raw_lat = spec.params.get("fire_ignition_start_lat1");
         let (ignition_lon, ignition_lat) = match (raw_lon, raw_lat) {
-            (Some(lon), Some(lat)) => {
+            (Some(v_lon), Some(v_lat)) => {
+                let (Some(lon), Some(lat)) = (v_lon.as_f64(), v_lat.as_f64()) else {
+                    return Err(ExecutionError::Model(
+                        "fire_ignition_start_lon1 and fire_ignition_start_lat1 must be finite numbers"
+                            .to_string(),
+                    ));
+                };
                 if !(lon.is_finite() && (-180.0..=180.0).contains(&lon))
                     || !(lat.is_finite() && (-90.0..=90.0).contains(&lat))
                 {
@@ -175,6 +181,10 @@ mod tests {
             serde_json::json!({"skip_gfs_fetch": true, "fire_ignition_start_lon1": -120.5}),
             serde_json::json!({"skip_gfs_fetch": true, "fire_ignition_start_lat1": 37.8}),
             serde_json::json!({"skip_gfs_fetch": true, "fire_ignition_start_lon1": 200.0, "fire_ignition_start_lat1": 37.8}),
+            serde_json::json!({"skip_gfs_fetch": true, "fire_ignition_start_lon1": "bad", "fire_ignition_start_lat1": "bad"}),
+            serde_json::json!({"skip_gfs_fetch": true, "fire_ignition_start_lon1": null, "fire_ignition_start_lat1": null}),
+            serde_json::json!({"skip_gfs_fetch": true, "fire_ignition_start_lon1": true, "fire_ignition_start_lat1": 37.8}),
+            serde_json::json!({"skip_gfs_fetch": true, "fire_ignition_start_lon1": -120.5, "fire_ignition_start_lat1": null}),
         ] {
             let spec = ModelRunSpec {
                 run_id: "bad-fire".to_string(),
