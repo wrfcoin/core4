@@ -24,6 +24,8 @@ pub mod payload_encryption;
 pub mod pedersen;
 pub mod range_proof;
 pub mod ring_signatures;
+/// FIPS 205 SLH-DSA-SHA2-192s hash-based fallback signatures (Draft PR #374).
+pub mod slh_dsa;
 pub mod stealth_addresses;
 pub mod stealth_indexed;
 pub mod types;
