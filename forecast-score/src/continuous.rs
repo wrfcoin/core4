@@ -116,6 +116,17 @@ mod tests {
     }
 
     #[test]
+    fn checked_bias_refuses_overflow_between_finite_terms() {
+        let data = pairs(&[(f64::MAX, 0.0), (f64::MAX, 0.0)]);
+        assert_eq!(checked_bias(&data[..1]), Ok(f64::MAX));
+        assert_eq!(
+            checked_bias(&data),
+            Err(ContinuousMetricError::NonFiniteResult),
+            "an overflowing finite sum must not become a zero-bias score"
+        );
+    }
+
+    #[test]
     fn checked_metrics_distinguish_empty_invalid_and_valid_zero() {
         assert_eq!(checked_mae(&[]), Err(ContinuousMetricError::EmptyInput));
         assert_eq!(checked_rmse(&[]), Err(ContinuousMetricError::EmptyInput));
