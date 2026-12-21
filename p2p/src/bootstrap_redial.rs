@@ -178,6 +178,17 @@ mod tests {
     }
 
     #[test]
+    fn compute_backoff_bounded_at_u32_max_and_adjacent() {
+        let base = Duration::from_secs(15);
+        let cap = Duration::from_secs(120);
+        for failures in [u32::MAX - 1, u32::MAX] {
+            let got = compute_backoff(failures, base, cap);
+            assert!(got >= cap, "failures={failures}: {got:?} < {cap:?}");
+            assert!(got <= cap + cap / 4, "failures={failures}: {got:?} > max+25%");
+        }
+    }
+
+    #[test]
     fn peer_id_from_multiaddr_extracts_p2p_component() {
         let peer_id = PeerId::random();
         let addr: Multiaddr =
