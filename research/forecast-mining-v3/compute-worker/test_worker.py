@@ -198,6 +198,69 @@ class ComputeWorkerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "quantile ordering"):
             worker.crps_proxy_scaled(500, p10=600, p50=500, p90=700)
 
+    def test_rejects_mismatched_artifact_semantics_and_ignores_unrelated_regime_bonus(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = worker.run_job(SAMPLE_JOB, root / "ok", miner_id="rig-s", salt="ss", now_utc="2027-02-01T03:00:00Z")
+            obs_path = root / "obs.json"
+            art_path = Path(run["artifact_path"])
+            art = json.loads(art_path.read_text(encoding="utf-8"))
+            # Unrelated tile regime MUST NOT inflate multiplier_bps above scarcity_multiplier_bps (15000).
+            obs = {e["key"]: e["p50"] for e in art["entries"]}
+            obs_path.write_text(
+                json.dumps({"observations": obs, "regimes": {"99.9,99.9": {"wind_speed_10m": 3000}}}),
+                encoding="utf-8",
+            )
+            rep = worker.score_submissions(
+                SAMPLE_JOB,
+                obs_path,
+                [(art_path, Path(run["commit_path"]), "ss")],
+                reveal_now_utc="2027-02-01T04:10:00Z",
+                allow_synthetic_offline=True,
+            )
+            self.assertEqual(rep["multiplier_bps"], 15_000)
+
+            # Duplicate entry key with recomputed valid commit MUST be rejected.
+            dup_art = json.loads(art_path.read_text(encoding="utf-8"))
+            dup_art["entries"].append(dict(dup_art["entries"][0]))
+            dup_bytes = worker.canonical_json(dup_art)
+            dup_path = root / "dup.artifact.json"
+            dup_path.write_bytes(dup_bytes)
+            dup_commit = json.loads(Path(run["commit_path"]).read_text(encoding="utf-8"))
+            dup_commit["artifact_sha256"] = worker.sha256_hex(dup_bytes)
+            dup_commit["commit_hash"] = worker.make_commitment(dup_commit["job_id"], "rig-s", "ss", dup_bytes)
+            dup_commit["entry_count"] = len(dup_art["entries"])
+            dup_cpath = root / "dup.commit.json"
+            dup_cpath.write_text(json.dumps(dup_commit), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "DUPLICATE_ENTRY_KEY"):
+                worker.score_submissions(
+                    SAMPLE_JOB,
+                    obs_path,
+                    [(dup_path, dup_cpath, "ss")],
+                    reveal_now_utc="2027-02-01T04:10:00Z",
+                    allow_synthetic_offline=True,
+                )
+
+            # Mismatched embedded dataset sha256 MUST be rejected.
+            bad_ds = json.loads(art_path.read_text(encoding="utf-8"))
+            bad_ds["input_dataset_sha256"] = "f" * 64
+            ds_bytes = worker.canonical_json(bad_ds)
+            ds_path = root / "ds.artifact.json"
+            ds_path.write_bytes(ds_bytes)
+            ds_commit = json.loads(Path(run["commit_path"]).read_text(encoding="utf-8"))
+            ds_commit["artifact_sha256"] = worker.sha256_hex(ds_bytes)
+            ds_commit["commit_hash"] = worker.make_commitment(ds_commit["job_id"], "rig-s", "ss", ds_bytes)
+            ds_cpath = root / "ds.commit.json"
+            ds_cpath.write_text(json.dumps(ds_commit), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "ARTIFACT_DATASET_MISMATCH"):
+                worker.score_submissions(
+                    SAMPLE_JOB,
+                    obs_path,
+                    [(ds_path, ds_cpath, "ss")],
+                    reveal_now_utc="2027-02-01T04:10:00Z",
+                    allow_synthetic_offline=True,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

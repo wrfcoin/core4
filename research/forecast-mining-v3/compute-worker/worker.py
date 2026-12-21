@@ -464,18 +464,56 @@ def score_submissions(
                 )
 
         artifact = json.loads(artifact_bytes.decode("utf-8"))
-        entries = {e["key"]: e for e in artifact["entries"]}
+        if not isinstance(artifact, dict) or artifact.get("schema") != SCHEMA_ARTIFACT:
+            raise ValueError(f"ARTIFACT_SCHEMA_INVALID for miner {miner_id!r}")
+        if artifact.get("job_id") != job["job_id"]:
+            raise ValueError(f"ARTIFACT_JOB_MISMATCH for miner {miner_id!r}")
+        if artifact.get("input_dataset_sha256") != job["input_dataset_sha256"]:
+            raise ValueError(f"ARTIFACT_DATASET_MISMATCH for miner {miner_id!r}")
+        raw_entries = artifact.get("entries")
+        if not isinstance(raw_entries, list) or not raw_entries:
+            raise ValueError(f"ARTIFACT_ENTRIES_INVALID for miner {miner_id!r}")
+        if commit.get("entry_count") != len(raw_entries):
+            raise ValueError(
+                f"ARTIFACT_ENTRY_COUNT_MISMATCH for miner {miner_id!r}: "
+                f"commit={commit.get('entry_count')} != len={len(raw_entries)}"
+            )
+        entries: dict[str, dict[str, Any]] = {}
+        for e in raw_entries:
+            if not isinstance(e, dict):
+                raise ValueError(f"ARTIFACT_ENTRY_INVALID for miner {miner_id!r}")
+            ekey = e.get("key")
+            if not isinstance(ekey, str) or not ekey:
+                raise ValueError(f"ARTIFACT_ENTRY_KEY_INVALID for miner {miner_id!r}")
+            if ekey in entries:
+                raise ValueError(f"DUPLICATE_ENTRY_KEY for miner {miner_id!r}: {ekey!r}")
+            evar = e.get("variable")
+            etile = e.get("tile")
+            elead = e.get("lead_h")
+            if evar not in UNITS or e.get("unit") != UNITS[evar]:
+                raise ValueError(f"ARTIFACT_UNIT_MISMATCH for miner {miner_id!r}: {ekey!r}")
+            if isinstance(elead, bool) or not isinstance(elead, int) or ekey != f"{etile}|h{elead}|{evar}":
+                raise ValueError(f"ARTIFACT_KEY_BINDING_MISMATCH for miner {miner_id!r}: {ekey!r}")
+            for qf in ("p10", "p50", "p90"):
+                qv = e.get(qf)
+                if isinstance(qv, bool) or not isinstance(qv, int):
+                    raise ValueError(f"NON_INTEGER_QUANTILE for miner {miner_id!r}: {ekey!r}.{qf}")
+            entries[ekey] = e
 
         losses: list[int] = []
         matched = 0
         severe_hits = 0
+        scored_tiles: set[str] = set()
         for key, obs_val in sorted(obs_map.items()):
+            if isinstance(obs_val, bool) or not isinstance(obs_val, int):
+                raise ValueError(f"NON_INTEGER_OBSERVATION for key {key!r}")
             entry = entries.get(key)
             if entry is None:
                 raise ValueError(f"miner {miner_id!r} missing entry {key!r}")
             losses.append(crps_proxy_scaled(obs_val, entry["p10"], entry["p50"], entry["p90"]))
             matched += 1
             tile = entry["tile"]
+            scored_tiles.add(tile)
             if severe_weather_bonus_bps(regime_map.get(tile, {})) > 0:
                 severe_hits += 1
 
@@ -541,7 +579,12 @@ def score_submissions(
     full_ens_loss = ensemble_loss(None)
     scarcity_bps = job.get("scarcity_multiplier_bps", 10_000)
     max_bps = min(MAX_MULTIPLIER_BPS, job.get("max_multiplier_bps", MAX_MULTIPLIER_BPS))
-    max_regime_bonus = max((severe_weather_bonus_bps(r) for r in regime_map.values()), default=0)
+    # Restrict severe-weather regime bonus strictly to tiles actually scored in obs_map.
+    scored_tiles_all = {v["entries"][k]["tile"] for v in verified for k in keys_sorted}
+    max_regime_bonus = max(
+        (severe_weather_bonus_bps(regime_map[t]) for t in scored_tiles_all if t in regime_map),
+        default=0,
+    )
     multiplier_bps = min(max_bps, scarcity_bps + max_regime_bonus)
 
     results = []
