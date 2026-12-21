@@ -55,6 +55,10 @@ class ChainWorld:
     observations: Dict[str, AttestedObs] = dataclasses.field(default_factory=dict)
 
 
+I64_MIN = -(1 << 63)
+I64_MAX = (1 << 63) - 1
+
+
 class WvmHostContext:
     def __init__(
         self,
@@ -106,7 +110,10 @@ class WvmHostContext:
             d = obs - q
             return d * tau if d >= 0 else -d * (10_000 - tau)
 
-        return (pinball(p10, 1_000) + pinball(p50, 5_000) + pinball(p90, 9_000)) // 3
+        crps = (pinball(p10, 1_000) + pinball(p50, 5_000) + pinball(p90, 9_000)) // 3
+        if crps < I64_MIN or crps > I64_MAX:
+            raise HostTrap("crps overflow")
+        return crps
 
     def charge_pq_verify(self, suite_tag: int) -> int:
         cost = FUEL_PQ_VERIFY.get(suite_tag)
@@ -119,6 +126,8 @@ class WvmHostContext:
         self._charge(FUEL_TRANSFER_ESCROW)
         if amount <= 0:
             raise HostTrap("transfer amount must be positive")
+        if to == self.contract_id:
+            raise HostTrap("self-transfer not allowed")
         have = self._world.balances.get(self.contract_id, 0)
         if have < amount:
             raise HostTrap("insufficient contract escrow")

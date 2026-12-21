@@ -119,6 +119,37 @@ class TestWvmHostFunctions(unittest.TestCase):
         self.assertEqual(res, "safe")
         self.assertNotIn("policy-1", shared)
 
+    def test_self_transfer_traps_and_preserves_balances(self) -> None:
+        # 161: matches Rust transfer_escrow self-transfer trap.
+        before = dict(self.world.balances)
+        ok, err, fuel = execute_atomic(
+            self.world, "policy-1", 500, lambda ctx: ctx.transfer_escrow("policy-1", 100)
+        )
+        self.assertFalse(ok)
+        self.assertIsInstance(err, HostTrap)
+        self.assertIn("self-transfer", str(err))
+        self.assertEqual(fuel, 80)
+        self.assertEqual(self.world.balances, before)
+
+    def test_score_crps_enforces_signed_64_bit_return_range(self) -> None:
+        # 162: matches Rust i64::try_from(crps) boundary check.
+        i64_max = (1 << 63) - 1
+        # Choose d such that average pinball = (d*1000 + d*5000 + d*9000)//3 = d*5000.
+        max_d = i64_max // 5_000
+        ok_hi, val_hi, _ = execute_atomic(
+            self.world, "policy-1", 500, lambda ctx: ctx.score_crps_i128(max_d, 0, 0, 0)
+        )
+        self.assertTrue(ok_hi)
+        self.assertEqual(val_hi, max_d * 5_000)
+
+        # First input pushing crps strictly beyond i64::MAX must trap.
+        ok_ov, err_ov, _ = execute_atomic(
+            self.world, "policy-1", 500, lambda ctx: ctx.score_crps_i128(max_d + 1, 0, 0, 0)
+        )
+        self.assertFalse(ok_ov)
+        self.assertIsInstance(err_ov, HostTrap)
+        self.assertIn("crps overflow", str(err_ov))
+
 
 if __name__ == "__main__":
     unittest.main()
