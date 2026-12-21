@@ -658,6 +658,14 @@ impl WvmEngine {
                         .cloned()
                         .ok_or_else(|| Error::new(format!("unknown target contract {target_id}")))?;
 
+                    // Charge proportional world-clone fuel BEFORE cloning child world state
+                    // so repeated nested calls cannot clone large state for a flat fee.
+                    let child_clone_cost = {
+                        let w = &caller.data().world;
+                        ((w.balances.len() + w.storage.len() + w.observations.len()) as u64).max(1)
+                    };
+                    Self::charge_host_fuel(&mut caller, child_clone_cost)?;
+
                     let available = caller.get_fuel()?;
                     let sub_fuel = available.min(fuel_cap as u64);
                     let mut sub_active = caller.data().active_contracts.clone();
