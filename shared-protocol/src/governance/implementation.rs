@@ -185,9 +185,9 @@ impl GovernanceImplementor for AutomaticImplementation {
 
 /// Delayed implementation mechanism
 #[cfg(feature = "governance")]
-pub struct DelayedImplementation {
+pub struct DelayedImplementation<I = AutomaticImplementation> {
     /// Inner implementation
-    inner: AutomaticImplementation,
+    inner: I,
 
     /// Proposals queued for implementation
     implementation_queue: Vec<(Proposal, u64)>, // (Proposal, implementation height)
@@ -197,14 +197,41 @@ pub struct DelayedImplementation {
 }
 
 #[cfg(feature = "governance")]
-impl DelayedImplementation {
+impl DelayedImplementation<AutomaticImplementation> {
     /// Create a new delayed implementation mechanism
     pub fn new(delay_blocks: u64) -> Self {
+        Self::with_inner(delay_blocks, AutomaticImplementation::new())
+    }
+}
+
+#[cfg(feature = "governance")]
+impl<I: GovernanceImplementor> DelayedImplementation<I> {
+    /// Create a delayed mechanism around any inner implementor.
+    ///
+    /// Note: `delay_blocks` is currently ignored; enqueue uses a fixed
+    /// 100-block delay.
+    pub fn with_inner(_delay_blocks: u64, inner: I) -> Self {
         Self {
-            inner: AutomaticImplementation::new(),
+            inner,
             implementation_queue: Vec::new(),
             current_height: 0,
         }
+    }
+
+    /// Ids currently queued, in queue order.
+    pub fn queued_ids(&self) -> Vec<String> {
+        self.implementation_queue
+            .iter()
+            .map(|(p, _)| p.id.clone())
+            .collect()
+    }
+
+    /// Queued `(id, eligible_height)` pairs, in queue order.
+    pub fn queued(&self) -> Vec<(String, u64)> {
+        self.implementation_queue
+            .iter()
+            .map(|(p, h)| (p.id.clone(), *h))
+            .collect()
     }
 
     /// Update the current blockchain height
@@ -212,7 +239,16 @@ impl DelayedImplementation {
         self.current_height = height;
     }
 
-    /// Process the implementation queue
+    /// Process the implementation queue.
+    ///
+    /// An item leaves the queue only AFTER its implementation succeeded, so a
+    /// failure or a cancelled (dropped) future keeps the item queued with its
+    /// original id and eligibility height. Items run in queue order; on the
+    /// first failure the error is returned, items already applied stay applied
+    /// (and removed), and the failed and later items stay queued for retry.
+    /// Implementors should be idempotent per proposal id (as
+    /// `AutomaticImplementation` is), because a future cancelled after a side
+    /// effect but before this removal will be retried.
     pub async fn process_queue(&mut self) -> Result<Vec<String>> {
         let mut implemented = Vec::new();
 
@@ -231,8 +267,9 @@ impl DelayedImplementation {
                 .iter()
                 .position(|(p, _)| p.id == *proposal_id)
             {
-                let (proposal, _) = self.implementation_queue.remove(pos);
+                let proposal = self.implementation_queue[pos].0.clone();
                 self.inner.implement_proposal(&proposal).await?;
+                self.implementation_queue.remove(pos);
                 implemented.push(proposal_id.clone());
             }
         }
@@ -346,7 +383,7 @@ mod tests {
 
 #[cfg(feature = "governance")]
 #[async_trait]
-impl GovernanceImplementor for DelayedImplementation {
+impl<I: GovernanceImplementor> GovernanceImplementor for DelayedImplementation<I> {
     async fn implement_proposal(&mut self, proposal: &Proposal) -> Result<()> {
         // Queue the proposal for implementation at a future height
         let implementation_height = self.current_height + 100; // Example: implement after 100 blocks
@@ -372,5 +409,143 @@ impl GovernanceImplementor for DelayedImplementation {
         }
 
         Ok(ImplementationStatus::NotImplemented)
+    }
+}
+
+#[cfg(all(test, feature = "governance"))]
+mod delayed_queue_tests {
+    use super::*;
+    use crate::governance::proposal::{Proposal, ProposalType};
+    use chrono::Utc;
+    use std::collections::HashSet;
+
+    fn prop(id: &str) -> Proposal {
+        let now = chrono::TimeZone::timestamp_opt(&Utc, 1_700_000_000, 0).unwrap();
+        Proposal::new(
+            id.to_string(),
+            "proposer".to_string(),
+            "t".to_string(),
+            "d".to_string(),
+            ProposalType::Text { content: "x".to_string() },
+            now,
+            now + chrono::Duration::days(7),
+            0,
+        )
+    }
+
+    /// Test-only fallible implementor: fails for ids in `fail`, records applies.
+    #[derive(Default)]
+    struct Flaky {
+        fail: HashSet<String>,
+        applied: Vec<String>,
+    }
+
+    #[async_trait]
+    impl GovernanceImplementor for Flaky {
+        async fn implement_proposal(&mut self, p: &Proposal) -> Result<()> {
+            if self.fail.contains(&p.id) {
+                return Err(anyhow!("injected failure for {}", p.id));
+            }
+            if !self.applied.contains(&p.id) {
+                self.applied.push(p.id.clone());
+            }
+            Ok(())
+        }
+        async fn check_implementation_status(&self, _id: &str) -> Result<ImplementationStatus> {
+            Ok(ImplementationStatus::NotImplemented)
+        }
+    }
+
+    async fn queue_three() -> DelayedImplementation<Flaky> {
+        let mut d = DelayedImplementation::with_inner(0, Flaky::default());
+        for id in ["p1", "p2", "p3"] {
+            d.implement_proposal(&prop(id)).await.unwrap();
+        }
+        d.update_height(100);
+        d
+    }
+
+    #[tokio::test]
+    async fn failed_attempt_keeps_item_id_and_eligibility_then_retry_applies_once() {
+        let mut d = queue_three().await;
+        d.inner.fail.insert("p2".to_string());
+        let before = d.queued();
+
+        let err = d.process_queue().await.unwrap_err();
+        assert!(err.to_string().contains("p2"));
+        // p1 succeeded and left the queue; p2 (failed) and p3 (pending) remain, in order,
+        // with their original eligibility heights.
+        let after = d.queued();
+        assert_eq!(after, before[1..].to_vec(), "failed/pending items must keep id+height+order");
+        assert_eq!(d.inner.applied, vec!["p1"]);
+
+        d.inner.fail.clear();
+        let done = d.process_queue().await.unwrap();
+        assert_eq!(done, vec!["p2", "p3"]);
+        assert_eq!(d.inner.applied, vec!["p1", "p2", "p3"], "each applied exactly once");
+        assert!(d.queued_ids().is_empty());
+        // nothing is replayed on a further pass
+        assert!(d.process_queue().await.unwrap().is_empty());
+        assert_eq!(d.inner.applied, vec!["p1", "p2", "p3"]);
+    }
+
+    #[tokio::test]
+    async fn first_item_failure_loses_nothing() {
+        let mut d = queue_three().await;
+        d.inner.fail.insert("p1".to_string());
+        let before = d.queued();
+        assert!(d.process_queue().await.is_err());
+        assert_eq!(d.queued(), before);
+        assert!(d.inner.applied.is_empty());
+    }
+
+    #[tokio::test]
+    async fn not_yet_eligible_items_are_untouched() {
+        let mut d = queue_three().await;
+        d.update_height(99); // all queued at height 100
+        assert!(d.process_queue().await.unwrap().is_empty());
+        assert_eq!(d.queued_ids(), vec!["p1", "p2", "p3"]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_attempt_keeps_the_item() {
+        use std::time::Duration;
+        struct Slow;
+        #[async_trait]
+        impl GovernanceImplementor for Slow {
+            async fn implement_proposal(&mut self, _p: &Proposal) -> Result<()> {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(())
+            }
+            async fn check_implementation_status(&self, _i: &str) -> Result<ImplementationStatus> {
+                Ok(ImplementationStatus::NotImplemented)
+            }
+        }
+        let mut d = DelayedImplementation::with_inner(0, Slow);
+        d.implement_proposal(&prop("p1")).await.unwrap();
+        d.update_height(100);
+        let before = d.queued();
+        let r = tokio::time::timeout(Duration::from_millis(20), d.process_queue()).await;
+        assert!(r.is_err(), "attempt must be cancelled by the timeout");
+        assert_eq!(d.queued(), before, "cancelled attempt must not drop the item");
+    }
+
+    #[tokio::test]
+    async fn default_automatic_path_still_drains_in_order() {
+        let mut d = DelayedImplementation::new(5);
+        for id in ["a", "b"] {
+            d.implement_proposal(&prop(id)).await.unwrap();
+        }
+        d.update_height(100);
+        assert_eq!(d.process_queue().await.unwrap(), vec!["a", "b"]);
+        assert!(d.queued_ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn enqueue_still_uses_literal_100_delay_characterization() {
+        let mut d = DelayedImplementation::new(7); // delay_blocks=7 is ignored today
+        d.update_height(10);
+        d.implement_proposal(&prop("a")).await.unwrap();
+        assert_eq!(d.queued(), vec![("a".to_string(), 110)]);
     }
 }
