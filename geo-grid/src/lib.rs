@@ -251,8 +251,21 @@ pub fn haversine_km(a: (f64, f64), b: (f64, f64)) -> f64 {
 /// Compute axis-aligned bounds for a non-empty slice of cells sharing a single resolution.
 pub fn try_bounds_for_cells(cells: &[GeoCell]) -> Result<BoundingBox, GeoGridError> {
     let first = *cells.first().ok_or(GeoGridError::EmptyCells)?;
-    if cells.iter().any(|c| c.resolution_km != first.resolution_km) {
-        return Err(GeoGridError::ResolutionMismatch);
+    if first.resolution_km == 0 {
+        return Err(GeoGridError::InvalidResolution);
+    }
+    let lat_cells = lat_cell_count(first.resolution_km);
+    let lon_cells = lon_cell_count(first.resolution_km);
+    for c in cells {
+        if c.resolution_km != first.resolution_km {
+            return Err(GeoGridError::ResolutionMismatch);
+        }
+        if c.lat_idx < 0 || c.lat_idx >= lat_cells {
+            return Err(GeoGridError::InvalidLatitude(f64::from(c.lat_idx)));
+        }
+        if c.lon_idx < 0 || c.lon_idx >= lon_cells {
+            return Err(GeoGridError::InvalidLongitude(f64::from(c.lon_idx)));
+        }
     }
     Ok(bounds_for_cells(cells))
 }
@@ -265,57 +278,55 @@ fn bounds_for_cells(cells: &[GeoCell]) -> BoundingBox {
         let lo = -90.0 + f64::from(cell.lat_idx) * step;
         (lo.clamp(-90.0, 90.0), (lo + step).min(90.0))
     };
+    let cell_lon_bounds = |cell: GeoCell| -> (f64, f64) {
+        let lo = (-180.0 + f64::from(cell.lon_idx) * step).clamp(-180.0, 180.0);
+        let hi = (lo + step).min(180.0);
+        (lo, hi)
+    };
     let (mut min_lat, mut max_lat) = cell_lat_bounds(first);
-    let (_, first_lon) = first.center();
-    let mut lons = vec![first_lon];
+    let (mut raw_min_lon, mut raw_max_lon) = cell_lon_bounds(first);
+    let mut intervals = vec![(raw_min_lon, raw_max_lon)];
 
     for cell in &cells[1..] {
         let (lo, hi) = cell_lat_bounds(*cell);
         min_lat = min_lat.min(lo);
         max_lat = max_lat.max(hi);
-        let (_, lon) = cell.center();
-        lons.push(lon);
+        let (llo, lhi) = cell_lon_bounds(*cell);
+        raw_min_lon = raw_min_lon.min(llo);
+        raw_max_lon = raw_max_lon.max(lhi);
+        intervals.push((llo, lhi));
     }
 
-    let half_step = step / 2.0;
-
-    let mut raw_min_lon = lons[0];
-    let mut raw_max_lon = lons[0];
-    for lon in &lons[1..] {
-        raw_min_lon = raw_min_lon.min(*lon);
-        raw_max_lon = raw_max_lon.max(*lon);
-    }
-
-    let mut shifted_lons: Vec<f64> = lons
-        .iter()
-        .map(|lon| if *lon < 0.0 { lon + 360.0 } else { *lon })
-        .collect();
-    shifted_lons.sort_by(|a, b| a.total_cmp(b));
-    let shifted_min = shifted_lons[0];
-    let shifted_max = shifted_lons[shifted_lons.len() - 1];
-
-    let normal_span = raw_max_lon - raw_min_lon;
-    let shifted_span = shifted_max - shifted_min;
-    let (min_lon, max_lon) = if shifted_span < normal_span {
-        (
-            normalize_lon(shifted_min - half_step),
-            normalize_lon(shifted_max + half_step),
-        )
-    } else {
-        (
-            normalize_lon(raw_min_lon - half_step),
-            normalize_lon(raw_max_lon + half_step),
-        )
-    };
-
-    if (max_lon - min_lon).abs() < f64::EPSILON {
+    if intervals.len() == 1 {
         return BoundingBox {
-            min_lat: min_lat.clamp(-90.0, 90.0),
-            max_lat: max_lat.clamp(-90.0, 90.0),
-            min_lon: -180.0,
-            max_lon: 180.0,
+            min_lat,
+            max_lat,
+            min_lon: raw_min_lon,
+            max_lon: raw_max_lon,
         };
     }
+
+    // Compare unshifted union span on [-180, 180] against dateline-wrapped span
+    // where negative-side intervals shift by +360.
+    let normal_span = raw_max_lon - raw_min_lon;
+    let can_shift = intervals.iter().all(|(lo, hi)| *lo >= 0.0 || *hi <= 0.0);
+    let (min_lon, max_lon) = if can_shift {
+        let (mut s_min, mut s_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (lo, hi) in &intervals {
+            let (sl, sh) = if *hi <= 0.0 { (lo + 360.0, hi + 360.0) } else { (*lo, *hi) };
+            s_min = s_min.min(sl);
+            s_max = s_max.max(sh);
+        }
+        let shifted_span = s_max - s_min;
+        if shifted_span < normal_span {
+            let wrap_hi = |v: f64| if v > 180.0 { v - 360.0 } else { v };
+            (wrap_hi(s_min), wrap_hi(s_max))
+        } else {
+            (raw_min_lon, raw_max_lon)
+        }
+    } else {
+        (raw_min_lon, raw_max_lon)
+    };
 
     BoundingBox {
         min_lat: min_lat.clamp(-90.0, 90.0),
@@ -826,6 +837,24 @@ mod tests {
         let b = GeoCell::from_lat_lon(0.0, 0.0, 20).unwrap();
         assert_eq!(try_bounds_for_cells(&[a, b]), Err(GeoGridError::ResolutionMismatch));
         assert!(try_bounds_for_cells(&[a]).is_ok());
+
+        // Zero resolution and out-of-range indices rejected.
+        let zero_res = GeoCell { lat_idx: 0, lon_idx: 0, resolution_km: 0 };
+        assert_eq!(try_bounds_for_cells(&[zero_res]), Err(GeoGridError::InvalidResolution));
+        let bad_lat = GeoCell { lat_idx: lat_cell_count(10), lon_idx: 0, resolution_km: 10 };
+        assert!(matches!(try_bounds_for_cells(&[bad_lat]), Err(GeoGridError::InvalidLatitude(_))));
+        let bad_lon = GeoCell { lat_idx: 0, lon_idx: -1, resolution_km: 10 };
+        assert!(matches!(try_bounds_for_cells(&[bad_lon]), Err(GeoGridError::InvalidLongitude(_))));
+
+        // Final-band singleton at lon=179.99, res=254 stays clipped at 180.0 (no dateline wrap).
+        let final_cell = GeoCell::from_lat_lon(0.0, 179.99, 254).unwrap();
+        let sb = try_bounds_for_cells(&[final_cell]).unwrap();
+        assert!(sb.min_lon > 170.0 && sb.max_lon == 180.0, "unexpected singleton bounds: {sb:?}");
+
+        // Genuine wrapped pair across the dateline.
+        let west_edge = GeoCell::from_lat_lon(0.0, -179.99, 254).unwrap();
+        let wb = try_bounds_for_cells(&[final_cell, west_edge]).unwrap();
+        assert!(wb.min_lon > 170.0 && wb.max_lon < -170.0, "unexpected wrapped bounds: {wb:?}");
     }
 
     #[test]
