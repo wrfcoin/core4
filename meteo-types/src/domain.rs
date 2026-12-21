@@ -319,10 +319,10 @@ impl EnvironmentalReport {
     /// Validate report consistency and field ranges.
     #[must_use = "validation errors must be handled"]
     pub fn validate(&self) -> Result<(), String> {
-        if self.report_id.is_empty() {
+        if self.report_id.trim().is_empty() {
             return Err("report_id must not be empty".into());
         }
-        if self.station_id.is_empty() {
+        if self.station_id.trim().is_empty() {
             return Err("station_id must not be empty".into());
         }
         if self.domain != self.payload.domain() {
@@ -544,5 +544,162 @@ mod tests {
         let json = serde_json::to_string(&report).unwrap();
         let deserialized: EnvironmentalReport = serde_json::from_str(&json).unwrap();
         assert_eq!(report, deserialized);
+    }
+
+    #[test]
+    fn rejects_whitespace_only_identifiers() {
+        let weather = ReportPayload::Weather(WeatherPayload {
+            temperature_c: Some(20.0),
+            humidity_percent: None,
+            pressure_hpa: None,
+            wind_speed_ms: None,
+            wind_direction_deg: None,
+            precipitation_mm: None,
+            dewpoint_c: None,
+            visibility_m: None,
+            radio_metadata: None,
+        });
+        for bad in ["", "   ", "\t\n"] {
+            assert!(EnvironmentalReport::new(
+                bad.into(),
+                "station-1".into(),
+                GeoLocation::new(0.0, 0.0),
+                100,
+                100,
+                weather.clone(),
+                None,
+                None,
+            )
+            .is_err());
+            assert!(EnvironmentalReport::new(
+                "rpt-1".into(),
+                bad.into(),
+                GeoLocation::new(0.0, 0.0),
+                100,
+                100,
+                weather.clone(),
+                None,
+                None,
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn mixed_domain_round_trip_fails_validation_and_all_seven_domains_pass() {
+        let payloads = vec![
+            ReportPayload::Weather(WeatherPayload {
+                temperature_c: Some(0.0),
+                humidity_percent: Some(50.0),
+                pressure_hpa: Some(1013.25),
+                wind_speed_ms: Some(0.0),
+                wind_direction_deg: None,
+                precipitation_mm: Some(0.0),
+                dewpoint_c: None,
+                visibility_m: None,
+                radio_metadata: None,
+            }),
+            ReportPayload::AirQuality(AirQualityPayload {
+                aqi: Some(10),
+                pm25_ugm3: Some(2.0),
+                pm10_ugm3: None,
+                o3_ppb: None,
+                no2_ppb: None,
+                so2_ppb: None,
+                co_ppm: None,
+            }),
+            ReportPayload::WaterQuality(WaterQualityPayload {
+                ph: Some(7.0),
+                dissolved_oxygen_mgl: None,
+                turbidity_ntu: None,
+                conductivity_usm: None,
+                temperature_c: None,
+                total_dissolved_solids_mgl: None,
+            }),
+            ReportPayload::Wildfire(WildfirePayload {
+                fire_radiative_power_mw: Some(0.0),
+                burn_area_km2: None,
+                confidence_pct: Some(50.0),
+                smoke_aod: None,
+                containment_pct: None,
+                active: Some(false),
+            }),
+            ReportPayload::Soil(SoilPayload {
+                moisture_pct: Some(25.0),
+                temperature_c: None,
+                ph: None,
+                organic_carbon_pct: None,
+                nitrogen_mgl: None,
+                phosphorus_mgl: None,
+                potassium_mgl: None,
+                conductivity_dsm: None,
+                depth_cm: None,
+            }),
+            ReportPayload::Ocean(OceanPayload {
+                sea_surface_temperature_c: Some(15.0),
+                salinity_psu: None,
+                wave_height_m: None,
+                wave_period_s: None,
+                current_speed_ms: None,
+                current_direction_deg: None,
+                chlorophyll_a_mgl: None,
+                dissolved_oxygen_mgl: None,
+                depth_m: None,
+            }),
+            ReportPayload::Hydrology(HydrologyPayload {
+                river_discharge_m3s: Some(10.0),
+                water_level_m: None,
+                flow_velocity_ms: None,
+                sediment_load_mgl: None,
+                groundwater_level_m: None,
+                reservoir_storage_pct: None,
+                flood_risk_level: Some(0),
+                drought_index: None,
+            }),
+        ];
+        for payload in payloads {
+            let report = EnvironmentalReport::new(
+                "rpt-ok".into(),
+                "st-ok".into(),
+                GeoLocation::new(0.0, 0.0),
+                100,
+                101,
+                payload,
+                None,
+                None,
+            )
+            .expect("matching domain passes");
+            let json = serde_json::to_string(&report).unwrap();
+            let rt: EnvironmentalReport = serde_json::from_str(&json).unwrap();
+            assert!(rt.validate().is_ok());
+        }
+
+        // Mixed-domain JSON round-trip must fail validate().
+        let valid = EnvironmentalReport::new(
+            "rpt-mix".into(),
+            "st-mix".into(),
+            GeoLocation::new(0.0, 0.0),
+            100,
+            101,
+            ReportPayload::Soil(SoilPayload {
+                moisture_pct: Some(30.0),
+                temperature_c: None,
+                ph: None,
+                organic_carbon_pct: None,
+                nitrogen_mgl: None,
+                phosphorus_mgl: None,
+                potassium_mgl: None,
+                conductivity_dsm: None,
+                depth_cm: None,
+            }),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut raw: serde_json::Value = serde_json::to_value(&valid).unwrap();
+        raw["domain"] = serde_json::json!("Weather");
+        let json = serde_json::to_string(&raw).unwrap();
+        let rt: EnvironmentalReport = serde_json::from_str(&json).unwrap();
+        assert!(rt.validate().is_err());
     }
 }
