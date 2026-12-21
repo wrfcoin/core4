@@ -27,7 +27,13 @@ class TestFullPqRoadmap(unittest.TestCase):
         with self.assertRaises(PermissionError):
             enforce_suite_policy(0x10, "governance", require_pq=True)
         self.assertEqual(enforce_suite_policy(0x11, "governance", require_pq=True), "HybridEd25519MlDsa87")
-        self.assertEqual(enforce_suite_policy(0x14, "producer", require_pq=True), "HybridEd25519SlhDsa192s")
+        # Default active-only mode refuses planned-only producer suite 0x14; explicit include_planned=True allows it.
+        with self.assertRaises(PermissionError):
+            enforce_suite_policy(0x14, "producer", require_pq=True)
+        self.assertEqual(
+            enforce_suite_policy(0x14, "producer", require_pq=True, include_planned=True),
+            "HybridEd25519SlhDsa192s",
+        )
 
     def test_hybrid_kem_combiner_binds_both_secrets_and_ciphertexts(self) -> None:
         ct_x = b"\x11" * 32

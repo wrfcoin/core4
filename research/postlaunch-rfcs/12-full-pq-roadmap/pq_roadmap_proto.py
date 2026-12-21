@@ -85,7 +85,9 @@ def validate_tagged_signature_length(raw_bytes: bytes) -> Tuple[int, str]:
     return tag, name
 
 
-def enforce_suite_policy(tag: int, role: str, require_pq: bool, *, include_planned: bool = True) -> str:
+def enforce_suite_policy(tag: int, role: str, require_pq: bool, *, include_planned: bool = False) -> str:
+    """Enforce suite policy. Defaults to active Rust producer roots (0x11 only);
+    callers testing future roadmap suites must pass include_planned=True explicitly."""
     if tag not in SUITE_SPECS:
         raise ValueError(f"unknown suite tag 0x{tag:02x}")
     if tag == 0x03:
