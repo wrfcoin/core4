@@ -459,6 +459,56 @@ class TestArtifactAvailabilityGate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already settled"):
             ledger.finalize("job-av", height=162, reward=250)
 
+    def test_duplicate_and_conflicting_obs_root_cannot_reset_challenge_deadline(self) -> None:
+        # 156 Evidence: identical and conflicting obs_root retries after registration are rejected.
+        ledger, art, obs_root = self._setup(register_obs=False)
+        self._register_obs(ledger, "job-av", obs_root, pub_height=150)
+        orig_deadline = ledger.submissions["job-av"].challenge_deadline
+        self.assertEqual(orig_deadline, 160)
+
+        with self.assertRaisesRegex(ValueError, "already registered"):
+            self._register_obs(ledger, "job-av", obs_root, pub_height=155)
+        self.assertEqual(ledger.submissions["job-av"].challenge_deadline, orig_deadline)
+
+        other_root, _ = build_obs_tree(
+            {t: self.OBS + 50 for t in self.TILES},
+            job_id="job-av", variable=VAR, window_start_utc=WIN_START, window_end_utc=WIN_END,
+        )
+        with self.assertRaisesRegex(ValueError, "already registered"):
+            self._register_obs(ledger, "job-av", other_root, pub_height=159)
+        self.assertEqual(ledger.submissions["job-av"].challenge_deadline, orig_deadline)
+        self.assertEqual(ledger.authoritative_obs["job-av"].obs_root, obs_root)
+
+    def test_failed_challenge_then_valid_challenge_and_boundary_finalize_reconcile(self) -> None:
+        # 157 Evidence: bond conservation across failed challenge (ch1), valid challenge (ch2), and finalize.
+        lie = dict(self._values(), **{"tile-02": (1_200, 1_500, 1_800, 5)})
+        ledger, art, obs_root = self._setup(artifact=lie, register_obs=False)
+        ledger.authorize_job_tiles("job-av", self.TILES)
+        ledger.publish_artifact("job-av", art, height=120, retain_until=160)
+        self._register_obs(ledger, "job-av", obs_root, pub_height=150)
+        _, proofs = build_artifact_tree(art)
+        _, obs_proofs = build_obs_tree(
+            {t: self.OBS for t in self.TILES},
+            job_id="job-av", variable=VAR, window_start_utc=WIN_START, window_end_utc=WIN_END,
+        )
+        t1 = art["tile-01"]
+        r1 = ledger.dispute_tile(
+            "job-av", "ch1", 200, "tile-01", *t1, proofs["tile-01"], self.OBS, height=155, obs_proof=obs_proofs["tile-01"]
+        )
+        self.assertEqual(r1, "CHALLENGER_SLASHED")
+        t2 = art["tile-02"]
+        r2 = ledger.dispute_tile(
+            "job-av", "ch2", 200, "tile-02", *t2, proofs["tile-02"], self.OBS, height=160, obs_proof=obs_proofs["tile-02"]
+        )
+        self.assertEqual(r2, "WORKER_SLASHED")
+        with self.assertRaisesRegex(ValueError, "already settled"):
+            ledger.finalize("job-av", height=161, reward=0)
+
+        # Total inflow = worker_bond (1000) + ch1_bond (200) + ch2_bond (200) = 1400.
+        self.assertEqual(ledger.payouts, {"worker-a": 100, "ch2": 700})
+        self.assertEqual(ledger.burned, 600)
+        self.assertEqual(sum(ledger.payouts.values()) + ledger.burned, 1_400)
+
 
 if __name__ == "__main__":
     unittest.main()
