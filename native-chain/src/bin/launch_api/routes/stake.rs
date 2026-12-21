@@ -117,24 +117,31 @@ pub async fn get_stake_metrics(
         return resp;
     }
     let blockchain = state.blockchain.read().await;
-    let current_height = blockchain.height;
+    HttpResponse::Ok().json(compute_stake_metrics_cached(&blockchain, &state.stake_metrics_cache))
+}
 
-    // #1385: reuse the aggregate snapshot when chain height is unchanged.
+pub(crate) fn compute_stake_metrics_cached(
+    blockchain: &wrfcoin_native_chain::blockchain::chain::Blockchain,
+    cache: &std::sync::Mutex<Option<StakeMetricsSnapshot>>,
+) -> StakeMetricsResponse {
+    let current_height = blockchain.height;
+    let current_tip = blockchain.tip;
+
+    // #1385: reuse the aggregate snapshot only when both height and tip match.
     {
-        let cache = state
-            .stake_metrics_cache
-            .lock()
-            .expect("stake_metrics_cache poisoned");
+        let cache = crate::state::lock_metrics_cache(cache);
         if let Some(snapshot) = cache.as_ref() {
-            if snapshot.computed_at_height == current_height {
-                return HttpResponse::Ok().json(StakeMetricsResponse {
+            if snapshot.computed_at_height == current_height
+                && snapshot.computed_at_tip == current_tip
+            {
+                return StakeMetricsResponse {
                     account_count: snapshot.account_count,
                     total_stake_required: snapshot.total_stake_required,
                     total_stake_locked: snapshot.total_stake_locked,
                     total_spendable_balance: snapshot.total_spendable_balance,
                     total_earned_balance: snapshot.total_earned_balance,
                     network_stake_maturity_percent: snapshot.network_stake_maturity_percent,
-                });
+                };
             }
         }
     }
@@ -174,12 +181,10 @@ pub async fn get_stake_metrics(
     };
 
     {
-        let mut cache = state
-            .stake_metrics_cache
-            .lock()
-            .expect("stake_metrics_cache poisoned");
+        let mut cache = crate::state::lock_metrics_cache(cache);
         *cache = Some(StakeMetricsSnapshot {
             computed_at_height: current_height,
+            computed_at_tip: current_tip,
             account_count: response.account_count,
             total_stake_required: response.total_stake_required,
             total_stake_locked: response.total_stake_locked,
@@ -189,5 +194,49 @@ pub async fn get_stake_metrics(
         });
     }
 
-    HttpResponse::Ok().json(response)
+    response
+}
+
+#[cfg(test)]
+mod stake_cache_tests {
+    use super::compute_stake_metrics_cached;
+    use std::sync::Mutex;
+    use wrfcoin_native_chain::blockchain::{chain::Blockchain, state::State};
+    use wrfcoin_native_chain::common::types::{Address, Balance};
+    use wrfcoin_native_chain::crypto::hash::Hash;
+
+    #[test]
+    fn same_height_changed_tip_matches_cold_stake_metrics() {
+        let mut state_a = State::new();
+        state_a.create_account(Address([1u8; 20]), Balance::new(100));
+        let chain_a = Blockchain::from_persisted(
+            5,
+            Hash::from_bytes([1u8; 32]),
+            state_a,
+            std::collections::BTreeMap::new(),
+            100,
+            0,
+        );
+
+        let mut state_b = State::new();
+        state_b.create_account(Address([1u8; 20]), Balance::new(100));
+        state_b.create_account(Address([2u8; 20]), Balance::new(250));
+        let chain_b = Blockchain::from_persisted(
+            5,
+            Hash::from_bytes([9u8; 32]),
+            state_b,
+            std::collections::BTreeMap::new(),
+            100,
+            0,
+        );
+
+        let cache = Mutex::new(None);
+        let warm = compute_stake_metrics_cached(&chain_a, &cache);
+        assert_eq!(warm.account_count, 1);
+
+        let cold = compute_stake_metrics_cached(&chain_b, &Mutex::new(None));
+        let hot = compute_stake_metrics_cached(&chain_b, &cache);
+        assert_eq!(hot.account_count, cold.account_count, "stale stake metrics on changed tip at same height");
+        assert_eq!(hot.total_spendable_balance, cold.total_spendable_balance);
+    }
 }

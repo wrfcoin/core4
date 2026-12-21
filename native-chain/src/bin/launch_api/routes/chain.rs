@@ -155,13 +155,22 @@ pub async fn get_address_compat(
 ///           latest_block_height)`.
 fn collect_trust_reward_metrics_cached(
     blockchain: &wrfcoin_native_chain::blockchain::chain::Blockchain,
-    cache: &std::sync::Mutex<rustc_hash::FxHashMap<u64, TrustRewardCacheEntry>>,
+    cache: &std::sync::Mutex<
+        rustc_hash::FxHashMap<
+            u64,
+            (Option<wrfcoin_native_chain::crypto::hash::Hash>, TrustRewardCacheEntry),
+        >,
+    >,
     current_trust_policy: &TrustWeightingPolicy,
     default_quality_multipliers: &QualityRewardMultiplierResponse,
 ) -> (TrustClassCountersResponse, f64, f64, f64, f64, usize, Option<u64>) {
     let blocks = blockchain.blocks();
-    let mut cache = cache.lock().expect("trust_reward_metrics_cache poisoned");
-    cache.retain(|height, _| blocks.contains_key(height));
+    let mut cache = crate::state::lock_metrics_cache(cache);
+    cache.retain(|height, (cached_hash, _)| {
+        blocks
+            .get(height)
+            .is_some_and(|block| cached_hash.is_some() && *cached_hash == block.hash)
+    });
 
     let mut trust_class_distribution = TrustClassCountersResponse::default();
     let mut trust_weighted_sum = 0.0f64;
@@ -175,9 +184,21 @@ fn collect_trust_reward_metrics_cached(
         if !should_include_trust_impact_block(block) {
             continue;
         }
-        let entry = cache
-            .entry(*height)
-            .or_insert_with(|| build_trust_reward_cache_entry(block));
+        let fresh;
+        let entry = match cache.get(height) {
+            Some((cached_hash, cached_entry))
+                if cached_hash.is_some() && *cached_hash == block.hash =>
+            {
+                cached_entry
+            },
+            _ => {
+                fresh = build_trust_reward_cache_entry(block);
+                if block.hash.is_some() {
+                    cache.insert(*height, (block.hash, fresh.clone()));
+                }
+                &fresh
+            },
+        };
 
         trust_class_distribution.unverified = trust_class_distribution
             .unverified
@@ -2214,6 +2235,96 @@ mod tests {
             serde_json::to_value(f64::NEG_INFINITY).unwrap(),
             serde_json::Value::Null
         );
+    }
+}
+
+#[cfg(test)]
+mod trust_reward_cache_tests {
+    use super::collect_trust_reward_metrics_cached;
+    use crate::routes::quality::reward_multipliers_from_policy;
+    use std::sync::Mutex;
+    use wrfcoin_native_chain::blockchain::{block::Block, chain::Blockchain};
+    use wrfcoin_native_chain::crypto::hash::Hash;
+
+    fn block_with_trust(height: u64, prev: Hash, hash_byte: u8, unverified_count: &str) -> Block {
+        let mut b = Block::new(1, prev, vec![], 1, height);
+        b.metadata.insert("rewards_minted_count".into(), "1".into());
+        b.metadata.insert("rewards_trust_unverified_count".into(), unverified_count.into());
+        b.set_hash(Hash::from_bytes([hash_byte; 32]));
+        b
+    }
+
+    #[test]
+    fn same_height_block_replacement_matches_cold_trust_reward_metrics() {
+        let mut chain_a = Blockchain::with_capacity(8);
+        let b1 = block_with_trust(1, Hash::default(), 1, "2");
+        let b1_hash = b1.hash.unwrap();
+        chain_a.add_block(b1.clone()).unwrap();
+        chain_a.add_block(block_with_trust(2, b1_hash, 2, "4")).unwrap();
+        let trust_policy = chain_a.state.governance.params.trust_weighting_policy.clone();
+        let default_q = reward_multipliers_from_policy(&chain_a.state.governance.params.data_quality_policy);
+
+        let mut chain_b = Blockchain::with_capacity(8);
+        chain_b.add_block(b1.clone()).unwrap();
+        chain_b.add_block(block_with_trust(2, b1_hash, 9, "7")).unwrap();
+
+        let cache = Mutex::new(rustc_hash::FxHashMap::default());
+        let (warm_a, ..) = collect_trust_reward_metrics_cached(&chain_a, &cache, &trust_policy, &default_q);
+        assert_eq!(warm_a.unverified, 6);
+
+        // Consecutive hit on unchanged chain agrees.
+        let (hit_a, ..) = collect_trust_reward_metrics_cached(&chain_a, &cache, &trust_policy, &default_q);
+        assert_eq!(hit_a.unverified, 6);
+        assert_eq!(cache.lock().unwrap().len(), 2);
+
+        // Same-height replacement at height 2 (different hash + metadata) matches cold computation.
+        let (cold_b, ..) = collect_trust_reward_metrics_cached(
+            &chain_b,
+            &Mutex::new(rustc_hash::FxHashMap::default()),
+            &trust_policy,
+            &default_q,
+        );
+        let (hot_b, ..) = collect_trust_reward_metrics_cached(&chain_b, &cache, &trust_policy, &default_q);
+        assert_eq!(hot_b.unverified, cold_b.unverified, "stale trust reward metric on same-height replacement");
+        assert_eq!(cache.lock().unwrap().len(), 2);
+
+        // Partial rollback removes height 2; pruned key is absent and surviving height 1 matches cold.
+        let mut chain_rb = Blockchain::with_capacity(8);
+        chain_rb.add_block(b1.clone()).unwrap();
+        let (cold_rb, ..) = collect_trust_reward_metrics_cached(
+            &chain_rb,
+            &Mutex::new(rustc_hash::FxHashMap::default()),
+            &trust_policy,
+            &default_q,
+        );
+        let (hot_rb, ..) = collect_trust_reward_metrics_cached(&chain_rb, &cache, &trust_policy, &default_q);
+        assert_eq!(hot_rb.unverified, cold_rb.unverified);
+        {
+            let guard = cache.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            assert!(guard.contains_key(&1));
+            assert!(!guard.contains_key(&2));
+        }
+
+        // Forward reuse keeps height 1, inserts height 3, and matches cold recompute (no stale height 2).
+        let mut chain_fwd = Blockchain::with_capacity(8);
+        chain_fwd.add_block(b1).unwrap();
+        chain_fwd.add_block(block_with_trust(2, b1_hash, 5, "3")).unwrap();
+        chain_fwd.add_block(block_with_trust(3, Hash::from_bytes([5u8; 32]), 6, "8")).unwrap();
+        let (cold_fwd, ..) = collect_trust_reward_metrics_cached(
+            &chain_fwd,
+            &Mutex::new(rustc_hash::FxHashMap::default()),
+            &trust_policy,
+            &default_q,
+        );
+        let (hot_fwd, ..) = collect_trust_reward_metrics_cached(&chain_fwd, &cache, &trust_policy, &default_q);
+        assert_eq!(hot_fwd.unverified, cold_fwd.unverified);
+        assert_eq!(hot_fwd.unverified, 13);
+        {
+            let guard = cache.lock().unwrap();
+            assert_eq!(guard.len(), 3);
+            assert_eq!(guard[&2].0, Some(Hash::from_bytes([5u8; 32])));
+        }
     }
 }
 
