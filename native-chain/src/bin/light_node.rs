@@ -316,11 +316,25 @@ async fn main() {
     };
 
     // Resume from a saved checkpoint when one exists; otherwise start from trust.
-    let checkpoint = match checkpoint_path.as_ref().and_then(|p| std::fs::read(p).ok()) {
-        Some(bytes) => serde_json::from_slice::<LightCheckpoint>(&bytes).unwrap_or_else(|e| {
-            eprintln!("checkpoint file unreadable: {e}");
-            std::process::exit(65)
-        }),
+    // Only a MISSING checkpoint file falls back to the trust file. A checkpoint
+    // that exists but cannot be read, parses badly, or is older than the trust
+    // anchor is refused: silently starting from an older trust point would
+    // discard the last trusted restart point.
+    let saved = match checkpoint_path.as_deref() {
+        None => None,
+        Some(p) => match load_checkpoint_file(p).and_then(|cp| match cp {
+            Some(cp) => check_not_stale(&cp, &trust_path).map(|()| Some(cp)),
+            None => Ok(None),
+        }) {
+            Ok(cp) => cp,
+            Err(e) => {
+                eprintln!("checkpoint {}: {e}", p.display());
+                std::process::exit(e.exit_code())
+            },
+        },
+    };
+    let checkpoint = match saved {
+        Some(cp) => cp,
         None => {
             let raw = std::fs::read_to_string(&trust_path).unwrap_or_else(|e| {
                 eprintln!("cannot read {trust_path}: {e}");
@@ -391,10 +405,9 @@ async fn main() {
                         serde_json::to_string(&report).expect("report serializes")
                     );
                     if let Some(path) = &checkpoint_path {
-                        if let Err(e) = std::fs::write(
-                            path,
-                            serde_json::to_vec(client.checkpoint()).expect("checkpoint"),
-                        ) {
+                        // Staged + atomic: a failed save leaves the previous
+                        // checkpoint exactly as it was.
+                        if let Err(e) = save_checkpoint_atomic(path, client.checkpoint()) {
                             eprintln!("[light_node] checkpoint not saved: {e}");
                         }
                     }
@@ -417,6 +430,297 @@ async fn main() {
             break;
         }
         tokio::time::sleep(Duration::from_secs(poll_secs)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint persistence: never lose or silently downgrade the last trusted
+// restart point.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum CheckpointError {
+    /// Present but unreadable (permission, I/O, is a directory, ...).
+    Io(std::io::Error),
+    /// Present and readable but not a valid checkpoint.
+    Corrupt(String),
+    /// Older than the operator's trust anchor.
+    Stale { checkpoint: u64, trust: u64 },
+}
+
+impl CheckpointError {
+    fn exit_code(&self) -> i32 {
+        match self {
+            CheckpointError::Io(_) => 66,
+            CheckpointError::Corrupt(_) | CheckpointError::Stale { .. } => 65,
+        }
+    }
+}
+
+impl std::fmt::Display for CheckpointError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CheckpointError::Io(e) => write!(f, "cannot read checkpoint: {e}"),
+            CheckpointError::Corrupt(e) => write!(f, "checkpoint file unreadable: {e}"),
+            CheckpointError::Stale { checkpoint, trust } => write!(
+                f,
+                "checkpoint height {checkpoint} is older than the trust file height {trust}; refusing to restart from it"
+            ),
+        }
+    }
+}
+
+/// `Ok(None)` only when the file does not exist.
+fn load_checkpoint_file(path: &std::path::Path) -> Result<Option<LightCheckpoint>, CheckpointError> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<LightCheckpoint>(&bytes)
+            .map(Some)
+            .map_err(|e| CheckpointError::Corrupt(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(CheckpointError::Io(e)),
+    }
+}
+
+/// Refuse a checkpoint older than the trust file, when a trust file is
+/// readable. A missing or unparsable trust file does not block a restart
+/// (the trust file is not otherwise needed once a checkpoint exists).
+fn check_not_stale(cp: &LightCheckpoint, trust_path: &str) -> Result<(), CheckpointError> {
+    let Ok(raw) = std::fs::read_to_string(trust_path) else {
+        return Ok(());
+    };
+    let Ok(trust) = serde_json::from_str::<TrustFile>(&raw) else {
+        return Ok(());
+    };
+    if cp.height < trust.height {
+        return Err(CheckpointError::Stale {
+            checkpoint: cp.height,
+            trust: trust.height,
+        });
+    }
+    Ok(())
+}
+
+fn save_checkpoint_atomic(
+    path: &std::path::Path,
+    checkpoint: &LightCheckpoint,
+) -> std::io::Result<()> {
+    save_checkpoint_atomic_with(path, checkpoint, || Ok(()))
+}
+
+/// Stage next to `path`, fsync, run `before_rename` (test seam), rename over
+/// `path`, best-effort directory sync. On any failure after the staging file
+/// was created by this call, it is removed and `path` is untouched.
+fn save_checkpoint_atomic_with(
+    path: &std::path::Path,
+    checkpoint: &LightCheckpoint,
+    before_rename: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "checkpoint".to_string());
+    // Unique staging name from pid + a process-wide counter (no wall clock). A
+    // collision with a name this call did not create (AlreadyExists) is retried
+    // with the next counter value, up to a bound.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut before_rename = Some(before_rename);
+    let mut attempt = 0u32;
+    loop {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let staging = parent.join(format!(".{name}.tmp-{}-{seq}", std::process::id()));
+        // The seam is only consumed by an attempt that gets past create_new.
+        let hook = before_rename.take().expect("hook present");
+        let mut hook_slot = Some(hook);
+        let r = save_checkpoint_staged(path, checkpoint, &staging, || {
+            (hook_slot.take().expect("hook run once"))()
+        });
+        match r {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 && hook_slot.is_some() => {
+                attempt += 1;
+                before_rename = hook_slot;
+            },
+            other => return other,
+        }
+    }
+}
+
+fn save_checkpoint_staged(
+    path: &std::path::Path,
+    checkpoint: &LightCheckpoint,
+    staging: &std::path::Path,
+    before_rename: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec(checkpoint)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    // create_new: if this fails the name is not ours, so return without any
+    // cleanup. Cleanup is armed only after the file has been created here.
+    let mut f = opts.open(staging)?;
+
+    let result = (|| {
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        before_rename()?;
+        std::fs::rename(staging, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(staging);
+        return result;
+    }
+    // Published. Directory sync is best effort; a failure leaves the file in
+    // place but crash-durability of the rename is not guaranteed.
+    #[cfg(unix)]
+    if let Some(parent) = staging.parent() {
+        let parent = if parent.as_os_str().is_empty() { std::path::Path::new(".") } else { parent };
+        if let Err(e) = std::fs::File::open(parent).and_then(|d| d.sync_all()) {
+            eprintln!("[light_node] checkpoint saved but directory sync failed: {e}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("light-node-ckpt-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn cp(height: u64) -> LightCheckpoint {
+        LightCheckpoint {
+            height,
+            hash: Hash::from_bytes([7u8; 32]),
+            producer_history: Vec::new(),
+        }
+    }
+
+    fn names(d: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn missing_checkpoint_is_none_so_trust_start_applies() {
+        let d = dir("missing");
+        assert!(load_checkpoint_file(&d.join("ckpt.json")).unwrap().is_none());
+    }
+
+    #[test]
+    fn unreadable_checkpoint_is_an_error_not_a_trust_fallback() {
+        let d = dir("unreadable");
+        // A directory at the checkpoint path: exists, cannot be read as a file.
+        let p = d.join("ckpt.json");
+        std::fs::create_dir(&p).unwrap();
+        let err = load_checkpoint_file(&p).unwrap_err();
+        assert!(matches!(err, CheckpointError::Io(_)), "{err:?}");
+        assert_eq!(err.exit_code(), 66);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_denied_checkpoint_is_an_error_not_a_trust_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("perm");
+        let p = d.join("ckpt.json");
+        save_checkpoint_atomic(&p, &cp(5)).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&p).is_ok() {
+            eprintln!("running with DAC override (root); permission case not exercisable here");
+            return;
+        }
+        assert!(matches!(
+            load_checkpoint_file(&p),
+            Err(CheckpointError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn corrupt_checkpoint_is_refused() {
+        let d = dir("corrupt");
+        let p = d.join("ckpt.json");
+        std::fs::write(&p, b"{not json").unwrap();
+        let err = load_checkpoint_file(&p).unwrap_err();
+        assert!(matches!(err, CheckpointError::Corrupt(_)), "{err:?}");
+        assert_eq!(err.exit_code(), 65);
+    }
+
+    #[test]
+    fn valid_checkpoint_round_trips_and_restarts() {
+        let d = dir("roundtrip");
+        let p = d.join("ckpt.json");
+        save_checkpoint_atomic(&p, &cp(42)).unwrap();
+        let got = load_checkpoint_file(&p).unwrap().unwrap();
+        assert_eq!(got.height, 42);
+        assert_eq!(names(&d), vec!["ckpt.json"], "no staging left behind");
+    }
+
+    #[test]
+    fn interrupted_save_keeps_previous_checkpoint_byte_identical() {
+        let d = dir("interrupt");
+        let p = d.join("ckpt.json");
+        save_checkpoint_atomic(&p, &cp(10)).unwrap();
+        let before = std::fs::read(&p).unwrap();
+        let r = save_checkpoint_atomic_with(&p, &cp(11), || {
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "injected"))
+        });
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), before);
+        assert_eq!(load_checkpoint_file(&p).unwrap().unwrap().height, 10);
+        assert_eq!(names(&d), vec!["ckpt.json"], "staging must be cleaned");
+    }
+
+    #[test]
+    fn existing_staging_name_is_not_ours_and_is_left_untouched() {
+        let d = dir("foreign_staging");
+        let p = d.join("ckpt.json");
+        save_checkpoint_atomic(&p, &cp(10)).unwrap();
+        let before = std::fs::read(&p).unwrap();
+        let staging = d.join(".ckpt.json.tmp-foreign");
+        std::fs::write(&staging, b"someone else's file").unwrap();
+
+        let err = save_checkpoint_staged(&p, &cp(11), &staging, || Ok(())).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&staging).unwrap(), b"someone else's file");
+        assert_eq!(std::fs::read(&p).unwrap(), before, "checkpoint untouched");
+    }
+
+    #[test]
+    fn stale_checkpoint_older_than_trust_is_refused() {
+        let d = dir("stale");
+        let trust = d.join("trust.json");
+        std::fs::write(
+            &trust,
+            br#"{"height":100,"hash_hex":"00","producer_history":[]}"#,
+        )
+        .unwrap();
+        let t = trust.to_string_lossy().into_owned();
+        let err = check_not_stale(&cp(99), &t).unwrap_err();
+        assert!(matches!(err, CheckpointError::Stale { checkpoint: 99, trust: 100 }));
+        assert!(check_not_stale(&cp(100), &t).is_ok());
+        assert!(check_not_stale(&cp(101), &t).is_ok());
+        // no trust file: restart is not blocked
+        assert!(check_not_stale(&cp(1), &d.join("absent.json").to_string_lossy()).is_ok());
     }
 }
 
