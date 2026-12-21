@@ -81,6 +81,18 @@ pub fn mlkem768_decapsulate(
     Ok(Zeroizing::new(mlkem768::portable::decapsulate(private_key, &ct)))
 }
 
+/// Rejects all-zero low-order X25519 shared secrets (RFC 7748 Section 6.1)
+/// using a branchless byte fold so callers cannot silently mix a weak secret.
+pub fn validate_classical_shared_secret(ss_x25519: &[u8; 32]) -> PrivacyResult<()> {
+    let acc = ss_x25519.iter().fold(0u8, |a, &b| a | b);
+    if acc == 0 {
+        return Err(PrivacyError::Encryption(
+            "rejected all-zero low-order X25519 shared secret".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Combine one 32-byte classical shared secret (`X25519`) and one 32-byte PQ
 /// shared secret (`ML-KEM-768`) along with both encapsulated ciphertexts.
 ///
@@ -92,6 +104,7 @@ pub fn hybrid_kem_combine(
     ct_x25519: &[u8],
     ct_mlkem768: &[u8],
 ) -> PrivacyResult<Zeroizing<[u8; 32]>> {
+    validate_classical_shared_secret(ss_x25519)?;
     if ct_x25519.len() != X25519_PUBLIC_KEY_LEN {
         return Err(PrivacyError::Encryption(
             "X25519 ephemeral key must be exactly 32 bytes".into(),
