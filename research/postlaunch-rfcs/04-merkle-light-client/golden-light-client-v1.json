@@ -1,0 +1,33 @@
+{
+  "schema": "wrfcoin-light-client-golden-v1",
+  "state_root": "6450e4087908cfa227bf36b1e2fc2a38ed6a82be124b49ab190e45f07d6b3387",
+  "proofs": [
+    {
+      "key": "acct:alice",
+      "value": "12500000000",
+      "siblings": [
+        "6da7c88c2d141891129107248b7e8f7d705053c0f2f3c57db14685e832e79f23",
+        "808600b988f3fa3075c78073cb341546bff8bc0d1aa73af8f9ceb43a4caf3c91"
+      ],
+      "expected_valid": true
+    },
+    {
+      "key": "acct:alice",
+      "value": "99999999999",
+      "siblings": [
+        "6da7c88c2d141891129107248b7e8f7d705053c0f2f3c57db14685e832e79f23",
+        "808600b988f3fa3075c78073cb341546bff8bc0d1aa73af8f9ceb43a4caf3c91"
+      ],
+      "expected_valid": false
+    },
+    {
+      "key": "reward:station-001:epoch-1",
+      "value": "87000000",
+      "siblings": [
+        "88fcac8954768280225bbdf880299f7ce4a6d49b5c6da2072ec1592773ba7a3f",
+        "1ff91f856b4abdb0e555a480816162501b0e7ede1d02eb5d8ad1187046a5bcdf"
+      ],
+      "expected_valid": true
+    }
+  ]
+}
