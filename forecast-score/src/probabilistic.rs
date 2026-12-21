@@ -119,12 +119,29 @@ pub fn crps_checked(
     if forecast_values.is_empty() {
         return Ok(0.0);
     }
-    let sum: f64 = forecast_values
-        .iter()
-        .zip(observed_values.iter())
-        .map(|(&f, &o)| (f - o).abs())
-        .sum();
-    Ok(sum / forecast_values.len() as f64)
+    let n = forecast_values.len() as f64;
+    let mut mean = 0.0f64;
+    for (&f, &o) in forecast_values.iter().zip(observed_values.iter()) {
+        let diff = f - o;
+        if !diff.is_finite() {
+            return Err(ScoreError::InvalidInput(
+                "crps difference overflowed to non-finite value",
+            ));
+        }
+        let contrib = diff.abs() / n;
+        if !contrib.is_finite() {
+            return Err(ScoreError::InvalidInput(
+                "crps contribution overflowed to non-finite value",
+            ));
+        }
+        mean += contrib;
+        if !mean.is_finite() {
+            return Err(ScoreError::InvalidInput(
+                "crps mean overflowed to non-finite value",
+            ));
+        }
+    }
+    Ok(mean)
 }
 
 /// Normalised CRPS: mean of `min(|forecast - observed| / threshold, 1.0)`.
@@ -425,5 +442,24 @@ mod tests {
             Err(ScoreError::InvalidInput(_))
         ));
         assert!((crps_normalized_strict(&[1.5], &[1.0], 1.0).unwrap() - 0.5).abs() < 1e-10);
+    }
+
+    #[test]
+    fn crps_rejects_opposite_extreme_overflow_and_handles_large_finite_averages() {
+        // 147: opposite finite extremes trigger diff overflow -> Err, never Ok(inf).
+        let err = crps_strict(&[f64::MAX], &[-f64::MAX]).unwrap_err();
+        assert!(matches!(err, ScoreError::InvalidInput(_)));
+        assert!(crps_checked(&[f64::MAX], &[-f64::MAX]).is_err());
+
+        // 148: many individually finite large contributions whose raw sum would overflow
+        // yield a finite mean when averaged per element.
+        let vals = [f64::MAX; 4];
+        let zeros = [0.0; 4];
+        let mean = crps_strict(&vals, &zeros).unwrap();
+        assert!(mean.is_finite());
+        assert_eq!(mean, f64::MAX);
+
+        // Ordinary finite case stays exact.
+        assert_eq!(crps_strict(&[12.5, 10.0], &[10.0, 12.5]).unwrap(), 2.5);
     }
 }
