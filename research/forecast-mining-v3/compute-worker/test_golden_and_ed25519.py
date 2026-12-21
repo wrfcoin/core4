@@ -35,6 +35,16 @@ class GoldenAndEd25519Tests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "tau_bps out of range"):
                 worker.pinball_loss_scaled(10, 5, bad_tau)  # type: ignore[arg-type]
 
+    def test_checked_i64_score_export_boundaries(self) -> None:
+        # 142: exact signed 64-bit endpoints pass; adjacent values fail without narrowing.
+        lo = -(1 << 63)
+        hi = (1 << 63) - 1
+        self.assertEqual(worker.checked_i64_score(lo), lo)
+        self.assertEqual(worker.checked_i64_score(hi), hi)
+        for bad in (lo - 1, hi + 1, True, 1.0):
+            with self.assertRaisesRegex(ValueError, "signed 64-bit"):
+                worker.checked_i64_score(bad)  # type: ignore[arg-type]
+
     def test_ed25519_sign_verify_and_refusals(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

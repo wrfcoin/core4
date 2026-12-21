@@ -419,6 +419,17 @@ def run_job(
     }
 
 
+I64_MIN = -(1 << 63)
+I64_MAX = (1 << 63) - 1
+
+
+def checked_i64_score(value: int) -> int:
+    """Validate an integer score fits signed 64-bit export range without narrowing."""
+    if type(value) is not int or value < I64_MIN or value > I64_MAX:
+        raise ValueError(f"score exceeds signed 64-bit range: {value!r}")
+    return value
+
+
 def pinball_loss_scaled(obs: int, q: int, tau_bps: int) -> int:
     """Exact integer pinball loss scaled by 10,000 (tau_bps in 0..=10,000)."""
     if type(tau_bps) is not int or not (0 <= tau_bps <= 10_000):
