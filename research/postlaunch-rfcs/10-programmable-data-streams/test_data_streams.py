@@ -107,7 +107,7 @@ class TestProgrammableDataStreams(unittest.TestCase):
         self.assertFalse(hub.triggers["t2"].settled)
         self.assertEqual(hub.payouts, {})
         self.assertEqual(hub.events, [])
-        self.assertEqual(hub.feeds["s-multi"].latest_obs_utc, 0)
+        self.assertIsNone(hub.feeds["s-multi"].latest_obs_utc)
 
         hub.triggers["t2"].escrow_amount = 100
         fired = hub.publish_attested("s-multi", value=150, obs_utc=1_000, now_utc=1_010)
@@ -147,6 +147,29 @@ class TestProgrammableDataStreams(unittest.TestCase):
         self.assertEqual(hub.payouts, {})
         self.assertEqual(hub.publish_attested("s-retro", value=200, obs_utc=1_000, now_utc=1_020), [])
         self.assertFalse(hub.triggers["t-retro"].settled)
+        self.assertEqual(hub.payouts, {})
+
+    def test_zero_timestamp_conflict_and_strict_escrow_registration(self) -> None:
+        hub = DataStreamHub()
+        hub.register_feed("s-zero", price_per_pull=10, max_staleness_secs=600)
+        hub.deposit("sp", 100)
+        for bad_escrow in (True, 1.5, 0, -5):
+            with self.assertRaisesRegex(ValueError, "positive integer"):
+                hub.register_trigger(
+                    ParametricTrigger("t-bad", "s-zero", threshold=10, beneficiary="b1", escrow_amount=bad_escrow),  # type: ignore[arg-type]
+                    sponsor="sp",
+                )
+        self.assertEqual(hub.credits["sp"], 100)
+
+        hub.register_trigger(
+            ParametricTrigger("t-z", "s-zero", threshold=10, beneficiary="b1", escrow_amount=10),
+            sponsor="sp",
+        )
+        self.assertEqual(hub.publish_attested("s-zero", value=5, obs_utc=0, now_utc=1), [])
+        with self.assertRaisesRegex(ValueError, "conflicting observation"):
+            hub.publish_attested("s-zero", value=15, obs_utc=0, now_utc=1)
+        self.assertEqual(hub.feeds["s-zero"].latest_value, 5)
+        self.assertFalse(hub.triggers["t-z"].settled)
         self.assertEqual(hub.payouts, {})
 
 

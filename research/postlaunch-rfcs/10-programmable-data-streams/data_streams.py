@@ -12,7 +12,7 @@ class StreamFeed:
     price_per_pull: int
     max_staleness_secs: int
     latest_value: int = 0
-    latest_obs_utc: int = 0
+    latest_obs_utc: Optional[int] = None
     pulls_served: int = 0
 
 
@@ -67,17 +67,19 @@ class DataStreamHub:
         self.credits[consumer] = self.credits.get(consumer, 0) + amount
 
     def publish_attested(self, stream_id: str, value: int, obs_utc: int, now_utc: int) -> List[str]:
+        if type(obs_utc) is not int or type(now_utc) is not int or obs_utc < 0:
+            raise ValueError("obs_utc and now_utc must be non-negative integers")
         feed = self.feeds[stream_id]
         if obs_utc > now_utc or (now_utc - obs_utc) > feed.max_staleness_secs:
             raise ValueError("stale or future observation rejected")
-        if feed.latest_obs_utc != 0 and obs_utc == feed.latest_obs_utc:
+        if feed.latest_obs_utc is not None and obs_utc == feed.latest_obs_utc:
             if value != feed.latest_value:
                 raise ValueError(
                     f"conflicting observation at obs_utc={obs_utc}: "
                     f"existing={feed.latest_value} != got={value}"
                 )
             return []
-        if obs_utc < feed.latest_obs_utc:
+        if feed.latest_obs_utc is not None and obs_utc < feed.latest_obs_utc:
             raise ValueError("out-of-order observation rejected")
 
         # Stage all matching trigger settlements before mutating feed, triggers, payouts, or events.
@@ -108,8 +110,8 @@ class DataStreamHub:
             raise ValueError(f"duplicate trigger_id {trigger.trigger_id!r}")
         if not sponsor:
             raise ValueError("authenticated sponsor required to fund escrow")
-        if trigger.escrow_amount <= 0:
-            raise ValueError("escrow must be positive")
+        if type(trigger.escrow_amount) is not int or trigger.escrow_amount <= 0:
+            raise ValueError("escrow must be a positive integer")
         bal = self.credits.get(sponsor, 0)
         if bal < trigger.escrow_amount:
             raise ValueError("insufficient credits to fund parametric trigger escrow")
@@ -119,7 +121,7 @@ class DataStreamHub:
     def pull(self, consumer: str, stream_id: str, now_utc: int) -> PullReceipt:
         feed = self.feeds[stream_id]
         if (
-            feed.latest_obs_utc == 0
+            feed.latest_obs_utc is None
             or feed.latest_obs_utc > now_utc
             or (now_utc - feed.latest_obs_utc) > feed.max_staleness_secs
         ):
