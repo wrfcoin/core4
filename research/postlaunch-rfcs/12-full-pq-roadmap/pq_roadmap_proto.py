@@ -1,0 +1,90 @@
+"""Full PQ policy, suite-table, hybrid-KEM combiner, and non-PQ quarantine prototype."""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import struct
+from typing import Dict, Tuple
+
+
+# Matches shared-protocol/src/crypto/agility.rs exact byte lengths
+SUITE_SPECS: Dict[int, Tuple[str, int, int, bool]] = {
+    # tag: (name, pubkey_bytes_without_tag, sig_bytes_without_tag, is_post_quantum)
+    0x01: ("Ed25519", 32, 64, False),
+    0x02: ("P256WebAuthn", 65, 72, False),  # DER max 72
+    0x03: ("Secp256k1OffChain", 33, 65, False),
+    0x10: ("HybridEd25519MlDsa65", 32 + 1_952, 64 + 3_309, True),
+    0x11: ("HybridEd25519MlDsa87", 32 + 2_592, 64 + 4_627, True),
+    0x12: ("MlDsa65", 1_952, 3_309, True),
+    0x13: ("MlDsa87", 2_592, 4_627, True),
+    0x14: ("HybridEd25519SlhDsa192s", 32 + 48, 64 + 16_224, True),
+    0x20: ("HybridP256WebAuthnMlDsa65", 65 + 1_952, 72 + 3_309, True),
+}
+
+ROOT_GOVERNANCE_SUITES = frozenset({0x11, 0x13, 0x14})
+ACTIVE_HYBRID_USER_SUITES = frozenset({0x10, 0x11})
+
+
+def validate_tagged_key_length(raw_bytes: bytes) -> Tuple[int, str]:
+    if len(raw_bytes) < 2:
+        raise ValueError("empty tagged key")
+    tag = raw_bytes[0]
+    if tag not in SUITE_SPECS:
+        raise ValueError(f"unknown suite tag 0x{tag:02x}")
+    name, pk_len, _, _ = SUITE_SPECS[tag]
+    if len(raw_bytes) != 1 + pk_len:
+        raise ValueError(f"invalid pubkey length for {name}: got {len(raw_bytes)}, expected {1 + pk_len}")
+    return tag, name
+
+
+def enforce_suite_policy(tag: int, role: str, require_pq: bool) -> str:
+    if tag not in SUITE_SPECS:
+        raise ValueError(f"unknown suite tag 0x{tag:02x}")
+    if tag == 0x03:
+        raise PermissionError("secp256k1 off-chain suite forbidden in consensus")
+    name, _, _, is_pq = SUITE_SPECS[tag]
+    if require_pq and not is_pq:
+        raise PermissionError(f"classical suite {name} rejected under require_pq policy")
+    if role in ("producer", "governance") and require_pq and tag not in ROOT_GOVERNANCE_SUITES:
+        raise PermissionError(f"suite {name} below conservative PQ threshold for {role}")
+    return name
+
+
+def hybrid_kem_combine(
+    ss_x25519: bytes,
+    ss_mlkem768: bytes,
+    ct_x25519: bytes,
+    ct_mlkem768: bytes,
+) -> bytes:
+    """Dual-secret hybrid KEM combiner closing Harvest-Now-Decrypt-Later.
+
+    Secure if EITHER X25519 OR ML-KEM-768 remains unbroken (domain-separated SHA3-256).
+    """
+    if len(ss_x25519) != 32 or len(ss_mlkem768) != 32:
+        raise ValueError("shared secrets must be 32 bytes each")
+    if not ct_x25519 or not ct_mlkem768:
+        raise ValueError("ciphertexts must be non-empty")
+    h = hashlib.sha3_256()
+    h.update(b"wrfcoin.hybrid_kem.v1|")
+    for part in (ss_x25519, ss_mlkem768, ct_x25519, ct_mlkem768):
+        h.update(struct.pack("<Q", len(part)))
+        h.update(part)
+    return h.digest()
+
+
+@dataclasses.dataclass(frozen=True)
+class CryptoSubsystemStatus:
+    name: str
+    quantum_safe: bool
+    active_on_mainnet: bool
+
+
+def check_pq_claim(subsystems: Tuple[CryptoSubsystemStatus, ...], require_fully_pq: bool) -> bool:
+    """Fail-closed audit helper: refuses a 'fully PQ' claim if any active subsystem is classical."""
+    if not require_fully_pq:
+        return True
+    for s in subsystems:
+        if s.active_on_mainnet and not s.quantum_safe:
+            raise ValueError(f"cannot claim fully PQ: active subsystem {s.name!r} is not quantum-safe")
+    return True

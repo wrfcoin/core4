@@ -1,0 +1,59 @@
+import unittest
+
+from pq_roadmap_proto import (
+    CryptoSubsystemStatus,
+    check_pq_claim,
+    enforce_suite_policy,
+    hybrid_kem_combine,
+    validate_tagged_key_length,
+)
+
+
+class TestFullPqRoadmap(unittest.TestCase):
+    def test_exact_agility_rs_wire_lengths(self) -> None:
+        self.assertEqual(validate_tagged_key_length(bytes([0x10]) + b"\x01" * (32 + 1_952)), (0x10, "HybridEd25519MlDsa65"))
+        self.assertEqual(validate_tagged_key_length(bytes([0x11]) + b"\x01" * (32 + 2_592)), (0x11, "HybridEd25519MlDsa87"))
+        self.assertEqual(validate_tagged_key_length(bytes([0x14]) + b"\x01" * (32 + 48)), (0x14, "HybridEd25519SlhDsa192s"))
+        with self.assertRaises(ValueError):
+            validate_tagged_key_length(bytes([0x10]) + b"\x01" * 32)
+        with self.assertRaises(ValueError):
+            validate_tagged_key_length(bytes([0x00]) + b"\x01" * 32)
+
+    def test_downgrade_prevention_and_conservative_root_suites(self) -> None:
+        with self.assertRaises(PermissionError):
+            enforce_suite_policy(0x01, "user", require_pq=True)
+        with self.assertRaises(PermissionError):
+            enforce_suite_policy(0x03, "user", require_pq=False)
+        with self.assertRaises(PermissionError):
+            enforce_suite_policy(0x10, "governance", require_pq=True)
+        self.assertEqual(enforce_suite_policy(0x11, "governance", require_pq=True), "HybridEd25519MlDsa87")
+        self.assertEqual(enforce_suite_policy(0x14, "producer", require_pq=True), "HybridEd25519SlhDsa192s")
+
+    def test_hybrid_kem_combiner_binds_both_secrets_and_ciphertexts(self) -> None:
+        k1 = hybrid_kem_combine(b"\xaa" * 32, b"\xbb" * 32, b"ct-x", b"ct-m")
+        # Changing either secret OR ciphertext changes the combined key
+        self.assertNotEqual(k1, hybrid_kem_combine(b"\xac" * 32, b"\xbb" * 32, b"ct-x", b"ct-m"))
+        self.assertNotEqual(k1, hybrid_kem_combine(b"\xaa" * 32, b"\xbc" * 32, b"ct-x", b"ct-m"))
+        self.assertNotEqual(k1, hybrid_kem_combine(b"\xaa" * 32, b"\xbb" * 32, b"ct-x2", b"ct-m"))
+        self.assertEqual(len(k1), 32)
+
+    def test_fully_pq_claim_guard_rejects_active_classical_subsystems(self) -> None:
+        current = (
+            CryptoSubsystemStatus("hybrid_user_accounts", True, True),
+            CryptoSubsystemStatus("producer_ed25519", False, True),
+            CryptoSubsystemStatus("bn254_groth16_zk", False, False),
+        )
+        with self.assertRaises(ValueError):
+            check_pq_claim(current, require_fully_pq=True)
+
+        migrated = (
+            CryptoSubsystemStatus("hybrid_user_accounts", True, True),
+            CryptoSubsystemStatus("producer_hybrid_mldsa87", True, True),
+            CryptoSubsystemStatus("p2p_x25519_mlkem768", True, True),
+            CryptoSubsystemStatus("bn254_groth16_zk", False, False),  # inactive!
+        )
+        self.assertTrue(check_pq_claim(migrated, require_fully_pq=True))
+
+
+if __name__ == "__main__":
+    unittest.main()
