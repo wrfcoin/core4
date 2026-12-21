@@ -325,4 +325,60 @@ mod tests {
         let result = pipeline.execute(&TestModel, &spec).await;
         assert!(result.is_err());
     }
+
+    struct FailingExtractModel;
+
+    #[async_trait::async_trait]
+    impl WeatherModel for FailingExtractModel {
+        fn model_id(&self) -> &str { "fail-extract" }
+        fn docker_image(&self) -> &str { "test:latest" }
+        fn default_resource_limits(&self) -> ResourceLimits { ResourceLimits::default() }
+
+        async fn prepare_inputs(
+            &self,
+            _spec: &ModelRunSpec,
+            _work_dir: &str,
+        ) -> Result<PreparedInputs, ExecutionError> {
+            Ok(PreparedInputs {
+                steps: vec![ContainerStep {
+                    name: "ok-step".to_string(),
+                    cmd: vec!["echo".to_string(), "ok".to_string()],
+                }],
+                binds: vec![],
+                env: vec![],
+            })
+        }
+
+        async fn extract_outputs(
+            &self,
+            _work_dir: &str,
+            _logs: &str,
+        ) -> Result<ModelOutput, ExecutionError> {
+            Err(ExecutionError::OutputParsing("incomplete output".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_failed_extraction_cannot_report_success_or_artifact() {
+        let mut mock_runtime = MockContainerRuntime::new();
+        mock_runtime.expect_ensure_image().returning(|_| Ok(()));
+        mock_runtime
+            .expect_run_container()
+            .returning(|_, _, _, _, _, _| Ok((0, "ok".to_string())));
+
+        let pipeline = ExecutionPipeline::new(Arc::new(mock_runtime));
+        let spec = ModelRunSpec {
+            run_id: "run-extract-fail".to_string(),
+            model_id: "fail-extract".to_string(),
+            region: "us-east".to_string(),
+            horizon_hours: 24,
+            resource_limits: ResourceLimits::default(),
+            params: serde_json::json!({}),
+        };
+
+        let result = pipeline.execute(&FailingExtractModel, &spec).await.unwrap();
+        assert!(!result.success);
+        assert!(result.output.is_none());
+        assert!(result.error.unwrap().contains("incomplete output"));
+    }
 }
