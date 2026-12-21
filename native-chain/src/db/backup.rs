@@ -91,6 +91,66 @@ impl Drop for StagingGuard {
     }
 }
 
+/// Verification mode run against the staged copy before atomic publish.
+#[derive(Clone, Copy)]
+enum VerifyMode {
+    /// Skip redb inspection (used by [`create_backup`]).
+    None,
+    /// Legacy generic redb check (used by [`restore_from_backup`]).
+    GenericRedb,
+    /// Generic redb check plus read-only table-shape check for the four tables
+    /// created by `Storage::open` in `native-chain/src/storage.rs`
+    /// (used by [`restore_native_store_from_backup`]).
+    NativeStoreSchema,
+}
+
+/// Exact table definitions created unconditionally by `Storage::open` /
+/// `Storage::open_with_encryption` in `native-chain/src/storage.rs`.
+///
+/// NOTE: `node_receipt_archive_v1` (`TableDefinition<&[u8], &[u8]>`) is opened
+/// lazily outside `Storage::open` and is therefore not required here.
+const NATIVE_BLOCKS_TABLE: redb::TableDefinition<u64, &[u8]> =
+    redb::TableDefinition::new("blocks");
+const NATIVE_CHECKPOINTS_TABLE: redb::TableDefinition<u64, &[u8]> =
+    redb::TableDefinition::new("checkpoints");
+const NATIVE_WAL_TABLE: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("wal");
+const NATIVE_META_TABLE: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("meta");
+
+/// Sanitize a `redb::TableError` so typed failures never echo payload contents.
+fn describe_table_error(name: &str, err: redb::TableError) -> String {
+    match err {
+        redb::TableError::TableDoesNotExist(_) => {
+            format!("required native store table '{name}' is missing")
+        },
+        redb::TableError::TableTypeMismatch { .. } => {
+            format!("required native store table '{name}' has unexpected key or value type")
+        },
+        redb::TableError::TableIsMultimap(_) => {
+            format!("required native store table '{name}' must not be a multimap")
+        },
+        _ => format!("required native store table '{name}' failed schema check"),
+    }
+}
+
+/// Validate that the staged redb database contains all four tables created by
+/// `Storage::open` with their exact key and value types using a read-only
+/// transaction (never creates missing tables).
+fn verify_native_store_tables(read_txn: &redb::ReadTransaction) -> Result<(), String> {
+    read_txn
+        .open_table(NATIVE_BLOCKS_TABLE)
+        .map_err(|e| describe_table_error("blocks", e))?;
+    read_txn
+        .open_table(NATIVE_CHECKPOINTS_TABLE)
+        .map_err(|e| describe_table_error("checkpoints", e))?;
+    read_txn
+        .open_table(NATIVE_WAL_TABLE)
+        .map_err(|e| describe_table_error("wal", e))?;
+    read_txn
+        .open_table(NATIVE_META_TABLE)
+        .map_err(|e| describe_table_error("meta", e))?;
+    Ok(())
+}
+
 /// Copy `src` to a new staging file in `dest`'s directory (same filesystem),
 /// flush it, optionally verify it as a redb database, then rename it over
 /// `dest` and sync the directory where supported. On any failure the staging
@@ -101,7 +161,7 @@ impl Drop for StagingGuard {
 /// a failure there is logged but not returned (the file is already published)
 /// and it is skipped on non-Unix platforms. The rename is atomic on POSIX
 /// filesystems and replace-if-exists on Windows.
-fn publish_staged(src: &Path, dest: &Path, verify: bool) -> Result<(), BackupError> {
+fn publish_staged(src: &Path, dest: &Path, mode: VerifyMode) -> Result<(), BackupError> {
     use std::io::Write;
 
     let parent = match dest.parent() {
@@ -146,7 +206,7 @@ fn publish_staged(src: &Path, dest: &Path, verify: bool) -> Result<(), BackupErr
     out.sync_all()?;
     drop(out);
 
-    if verify {
+    if !matches!(mode, VerifyMode::None) {
         // redb asserts (panics) on some truncated files instead of returning an
         // error. Contain that where unwinding is available. Under the release
         // profile (`panic = "abort"`) the process still aborts, but only after
@@ -154,7 +214,10 @@ fn publish_staged(src: &Path, dest: &Path, verify: bool) -> Result<(), BackupErr
         let staged = staging.clone();
         let checked = std::panic::catch_unwind(move || -> Result<(), String> {
             let db = redb::Database::open(&staged).map_err(|e| e.to_string())?;
-            db.begin_read().map_err(|e| e.to_string())?;
+            let read_txn = db.begin_read().map_err(|e| e.to_string())?;
+            if matches!(mode, VerifyMode::NativeStoreSchema) {
+                verify_native_store_tables(&read_txn)?;
+            }
             Ok(())
         });
         match checked {
@@ -227,7 +290,7 @@ pub fn create_backup(src: &Path, dest: &Path) -> Result<BackupMeta, BackupError>
     refuse_same_file(src, dest)?;
 
     let src_size = std::fs::metadata(src)?.len();
-    publish_staged(src, dest, false)?;
+    publish_staged(src, dest, VerifyMode::None)?;
 
     log::info!(
         "Backup created: {} -> {} ({} bytes)",
@@ -257,6 +320,49 @@ pub fn create_backup(src: &Path, dest: &Path) -> Result<BackupMeta, BackupError>
 /// On success the caller can open a `redb::Database` on `dest` and resume
 /// normal operation.
 pub fn restore_from_backup(src: &Path, dest: &Path) -> Result<RestoreMeta, BackupError> {
+    restore_with_checks(src, dest, VerifyMode::GenericRedb)
+}
+
+/// Restore a native-chain store backup after verifying its redb table shape.
+///
+/// # Preconditions
+///
+/// Stop the node and close every open handle to the destination database.
+/// A successful restore overwrites the existing destination.
+///
+/// Shares the exact staged copy, permission-clamp, atomic rename, and cleanup
+/// mechanism of [`restore_from_backup`], but additionally opens a **read-only**
+/// transaction on the staged candidate (never calling `Storage::open`, which
+/// would create missing tables) and verifies that all four tables created by
+/// `Storage::open` in `native-chain/src/storage.rs` exist with their exact key
+/// and value types:
+/// - `blocks`: `TableDefinition<u64, &[u8]>`
+/// - `checkpoints`: `TableDefinition<u64, &[u8]>`
+/// - `wal`: `TableDefinition<u64, &[u8]>`
+/// - `meta`: `TableDefinition<&str, &[u8]>`
+///
+/// Note: `node_receipt_archive_v1` is created lazily outside `Storage::open`
+/// and is intentionally not required by this check.
+///
+/// # Guarantees and limits
+///
+/// This is a **structure-only** check. Passing it proves only that the staged
+/// file is a readable redb database containing the four required tables with
+/// matching key/value types. It does **not** verify application state, chain
+/// or network identity, state roots, arithmetic invariants, encryption keys,
+/// or checkpoint/WAL payload format compatibility.
+pub fn restore_native_store_from_backup(
+    src: &Path,
+    dest: &Path,
+) -> Result<RestoreMeta, BackupError> {
+    restore_with_checks(src, dest, VerifyMode::NativeStoreSchema)
+}
+
+fn restore_with_checks(
+    src: &Path,
+    dest: &Path,
+    mode: VerifyMode,
+) -> Result<RestoreMeta, BackupError> {
     if !src.exists() {
         return Err(BackupError::SourceNotFound { path: src.to_path_buf() });
     }
@@ -266,7 +372,7 @@ pub fn restore_from_backup(src: &Path, dest: &Path) -> Result<RestoreMeta, Backu
     let src_size = std::fs::metadata(src)?.len();
     // Copy to a staging file next to `dest`, verify it there, and only then
     // atomically replace `dest`. A bad backup never touches the existing `dest`.
-    publish_staged(src, dest, true)?;
+    publish_staged(src, dest, mode)?;
 
     log::info!(
         "Restore complete: {} -> {} ({} bytes, verified OK)",
@@ -640,5 +746,221 @@ mod tests {
             assert_eq!(mode(&dest), 0o600);
             let _ = std::fs::remove_dir_all(&d);
         }
+
+        #[test]
+        fn native_store_restore_clamps_permissions_on_unix() {
+            let d = tmp_dir("native_restore_perm_native");
+            let src = d.join("src.redb");
+            create_native_store_db(&src, Some("perm-marker"));
+            set(&src, 0o644);
+            let dest = d.join("dest.redb");
+            create_native_store_db(&dest, Some("dest-sentinel"));
+            set(&dest, 0o600);
+            restore_native_store_from_backup(&src, &dest).unwrap();
+            assert_eq!(mode(&dest), 0o600);
+
+            set(&src, 0o400);
+            set(&dest, 0o600);
+            restore_native_store_from_backup(&src, &dest).unwrap();
+            assert_eq!(mode(&dest), 0o400);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    // Native store restore controls.
+
+    fn create_native_store_db(path: &Path, marker: Option<&str>) {
+        let db = Database::create(path).expect("create native store db");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let _ = txn.open_table(NATIVE_BLOCKS_TABLE).expect("blocks");
+            let _ = txn.open_table(NATIVE_CHECKPOINTS_TABLE).expect("checkpoints");
+            let _ = txn.open_table(NATIVE_WAL_TABLE).expect("wal");
+            let mut meta = txn.open_table(NATIVE_META_TABLE).expect("meta");
+            if let Some(m) = marker {
+                meta.insert("marker", m.as_bytes()).expect("insert marker");
+            }
+        }
+        txn.commit().expect("commit");
+    }
+
+    fn read_native_marker(path: &Path) -> Option<Vec<u8>> {
+        let db = Database::open(path).expect("open native store db");
+        let txn = db.begin_read().expect("begin read");
+        let meta = txn.open_table(NATIVE_META_TABLE).expect("open meta");
+        meta.get("marker").expect("get marker").map(|v| v.value().to_vec())
+    }
+
+    fn create_native_store_missing_one(path: &Path, omit: &str) {
+        let db = Database::create(path).expect("create partial native db");
+        let txn = db.begin_write().expect("begin write");
+        {
+            if omit != "blocks" {
+                let _ = txn.open_table(NATIVE_BLOCKS_TABLE).expect("blocks");
+            }
+            if omit != "checkpoints" {
+                let _ = txn.open_table(NATIVE_CHECKPOINTS_TABLE).expect("checkpoints");
+            }
+            if omit != "wal" {
+                let _ = txn.open_table(NATIVE_WAL_TABLE).expect("wal");
+            }
+            if omit != "meta" {
+                let mut meta = txn.open_table(NATIVE_META_TABLE).expect("meta");
+                meta.insert("payload", b"SYNTH_SECRET_MARKER".as_slice()).unwrap();
+            }
+        }
+        txn.commit().expect("commit");
+    }
+
+    #[test]
+    fn native_restore_rejects_blank_unrelated_redb_and_preserves_dest_and_foreign() {
+        let d = tmp_dir("native_restore_blank");
+        let dest = d.join("live.redb");
+        create_native_store_db(&dest, Some("sentinel-v1"));
+        let before = std::fs::read(&dest).unwrap();
+        let foreign = d.join("unrelated.txt");
+        std::fs::write(&foreign, b"keep-me").unwrap();
+
+        let blank = d.join("blank.redb");
+        {
+            let db = Database::create(&blank).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(TEST_TABLE).unwrap();
+                t.insert("k", "SYNTH_BLANK_PAYLOAD").unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        let err = restore_native_store_from_backup(&blank, &dest).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, BackupError::VerificationFailed(_)), "{err:?}");
+        assert!(msg.contains("missing"), "must report missing table: {msg}");
+        assert!(!msg.contains("SYNTH_BLANK_PAYLOAD"), "must not echo payload");
+        assert_eq!(std::fs::read(&dest).unwrap(), before);
+        assert_eq!(read_native_marker(&dest), Some(b"sentinel-v1".to_vec()));
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"keep-me");
+        assert_eq!(dir_names(&d), vec!["blank.redb", "live.redb", "unrelated.txt"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn native_restore_rejects_each_missing_required_table() {
+        for missing in ["blocks", "checkpoints", "wal", "meta"] {
+            let d = tmp_dir(&format!("native_restore_missing_{missing}"));
+            let dest = d.join("live.redb");
+            create_native_store_db(&dest, Some("sentinel-keep"));
+            let before = std::fs::read(&dest).unwrap();
+            let foreign = d.join("foreign.keep");
+            std::fs::write(&foreign, b"stay").unwrap();
+
+            let cand = d.join("cand.redb");
+            create_native_store_missing_one(&cand, missing);
+
+            let err = restore_native_store_from_backup(&cand, &dest).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("'{missing}' is missing")),
+                "expected missing table '{missing}', got: {msg}"
+            );
+            assert!(!msg.contains("SYNTH_SECRET_MARKER"), "must not echo payload");
+            assert_eq!(std::fs::read(&dest).unwrap(), before);
+            assert_eq!(read_native_marker(&dest), Some(b"sentinel-keep".to_vec()));
+            assert_eq!(std::fs::read(&foreign).unwrap(), b"stay");
+            assert_eq!(dir_names(&d), vec!["cand.redb", "foreign.keep", "live.redb"]);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn native_restore_rejects_wrong_key_or_value_types() {
+        let wrong_blocks: TableDefinition<&str, &[u8]> = TableDefinition::new("blocks");
+        let wrong_checkpoints: TableDefinition<&str, &str> = TableDefinition::new("checkpoints");
+        let wrong_wal: TableDefinition<u64, &str> = TableDefinition::new("wal");
+        let wrong_meta: TableDefinition<u64, &[u8]> = TableDefinition::new("meta");
+
+        for case in ["blocks", "checkpoints", "wal", "meta"] {
+            let d = tmp_dir(&format!("native_restore_type_{case}"));
+            let dest = d.join("live.redb");
+            create_native_store_db(&dest, Some("sentinel-type"));
+            let before = std::fs::read(&dest).unwrap();
+            let foreign = d.join("keep.bin");
+            std::fs::write(&foreign, b"intact").unwrap();
+
+            let cand = d.join("wrong_type.redb");
+            {
+                let db = Database::create(&cand).unwrap();
+                let txn = db.begin_write().unwrap();
+                {
+                    if case == "blocks" {
+                        let mut t = txn.open_table(wrong_blocks).unwrap();
+                        t.insert("bad", b"SYNTH_TYPE_PAYLOAD".as_slice()).unwrap();
+                    } else {
+                        let _ = txn.open_table(NATIVE_BLOCKS_TABLE).unwrap();
+                    }
+                    if case == "checkpoints" {
+                        let mut t = txn.open_table(wrong_checkpoints).unwrap();
+                        t.insert("bad", "SYNTH_TYPE_PAYLOAD").unwrap();
+                    } else {
+                        let _ = txn.open_table(NATIVE_CHECKPOINTS_TABLE).unwrap();
+                    }
+                    if case == "wal" {
+                        let mut t = txn.open_table(wrong_wal).unwrap();
+                        t.insert(1, "SYNTH_TYPE_PAYLOAD").unwrap();
+                    } else {
+                        let _ = txn.open_table(NATIVE_WAL_TABLE).unwrap();
+                    }
+                    if case == "meta" {
+                        let mut t = txn.open_table(wrong_meta).unwrap();
+                        t.insert(1, b"SYNTH_TYPE_PAYLOAD".as_slice()).unwrap();
+                    } else {
+                        let _ = txn.open_table(NATIVE_META_TABLE).unwrap();
+                    }
+                }
+                txn.commit().unwrap();
+            }
+
+            let err = restore_native_store_from_backup(&cand, &dest).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("'{case}' has unexpected key or value type")),
+                "expected type mismatch for '{case}', got: {msg}"
+            );
+            assert!(!msg.contains("SYNTH_TYPE_PAYLOAD"), "must not echo payload");
+            assert_eq!(std::fs::read(&dest).unwrap(), before);
+            assert_eq!(read_native_marker(&dest), Some(b"sentinel-type".to_vec()));
+            assert_eq!(std::fs::read(&foreign).unwrap(), b"intact");
+            assert_eq!(dir_names(&d), vec!["keep.bin", "live.redb", "wrong_type.redb"]);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn native_restore_accepts_valid_store_and_preserves_source_bytes() {
+        let d = tmp_dir("native_restore_valid");
+        let dest = d.join("live.redb");
+        create_native_store_db(&dest, Some("old-marker"));
+        let src = d.join("backup.redb");
+        create_native_store_db(&src, Some("new-marker"));
+        let src_before = std::fs::read(&src).unwrap();
+
+        let meta = restore_native_store_from_backup(&src, &dest).expect("valid native restore");
+        assert_eq!(meta.size_bytes, src_before.len() as u64);
+        assert_eq!(read_native_marker(&dest), Some(b"new-marker".to_vec()));
+        assert_eq!(std::fs::read(&src).unwrap(), src_before, "source bytes changed");
+        assert_eq!(dir_names(&d), vec!["backup.redb", "live.redb"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn legacy_restore_still_accepts_generic_redb_without_native_tables() {
+        let d = tmp_dir("native_restore_legacy_generic");
+        let src = d.join("generic.redb");
+        let dest = d.join("dest.redb");
+        create_test_db(&src);
+        restore_from_backup(&src, &dest).expect("legacy generic helper must stay working");
+        assert_readable(&dest);
+        assert_eq!(dir_names(&d), vec!["dest.redb", "generic.redb"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
