@@ -196,6 +196,70 @@ pub struct ArchiveReceipt {
     pub admission_decision: Option<AdmissionDecision>,
 }
 
+impl ArchiveReceipt {
+    /// Count unique non-empty providers whose receipt matches `canonical_cid`.
+    pub fn unique_matching_providers(&self) -> usize {
+        self.provider_receipts
+            .iter()
+            .filter(|r| !r.provider.trim().is_empty() && r.content_id == self.canonical_cid)
+            .map(|r| r.provider.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
+    /// Reconcile attempted/succeeded counts, unique providers, and declared content IDs.
+    ///
+    /// Returns the number of unique matching providers on success.
+    pub fn validate_accounting(&self) -> Result<usize, String> {
+        if self.canonical_cid.trim().is_empty() {
+            return Err("canonical_cid is required".to_string());
+        }
+        if self.providers_succeeded > self.providers_attempted {
+            return Err("providers_succeeded cannot exceed providers_attempted".to_string());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for receipt in &self.provider_receipts {
+            if receipt.provider.trim().is_empty() {
+                return Err("provider name is required".to_string());
+            }
+            if !seen.insert(receipt.provider.as_str()) {
+                return Err(format!("duplicate provider receipt for '{}'", receipt.provider));
+            }
+            if receipt.content_id != self.canonical_cid {
+                return Err(format!(
+                    "provider '{}' content_id '{}' does not match canonical_cid '{}'",
+                    receipt.provider, receipt.content_id, self.canonical_cid
+                ));
+            }
+        }
+        if seen.len() != self.providers_succeeded {
+            return Err(format!(
+                "providers_succeeded ({}) does not match unique matching receipts ({})",
+                self.providers_succeeded,
+                seen.len()
+            ));
+        }
+        Ok(seen.len())
+    }
+
+    /// Compare a stored admission decision against a recomputed decision without
+    /// silently upgrading a conflict to `Accepted`.
+    pub fn reconcile_admission(
+        &self,
+        recomputed: &AdmissionDecision,
+    ) -> Result<AdmissionDecision, String> {
+        match &self.admission_decision {
+            Some(stored) if stored != recomputed => Err(format!(
+                "admission conflict: stored={stored:?}, recomputed={recomputed:?}"
+            )),
+            Some(stored) => Ok(stored.clone()),
+            None => Err(format!(
+                "missing stored admission decision (recomputed={recomputed:?})"
+            )),
+        }
+    }
+}
+
 /// Top-level manifest for content-addressed datasets.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DatasetManifest {
@@ -273,6 +337,23 @@ impl DatasetManifest {
         }
         if self.oracle_id.trim().is_empty() {
             return Err("oracle_id is required".to_string());
+        }
+        if self.record_count > 0 && self.byte_size == 0 {
+            return Err("non-zero record_count requires non-zero byte_size".to_string());
+        }
+        Ok(())
+    }
+
+    /// Validate that `schema_version` and `compression` are supported formats.
+    pub fn validate_format(&self) -> Result<(), String> {
+        self.validate()?;
+        match self.schema_version.as_str() {
+            "1.0.0" => {},
+            other => return Err(format!("unsupported schema_version '{other}'")),
+        }
+        match self.compression.as_str() {
+            "none" | "gzip" | "zstd" | "lz4" => {},
+            other => return Err(format!("unsupported compression '{other}'")),
         }
         Ok(())
     }
@@ -361,5 +442,99 @@ mod tests {
         let (decision, reason) = validator.decide_admission(Some(&chain));
         assert_eq!(decision, AdmissionDecision::Quarantined);
         assert!(reason.is_some());
+    }
+
+    #[test]
+    fn manifest_consistency_format_and_metadata_digest() {
+        let mut empty = valid_manifest();
+        empty.record_count = 0;
+        empty.byte_size = 0;
+        assert!(empty.validate().is_ok());
+
+        let mut bad_bytes = valid_manifest();
+        bad_bytes.record_count = 5;
+        bad_bytes.byte_size = 0;
+        assert!(bad_bytes.validate().is_err());
+
+        let mut bad_comp = valid_manifest();
+        bad_comp.compression = "unknown-codec".to_string();
+        assert!(bad_comp.validate_format().is_err());
+
+        let mut bad_ver = valid_manifest();
+        bad_ver.schema_version = "9.9.9".to_string();
+        assert!(bad_ver.validate_format().is_err());
+
+        // manifest_cid hashes full JSON metadata, not just artifact cid/checksum.
+        let m1 = valid_manifest();
+        let mut m2 = valid_manifest();
+        m2.dataset_id = "dataset-renamed-only".to_string();
+        assert_eq!(m1.cid, m2.cid);
+        assert_eq!(m1.checksum, m2.checksum);
+        assert_ne!(m1.manifest_cid(), m2.manifest_cid());
+    }
+
+    #[test]
+    fn archive_receipt_accounting_and_admission_reconciliation() {
+        let base = ArchiveReceipt {
+            canonical_cid: "cid-root".to_string(),
+            provider_receipts: vec![
+                ArchiveProviderReceipt {
+                    provider: "p1".to_string(),
+                    content_id: "cid-root".to_string(),
+                    timestamp: 100,
+                    size: 512,
+                },
+                ArchiveProviderReceipt {
+                    provider: "p2".to_string(),
+                    content_id: "cid-root".to_string(),
+                    timestamp: 101,
+                    size: 480,
+                },
+            ],
+            archived_at: 102,
+            providers_attempted: 2,
+            providers_succeeded: 2,
+            provenance_result: None,
+            admission_decision: Some(AdmissionDecision::Accepted),
+        };
+        assert_eq!(base.unique_matching_providers(), 2);
+        assert_eq!(base.validate_accounting(), Ok(2));
+
+        // Duplicate provider does not inflate unique coverage and fails accounting.
+        let mut dup = base.clone();
+        dup.provider_receipts[1].provider = "p1".to_string();
+        assert_eq!(dup.unique_matching_providers(), 1);
+        assert!(dup.validate_accounting().is_err());
+
+        // Succeeded > attempted fails accounting.
+        let mut over = base.clone();
+        over.providers_succeeded = 3;
+        assert!(over.validate_accounting().is_err());
+
+        // Missing receipt fails accounting.
+        let mut missing = base.clone();
+        missing.provider_receipts.pop();
+        assert!(missing.validate_accounting().is_err());
+
+        // Unrelated content_id fails accounting.
+        let mut wrong_cid = base.clone();
+        wrong_cid.provider_receipts[1].content_id = "cid-other".to_string();
+        assert_eq!(wrong_cid.unique_matching_providers(), 1);
+        assert!(wrong_cid.validate_accounting().is_err());
+
+        // Admission conflict preserves both sources and refuses agreement.
+        assert_eq!(base.reconcile_admission(&AdmissionDecision::Accepted), Ok(AdmissionDecision::Accepted));
+        let conflict = base.reconcile_admission(&AdmissionDecision::Quarantined).unwrap_err();
+        assert!(conflict.contains("Accepted") && conflict.contains("Quarantined"));
+
+        // Empty chain vs missing chain policy evidence.
+        let req_v = ProvenanceValidator::new(ProvenancePolicy::default());
+        let empty_chain = ProvenanceChain {
+            chain_id: "c-empty".to_string(),
+            root_hash: "r".to_string(),
+            links: vec![],
+        };
+        assert_eq!(req_v.decide_admission(None).0, AdmissionDecision::Rejected);
+        assert_eq!(req_v.decide_admission(Some(&empty_chain)).0, AdmissionDecision::Quarantined);
     }
 }
