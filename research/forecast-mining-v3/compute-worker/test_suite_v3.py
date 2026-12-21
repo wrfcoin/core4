@@ -96,6 +96,7 @@ class V3SuiteTests(unittest.TestCase):
                 obs_path,
                 [(Path(res["artifact_path"]), Path(res["commit_path"]), "salt-a")],
                 reveal_now_utc="2027-02-01T04:10:00Z",
+                allow_synthetic_offline=True,
             )
             score_path = root / "score.json"
             score_path.write_text(json.dumps(scored), encoding="utf-8")

@@ -356,6 +356,7 @@ def score_submissions(
     *,
     reveal_now_utc: str | None = None,
     clone_tolerance: int = 0,
+    allow_synthetic_offline: bool = False,
 ) -> dict[str, Any]:
     """Verify commit hashes, enforce anti-leak window, and compute integer CRPS + leave-one-out."""
     job = json.loads(job_path.read_text(encoding="utf-8"))
@@ -385,9 +386,15 @@ def score_submissions(
             raise ValueError(f"DUPLICATE_MINER_ID: {miner_id!r}")
         seen_miners.add(miner_id)
         committed_at = commit.get("committed_at_utc")
-        if isinstance(committed_at, str) and committed_at != "synthetic-offline":
-            if parse_utc(committed_at) >= cutoff_dt:
-                raise ValueError(f"LATE_COMMIT for miner {miner_id!r}: {committed_at} >= {job['commit_cutoff_utc']}")
+        if not isinstance(committed_at, str) or not committed_at:
+            raise ValueError(f"MISSING_COMMIT_TIMESTAMP for miner {miner_id!r}")
+        if committed_at == "synthetic-offline":
+            if not allow_synthetic_offline:
+                raise ValueError(
+                    f"MISSING_COMMIT_TIMESTAMP for miner {miner_id!r}: synthetic-offline requires allow_synthetic_offline=True"
+                )
+        elif parse_utc(committed_at) >= cutoff_dt:
+            raise ValueError(f"LATE_COMMIT for miner {miner_id!r}: {committed_at} >= {job['commit_cutoff_utc']}")
         expected = make_commitment(job["job_id"], miner_id, salt, artifact_bytes)
         if expected != commit["commit_hash"]:
             raise ValueError(f"COMMIT_MISMATCH for miner {miner_id!r}")

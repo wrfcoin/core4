@@ -98,6 +98,7 @@ def build_vectors() -> dict[str, Any]:
                 (Path(d1["artifact_path"]), Path(d1["commit_path"]), "s3"),
             ],
             reveal_now_utc="2027-02-01T04:10:00Z",
+            allow_synthetic_offline=True,
         )
 
     return {

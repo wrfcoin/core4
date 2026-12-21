@@ -77,12 +77,21 @@ class ComputeWorkerTests(unittest.TestCase):
             obs_path = root / "obs.json"
             self._build_synthetic_obs(Path(run["artifact_path"]), obs_path)
 
+            with self.assertRaisesRegex(ValueError, "MISSING_COMMIT_TIMESTAMP"):
+                worker.score_submissions(
+                    SAMPLE_JOB,
+                    obs_path,
+                    [(Path(run["artifact_path"]), Path(run["commit_path"]), "salt-a")],
+                    reveal_now_utc="2027-02-01T04:10:00Z",
+                )
+
             with self.assertRaisesRegex(ValueError, "anti-leak"):
                 worker.score_submissions(
                     SAMPLE_JOB,
                     obs_path,
                     [(Path(run["artifact_path"]), Path(run["commit_path"]), "salt-a")],
                     reveal_now_utc="2027-02-01T04:04:00Z",
+                    allow_synthetic_offline=True,
                 )
 
             tampered = Path(run["artifact_path"])
@@ -95,14 +104,15 @@ class ComputeWorkerTests(unittest.TestCase):
                     obs_path,
                     [(tampered, Path(run["commit_path"]), "salt-a")],
                     reveal_now_utc="2027-02-01T04:10:00Z",
+                    allow_synthetic_offline=True,
                 )
 
     def test_anti_clone_and_multiplier_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            c1 = worker.run_job(SAMPLE_JOB, root / "c1", miner_id="clone-1", salt="s1", model_bias_offset=0)
-            c2 = worker.run_job(SAMPLE_JOB, root / "c2", miner_id="clone-2", salt="s2", model_bias_offset=0)
-            div = worker.run_job(SAMPLE_JOB, root / "d1", miner_id="diverse-1", salt="s3", model_bias_offset=140)
+            c1 = worker.run_job(SAMPLE_JOB, root / "c1", miner_id="clone-1", salt="s1", model_bias_offset=0, now_utc="2027-02-01T03:00:00Z")
+            c2 = worker.run_job(SAMPLE_JOB, root / "c2", miner_id="clone-2", salt="s2", model_bias_offset=0, now_utc="2027-02-01T03:00:00Z")
+            div = worker.run_job(SAMPLE_JOB, root / "d1", miner_id="diverse-1", salt="s3", model_bias_offset=140, now_utc="2027-02-01T03:00:00Z")
 
             obs_path = root / "obs.json"
             self._build_synthetic_obs(Path(c1["artifact_path"]), obs_path)
