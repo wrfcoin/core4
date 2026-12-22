@@ -160,7 +160,6 @@ npm run onboard
   - [ ] Read architecture overview
   - [ ] Understand contribution guidelines
   - [ ] Review code style guide
-  - [ ] Join Discord community
 
 - [ ] **Development Workflow**
 
@@ -225,13 +224,12 @@ npm run onboarding:achievements
 
 **Community Support:**
 
-- [Discord #onboarding](https://discord.gg/wrfcoin-onboarding) - Live chat support
 - [GitHub Discussions](https://github.com/wrfcoin/platform/discussions) - Q&A forum
 - [Troubleshooting Guides](../troubleshooting/README.md) - Common issue solutions
 
 **Mentorship Program:**
 
-- Request a mentor through Discord
+- Request a mentor by [opening an issue](https://github.com/wrfcoin/testnet-support/issues)
 - 1-on-1 onboarding sessions
 - Code review and feedback
 - Career guidance
@@ -340,8 +338,7 @@ Help us improve the onboarding experience:
 npm run onboard
 ```
 
-**Questions?** Join our [Discord community](https://discord.gg/wrfcoin-onboarding) for immediate
-help!
+**Questions?** Please [open an issue](https://github.com/wrfcoin/testnet-support/issues).
 
 ---
 

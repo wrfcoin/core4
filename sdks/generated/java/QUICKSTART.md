@@ -451,7 +451,6 @@ wrfcoin.max-connections=200
 - **Developer Portal**: [dev.wrfcoin.com](https://dev.wrfcoin.com)
 - **GitHub Issues**:
   [github.com/wrfcoin/java-sdk/issues](https://github.com/wrfcoin/java-sdk/issues)
-- **Discord Community**: [discord.gg/wrfcoin](https://discord.gg/wrfcoin)
 - **Email Support**: [developers@wrfcoin.com](mailto:developers@wrfcoin.com)
 
 ---

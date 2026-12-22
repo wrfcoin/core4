@@ -258,7 +258,6 @@ WRFCoin ecosystem.
 
 ### Community Support
 
-- [Discord Server](https://discord.gg/wrfcoin) - Real-time help
 - [Developer Forum](https://forum.wrfcoin.org) - Technical discussions
 - [GitHub Issues](https://github.com/wrfcoin/sdk) - Bug reports
 
@@ -266,7 +265,6 @@ WRFCoin ecosystem.
 
 - Email: developers@wrfcoin.org
 - Enterprise Support: Available for premium accounts
-- Office Hours: Tuesdays 2-4 PM UTC on Discord
 
 ## Contributing
 

@@ -330,7 +330,6 @@ services:
 
 ### Community Resources
 
-- **Discord**: Join the mining channel for real-time help
 - **Forum**: Post technical questions and share solutions
 - **GitHub**: Report bugs and contribute to development
 

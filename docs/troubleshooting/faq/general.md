@@ -210,7 +210,6 @@ WRFCoin uses a **dual licensing model**:
 
 **Community Support:**
 
-- Discord: [#general-help](https://discord.gg/wrfcoin)
 - GitHub: [Issues and Discussions](https://github.com/wrfcoin/platform)
 - Documentation: Comprehensive guides
 
@@ -301,9 +300,7 @@ curl http://api.wrfcoin.com/user/export \
 
 **Community:**
 
-- [Discord Server](https://discord.gg/wrfcoin)
 - [GitHub Discussions](https://github.com/wrfcoin/platform/discussions)
-- [Reddit Community](https://reddit.com/r/wrfcoin)
 
 **Professional:**
 
@@ -357,5 +354,5 @@ For detailed roadmap: [Development Roadmap](../../business_plan/07_development_r
 
 ---
 
-**Last Updated**: January 2025 **Need more help?** Join our
-[Discord community](https://discord.gg/wrfcoin) or check the [troubleshooting guides](../README.md).
+**Last Updated**: January 2025 **Need more help?** Check the
+[troubleshooting guides](../README.md) or [open an issue](https://github.com/wrfcoin/testnet-support/issues).

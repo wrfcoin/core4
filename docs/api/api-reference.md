@@ -548,6 +548,5 @@ curl -X POST \
 ## 📞 Support
 
 - **API Status**: [status.wrfcoin.org](https://status.wrfcoin.org)
-- **Developer Discord**: [discord.gg/wrfcoin-dev](https://discord.gg/wrfcoin-dev)
 - **GitHub Issues**: [github.com/wrfcoin/api](https://github.com/wrfcoin/api)
 - **Email Support**: [api-support@wrfcoin.org](mailto:api-support@wrfcoin.org)

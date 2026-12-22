@@ -351,7 +351,6 @@ Step 3: Transaction executes automatically when threshold met
    Emergency Contacts:
    - Security Team: security@wrfcoin.network
    - Emergency Hotline: +1-xxx-xxx-xxxx
-   - Telegram: @WRFCoinEmergency
    ```
 
 3. **Document the Incident**
@@ -579,12 +578,6 @@ Possible Causes:
 - Website: https://support.wrfcoin.network
 - Email: support@wrfcoin.network
 - Response Time: 24-48 hours
-
-**Community Support:**
-
-- Discord: https://discord.gg/wrfcoin
-- Telegram: https://t.me/wrfcoin
-- Reddit: https://reddit.com/r/wrfcoin
 
 **Emergency Support:**
 

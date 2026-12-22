@@ -363,7 +363,6 @@ Once setup is complete:
    ```
 
 3. **Get Help**:
-   - [Discord #troubleshooting](https://discord.gg/wrfcoin-troubleshooting)
    - [GitHub Issues](https://github.com/wrfcoin/platform/issues/new?template=setup_issue.md)
    - [System Recovery Guide](./emergency/system-recovery.md)
 

@@ -522,5 +522,4 @@ wrfcoin-cli validator earnings --period 7d
 ## Support
 
 - Documentation: https://docs.wrfcoin.network
-- Community: https://discord.gg/wrfcoin
 - Issues: https://github.com/wrfcoin/core/issues

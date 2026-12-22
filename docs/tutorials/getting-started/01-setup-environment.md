@@ -323,10 +323,8 @@ To interact with the blockchain, you'll need test tokens:
 
 - **Documentation**: https://docs.wrfcoin.com
 - **API Reference**: https://api-docs.wrfcoin.com
-- **Discord Community**: https://discord.gg/wrfcoin
 - **GitHub**: https://github.com/wrfcoin/core
 
 ---
 
-**Need Help?** Join our Discord community or open an issue on GitHub. The WRFCoin developer
-community is here to help! 🌱
+**Need Help?** Please [open an issue](https://github.com/wrfcoin/testnet-support/issues). 🌱
