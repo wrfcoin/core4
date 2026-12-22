@@ -25,14 +25,11 @@ Before you begin mining, ensure you have:
 
 #### Step 1: Install Wrfcoin Core
 
-```bash
-# Download the latest Wrfcoin Core
-wget https://releases.wrfcoin.network/latest/wrfcoin-core.tar.gz
+There is no packaged download. To run a node on Linux or macOS, use the join script. It builds the node from source:
 
-# Extract and install
-tar -xzf wrfcoin-core.tar.gz
-cd wrfcoin-core
-./install.sh
+```bash
+git clone https://github.com/wrfcoin/infra.git wrfcoin/infra
+bash wrfcoin/infra/testnet/join.sh
 ```
 
 #### Step 2: Configure Your Mining Node
