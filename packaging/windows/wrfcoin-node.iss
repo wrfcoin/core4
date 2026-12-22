@@ -93,7 +93,7 @@ Type: files; Name: "{app}\WRFCoin Node Status.url"
 
 [Tasks]
 Name: "startup"; Description: "Start the WRFCoin node when I sign in to Windows"; Flags: unchecked
-Name: "recovery"; Description: "Start the node again if it crashes (a background check every 5 minutes; also in the Start menu)"
+Name: "recovery"; Description: "Restart the node after a crash. This adds a background check, a Windows task that runs every 5 minutes. Turn it off at any time: Start menu, WRFCoin Node, Crash Recovery Off."
 
 [Icons]
 Name: "{group}\WRFCoin Node"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Start"; WorkingDir: "{app}"; IconFilename: "{app}\launch_api.exe"; Comment: "Start the WRFCoin sync node (chain 888) and open its status page"
@@ -113,9 +113,10 @@ Name: "{userstartup}\WRFCoin Node"; Filename: "{#Launcher}"; Parameters: "{#Laun
 [Run]
 ; Create %LOCALAPPDATA%\WRFCoin, lock it to this user and create the operator token.
 Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Setup -Quiet"; Flags: runhidden waituntilterminated; StatusMsg: "Preparing the node data folder..."
-; The checkbox above, as shown to the user. A silent setup shows none, so it changes no choice.
-Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action RecoveryTimer -Quiet"; Flags: runhidden waituntilterminated; Tasks: recovery; Check: not WizardSilent
-Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action RecoveryOff -Quiet"; Flags: runhidden waituntilterminated; Tasks: not recovery; Check: not WizardSilent
+; The checkbox above, if the user decided it: in the window, or with /TASKS on the command line. Any other
+; silent setup shows none, so it changes no choice.
+Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action RecoveryTimer -Quiet"; Flags: runhidden waituntilterminated; Tasks: recovery; Check: RecoveryDecided
+Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action RecoveryOff -Quiet"; Flags: runhidden waituntilterminated; Tasks: not recovery; Check: RecoveryDecided
 Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Start"; WorkingDir: "{app}"; Description: "Start the WRFCoin node now"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
@@ -132,6 +133,49 @@ Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action StopAddressTimer -
 Type: files; Name: "{app}\WRFCoin Node Status.url"
 
 [Code]
+var
+  RecoveryPreset: Boolean;
+
+function TasksOnCommandLine: Boolean;
+begin
+  Result := ExpandConstant('{param:TASKS|-}') <> '-';
+end;
+
+function RecoveryDecided: Boolean;
+begin
+  Result := (not WizardSilent) or TasksOnCommandLine;
+end;
+
+// Setup remembers this box from the last setup, but the Start menu may have changed the choice since. Show
+// what is chosen now (background.json, written by the launcher). No file: a first install, ticked.
+procedure PresetRecovery;
+var
+  Choices: AnsiString;
+  Text: String;
+begin
+  if not LoadStringFromFile(ExpandConstant('{localappdata}\WRFCoin\background.json'), Choices) then
+    WizardSelectTasks('recovery')
+  else
+  begin
+    Text := String(Choices);
+    StringChangeEx(Text, ' ', '', True);
+    if Pos('"recovery":true', Text) > 0 then
+      WizardSelectTasks('recovery')
+    else
+      WizardSelectTasks('!recovery');
+  end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  // Once, when the page first shows: going back and forth keeps what the user ticked.
+  if (CurPageID = wpSelectTasks) and not RecoveryPreset and not TasksOnCommandLine then
+  begin
+    RecoveryPreset := True;
+    PresetRecovery;
+  end;
+end;
+
 // Upgrading over a running node: stop it cleanly first, so its files can be
 // replaced without killing it mid-checkpoint. Setup continues only when its own
 // check answers that nothing of this install is running. An error, or any other

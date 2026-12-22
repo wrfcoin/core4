@@ -89,11 +89,24 @@ class Source(unittest.TestCase):
         self.assertLess(body.index("Enter-NodeLock"), body.index("Remove-BackgroundTask"))
 
     def test_only_a_shown_checkbox_or_the_start_menu_decides(self) -> None:
-        self.assertRegex(INSTALLER, r'Name: "recovery"; Description: "Start the node again if it crashes \(a background check every 5 minutes')
-        self.assertRegex(INSTALLER, r"-Action RecoveryTimer -Quiet\"[^\n]*Tasks: recovery; Check: not WizardSilent")
-        self.assertRegex(INSTALLER, r"-Action RecoveryOff -Quiet\"[^\n]*Tasks: not recovery; Check: not WizardSilent")
+        box = re.search(r'Name: "recovery"; Description: "([^"]*)"\n', INSTALLER).group(1)
+        for words in ("Restart the node after a crash", "background check", "every 5 minutes", "Turn it off", "Crash Recovery Off"):
+            self.assertIn(words, box)
+        self.assertRegex(INSTALLER, r"-Action RecoveryTimer -Quiet\"[^\n]*Tasks: recovery; Check: RecoveryDecided")
+        self.assertRegex(INSTALLER, r"-Action RecoveryOff -Quiet\"[^\n]*Tasks: not recovery; Check: RecoveryDecided")
+        self.assertIn("Result := (not WizardSilent) or TasksOnCommandLine;", INSTALLER)
         self.assertRegex(INSTALLER, r'Name: "\{group\}\\Crash Recovery On";[^\n]*-Action RecoveryTimer"')
         self.assertRegex(INSTALLER, r'Name: "\{group\}\\Crash Recovery Off";[^\n]*-Action RecoveryOff"')
+
+    def test_an_upgrade_shows_the_choice_made_since_the_last_setup(self) -> None:
+        # Setup's own memory of the box is older than a Start-menu click.
+        shown = INSTALLER[INSTALLER.index("procedure CurPageChanged"):INSTALLER.index("function RunPowerShell")]
+        self.assertIn("CurPageID = wpSelectTasks", shown)
+        self.assertIn("PresetRecovery;", shown)
+        body = INSTALLER[INSTALLER.index("procedure PresetRecovery"):INSTALLER.index("procedure CurPageChanged")]
+        self.assertIn(r"{localappdata}\WRFCoin\background.json", body)
+        self.assertRegex(body, r"if not LoadStringFromFile[^;]*then\s+WizardSelectTasks\('recovery'\)")
+        self.assertRegex(body, r"'\"recovery\":true', Text\) > 0 then\s+WizardSelectTasks\('recovery'\)\s+else\s+WizardSelectTasks\('!recovery'\)")
 
     def test_windows_smoke_exercises_a_real_crash(self) -> None:
         self.assertIn("-TaskName 'WRFCoin Background Check'", WORKFLOW)
@@ -275,6 +288,7 @@ function Task([string]$Name) {
 }
 Restore-BackgroundTask; Task 'nothing chosen'
 Set-BackgroundChoice 'recovery' $true; Task 'recovery on'
+$results['choices'] = [System.IO.File]::ReadAllText($BackgroundFile)
 Set-BackgroundChoice 'attester' $true; Task 'both on'
 Stop-BackgroundCheck | Out-Null; Task 'removed by setup'
 Restore-BackgroundTask; Task 'back at the next start'
@@ -388,6 +402,9 @@ class Behaviour(unittest.TestCase):
                 step = self.r[f"task: {name}"]
                 self.assertEqual((step["tasks"], step["ran"]), want)
         self.assertGreater(self.r["task: recovery on"]["last"], 0, "the page shows when it last ran")
+
+    def test_the_launcher_writes_what_setup_looks_for(self) -> None:
+        self.assertIn('"recovery":true', self.r["choices"].replace(" ", ""))
 
     def test_a_choice_made_during_a_pass_is_kept(self) -> None:
         self.assertEqual(self.r["off during a pass"], [False, True])
