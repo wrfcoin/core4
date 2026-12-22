@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 import yaml
 
-from check_launch_api_spec import check
-from launch_api_routes import parse_routes
+from check_launch_api_spec import (
+    check,
+    check_responses,
+    check_transfer_request,
+    check_uncovered,
+)
+from launch_api_routes import handler_role, parse_routes
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "docs/api/launch-api.openapi.yaml"
 ROUTES = ROOT / "native-chain/src/bin/launch_api/routes/mod.rs"
+UNCOVERED = ROOT / "docs/api/launch-api.uncovered.txt"
+RESPONSES = ROOT / "contract-fixtures/launch-api-responses.json"
 
 
 class LaunchApiSpecCheckTest(unittest.TestCase):
@@ -89,8 +97,105 @@ class LaunchApiSpecCheckTest(unittest.TestCase):
             "feature-gated operation not marked x-feature: privacy: POST /privacy/commitment/create",
             errors,
         )
-        document["paths"]["/privacy/commitment/create"]["post"]["x-feature"] = "privacy"
+        document["paths"]["/privacy/commitment/create"]["post"].update(
+            {"x-feature": "privacy", "x-role": "contributor", "security": [{"bearerAuth": []}]}
+        )
         self.assertEqual(check(self._write_spec(document), ROUTES), [])
+
+    def _write_responses(self, change) -> Path:
+        captured = json.loads(RESPONSES.read_text())
+        change({item["name"]: item for item in captured["responses"]}, captured["responses"])
+        temp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        json.dump(captured, temp)
+        temp.close()
+        self.addCleanup(Path(temp.name).unlink)
+        return Path(temp.name)
+
+    def test_captured_node_answers_match_the_spec(self):
+        self.assertEqual(check_responses(SPEC, RESPONSES), [])
+
+    def test_a_changed_node_answer_is_red(self):
+        def edit(name, apply):
+            return lambda by_name, _: apply(by_name[name]["body"])
+
+        cases = {
+            "account.data.nonce: required by the spec, not sent": edit("account", lambda b: b["data"].pop("nonce")),
+            "account.data.extra: sent by the node, missing from the spec": edit(
+                "account", lambda b: b["data"].update(extra=1)
+            ),
+            "account.data.nonce: the node sends int, the spec says string": edit(
+                "account", lambda b: b["data"].update(nonce=7)
+            ),
+            "blocks.data.blocks[0].height: null, but not nullable in the spec": edit(
+                "blocks", lambda b: b["data"]["blocks"][0].update(height=None)
+            ),
+            "account.data.balance: '1.5' does not match ^[0-9]+$": edit(
+                "account", lambda b: b["data"].update(balance="1.5")
+            ),
+            "transaction pending.data.status: 'lost' is not one of ['pending', 'included', 'unknown']": edit(
+                "transaction pending", lambda b: b["data"].update(status="lost")
+            ),
+            "transfer: no schema for status 201": lambda by_name, _: by_name["transfer"].update(status=201),
+            "x-kit operation without a captured success: getBlock": lambda by_name, items: items.remove(
+                by_name["block"]
+            ),
+            "account: method or role differs from the spec": lambda by_name, _: by_name["account"].update(role="public"),
+        }
+        for expected, change in cases.items():
+            with self.subTest(expected=expected):
+                self.assertIn(expected, check_responses(SPEC, self._write_responses(change)))
+
+    def test_role_and_security_follow_the_handler(self):
+        document = yaml.safe_load(SPEC.read_text())
+        operation = document["paths"]["/addresses/{address}"]["get"]
+        operation["x-role"] = "public"
+        self.assertIn(
+            "x-role is public, the handler enforces reader: GET /addresses/{address}",
+            check(self._write_spec(document), ROUTES),
+        )
+        operation["x-role"] = "reader"
+        del operation["security"]
+        self.assertIn(
+            "security disagrees with role reader: GET /addresses/{address}",
+            check(self._write_spec(document), ROUTES),
+        )
+
+    def test_role_reader_follows_a_helper_and_admits_what_it_cannot_read(self):
+        self.assertEqual(handler_role(ROUTES, "mining::mine_block"), "operator")
+        self.assertEqual(handler_role(ROUTES, "zk_handlers::list_circuits"), "reader")
+        self.assertEqual(handler_role(ROUTES, "chain::get_chain_blocks"), "public")
+        self.assertEqual(handler_role(ROUTES, "chain::no_such_handler"), "unread")
+        self.assertEqual(handler_role(ROUTES, "crate::websocket::ws_index"), "unread")
+
+    def test_every_route_is_in_the_spec_or_the_ledger(self):
+        self.assertEqual(check_uncovered(SPEC, ROUTES, UNCOVERED), [])
+        lines = UNCOVERED.read_text().splitlines()
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as handle:
+            handle.write("\n".join([*(line for line in lines if "/blocks/mine" not in line), "GET /gone public"]))
+        self.addCleanup(Path(handle.name).unlink)
+        name = Path(handle.name).name
+        self.assertEqual(
+            check_uncovered(SPEC, ROUTES, handle.name),
+            [
+                f"route neither in the spec nor in {name}: POST /blocks/mine operator",
+                f"stale line in {name}: GET /gone public",
+            ],
+        )
+
+    def test_resource_mounted_routes_are_seen(self):
+        routes = {(r["method"], r["path"]): r["handler"] for r in parse_routes(ROUTES)}
+        self.assertEqual(routes[("POST", "/accounts/security-key/actions")], "security_key::submit_security_key_action")
+        self.assertEqual(routes[("GET", "/node/bonds/{id}")], "node_bonds::inspect")
+
+    def test_transfer_request_fields_follow_the_handler(self):
+        handler = ROUTES.parent / "transactions.rs"
+        self.assertEqual(check_transfer_request(SPEC, handler), [])
+        document = yaml.safe_load(SPEC.read_text())
+        del document["components"]["schemas"]["LegacyTransactionSubmitRequest"]["properties"]["fee"]
+        self.assertEqual(
+            check_transfer_request(self._write_spec(document), handler),
+            ["transfer request field in only one of the node and the spec: fee"],
+        )
 
     @staticmethod
     def _validate_stake_status_contract(document: dict) -> list[str]:

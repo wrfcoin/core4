@@ -3,9 +3,20 @@ info:
   title: WRFCoin launch_api
   version: 0.1.0
   description: |
-    Checked first-tranche contract for the node API actually registered by
-    `native-chain/src/bin/launch_api/routes/mod.rs`. This document currently
-    checks paths and methods; response-schema conformance is not automated.
+    The node API actually registered by
+    `native-chain/src/bin/launch_api/routes/mod.rs`.
+
+    `scripts/check_launch_api_spec.py` checks, on every pull request:
+
+    - every operation here is a registered route, and every other registered
+      route is listed in `docs/api/launch-api.uncovered.txt`;
+    - `x-role` is the role the handler enforces, and `security` agrees with it;
+    - for operations marked `x-kit: true` (the ones the developer kits use),
+      answers captured from the real handlers
+      (`contract-fixtures/launch-api-responses.json`) match the schemas here.
+
+    Response schemas of the other operations are descriptive, not checked.
+    Amounts are base units as decimal strings; 1 WRF = 100000000 base units.
 servers:
   - url: http://localhost:8556
     description: Local launch_api node
@@ -13,35 +24,47 @@ tags:
   - name: Public
   - name: Reader
   - name: Contributor
+  - name: Operator
 paths:
   /health:
     get:
       tags: [Public]
+      x-role: public
       operationId: health
       responses:
         '200': {description: Process health}
   /readyz:
     get:
       tags: [Public]
+      x-role: public
       operationId: readiness
       responses:
         '200': {description: Node is ready}
         '503': {description: Node is not ready}
   /version:
     get:
-      tags: [Public]
+      tags: [Operator]
+      x-role: operator
+      security: [{bearerAuth: []}]
       operationId: version
       responses:
         '200': {description: Build version}
   /network/info:
     get:
       tags: [Public]
+      x-role: public
+      x-kit: true
       operationId: networkInfo
+      description: >-
+        Chain identity, height, sync state and the network fee of the next block. Not wrapped in the ok/data envelope.
       responses:
-        '200': {description: Chain identity and sync information}
+        '200':
+          description: OK
+          content: {application/json: {schema: {$ref: '#/components/schemas/NetworkInfo'}}}
   /network/producers:
     get:
       tags: [Reader]
+      x-role: reader
       security: [{bearerAuth: []}]
       operationId: listNetworkProducers
       description: >-
@@ -57,6 +80,7 @@ paths:
   /node/bonds:
     get:
       tags: [Reader]
+      x-role: reader
       security: [{bearerAuth: []}]
       operationId: listNodeBonds
       description: >-
@@ -73,51 +97,86 @@ paths:
         '503': {description: Node bond state unavailable}
   /chain/blocks:
     get:
-      tags: [Reader]
-      security: [{bearerAuth: []}]
+      tags: [Public]
+      x-role: public
+      x-kit: true
       operationId: listBlocks
+      description: >-
+        The newest blocks, oldest first.
+      parameters:
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 100, default: 20}, description: Clamped to 1..100}
       responses:
-        '200': {description: Bounded block list}
+        '200':
+          description: OK
+          content: {application/json: {schema: {$ref: '#/components/schemas/BlockListEnvelope'}}}
   /chain/block/{height}:
     get:
-      tags: [Reader]
-      security: [{bearerAuth: []}]
+      tags: [Public]
+      x-role: public
+      x-kit: true
       operationId: getBlock
+      description: >-
+        One block by height.
       parameters:
         - {$ref: '#/components/parameters/Height'}
       responses:
-        '200': {description: Canonical block}
-        '404': {description: Block not found}
+        '200':
+          description: OK
+          content: {application/json: {schema: {$ref: '#/components/schemas/BlockEnvelope'}}}
+        '404':
+          description: Block not found
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
   /addresses/{address}:
     get:
       tags: [Reader]
+      x-role: reader
+      x-kit: true
       security: [{bearerAuth: []}]
       operationId: getAddress
+      description: >-
+        Account balance and the exact nonce the next transfer must carry.
       parameters:
         - {$ref: '#/components/parameters/Address'}
       responses:
         '200':
-          description: Canonical account snapshot, including its replay nonce
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/AccountEnvelope'}
+          description: OK
+          content: {application/json: {schema: {$ref: '#/components/schemas/AccountEnvelope'}}}
+        '404':
+          description: The chain has no account for this address
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
   /transactions/submit:
     post:
       tags: [Contributor]
+      x-role: contributor
+      x-kit: true
       security: [{bearerAuth: []}]
       operationId: submitTransaction
-      description: Transparent transfers fail closed unless the client supplies the signed authorization fields.
+      description: >-
+        Submit a transfer the sender signed locally. auth_signature is ed25519 over
+        "wrfcoin_transparent_transfer_auth_v2" || str(chain_id) || str(network_id) || str(from)
+        || str(to) || u64le(amount) || u64le(nonce), where str is u32le(byte length) || UTF-8.
+        nonce must equal the account's current nonce. transparent_opt_out must be true.
+        Vector: contract-fixtures/transparent-transfer-auth-vector-777.json.
       requestBody:
         required: true
         content:
           application/json:
             schema: {$ref: '#/components/schemas/LegacyTransactionSubmitRequest'}
       responses:
-        '202': {description: Transaction admitted}
-        '400': {description: Invalid or unsigned request}
+        '202':
+          description: In this node's mempool. Not yet in a block.
+          content: {application/json: {schema: {$ref: '#/components/schemas/TransferAcceptedEnvelope'}}}
+        '400':
+          description: Refused; error.code says why
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
+        '401': {description: No bearer token}
+        '403': {description: Token unknown or below Contributor}
+        '422': {description: Missing or malformed nonce}
+        '429': {description: Rate limited}
   /transactions/station/registrations:
     post:
-      tags: [Contributor]
+      tags: [Operator]
+      x-role: operator
       security: [{bearerAuth: []}]
       operationId: submitStationRegistrations
       requestBody:
@@ -130,20 +189,25 @@ paths:
   /transactions/station/registrations/{station_id}:
     get:
       tags: [Reader]
+      x-role: reader
+      x-kit: true
       security: [{bearerAuth: []}]
       operationId: getStationRegistration
+      description: >-
+        Who owns a station and whether it is active. Not wrapped in the ok/data envelope. elevation_meters is null for every caller except the node operator.
       parameters:
         - {$ref: '#/components/parameters/StationId'}
       responses:
         '200':
-          description: Canonical station payout binding
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/StationRegistration'}
-        '404': {description: Station not registered}
+          description: OK
+          content: {application/json: {schema: {$ref: '#/components/schemas/StationRegistration'}}}
+        '404':
+          description: Station not registered
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
   /transactions/contribution/commit:
     post:
       tags: [Contributor]
+      x-role: contributor
       security: [{bearerAuth: []}]
       operationId: submitContributionCommit
       requestBody:
@@ -156,6 +220,7 @@ paths:
   /transactions/contribution/reveal:
     post:
       tags: [Contributor]
+      x-role: contributor
       security: [{bearerAuth: []}]
       operationId: submitContributionReveal
       requestBody:
@@ -167,28 +232,42 @@ paths:
         '201': {description: Reveal admitted}
   /transactions/commit/{commit_id}/status:
     get:
-      tags: [Reader]
-      security: [{bearerAuth: []}]
+      tags: [Public]
+      x-role: public
+      x-kit: true
       operationId: getCommitStatus
+      description: >-
+        Progress of one observation or forecast commit. Not wrapped in the ok/data envelope.
       parameters:
         - {$ref: '#/components/parameters/CommitId'}
       responses:
-        '200': {description: Commit and reward status}
-        '404': {description: Commit not found}
+        '200':
+          description: OK
+          content: {application/json: {schema: {$ref: '#/components/schemas/ContributionStatus'}}}
+        '404':
+          description: Commit not found; the body is a ContributionStatus with status not_found
+          content: {application/json: {schema: {$ref: '#/components/schemas/ContributionStatus'}}}
   /transactions/contributions/status:
     get:
       tags: [Reader]
+      x-role: reader
+      x-kit: true
       security: [{bearerAuth: []}]
       operationId: listContributionStatuses
+      description: >-
+        Commits the node still tracks, newest first. Not wrapped in the ok/data envelope.
       parameters:
-        - {name: limit, in: query, schema: {type: integer, minimum: 1}}
-        - {name: offset, in: query, schema: {type: integer, minimum: 0}}
-        - {name: status, in: query, schema: {type: string}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1}}
+        - {name: offset, in: query, required: false, schema: {type: integer, minimum: 0}}
+        - {name: status, in: query, required: false, schema: {type: string}}
       responses:
-        '200': {description: Bounded contribution status list}
+        '200':
+          description: OK
+          content: {application/json: {schema: {$ref: '#/components/schemas/ContributionStatusList'}}}
   /transactions/oracle/status:
     get:
       tags: [Reader]
+      x-role: reader
       security: [{bearerAuth: []}]
       operationId: oracleStatus
       responses:
@@ -200,6 +279,7 @@ paths:
   /transactions/stake/{address}:
     get:
       tags: [Reader]
+      x-role: reader
       security: [{bearerAuth: []}]
       operationId: stakeStatus
       parameters:
@@ -210,13 +290,94 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/StakeStatus'}
+  /transactions/{tx_id}/status:
+    get:
+      tags: [Reader]
+      x-role: reader
+      x-kit: true
+      security: [{bearerAuth: []}]
+      operationId: getTransactionStatus
+      description: >-
+        pending, included or unknown, within the blocks the node keeps in memory. unknown is not proof that a transaction failed.
+      parameters:
+        - {$ref: '#/components/parameters/TxId'}
+      responses:
+        '200':
+          description: OK
+          content: {application/json: {schema: {$ref: '#/components/schemas/TransactionStatusEnvelope'}}}
+  /transactions/contributions/{station_id}/observations:
+    get:
+      tags: [Reader]
+      x-role: reader
+      x-kit: true
+      security: [{bearerAuth: []}]
+      operationId: listStationObservations
+      description: >-
+        One station's published observations, oldest first. Continue with after=next_after and offset=next_offset while has_more.
+      parameters:
+        - {$ref: '#/components/parameters/StationId'}
+        - {name: after, in: query, required: false, schema: {type: integer, minimum: 0}}
+        - {name: offset, in: query, required: false, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+      responses:
+        '200':
+          description: OK
+          content: {application/json: {schema: {$ref: '#/components/schemas/ObservationListEnvelope'}}}
+  /forecast/late-score:
+    get:
+      tags: [Public]
+      x-role: public
+      x-kit: true
+      operationId: forecastStatus
+      description: >-
+        Whether forecast scoring is in force, its oracle set, limits and counts.
+      responses:
+        '200':
+          description: OK
+          content: {application/json: {schema: {$ref: '#/components/schemas/ForecastStatusEnvelope'}}}
+  /forecast/late-score/buckets/{id}:
+    get:
+      tags: [Public]
+      x-role: public
+      x-kit: true
+      operationId: getForecastBucket
+      description: >-
+        The forecasts competing for one station, variable, lead and hour.
+      parameters:
+        - {$ref: '#/components/parameters/BucketId'}
+      responses:
+        '200':
+          description: OK
+          content: {application/json: {schema: {$ref: '#/components/schemas/ForecastBucketEnvelope'}}}
+        '404':
+          description: No open bucket with this id
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
+  /forecast/late-score/records/{commit_id}:
+    get:
+      tags: [Public]
+      x-role: public
+      x-kit: true
+      operationId: getForecastRecord
+      description: >-
+        One recorded forecast and its bucket.
+      parameters:
+        - {$ref: '#/components/parameters/CommitId'}
+      responses:
+        '200':
+          description: OK
+          content: {application/json: {schema: {$ref: '#/components/schemas/ForecastRecordEnvelope'}}}
+        '404':
+          description: No recorded forecast with this commit id
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
-      bearerFormat: JWT
-      description: Tokens carry the Reader, Contributor, or Operator role required by each handler.
+      description: >-
+        A token the node's operator set in WRFCOIN_READER_TOKEN, WRFCOIN_CONTRIBUTOR_TOKEN
+        or WRFCOIN_OPERATOR_TOKEN. It is opaque, not a JWT. Contributor includes Reader;
+        Operator includes both. x-role names the weakest role an operation accepts.
   parameters:
     Height:
       name: height
@@ -238,18 +399,35 @@ components:
       in: path
       required: true
       schema: {type: string}
+    TxId:
+      name: tx_id
+      in: path
+      required: true
+      schema: {type: string, pattern: '^(0x)?[0-9a-fA-F]{64}$'}
+    BucketId:
+      name: id
+      in: path
+      required: true
+      schema: {type: string}
   schemas:
     LegacyTransactionSubmitRequest:
       type: object
+      required: [from, to, amount, nonce, transparent_opt_out]
       properties:
-        from: {type: string}
-        to: {type: string}
-        amount: {type: integer, format: int64, minimum: 1}
-        transparent_opt_out: {type: boolean, default: false}
+        from: {type: string, pattern: '^0x[0-9a-f]{40}$', description: The exact string that was signed}
+        to: {type: string, pattern: '^0x[0-9a-f]{40}$', description: The exact string that was signed}
+        amount: {type: integer, format: int64, minimum: 1, description: Base units}
+        nonce: {type: string, pattern: '^[0-9]+$'}
+        transparent_opt_out: {type: boolean, description: Must be true}
         transparent_opt_out_reason: {type: string}
         auth_pubkey: {type: string, pattern: '^[0-9a-fA-F]{64}$'}
         auth_signature: {type: string, pattern: '^[0-9a-fA-F]{128}$'}
-        nonce: {type: string, pattern: '^[0-9]+$'}
+        fee: {type: integer, format: int64, minimum: 0, description: The network fee the sender was shown. Refused with FEE_BELOW_MINIMUM if the chain now charges more.}
+        passkey_auth: {type: object, description: Alternative to the ed25519 fields}
+        session_key_auth: {type: object, description: Alternative to the ed25519 fields}
+        tagged_key_auth: {type: object, description: Post-quantum alternative to the ed25519 fields}
+        security_key_auth: {type: object, description: Also required when the account has a security-key policy}
+        sponsorship: {type: object, description: A sponsor's signed promise to pay the fee}
     StationRegistrationSubmitRequest:
       type: object
       required: [chain_id, network_id, transactions]
@@ -281,33 +459,349 @@ components:
         storage_provider: {type: string, nullable: true}
         compute_receipt: {type: object, nullable: true}
         provenance: {type: object, nullable: true}
+    Meta:
+      type: object
+      required: [request_id, timestamp, api_version]
+      properties:
+        request_id: {type: string}
+        timestamp: {type: string}
+        api_version: {type: string}
+    ErrorEnvelope:
+      type: object
+      required: [ok, data, error, meta]
+      properties:
+        ok: {type: boolean}
+        data: {type: object, nullable: true}
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: {type: string}
+            message: {type: string}
+            correlation_id: {type: string}
+        meta: {$ref: '#/components/schemas/Meta'}
+    NetworkInfo:
+      type: object
+      required: [network_id, chain_id, genesis_hash, chain_height, sync_status, peer_count, local_peer_id, node_version, node_build, disclaimer_url, transfer_fee]
+      properties:
+        network_id: {type: string}
+        chain_id: {type: string}
+        genesis_hash: {type: string, description: '0x-prefixed hex, or unknown while the node has not resolved it'}
+        chain_height: {type: integer, format: int64}
+        sync_status: {type: string}
+        peer_count: {type: integer, format: int64}
+        local_peer_id: {type: string, nullable: true}
+        node_version: {type: string}
+        node_build: {type: string, nullable: true}
+        disclaimer_url: {type: string}
+        transfer_fee: {$ref: '#/components/schemas/TransferFee'}
+        weather_work: {type: object, additionalProperties: true}
+        supply_base_units: {type: object, additionalProperties: true}
+    TransferFee:
+      type: object
+      required: [feature, active, scheduled, next_height, base_units, wrf, burned, sponsorable]
+      properties:
+        feature: {type: string}
+        active: {type: boolean}
+        scheduled: {type: boolean}
+        next_height: {type: integer, format: int64}
+        base_units: {type: string, pattern: '^[0-9]+$'}
+        wrf: {type: string}
+        burned: {type: boolean}
+        sponsorable: {type: boolean}
+    BlockSummary:
+      type: object
+      required: [height, timestamp, hash, prev_block_hash, tx_count]
+      properties:
+        height: {type: integer, format: int64}
+        timestamp: {type: string}
+        hash: {type: string}
+        prev_block_hash: {type: string}
+        tx_count: {type: integer, format: int64}
+    BlockList:
+      type: object
+      required: [blocks, chain_height, returned]
+      properties:
+        blocks: {type: array, items: {$ref: '#/components/schemas/BlockSummary'}}
+        chain_height: {type: integer, format: int64}
+        returned: {type: integer, format: int64}
+    BlockListEnvelope:
+      type: object
+      required: [ok, data, error, meta]
+      properties:
+        ok: {type: boolean}
+        data: {$ref: '#/components/schemas/BlockList'}
+        error: {type: object, nullable: true}
+        meta: {$ref: '#/components/schemas/Meta'}
+    Block:
+      type: object
+      required: [height, timestamp, hash, prev_block_hash, tx_count, difficulty, version, nonce, metadata, producer_pubkey, producer_sig, transactions]
+      properties:
+        height: {type: integer, format: int64}
+        timestamp: {type: string}
+        hash: {type: string}
+        prev_block_hash: {type: string}
+        tx_count: {type: integer, format: int64}
+        difficulty: {type: integer, format: int64}
+        version: {type: integer, format: int64}
+        nonce: {type: integer, format: int64}
+        metadata: {type: object, additionalProperties: true}
+        producer_pubkey: {type: array, items: {type: integer, minimum: 0, maximum: 255}, description: 32 bytes; all zero for an unsigned block}
+        producer_sig: {type: array, items: {type: integer, minimum: 0, maximum: 255}, description: '64 bytes, or empty for an unsigned block'}
+        transactions: {type: array, items: {$ref: '#/components/schemas/BlockTransaction'}}
+    BlockEnvelope:
+      type: object
+      required: [ok, data, error, meta]
+      properties:
+        ok: {type: boolean}
+        data: {$ref: '#/components/schemas/Block'}
+        error: {type: object, nullable: true}
+        meta: {$ref: '#/components/schemas/Meta'}
+    BlockTransaction:
+      type: object
+      required: [type, sender]
+      properties:
+        type: {type: string}
+        sender: {type: string}
+        payload: {type: object, additionalProperties: true}
+        payload_error: {type: string}
+    Account:
+      type: object
+      required: [address, balance, nonce, stake_required, stake_locked, spendable_balance, earned_balance_total, contribution_rewards]
+      properties:
+        address: {type: string}
+        balance: {type: string, pattern: '^[0-9]+$'}
+        nonce: {type: string, pattern: '^[0-9]+$'}
+        stake_required: {type: string, pattern: '^[0-9]+$'}
+        stake_locked: {type: string, pattern: '^[0-9]+$'}
+        spendable_balance: {type: string, pattern: '^[0-9]+$'}
+        earned_balance_total: {type: string, pattern: '^[0-9]+$'}
+        contribution_rewards: {$ref: '#/components/schemas/ContributionRewards'}
     AccountEnvelope:
       type: object
+      required: [ok, data, error, meta]
       properties:
-        success: {type: boolean}
-        data:
-          type: object
-          required: [address, balance, nonce, stake_required, stake_locked, spendable_balance, earned_balance_total]
-          properties:
-            address: {type: string}
-            balance: {type: string}
-            nonce: {type: string}
-            stake_required: {type: string}
-            stake_locked: {type: string}
-            spendable_balance: {type: string}
-            earned_balance_total: {type: string}
-            contribution_rewards: {type: object}
+        ok: {type: boolean}
+        data: {$ref: '#/components/schemas/Account'}
+        error: {type: object, nullable: true}
+        meta: {$ref: '#/components/schemas/Meta'}
+    ContributionRewards:
+      type: object
+      required: [real_paid, real_pending, synthetic_paid, unclassified_paid, real_decision_count, synthetic_decision_count, unclassified_decision_count]
+      properties:
+        real_paid: {type: string, pattern: '^[0-9]+$'}
+        real_pending: {type: string, pattern: '^[0-9]+$'}
+        synthetic_paid: {type: string, pattern: '^[0-9]+$'}
+        unclassified_paid: {type: string, pattern: '^[0-9]+$'}
+        real_decision_count: {type: integer, format: int64}
+        synthetic_decision_count: {type: integer, format: int64}
+        unclassified_decision_count: {type: integer, format: int64}
     StationRegistration:
       type: object
-      required: [station_id, owner_address, provenance_class, is_active, observed_at_height, settled_height, state_root_hex]
+      required: [station_id, owner_address, provenance_class, is_active, elevation_meters, observed_at_height, settled_height, state_root_hex]
       properties:
         station_id: {type: string}
         owner_address: {type: string}
         provenance_class: {type: string}
         is_active: {type: boolean}
+        elevation_meters: {type: number, nullable: true}
         observed_at_height: {type: integer, format: int64}
         settled_height: {type: integer, format: int64}
         state_root_hex: {type: string}
+    Observation:
+      type: object
+      required: [commit_id, station_id, height, observed_at, values, provenance_class, attestation]
+      properties:
+        commit_id: {type: string}
+        station_id: {type: string}
+        height: {type: integer, format: int64}
+        observed_at: {type: integer, format: int64}
+        values: {$ref: '#/components/schemas/ObservationValues'}
+        provenance_class: {type: string, nullable: true}
+        attestation: {type: object, nullable: true, additionalProperties: true}
+    ObservationValues:
+      type: object
+      required: [temperature_c, humidity_percent, pressure_hpa, wind_speed_ms, precipitation_mm, dewpoint_c]
+      properties:
+        temperature_c: {type: number, nullable: true}
+        humidity_percent: {type: number, nullable: true}
+        pressure_hpa: {type: number, nullable: true}
+        wind_speed_ms: {type: number, nullable: true}
+        precipitation_mm: {type: number, nullable: true}
+        dewpoint_c: {type: number, nullable: true}
+    ObservationList:
+      type: object
+      required: [items, limit, next_after, next_offset, has_more, chain_height, state_tip, scanned_transactions]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/Observation'}}
+        limit: {type: integer, format: int64}
+        next_after: {type: integer, format: int64}
+        next_offset: {type: integer, format: int64}
+        has_more: {type: boolean}
+        chain_height: {type: integer, format: int64}
+        state_tip: {type: string}
+        scanned_transactions: {type: integer, format: int64}
+    ObservationListEnvelope:
+      type: object
+      required: [ok, data, error, meta]
+      properties:
+        ok: {type: boolean}
+        data: {$ref: '#/components/schemas/ObservationList'}
+        error: {type: object, nullable: true}
+        meta: {$ref: '#/components/schemas/Meta'}
+    ContributionStatus:
+      type: object
+      required: [commit_id, station_id, contribution_type, committed_at, commit_expires_at, reveal_expires_at, revealed_at, provenance_class, reward_amount, reward_finalized, reward_status, approvals, rejections, has_quorum, oracle_quorum, status]
+      properties:
+        commit_id: {type: string}
+        station_id: {type: string, nullable: true}
+        contribution_type: {type: string, nullable: true}
+        committed_at: {type: integer, format: int64, nullable: true}
+        commit_expires_at: {type: integer, format: int64, nullable: true}
+        reveal_expires_at: {type: integer, format: int64, nullable: true}
+        revealed_at: {type: integer, format: int64, nullable: true}
+        compute_receipt: {type: object, additionalProperties: true}
+        provenance_class: {type: string, nullable: true}
+        reward_amount: {type: string, pattern: '^[0-9]+$', nullable: true}
+        reward_finalized: {type: boolean}
+        reward_status: {type: string}
+        approvals: {type: integer, format: int64}
+        rejections: {type: integer, format: int64}
+        has_quorum: {type: boolean}
+        oracle_quorum: {type: integer, format: int64}
+        status: {type: string}
+    ContributionStatusList:
+      type: object
+      required: [total, offset, limit, items]
+      properties:
+        total: {type: integer, format: int64}
+        offset: {type: integer, format: int64}
+        limit: {type: integer, format: int64}
+        items: {type: array, items: {$ref: '#/components/schemas/ContributionStatus'}}
+    ForecastStatus:
+      type: object
+      required: [in_force_next_height, observed_at_height, chain_id, network_id, oracle_set, oracle_quorum, pending_forecasts, records, open_buckets, limits]
+      properties:
+        in_force_next_height: {type: boolean}
+        observed_at_height: {type: integer, format: int64}
+        chain_id: {type: string}
+        network_id: {type: string}
+        oracle_set: {type: array, items: {type: string}}
+        oracle_quorum: {type: integer, format: int64}
+        pending_forecasts: {type: integer, format: int64}
+        records: {type: integer, format: int64}
+        open_buckets: {type: integer, format: int64}
+        limits: {type: object, additionalProperties: true}
+    ForecastStatusEnvelope:
+      type: object
+      required: [ok, data, error, meta]
+      properties:
+        ok: {type: boolean}
+        data: {$ref: '#/components/schemas/ForecastStatus'}
+        error: {type: object, nullable: true}
+        meta: {$ref: '#/components/schemas/Meta'}
+    ForecastRecord:
+      type: object
+      required: [forecaster, station_id, variable, value, lead_hours, commit_height, commit_time, target, reveal_height, skill]
+      properties:
+        forecaster: {type: array, items: {type: integer, minimum: 0, maximum: 255}, description: The 20 address bytes}
+        station_id: {type: string}
+        variable: {type: string}
+        value: {type: integer, format: int64, description: 0.01 degree C for temperature_c; Pa for pressure}
+        lead_hours: {type: integer, format: int64}
+        commit_height: {type: integer, format: int64}
+        commit_time: {type: integer, format: int64}
+        target: {type: integer, format: int64}
+        reveal_height: {type: integer, format: int64}
+        skill: {type: integer, format: int64, nullable: true, description: Millionths; null until scored}
+    ForecastBucketEntry:
+      type: object
+      required: [commit_id, record]
+      properties:
+        commit_id: {type: string}
+        record: {$ref: '#/components/schemas/ForecastRecord'}
+    ForecastBucket:
+      type: object
+      required: [observed_at_height, bucket_id, station_id, variable, lead_hours, hour, closes_at, observations, forecasts]
+      properties:
+        observed_at_height: {type: integer, format: int64}
+        bucket_id: {type: string}
+        station_id: {type: string}
+        variable: {type: string}
+        lead_hours: {type: integer, format: int64}
+        hour: {type: integer, format: int64}
+        closes_at: {type: integer, format: int64}
+        observations: {type: object, additionalProperties: true}
+        forecasts: {type: array, items: {$ref: '#/components/schemas/ForecastBucketEntry'}}
+    ForecastBucketEnvelope:
+      type: object
+      required: [ok, data, error, meta]
+      properties:
+        ok: {type: boolean}
+        data: {$ref: '#/components/schemas/ForecastBucket'}
+        error: {type: object, nullable: true}
+        meta: {$ref: '#/components/schemas/Meta'}
+    ForecastRecordView:
+      type: object
+      required: [observed_at_height, commit_id, bucket_id, scored, record]
+      properties:
+        observed_at_height: {type: integer, format: int64}
+        commit_id: {type: string}
+        bucket_id: {type: string, nullable: true}
+        scored: {type: boolean}
+        record: {$ref: '#/components/schemas/ForecastRecord'}
+    ForecastRecordEnvelope:
+      type: object
+      required: [ok, data, error, meta]
+      properties:
+        ok: {type: boolean}
+        data: {$ref: '#/components/schemas/ForecastRecordView'}
+        error: {type: object, nullable: true}
+        meta: {$ref: '#/components/schemas/Meta'}
+    TransferAccepted:
+      type: object
+      required: [accepted, tx_id, tx_type, from, to, amount, privacy_mode, transparent_opt_out, sponsored, fee, fee_burned, fee_paid_by, default_privacy_mode, transparent_mode_note]
+      properties:
+        accepted: {type: boolean}
+        tx_id: {type: string}
+        tx_type: {type: string}
+        from: {type: string}
+        to: {type: string}
+        amount: {type: string, pattern: '^[0-9]+$'}
+        privacy_mode: {type: string}
+        transparent_opt_out: {type: boolean}
+        sponsored: {type: boolean}
+        fee: {type: string, pattern: '^[0-9]+$'}
+        fee_burned: {type: boolean}
+        fee_paid_by: {type: string, nullable: true}
+        default_privacy_mode: {type: string}
+        transparent_mode_note: {type: string}
+    TransferAcceptedEnvelope:
+      type: object
+      required: [ok, data, error, meta]
+      properties:
+        ok: {type: boolean}
+        data: {$ref: '#/components/schemas/TransferAccepted'}
+        error: {type: object, nullable: true}
+        meta: {$ref: '#/components/schemas/Meta'}
+    TransactionStatus:
+      type: object
+      required: [tx_id, status, window_limited]
+      properties:
+        tx_id: {type: string}
+        status: {type: string, enum: [pending, included, unknown]}
+        window_limited: {type: boolean}
+        tx_type: {type: string}
+        block_height: {type: integer, format: int64}
+        block_evidence: {type: object, nullable: true, additionalProperties: true}
+    TransactionStatusEnvelope:
+      type: object
+      required: [ok, data, error, meta]
+      properties:
+        ok: {type: boolean}
+        data: {$ref: '#/components/schemas/TransactionStatus'}
+        error: {type: object, nullable: true}
+        meta: {$ref: '#/components/schemas/Meta'}
     OracleStatus:
       type: object
       required: [oracle_set, oracle_quorum, tracked_commit_count, commits_with_quorum, commits_pending_quorum]
