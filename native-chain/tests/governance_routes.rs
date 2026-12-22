@@ -775,6 +775,64 @@ async fn get_treasury_uses_production_route() {
 }
 
 #[actix_web::test]
+async fn get_treasury_redacts_unrepresentable_history_totals() {
+    for kind in ["deposit", "withdraw"] {
+        let state = test_state(None);
+        {
+            let mut blockchain = state.blockchain.write().await;
+            blockchain.state.governance.treasury_transactions = vec![TreasuryTransactionRecord {
+                tx_type: kind.into(),
+                amount: u64::MAX,
+                address: "fixture".into(),
+                block_height: 1,
+                memo: None,
+                proposal_id: None,
+            }];
+        }
+        let app = test::init_service(test_app(state.clone())).await;
+        let request = || {
+            test::TestRequest::get()
+                .uri("/governance/treasury")
+                .to_request()
+        };
+        let ok = test::call_service(&app, request()).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body: serde_json::Value = test::read_body_json(ok).await;
+        let data: TreasurySummaryResponse = envelope_data(&body).unwrap();
+        let total = if kind == "deposit" {
+            data.total_deposits
+        } else {
+            data.total_withdrawals
+        };
+        assert_eq!(total, u64::MAX.to_string());
+
+        {
+            let mut blockchain = state.blockchain.write().await;
+            let history = &mut blockchain.state.governance.treasury_transactions;
+            let mut next = history[0].clone();
+            next.amount = 1;
+            history.push(next);
+        }
+        let refused = test::call_service(&app, request()).await;
+        assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let correlation_id = refused
+            .headers()
+            .get("X-Correlation-Id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let body: serde_json::Value = test::read_body_json(refused).await;
+        assert_eq!(body["error"]["code"], "INTERNAL_SERVER_ERROR");
+        assert_eq!(
+            body["error"]["message"],
+            "The node encountered an internal error"
+        );
+        assert_eq!(body["error"]["correlation_id"], correlation_id);
+    }
+}
+
+#[actix_web::test]
 async fn get_treasury_transactions_uses_production_route() {
     let state = test_state(None);
     seed_treasury(&state).await;

@@ -672,6 +672,26 @@ pub fn build_trust_weight_parameter_preview(
     })
 }
 
+/// Arithmetic failures in the legacy governance helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum GovernanceArithmeticError {
+    /// The sum of all recorded voting power does not fit in `u64`.
+    #[error("total proposal voting power exceeds the supported range")]
+    TotalVotingPowerOverflow,
+    /// The voting power for an individual ballot choice does not fit in `u64`.
+    #[error("proposal vote tally exceeds the supported range")]
+    VoteTallyOverflow,
+    /// The supplied voting period cannot be represented as a duration.
+    #[error("voting period is outside the supported duration range")]
+    VotingPeriodOutOfRange,
+    /// The voting deadline cannot be represented as a UTC timestamp.
+    #[error("proposal deadline is outside the supported timestamp range")]
+    ProposalDeadlineOutOfRange,
+    /// The delay would put execution past the representable block height.
+    #[error("delayed implementation height exceeds the supported range")]
+    ImplementationHeightOverflow,
+}
+
 /// Governance parameters
 #[derive(Debug, Clone)]
 pub struct GovernanceParams {
@@ -762,18 +782,22 @@ impl Governance {
             return Err(anyhow::anyhow!("Deposit too small"));
         }
 
-        // Create the proposal
-        let proposal_id = uuid::Uuid::new_v4().to_string();
-        let now = current_time;
-        let end_time = now + chrono::Duration::seconds(voting_period as i64);
+        let period = i64::try_from(voting_period)
+            .ok()
+            .and_then(chrono::Duration::try_seconds)
+            .ok_or(GovernanceArithmeticError::VotingPeriodOutOfRange)?;
+        let end_time = current_time
+            .checked_add_signed(period)
+            .ok_or(GovernanceArithmeticError::ProposalDeadlineOutOfRange)?;
 
+        let proposal_id = uuid::Uuid::new_v4().to_string();
         let proposal = Proposal::new(
             proposal_id.clone(),
             proposer,
             title,
             description,
             proposal_type,
-            now,
+            current_time,
             end_time,
             deposit,
         );
@@ -877,23 +901,20 @@ impl Governance {
         }
 
         // Calculate results
-        let total_votes = proposal.total_votes();
-        let approval_percentage = proposal.approval_percentage();
+        let total_votes = proposal.total_votes()?;
+        let approval_percentage = proposal.approval_percentage()?;
 
-        // Check quorum
-        let quorum_percentage = if self.total_voting_power.value == 0 || total_votes.value == 0 {
-            0
-        } else {
-            (total_votes.value * 100) / self.total_voting_power.value
-        };
-        if quorum_percentage < self.params.min_quorum as u64 {
+        let quorum_percentage = (u128::from(total_votes.value) * 100)
+            .checked_div(u128::from(self.total_voting_power.value))
+            .unwrap_or(0);
+        if quorum_percentage < u128::from(self.params.min_quorum) {
             proposal.status = ProposalStatus::Failed;
             info!("Proposal {} failed due to lack of quorum", proposal_id);
             return Ok(proposal.status.clone());
         }
 
         // Check approval
-        if approval_percentage < self.params.min_approval as u64 {
+        if approval_percentage < u64::from(self.params.min_approval) {
             proposal.status = ProposalStatus::Rejected;
             info!(
                 "Proposal {} rejected due to insufficient approval",
@@ -1260,6 +1281,100 @@ mod tests {
         assert!(
             gov.finalize_proposal(&proposal_id, still_active).await.is_err(),
             "finalize before end_time must fail"
+        );
+    }
+
+    async fn create_fixture_proposal(
+        gov: &mut Governance,
+        period: u64,
+        now: DateTime<Utc>,
+    ) -> Result<String> {
+        gov.create_proposal(
+            "proposer".into(),
+            "Test".into(),
+            "Voting arithmetic".into(),
+            ProposalType::Text {
+                content: "signal".into(),
+            },
+            period,
+            gov.params.min_deposit,
+            now,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn proposal_rejects_voting_period_above_signed_range() {
+        let mut gov = init_governance();
+        gov.params.max_voting_period = u64::MAX;
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let error = create_fixture_proposal(&mut gov, u64::MAX, now)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<GovernanceArithmeticError>(),
+            Some(&GovernanceArithmeticError::VotingPeriodOutOfRange)
+        );
+        assert!(gov.list_proposals().is_empty());
+    }
+
+    #[tokio::test]
+    async fn proposal_rejects_voting_period_above_chrono_range() {
+        let mut gov = init_governance();
+        let period = i64::MAX as u64;
+        gov.params.max_voting_period = period;
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let error = create_fixture_proposal(&mut gov, period, now)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<GovernanceArithmeticError>(),
+            Some(&GovernanceArithmeticError::VotingPeriodOutOfRange)
+        );
+        assert!(gov.list_proposals().is_empty());
+    }
+
+    #[tokio::test]
+    async fn proposal_rejects_unrepresentable_deadline_before_insertion() {
+        let mut gov = init_governance();
+        let period = gov.params.min_voting_period;
+        let error = create_fixture_proposal(&mut gov, period, DateTime::<Utc>::MAX_UTC)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<GovernanceArithmeticError>(),
+            Some(&GovernanceArithmeticError::ProposalDeadlineOutOfRange)
+        );
+        assert!(gov.list_proposals().is_empty());
+    }
+
+    #[tokio::test]
+    async fn finalize_handles_large_quorum_without_changing_approval_rules() {
+        let mut gov = init_governance();
+        let period = gov.params.min_voting_period;
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let id = create_fixture_proposal(&mut gov, period, now)
+            .await
+            .unwrap();
+        let proposal = gov.proposals.get_mut(&id).unwrap();
+        proposal
+            .add_vote("a".into(), Vote::Yes, VotingPower { value: 1 })
+            .unwrap();
+        proposal
+            .add_vote(
+                "b".into(),
+                Vote::Abstain,
+                VotingPower {
+                    value: u64::MAX - 1,
+                },
+            )
+            .unwrap();
+        let finalize_at = proposal.end_time + chrono::Duration::seconds(1);
+        gov.total_voting_power = VotingPower { value: u64::MAX };
+
+        assert_eq!(
+            gov.finalize_proposal(&id, finalize_at).await.unwrap(),
+            ProposalStatus::Executed
         );
     }
 
