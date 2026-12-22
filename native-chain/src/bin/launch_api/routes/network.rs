@@ -9,6 +9,10 @@ use crate::state::AppState;
 use wrfcoin_native_chain::blockchain::state::{AuditEventKind, AuditEventRecord};
 use wrfcoin_native_chain::security::api_auth::ApiRole;
 
+#[cfg_attr(not(feature = "p2p"), allow(dead_code))]
+#[path = "sync_progress.rs"]
+pub mod sync_progress;
+
 static NODE_PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 /// Record the process start for `/node/resources`'s `uptime_secs`. `main`
@@ -653,6 +657,10 @@ pub async fn get_node_sync_status(state: web::Data<AppState>) -> impl Responder 
     #[cfg(not(feature = "p2p"))]
     let (peer_count, p2p_sync): (u64, Option<serde_json::Value>) = (0, None);
 
+    // How long this node has stood still while behind and connected, and whether
+    // it is refusing the next block. Null without a downloader to be behind.
+    let progress = p2p_sync.as_ref().map(|_| sync_progress::report(height));
+
     // #1798: surface WAN failover state in sync diagnostics so operators can
     // correlate sync health with primary↔LTE/5G fallback.
     let (wan_state, metered) = {
@@ -667,6 +675,7 @@ pub async fn get_node_sync_status(state: web::Data<AppState>) -> impl Responder 
         "blocks_in_memory": blocks_in_memory,
         "peer_count": peer_count,
         "p2p_sync": p2p_sync,
+        "progress": progress,
         "wan_state": wan_state,
         "metered": metered,
     }))

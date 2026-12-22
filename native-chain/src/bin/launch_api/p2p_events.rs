@@ -872,6 +872,21 @@ struct EventPersistTestControl {
     reports: mpsc::UnboundedSender<String>,
 }
 
+/// Tell the status route that this node itself refused a block, so "stuck" and
+/// "refusing the next block" stay apart. A peer's bad data is not our refusal.
+fn note_import_refused(height: u64, attribution: AuthoritativeSyncRejectionAttribution) {
+    use crate::routes::network::sync_progress::{ImportRefusal, note_import_refused};
+    match attribution {
+        AuthoritativeSyncRejectionAttribution::PeerInvalid => {},
+        AuthoritativeSyncRejectionAttribution::LocalFailure => {
+            note_import_refused(height, ImportRefusal::LocalFailure);
+        },
+        AuthoritativeSyncRejectionAttribution::LocalRuleRejection => {
+            note_import_refused(height, ImportRefusal::Validation);
+        },
+    }
+}
+
 /// Consume local failures at each event caller without attributing them to
 /// the peer. Tests observe the same contextual diagnostic the caller emits.
 fn report_local_block_failure(
@@ -890,6 +905,7 @@ fn report_local_block_failure(
             "P2P local import failure source={source:?} height={height} hash={hash}: {reason}"
         );
         log::error!("{diagnostic}");
+        note_import_refused(height, AuthoritativeSyncRejectionAttribution::LocalFailure);
         #[cfg(test)]
         if let Some(control) = control {
             let _ = control.reports.send(diagnostic);
@@ -2735,6 +2751,7 @@ async fn run_p2p_event_loop_inner(
                     reason,
                 } = outcome
                 {
+                    note_import_refused(height, attribution);
                     report_authoritative_sync_rejection(
                         p2p.as_ref(),
                         &blockchain,
@@ -14502,6 +14519,69 @@ mod tests {
              consensus-validation arm without blaming the serving peer (#2807): {outcome:?}"
         );
         assert_eq!(chain_mark(&chain).await, before);
+    }
+
+    /// `/node/sync/status` must tell "stuck" from "refusing the next block":
+    /// an automatic restart may cure the first and must never touch the second.
+    #[tokio::test]
+    async fn a_refused_next_block_reaches_the_status_route() {
+        use crate::routes::network::sync_progress::{ImportRefusal, report};
+        use rand::SeedableRng;
+        use wrfcoin_native_chain::crypto::signature::{PrivateKey, PublicKey};
+        use wrfcoin_shared_protocol::consensus::producer_set::{
+            ProducerMember, ProducerSetChange,
+        };
+
+        let key = PrivateKey::generate(&mut rand::rngs::StdRng::seed_from_u64(2788));
+        let member = ProducerMember {
+            producer_id: "refusal-member".to_string(),
+            payout_address: test_address_string(0x28),
+            public_key: PublicKey::from_private_key(&key).as_bytes().try_into().unwrap(),
+        };
+        let mut seeded = Blockchain::default();
+        seeded
+            .state
+            .producer_set_history
+            .push(ProducerSetChange::new(0, 0, vec![member]));
+        let block = test_block(1, seeded.tip, 2788);
+        let bytes = bincode::serialize(&block).unwrap();
+
+        // The report holds the process's latest refusal, and other tests in this
+        // binary refuse blocks too, so feed the block again until ours is seen.
+        let mut validation = false;
+        let mut local_failure = false;
+        for _ in 0..50 {
+            let (event_tx, event_rx) = mpsc::channel(1);
+            event_tx
+                .send(P2pEvent::SyncedBlock {
+                    peer_id: libp2p::PeerId::random(),
+                    height: 1,
+                    block_bytes: bytes.clone(),
+                })
+                .await
+                .unwrap();
+            drop(event_tx);
+            let (client, _commands) =
+                P2pClient::for_testing_with_commands(libp2p::PeerId::random());
+            let chain = Arc::new(RwLock::new(seeded.clone()));
+            run_test_p2p_event_transport(event_rx, Arc::clone(&chain), client).await;
+            assert_eq!(chain.read().await.height, 0, "the unsigned block must not apply");
+            validation |= report(0).import_refused == Some(ImportRefusal::Validation);
+
+            super::report_local_block_failure(
+                P2pBlockSource::LiveGossip,
+                7_000_001,
+                block.calculate_hash(),
+                &P2pBlockApplyOutcome::local_failure("persist block failed: test"),
+                None,
+            );
+            local_failure |= report(7_000_000).import_refused == Some(ImportRefusal::LocalFailure);
+            if validation && local_failure {
+                break;
+            }
+        }
+        assert!(validation, "a rule-refused synced block must be reported");
+        assert!(local_failure, "a local apply failure must be reported");
     }
 
     #[tokio::test]

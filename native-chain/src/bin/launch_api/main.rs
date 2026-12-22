@@ -3924,6 +3924,24 @@ async fn main() -> std::io::Result<()> {
         });
     }
 
+    // Sample progress for `/node/sync/status`: how long this node has been
+    // behind and connected without applying a block.
+    #[cfg(feature = "p2p")]
+    if let Some(client) = state.p2p.clone() {
+        use routes::network::sync_progress;
+        let blockchain = state.blockchain.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(sync_progress::SAMPLE_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let height = blockchain.read().await.height;
+                let stats = client.stats();
+                sync_progress::sample(height, stats.sync_target_height, stats.connected_peers);
+            }
+        });
+    }
+
     // Spawn P2P event consumer to process incoming blocks/transactions from peers.
     #[cfg(feature = "p2p")]
     if let Some(event_rx) = p2p_event_rx {
@@ -14044,6 +14062,27 @@ mod tests {
             "synced",
             "N5 Pro study cadence shows healthy blocks can arrive slightly over 5 minutes apart",
         );
+    }
+
+    /// The Windows recovery check reads these; without `progress` it never acts.
+    #[cfg(feature = "p2p")]
+    #[actix_web::test]
+    async fn node_sync_status_reports_progress_beside_the_downloader() {
+        let p2p = P2pClient::from_stats(wrfcoin_p2p::NetworkStats {
+            connected_peers: 2,
+            sync_target_height: 500,
+            sync_state: "downloading".to_string(),
+            ..Default::default()
+        });
+        let app = test::init_service(test_app(test_state_with_p2p(None, p2p))).await;
+        let request = test::TestRequest::get().uri("/node/sync/status").to_request();
+        let body: serde_json::Value =
+            test::read_body_json(test::call_service(&app, request).await).await;
+        assert_eq!(body["p2p_sync"]["target_height"], 500);
+        let progress = body["progress"].as_object().expect("progress object");
+        assert!(progress["no_progress_secs"].is_u64());
+        assert!(progress.contains_key("import_refused"));
+        assert!(progress["auto_restart"].is_null(), "no launcher file is configured");
     }
 
     #[actix_web::test]
