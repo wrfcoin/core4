@@ -3943,19 +3943,22 @@ async fn main() -> std::io::Result<()> {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                let (height, tip, state_root) = {
-                    let chain = blockchain.read().await;
-                    (chain.height, chain.tip, chain.state.state_root.0)
-                };
+                // Never waits for the chain: a look that comes late means the PC
+                // slept, not that a block took long.
+                let accepted = blockchain
+                    .try_read()
+                    .ok()
+                    .map(|chain| (chain.height, chain.tip, chain.state.state_root.0));
                 let stats = client.stats();
                 let node = NodeView {
-                    height,
+                    height: accepted.map(|(height, ..)| height),
                     target: stats.sync_target_height,
                     peers: stats.connected_peers,
                     sync_state: &stats.sync_state,
                     state_diverged: state_diverged.load(std::sync::atomic::Ordering::SeqCst),
                 };
                 watch.step(node, Clocks::now(), || {
+                    let Some((height, tip, state_root)) = accepted else { return };
                     // Never waits: a network task that does not read its commands
                     // must not stop this clock too.
                     let command = wrfcoin_p2p::P2pCommand::RestartSync {

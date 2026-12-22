@@ -11,15 +11,21 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 /// How often `main` samples the node.
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
-/// A longer gap between samples means the PC slept (or the process was
-/// suspended): that time proves nothing, so the clock starts again.
+/// The sampler never waits for the chain, so a longer gap between samples means
+/// the PC slept or suspended the process: the clock starts again. (On Windows
+/// the monotonic clock runs on during sleep, so the gap is what shows it.)
 const MAX_SAMPLE_GAP: Duration = Duration::from_secs(60);
+/// Elsewhere the monotonic clock stops during sleep and the wall clock does not.
+const MAX_CLOCK_DISAGREEMENT: Duration = Duration::from_secs(60);
+/// A slow PC can drop every peer for moments while it applies a block. That only
+/// pauses the clock; longer than this, the node is offline and it starts again.
+const MAX_OFFLINE: Duration = Duration::from_secs(300);
 /// The Windows launcher's per-user folder. Unset on every other node.
 const LAUNCHER_DIR_ENV: &str = "WRFCOIN_LAUNCHER_STATE_DIR";
 const MAX_LAUNCHER_FILE_BYTES: u64 = 16 * 1024;
@@ -35,16 +41,29 @@ pub enum ImportRefusal {
     LocalFailure,
 }
 
+/// One look at the node. `height` is `None` while a block is being applied (the
+/// chain is locked): no news, but proof that the PC is awake.
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    height: Option<u64>,
+    target: u64,
+    peers: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Clock {
     height: u64,
-    since: Instant,
+    /// Time spent connected and behind at `height`, and only that.
+    counted: Duration,
+    /// Since when there has been no peer; `None` while connected.
+    offline_since: Option<Instant>,
     last_sample: Instant,
+    last_wall: SystemTime,
 }
 
 #[derive(Debug, Default)]
 struct Progress {
-    /// Running only while the node is behind and has a peer.
+    /// Running only while the node is behind.
     clock: Option<Clock>,
     /// The last block this node refused: its height and why.
     refused: Option<(u64, ImportRefusal)>,
@@ -61,26 +80,47 @@ impl Progress {
         }
     }
 
-    fn sample(&mut self, height: u64, target: u64, peers: usize, now: Instant) {
-        if peers == 0 || target <= height {
+    fn sample(&mut self, sample: Sample, now: Instant, wall: SystemTime) {
+        let online = sample.peers > 0;
+        let height = sample.height.or(self.clock.map(|clock| clock.height));
+        let Some(height) = height.filter(|height| sample.target > *height) else {
             self.clock = None;
             return;
-        }
-        match &mut self.clock {
-            Some(clock)
-                if clock.height == height
-                    && now.saturating_duration_since(clock.last_sample) <= MAX_SAMPLE_GAP =>
-            {
+        };
+        if let Some(clock) = &mut self.clock {
+            let elapsed = now.saturating_duration_since(clock.last_sample);
+            // A wall clock set back reads as no time passed; only a jump ahead
+            // of the monotonic clock looks like sleep.
+            let wall_elapsed = wall.duration_since(clock.last_wall).unwrap_or(elapsed);
+            let slept = elapsed > MAX_SAMPLE_GAP
+                || wall_elapsed.saturating_sub(elapsed) > MAX_CLOCK_DISAGREEMENT;
+            let was_online = clock.offline_since.is_none();
+            if !online && was_online {
+                clock.offline_since = Some(now);
+            }
+            let offline = clock
+                .offline_since
+                .is_some_and(|since| now.saturating_duration_since(since) > MAX_OFFLINE);
+            if clock.height == height && !slept && !offline {
+                if online && was_online {
+                    clock.counted += elapsed;
+                }
+                if online {
+                    clock.offline_since = None;
+                }
                 clock.last_sample = now;
-            },
-            _ => {
-                self.clock = Some(Clock {
-                    height,
-                    since: now,
-                    last_sample: now,
-                })
-            },
+                clock.last_wall = wall;
+                return;
+            }
         }
+        // Without a peer there is nothing to count yet.
+        self.clock = online.then_some(Clock {
+            height,
+            counted: Duration::ZERO,
+            offline_since: None,
+            last_sample: now,
+            last_wall: wall,
+        });
     }
 
     fn no_progress_secs(&self, height: u64, now: Instant) -> u64 {
@@ -91,7 +131,7 @@ impl Progress {
                 if clock.height == height
                     && now.saturating_duration_since(clock.last_sample) <= MAX_SAMPLE_GAP =>
             {
-                now.saturating_duration_since(clock.since).as_secs()
+                clock.counted.as_secs()
             },
             _ => 0,
         }
@@ -281,18 +321,20 @@ impl SyncRecovery {
 /// What one look at the node sees.
 #[derive(Debug, Clone, Copy)]
 pub struct NodeView<'a> {
-    pub height: u64,
+    /// `None` while a block is being applied: the watch never waits for it.
+    pub height: Option<u64>,
     pub target: u64,
     pub peers: usize,
     pub sync_state: &'a str,
     pub state_diverged: bool,
 }
 
-/// When it looked: the monotonic clock measures, the Unix time is kept on disk.
+/// When it looked: the monotonic clock measures, the wall clock shows sleep and
+/// is what the history on disk holds.
 #[derive(Debug, Clone, Copy)]
 pub struct Clocks {
     pub monotonic: Instant,
-    pub unix: i64,
+    pub wall: SystemTime,
 }
 
 impl Clocks {
@@ -301,7 +343,7 @@ impl Clocks {
             // determinism-ok: clocks for operator telemetry and the local reset limit; never a consensus input.
             monotonic: Instant::now(),
             // determinism-ok: as above.
-            unix: chrono::Utc::now().timestamp(),
+            wall: SystemTime::now(),
         }
     }
 }
@@ -343,17 +385,19 @@ impl SyncWatch {
     /// One look. Calls `restart` exactly when the download is to be restarted;
     /// each change of decision is one log line.
     pub fn step(&mut self, node: NodeView<'_>, clocks: Clocks, restart: impl FnOnce()) {
-        let NodeView {
-            height,
-            target,
-            peers,
-            ..
-        } = node;
+        let NodeView { target, peers, .. } = node;
         let mut progress = self
             .progress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        progress.sample(height, target, peers, clocks.monotonic);
+        let look = Sample {
+            height: node.height,
+            target,
+            peers,
+        };
+        progress.sample(look, clocks.monotonic, clocks.wall);
+        // While a block is being applied there is nothing to decide.
+        let Some(height) = node.height else { return };
         let Some(recovery) = &mut self.recovery else {
             return;
         };
@@ -363,7 +407,11 @@ impl SyncWatch {
             node.state_diverged,
             progress.refusal_at(height),
         );
-        let decision = recovery.check(height, still, hold, clocks.unix);
+        let unix = clocks.wall.duration_since(SystemTime::UNIX_EPOCH);
+        let unix = unix.map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        });
+        let decision = recovery.check(height, still, hold, unix);
         progress.resets = recovery.view();
         if matches!(decision, ResetDecision::Reset(_)) {
             // Each restart gets its own 30 minutes to work, the last one too.
@@ -477,59 +525,146 @@ pub fn report(height: u64) -> ProgressReport {
 mod tests {
     use super::*;
 
-    /// Samples every 10 s from `from` to `to` seconds after `t0`.
-    fn run(
-        p: &mut Progress,
-        t0: Instant,
-        from: u64,
-        to: u64,
-        height: u64,
-        target: u64,
-        peers: usize,
-    ) {
-        for s in (from..=to).step_by(10) {
-            p.sample(height, target, peers, t0 + Duration::from_secs(s));
+    /// A PC sampled every 10 s, with both clocks under the test's control.
+    struct Pc {
+        progress: Progress,
+        now: Instant,
+        wall: SystemTime,
+    }
+
+    impl Pc {
+        fn new() -> Self {
+            Self {
+                progress: Progress::new(),
+                now: Instant::now(),
+                wall: SystemTime::now(),
+            }
+        }
+
+        fn pass(&mut self, monotonic: u64, wall: u64) {
+            self.now += Duration::from_secs(monotonic);
+            self.wall += Duration::from_secs(wall);
+        }
+
+        fn run(&mut self, secs: u64, height: Option<u64>, target: u64, peers: usize) {
+            for _ in 0..secs / 10 {
+                self.pass(10, 10);
+                self.progress.sample(
+                    Sample {
+                        height,
+                        target,
+                        peers,
+                    },
+                    self.now,
+                    self.wall,
+                );
+            }
+        }
+
+        fn secs(&self, height: u64) -> u64 {
+            self.progress.no_progress_secs(height, self.now)
         }
     }
 
     #[::core::prelude::v1::test]
-    fn counts_only_while_behind_and_connected() {
-        let t0 = Instant::now();
-        let at = |s| t0 + Duration::from_secs(s);
-        let mut p = Progress::new();
-        run(&mut p, t0, 0, 1800, 100, 200, 2);
-        assert_eq!(p.no_progress_secs(100, at(1800)), 1800);
-        // No peers: the wait is not the node's fault, so a returning peer starts at 0.
-        run(&mut p, t0, 1810, 1810, 100, 200, 0);
-        assert_eq!(p.no_progress_secs(100, at(1810)), 0);
-        run(&mut p, t0, 1820, 1830, 100, 200, 1);
-        assert_eq!(p.no_progress_secs(100, at(1830)), 10);
+    fn counts_while_behind_and_connected() {
+        let mut pc = Pc::new();
+        pc.run(1810, Some(100), 200, 2);
+        assert_eq!(pc.secs(100), 1800);
         // Nothing ahead: at the tip, standing still is normal.
-        run(&mut p, t0, 1840, 1840, 100, 100, 1);
-        assert_eq!(p.no_progress_secs(100, at(1840)), 0);
+        pc.run(10, Some(100), 100, 2);
+        assert_eq!(pc.secs(100), 0);
     }
 
     #[::core::prelude::v1::test]
     fn any_applied_block_restarts_the_clock() {
-        let t0 = Instant::now();
-        let mut p = Progress::new();
-        run(&mut p, t0, 0, 1700, 100, 200, 2);
-        run(&mut p, t0, 1710, 1710, 101, 200, 2);
-        assert_eq!(p.no_progress_secs(101, t0 + Duration::from_secs(1710)), 0);
+        let mut pc = Pc::new();
+        pc.run(1700, Some(100), 200, 2);
+        pc.run(10, Some(101), 200, 2);
+        assert_eq!(pc.secs(101), 0);
         // A block applied since the last sample counts at once.
-        assert_eq!(p.no_progress_secs(102, t0 + Duration::from_secs(1715)), 0);
+        assert_eq!(pc.secs(102), 0);
+        // And the new height gets a clock of its own.
+        pc.run(100, Some(101), 200, 2);
+        assert_eq!(pc.secs(101), 100);
+    }
+
+    /// A slow laptop loses every peer for 20-40 s in every two minutes.
+    #[::core::prelude::v1::test]
+    fn flapping_peers_pause_the_clock_and_still_reach_stuck() {
+        let mut pc = Pc::new();
+        let mut minutes = 0;
+        while pc.secs(100) < 1800 {
+            let away = [20, 30, 40][minutes / 2 % 3];
+            pc.run(120 - away, Some(100), 200, 2);
+            let before = pc.secs(100);
+            pc.run(away, Some(100), 200, 0);
+            assert_eq!(pc.secs(100), before, "time without a peer must not count");
+            minutes += 2;
+            assert!(
+                minutes <= 60,
+                "stuck must be reached within an hour, got {}",
+                pc.secs(100)
+            );
+        }
+        assert!(minutes >= 30, "only connected time counts");
     }
 
     #[::core::prelude::v1::test]
-    fn a_sleep_gap_restarts_the_clock() {
-        let t0 = Instant::now();
-        let at = |s| t0 + Duration::from_secs(s);
-        let mut p = Progress::new();
-        run(&mut p, t0, 0, 600, 100, 200, 2);
-        // Eight hours asleep: read before the first sample after the resume, then after it.
-        assert_eq!(p.no_progress_secs(100, at(600 + 28_800)), 0);
-        p.sample(100, 200, 2, at(600 + 28_800));
-        assert_eq!(p.no_progress_secs(100, at(600 + 28_805)), 5);
+    fn an_offline_machine_is_never_stuck() {
+        // Offline from the start, and for a day after a while online.
+        let mut pc = Pc::new();
+        pc.run(86_400, Some(100), 200, 0);
+        assert_eq!(pc.secs(100), 0);
+        pc.run(1700, Some(100), 200, 2);
+        pc.run(300, Some(100), 200, 0);
+        assert!(pc.secs(100) > 1600, "five minutes only pause it");
+        pc.run(20, Some(100), 200, 0);
+        assert_eq!(pc.secs(100), 0, "longer than that starts it again");
+        pc.run(86_400, Some(100), 200, 0);
+        assert_eq!(pc.secs(100), 0);
+        pc.run(110, Some(100), 200, 2);
+        assert_eq!(pc.secs(100), 100);
+    }
+
+    /// Windows: the monotonic clock runs on during sleep. Elsewhere it stops.
+    #[::core::prelude::v1::test]
+    fn sleep_restarts_the_clock_on_every_system() {
+        for (monotonic, wall) in [(28_800, 28_800), (90, 90), (5, 28_800)] {
+            let mut pc = Pc::new();
+            pc.run(1700, Some(100), 200, 2);
+            pc.pass(monotonic, wall);
+            if monotonic > 60 {
+                assert_eq!(
+                    pc.secs(100),
+                    0,
+                    "read before the first sample after the resume"
+                );
+            }
+            pc.run(10, Some(100), 200, 2);
+            assert_eq!(pc.secs(100), 0, "slept {monotonic}/{wall} s");
+        }
+        // The user moving the wall clock back an hour is not sleep.
+        let mut pc = Pc::new();
+        pc.run(1010, Some(100), 200, 2);
+        pc.wall -= Duration::from_secs(3600);
+        pc.run(10, Some(100), 200, 2);
+        assert_eq!(pc.secs(100), 1010);
+    }
+
+    /// The chain is locked for minutes while a block is applied: awake, no news.
+    #[::core::prelude::v1::test]
+    fn a_long_block_neither_looks_like_sleep_nor_hides_progress() {
+        let mut pc = Pc::new();
+        pc.run(1010, Some(100), 200, 2);
+        pc.run(180, None, 200, 2);
+        assert_eq!(pc.secs(100), 1180);
+        pc.run(10, Some(101), 200, 2);
+        assert_eq!(pc.secs(101), 0);
+        // Busy before anything is known about the height.
+        let mut fresh = Pc::new();
+        fresh.run(100, None, 200, 2);
+        assert_eq!(fresh.secs(0), 0);
     }
 
     #[::core::prelude::v1::test]
@@ -668,8 +803,9 @@ mod tests {
         );
     }
 
+    const HEIGHT: u64 = 66_203;
     const BEHIND: NodeView<'static> = NodeView {
-        height: 66_203,
+        height: Some(HEIGHT),
         target: 66_900,
         peers: 3,
         sync_state: "downloading",
@@ -689,7 +825,7 @@ mod tests {
         for at in (from..from + secs).step_by(10) {
             let clocks = Clocks {
                 monotonic: t0 + Duration::from_secs(at.unsigned_abs()),
-                unix: T0 + at,
+                wall: SystemTime::UNIX_EPOCH + Duration::from_secs((T0 + at).unsigned_abs()),
             };
             watch.step(view(at), clocks, || fired.push(at));
         }
@@ -724,7 +860,7 @@ mod tests {
         let mut watch = SyncWatch::isolated(true);
         // One block every 29 minutes: very slow, and not stuck.
         let slow = |at: i64| NodeView {
-            height: 66_203 + at.unsigned_abs() / 1740,
+            height: Some(HEIGHT + at.unsigned_abs() / 1740),
             ..BEHIND
         };
         assert!(restarts(&mut watch, Instant::now(), 0, 86_400, slow).is_empty());
@@ -756,7 +892,7 @@ mod tests {
         }
         let mut refusing = SyncWatch::isolated(true);
         refusing.progress.lock().expect("lock").refused =
-            Some((BEHIND.height + 1, ImportRefusal::Validation));
+            Some((HEIGHT + 1, ImportRefusal::Validation));
         assert!(restarts(&mut refusing, Instant::now(), 0, 86_400, |_| BEHIND).is_empty());
     }
 
@@ -785,11 +921,31 @@ mod tests {
                 "gave up before the third restart had its time"
             );
             let after = |_| NodeView {
-                height: BEHIND.height + u64::from(works),
+                height: Some(HEIGHT + u64::from(works)),
                 ..BEHIND
             };
             restarts(&mut watch, t0, 12_610, 60, after);
             assert_eq!(gave_up(&watch), !works);
         }
+    }
+
+    /// The machine this is for: all peers gone for 20-40 s every two minutes.
+    #[::core::prelude::v1::test]
+    fn a_laptop_with_flapping_peers_is_restarted_and_an_offline_one_is_not() {
+        let flapping = |at: i64| {
+            let away = [20, 30, 40][usize::try_from(at / 120 % 3).expect("index")];
+            NodeView {
+                peers: if at % 120 < away { 0 } else { 3 },
+                ..BEHIND
+            }
+        };
+        let mut watch = SyncWatch::isolated(true);
+        let fired = restarts(&mut watch, Instant::now(), 0, 3600, flapping);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert!(fired[0] > 1800, "only connected time counts: {fired:?}");
+
+        let mut watch = SyncWatch::isolated(true);
+        let offline = |_| NodeView { peers: 0, ..BEHIND };
+        assert!(restarts(&mut watch, Instant::now(), 0, 86_400, offline).is_empty());
     }
 }

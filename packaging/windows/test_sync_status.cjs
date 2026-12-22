@@ -128,7 +128,7 @@ test('stuck is told apart from slow, offline and halted', () => {
   assert.doesNotMatch(at(12), /Stuck/);
   assert.doesNotMatch(at(599), /Stuck/);
   assert.equal(get('chain-pill').textContent, 'catching up');
-  assert.match(at(2520), /^Stuck at block 66,203 for 42 minutes \| .*66,900.*connected to 3/);
+  assert.match(at(2520), /^Stuck at block 66,203 for 42 minutes \| .*connected to 3 other nodes and knows of blocks up to 66,900, but/);
   assert.equal(get('chain-pill').textContent, 'stuck');
   // A refusal is not something a restart cures.
   assert.match(at(2520, 3, '', ",import_refused:'local_failure'"), /a restart will not help/);
