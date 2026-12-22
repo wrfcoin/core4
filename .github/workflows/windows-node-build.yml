@@ -262,6 +262,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          . .\packaging\windows\smoke_guard.ps1
           $setup = (Get-ChildItem target\installer\*-setup.exe).FullName
           $p = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER',"/LOG=$PWD\target\installer\install.log" -Wait -PassThru
           Write-Host '::group::install.log'; Get-Content target\installer\install.log; Write-Host '::endgroup::'
@@ -830,6 +831,7 @@ jobs:
           if (Test-Path $menu) { throw 'uninstall left the Start-menu folder' }
           if (Get-ScheduledTask -TaskPath '\WRFCoin\' -ErrorAction SilentlyContinue) { throw 'uninstall left a task' }
           if (-not (Test-Path (Join-Path $root 'data'))) { throw 'silent uninstall must keep the chain data' }
+          Move-SmokeData 'install'
           Write-Host 'install / hidden start / chain-888 check / clean stop / dashboard Stop route / uninstall: OK'
       # Upgrades over a running node, repairs of a damaged install, and the refusals (silent setups).
       - name: Installer upgrade and repair smoke test

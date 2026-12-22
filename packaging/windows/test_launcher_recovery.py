@@ -112,7 +112,7 @@ class Source(unittest.TestCase):
     def test_the_preview_12_upgrade_runs_only_on_a_runner_and_checks_the_file_first(self) -> None:
         script = (HERE / "smoke_preview12_upgrade.ps1").read_text(encoding="utf-8")
         self.assertIn("smoke_preview12_upgrade.ps1 -Setup $setup -Preview12 $old", WORKFLOW)
-        guard = script.index("if (-not $env:CI -or -not $env:GITHUB_ACTIONS) { throw")
+        guard = script.index(". (Join-Path $PSScriptRoot 'smoke_guard.ps1')")
         checked = script.index("if ($actual -cne $expected) { throw")
         self.assertRegex(script, r"\$expected = '[0-9a-f]{64}'")
         self.assertLess(guard, checked)

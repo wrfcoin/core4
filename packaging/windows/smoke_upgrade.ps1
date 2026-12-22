@@ -1,13 +1,13 @@
 <#
 Upgrade and repair cases for the installer, silent. Run by the Windows build job after the install smoke test.
 
-Only on a build runner or a throwaway machine: it installs, stops and ends WRFCoin processes. Case numbers are
+Only on a GitHub-hosted runner without a WRFCoin folder (smoke_guard.ps1): it installs, stops and ends WRFCoin processes. Case numbers are
 those of the release review; cases it cannot run are on the hand list in docs/operator/windows-installer-checks.md.
 #>
 param([Parameter(Mandatory)][string]$Setup)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3.0
-if (-not $env:CI) { throw 'refusing to run outside a CI job' }
+. (Join-Path $PSScriptRoot 'smoke_guard.ps1')
 
 $ps5 = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $logs = Join-Path $PWD 'target\installer'
@@ -176,4 +176,5 @@ if (-not $p.WaitForExit(600000)) { throw 'uninstall did not return' }
 Start-Sleep -Seconds 15
 Assert-Stopped $odd
 if (-not (Test-Path -LiteralPath (Join-Path $root 'data'))) { throw 'a silent uninstall removed the data folder' }
+Move-SmokeData 'upgrade'
 Write-Host 'upgrade and repair cases: all passed'

@@ -1,7 +1,7 @@
 <#
 Upgrades from the published Preview 12 to the setup under test. Run by the Windows build job after smoke_upgrade.ps1.
 
-Only on a build runner: it installs, registers Scheduled Tasks and deletes %LOCALAPPDATA%\WRFCoin.
+Only on a GitHub-hosted runner without a WRFCoin folder (smoke_guard.ps1): it installs, registers Scheduled Tasks and deletes %LOCALAPPDATA%\WRFCoin.
 
   on    Preview 12's attester auto-start is on: the upgrade keeps it, inside the one background task.
   off   its owner had turned it off: the upgrade keeps it off, and node Start makes no task.
@@ -10,7 +10,7 @@ Only on a build runner: it installs, registers Scheduled Tasks and deletes %LOCA
 param([Parameter(Mandatory)][string]$Setup, [Parameter(Mandatory)][string]$Preview12)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3.0
-if (-not $env:CI -or -not $env:GITHUB_ACTIONS) { throw 'refusing to run outside a GitHub Actions job' }
+. (Join-Path $PSScriptRoot 'smoke_guard.ps1')
 
 # The published file, and nothing else, before it runs.
 $expected = '1957c0622a273be5794aca702c2a1e20eacc3686b9d3c541b60a820835b919c2'
