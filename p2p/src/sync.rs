@@ -1358,7 +1358,7 @@ impl SyncManager {
                         .then(|| self.idle_probe_candidate(range, now))
                         .flatten();
                     let Some(peer) = candidate else {
-                        self.pending_ranges.push_front(range);
+                        self.insert_pending_range(range);
                         break;
                     };
                     (peer, true)
@@ -1383,8 +1383,7 @@ impl SyncManager {
     }
 
     /// Release deferred ranges whose deadline passed, whose owning peer is gone,
-    /// or that another healthy peer can now serve. Requeue back-to-front in
-    /// ascending order to prevent high-gap livelock.
+    /// or that another healthy peer can now serve.
     fn release_ready_deferred_ranges(&mut self, now: Instant) {
         let mut ready = Vec::new();
         let peer_chains = &self.peer_chains;
@@ -1407,14 +1406,13 @@ impl SyncManager {
             }
             !release
         });
-        ready.sort_unstable_by_key(|range| (range.start, range.end));
-        for range in ready.into_iter().rev() {
+        for range in ready {
             self.requeue_range(range);
         }
     }
 
     /// Split only ordinary forward work after peer selection, preserving failed-range
-    /// fallback and fork-backtrack identity. Keeps the suffix at the head of
+    /// fallback and fork-backtrack identity. Returns the suffix to
     /// `pending_ranges` so no height is lost or downloaded twice.
     fn split_forward_range_for_peer(
         &mut self,
@@ -1440,7 +1438,7 @@ impl SyncManager {
                 <= MAX_PENDING_SYNC_RANGES
         {
             let split = range.start + u64::from(limit);
-            self.pending_ranges.push_front(HeightRange {
+            self.insert_pending_range(HeightRange {
                 start: split,
                 end: range.end,
             });
@@ -2387,13 +2385,26 @@ impl SyncManager {
         }
     }
 
+    /// Insert in ascending height order, so the lowest gap is always assigned
+    /// first. A range above the gap is stored as orphans without advancing the
+    /// local height and is requeued unchanged; queued ahead of the gap, it would
+    /// be downloaded again forever while the next block is never requested.
+    fn insert_pending_range(&mut self, range: HeightRange) {
+        let index = self
+            .pending_ranges
+            .iter()
+            .position(|queued| (queued.start, queued.end) > (range.start, range.end))
+            .unwrap_or(self.pending_ranges.len());
+        self.pending_ranges.insert(index, range);
+    }
+
     fn requeue_range(&mut self, range: HeightRange) {
         if range.start > range.end {
             return;
         }
 
         if !self.pending_ranges.contains(&range) {
-            self.pending_ranges.push_front(range);
+            self.insert_pending_range(range);
             self.liveness_metrics.ranges_requeued = self
                 .liveness_metrics
                 .ranges_requeued
@@ -2404,9 +2415,21 @@ impl SyncManager {
     fn next_assignable_range(&mut self) -> Option<HeightRange> {
         let mut skipped = Vec::new();
 
-        while let Some(range) = self.pending_ranges.pop_front() {
+        while let Some(mut range) = self.pending_ranges.pop_front() {
             if range.end <= self.local_height {
                 continue;
+            }
+
+            // The local height can advance into a queued range. Ask only for the
+            // rest, unless this is a fork backtrack, which reaches below the tip
+            // on purpose.
+            if range.start <= self.local_height
+                && self.fork_backtrack.is_none_or(|bt| bt.range != range)
+            {
+                range.start = self.local_height + 1;
+                if self.pending_ranges.contains(&range) {
+                    continue;
+                }
             }
 
             if self
@@ -3161,6 +3184,154 @@ mod tests {
         }
 
         Ok((chain, blocks))
+    }
+
+    fn range_order_blocks(count: u64) -> Vec<Block> {
+        let base = Utc::now() - chrono::Duration::seconds(5000);
+        let mut tip = hash_bytes(b"genesis");
+        (1..=count)
+            .map(|height| {
+                let block = make_block(height, tip, base + chrono::Duration::seconds(height as i64));
+                tip = block.hash.unwrap();
+                block
+            })
+            .collect()
+    }
+
+    fn range_order_behaviour() -> RequestResponseBehaviour<BlockSyncCodec> {
+        RequestResponseBehaviour::with_codec(
+            BlockSyncCodec,
+            [(StreamProtocol::new(BLOCK_SYNC_PROTOCOL), ProtocolSupport::Full)],
+            Config::default(),
+        )
+    }
+
+    fn range_order_reply(blocks: &[Block], request: &BlockRequest) -> BlockResponse {
+        let start = (request.start_height - 1) as usize;
+        BlockResponse {
+            blocks: blocks[start..start + request.count as usize].to_vec(),
+            retry_after_ms: None,
+        }
+    }
+
+    /// Three requests time out in ascending order and only two peers come back.
+    /// Requeueing at the front left 201..=300 and 101..=200 ahead of 1..=100;
+    /// both peers then served those two ranges forever as orphans while the
+    /// block after the local tip was never requested.
+    #[test]
+    fn simultaneous_timeouts_do_not_starve_the_lowest_missing_range() {
+        let blocks = range_order_blocks(800);
+        let mut mgr = SyncManager::new(0);
+        let mut chain = Blockchain::default();
+        let mut behaviour = range_order_behaviour();
+        let mut now = Instant::now();
+        let peers = [fake_peer(), fake_peer(), fake_peer()];
+        for peer in peers {
+            mgr.record_peer_status_at(peer, 800, now);
+        }
+        let mut ids = Vec::new();
+        for plan in mgr.plan_requests(now) {
+            let id = behaviour.send_request(&plan.peer_id, plan.request.clone());
+            mgr.register_request(id, plan.peer_id, &plan.request, now);
+            ids.push((plan.request.start_height, id));
+        }
+        ids.sort_by_key(|(start, _)| *start);
+        assert_eq!(ids.iter().map(|(start, _)| *start).collect::<Vec<_>>(), [1, 101, 201]);
+        for (_, id) in ids {
+            mgr.note_request_failure_at(id, now);
+        }
+        mgr.remove_peer_at(&peers[2], now);
+        now += Duration::from_secs(65);
+
+        let mut in_flight = std::collections::VecDeque::new();
+        let mut applied = Vec::new();
+        let mut replies = 0;
+        while replies < 50 && mgr.local_height() < 800 {
+            for plan in mgr.plan_requests(now) {
+                let id = behaviour.send_request(&plan.peer_id, plan.request.clone());
+                mgr.register_request(id, plan.peer_id, &plan.request, now);
+                in_flight.push_back((id, plan.request));
+            }
+            let (id, request) = in_flight.pop_front().expect("two healthy peers must stay busy");
+            let batch = mgr
+                .handle_response(id, range_order_reply(&blocks, &request), now, &mut chain)
+                .unwrap();
+            applied.extend(batch.into_iter().map(|block| block.height));
+            replies += 1;
+            now += Duration::from_millis(100);
+        }
+        assert_eq!(applied, (1..=800).collect::<Vec<_>>(), "no height skipped or repeated");
+        assert_eq!(mgr.state(), &SyncState::Complete);
+        assert_eq!(replies, 8, "each range is downloaded once");
+    }
+
+    /// Whatever pattern of timeouts and batch splits came before, once peers
+    /// answer again the node must catch up, and the queue must stay ordered.
+    #[test]
+    fn sync_catches_up_after_arbitrary_timeout_patterns() {
+        let blocks = range_order_blocks(800);
+        for pattern in 1..=30u64 {
+            let mut rng = pattern.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut roll = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng % 100
+            };
+            let mut mgr = SyncManager::new(0);
+            let mut chain = Blockchain::default();
+            let mut behaviour = range_order_behaviour();
+            let mut now = Instant::now();
+            for _ in 0..3 {
+                mgr.record_peer_status_at(fake_peer(), 800, now);
+            }
+            let mut in_flight = std::collections::VecDeque::new();
+            for step in 0..230 {
+                if mgr.local_height() == 800 {
+                    break;
+                }
+                for plan in mgr.plan_requests(now) {
+                    let id = behaviour.send_request(&plan.peer_id, plan.request.clone());
+                    mgr.register_request(id, plan.peer_id, &plan.request, now);
+                    in_flight.push_back((id, plan.request));
+                }
+                let Some((id, request)) = in_flight.pop_front() else {
+                    now += Duration::from_secs(5);
+                    continue;
+                };
+                if step < 30 && roll() < 75 {
+                    mgr.note_request_failure_at(id, now);
+                } else {
+                    mgr.handle_response(id, range_order_reply(&blocks, &request), now, &mut chain)
+                        .unwrap();
+                }
+                assert!(
+                    mgr.pending_ranges
+                        .iter()
+                        .zip(mgr.pending_ranges.iter().skip(1))
+                        .all(|(a, b)| (a.start, a.end) < (b.start, b.end)),
+                    "pattern {pattern} step {step}: pending ranges out of order"
+                );
+                now += Duration::from_millis(100);
+            }
+            assert_eq!(mgr.local_height(), 800, "pattern {pattern} stalled");
+        }
+    }
+
+    #[test]
+    fn a_partly_applied_queued_range_is_trimmed_to_the_missing_blocks() {
+        let now = Instant::now();
+        let mut mgr = SyncManager::new(0);
+        mgr.record_peer_status_at(fake_peer(), 100, now);
+        mgr.record_peer_status_at(fake_peer(), 100, now);
+        mgr.pending_ranges.clear();
+        mgr.requeue_range(HeightRange { start: 51, end: 100 });
+        mgr.requeue_range(HeightRange { start: 1, end: 100 });
+        mgr.set_local_height(50);
+
+        let planned = mgr.plan_requests(now);
+        assert_eq!(planned.len(), 1, "the trimmed duplicate must not be fetched twice");
+        assert_eq!(planned[0].request, BlockRequest { start_height: 51, count: 50 });
     }
 
     #[test]
