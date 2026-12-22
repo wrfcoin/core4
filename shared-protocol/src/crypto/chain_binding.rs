@@ -1574,6 +1574,11 @@ pub enum ConsensusFeature {
     /// release (`has_behaviour` and `schedulable` false): the evidence kind is
     /// refused everywhere until bonds can be bound to an offence's height.
     AttesterEquivocationV1,
+    /// Shorter schedule run-up on chain 888 (`short_schedule_runup_v1`): an
+    /// extension carried while it is in force may activate 300 blocks later
+    /// instead of 2,000. Schedulable on chain 888 only, and it changes nothing
+    /// on any other chain. Wire ordinal 55. Ships UNSCHEDULED.
+    ShortScheduleRunupV1,
 }
 
 /// The retirement feature for each slot of a `BOND_ADMISSION_KEY_PINS` row,
@@ -1864,6 +1869,7 @@ impl ConsensusFeature {
         Self::ProducerTurnOrderV1,
         Self::ProducerEquivocationV1,
         Self::AttesterEquivocationV1,
+        Self::ShortScheduleRunupV1,
     ];
 
     /// The stable name the genesis schedule carries.
@@ -1924,6 +1930,7 @@ impl ConsensusFeature {
             Self::ProducerTurnOrderV1 => "producer_turn_order_v1",
             Self::ProducerEquivocationV1 => "producer_equivocation_v1",
             Self::AttesterEquivocationV1 => "attester_equivocation_v1",
+            Self::ShortScheduleRunupV1 => "short_schedule_runup_v1",
         }
     }
 
@@ -2038,6 +2045,9 @@ impl ConsensusFeature {
             | Self::ProducerEquivocationV1 => true,
             // Registration only in this release (no behaviour).
             Self::AttesterEquivocationV1 => false,
+            // Chain 888 only: the one chain the shorter run-up exists on.
+            Self::ShortScheduleRunupV1 => node_genesis_hash
+                == Some(crate::governance::schedule_extension::SHORT_RUNUP_GENESIS_HASH),
             Self::NodeShareSettlement => node_share_activation_ready(node_genesis_hash),
             Self::DomainSeparatedPreimages
             | Self::AccountAuthorizationDispatch
@@ -2197,6 +2207,8 @@ impl ConsensusFeature {
             // Registered only: attester evidence is refused until bonds can be
             // bound to an offence's height (a later release).
             Self::AttesterEquivocationV1 => false,
+            // `validate_extension_against_state` and the submit route read it.
+            Self::ShortScheduleRunupV1 => true,
             // The contribution reward reads it (late-data reduction).
             Self::LateDataPay => true,
             // The owner-action extractor, admission, apply and the commit check read it.
@@ -2332,11 +2344,13 @@ mod forecast_skill_baseline_tests {
             (52, ConsensusFeature::ProducerTurnOrderV1),
             (53, ConsensusFeature::ProducerEquivocationV1),
             (54, ConsensusFeature::AttesterEquivocationV1),
+            // Shorter schedule run-up on chain 888, appended at 55.
+            (55, ConsensusFeature::ShortScheduleRunupV1),
         ] {
             assert_eq!(ConsensusFeature::ALL[ordinal as usize], feature);
             assert_eq!(bincode::serialize(&feature).unwrap(), ordinal.to_le_bytes());
         }
-        assert_eq!(ConsensusFeature::ALL.len(), 55);
+        assert_eq!(ConsensusFeature::ALL.len(), 56);
         assert_eq!(
             ConsensusFeature::ALL[13],
             ConsensusFeature::ScheduleExtension

@@ -28,7 +28,7 @@ fn feature_is_registered_at_ordinal_43_unscheduled_and_held_from_live_scheduling
     // `bft_finality_v1` (44) and `pq_hybrid_sig_v1` (45) follow `crypto_agility_v1` (43).
     // `station_registrar_web_v1` (46) and `passkey_station_owner` (47) follow,
     // `weather_contract_v1` (48) follows, and `nft_mutation_v1` (49) follows; the five open-production features (50..=54) are appended last.
-    assert_eq!(ConsensusFeature::ALL.len(), 55);
+    assert_eq!(ConsensusFeature::ALL.len(), 56);
     assert!(feature.has_behaviour());
     assert_eq!(KNOWN_FEATURES.get(43), Some(&NAME));
     assert_eq!(KNOWN_FEATURES.len(), ConsensusFeature::ALL.len());

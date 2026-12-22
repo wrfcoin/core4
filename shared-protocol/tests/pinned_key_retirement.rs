@@ -181,7 +181,7 @@ fn retirement_features_are_appended_known_and_unscheduled_by_default() {
     // `crypto_agility_v1` (43), and `bft_finality_v1` (44) are appended after them.
     // `station_registrar_web_v1` (46) and `passkey_station_owner` (47) follow,
     // `weather_contract_v1` (48) follows, and `nft_mutation_v1` (49) follows; the five open-production features (50..=54) are appended last.
-    assert_eq!(ConsensusFeature::ALL.len(), 55);
+    assert_eq!(ConsensusFeature::ALL.len(), 56);
     assert_eq!(
         BOND_ADMISSION_KEY_RETIREMENTS,
         &[ConsensusFeature::BondAdmissionKeyRetire0, ConsensusFeature::BondAdmissionKeyRetire1]

@@ -148,7 +148,7 @@ fn feature_is_registered_appended_unscheduled_by_default_and_schedulable() {
     assert_eq!(ConsensusFeature::ALL.get(29), Some(&f));
     // `station_registrar_web_v1` (46) and `passkey_station_owner` (47) follow,
     // `weather_contract_v1` (48) follows, and `nft_mutation_v1` (49) follows; the five open-production features (50..=54) are appended last.
-    assert_eq!(ConsensusFeature::ALL.len(), 55);
+    assert_eq!(ConsensusFeature::ALL.len(), 56);
     assert_eq!(bincode::serialize(&f).unwrap(), 29u32.to_le_bytes());
     assert!(f.schedulable(None));
     assert!(f.has_behaviour());

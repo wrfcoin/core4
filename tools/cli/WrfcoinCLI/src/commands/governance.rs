@@ -16,9 +16,9 @@ use wrfcoin_shared_protocol::governance::faucet_sink_pop::{
     FaucetSinkPossession, FaucetSinkPossessionProof,
 };
 use wrfcoin_shared_protocol::governance::schedule_extension::{
-    FeatureScheduleExtension, ScheduleExtensionContext, SignedFeatureScheduleExtension,
-    check_faucet_sink_binding_signable_against, sign_faucet_sink_binding_extension_against,
-    verify_feature_schedule_extension,
+    FeatureScheduleExtension, ScheduleExtensionContext, ScheduleExtensionError,
+    SignedFeatureScheduleExtension, check_faucet_sink_binding_signable_against, min_runup_blocks,
+    sign_faucet_sink_binding_extension_against, verify_feature_schedule_extension,
 };
 use wrfcoin_shared_protocol::governance::upgrade_notice::{
     SignedUpgradeNotice, UpgradeNotice, sign_upgrade_notice, verify_upgrade_notice,
@@ -185,6 +185,11 @@ pub enum ScheduleExtensionCommands {
         #[clap(long)]
         device_submission_limit_activation_height: Option<u64>,
 
+        /// Confirmed short_schedule_runup_v1 activation height on chain 888. From that
+        /// carrying height the window check allows 300 blocks instead of 2,000.
+        #[clap(long)]
+        short_schedule_runup_activation_height: Option<u64>,
+
         /// Faucet-key proof of possession (`wrfcoin governance faucet-pop
         /// sign`). Required to sign a `faucet_sink_binding*` extension
         /// (#3361 F3); refused for any other.
@@ -222,6 +227,10 @@ pub enum ScheduleExtensionCommands {
         /// Also check the activation window as if carried at this height
         #[clap(long)]
         carrying_height: Option<u64>,
+
+        /// Confirmed short_schedule_runup_v1 activation height on chain 888.
+        #[clap(long)]
+        short_schedule_runup_activation_height: Option<u64>,
     },
 }
 
@@ -650,6 +659,22 @@ fn check_scheduling_held(
     check_held_feature_names(extension.entries.iter().map(|e| e.feature.as_str()), held, "sign")
 }
 
+/// The activation window as the chain judges it. Offline, the operator states when
+/// `short_schedule_runup_v1` activates; unstated means the 2,000-block floor.
+fn check_window(
+    extension: &FeatureScheduleExtension,
+    carrying_height: u64,
+    short_runup_from: Option<u64>,
+) -> Result<(), ScheduleExtensionError> {
+    let min_runup = min_runup_blocks(
+        &extension.chain_id,
+        &extension.genesis_hash,
+        carrying_height,
+        short_runup_from,
+    );
+    extension.check_activation_window_with(carrying_height, min_runup)
+}
+
 pub fn handle_schedule_extension(action: &ScheduleExtensionCommands) -> Result<Value> {
     handle_schedule_extension_with_bindings(
         action,
@@ -672,6 +697,7 @@ fn handle_schedule_extension_with_bindings(
             carrying_height,
             station_submitter_key_activation_height,
             device_submission_limit_activation_height,
+            short_schedule_runup_activation_height,
             faucet_pop,
         } => {
             signer.check()?;
@@ -748,9 +774,7 @@ fn handle_schedule_extension_with_bindings(
             admission.map_err(|err| anyhow!("refusing to sign: {err}"))?;
             check_scheduling_held(&signed.extension, SCHEDULING_HELD)?;
             if let Some(height) = carrying_height {
-                signed
-                    .extension
-                    .check_activation_window(*height)
+                check_window(&signed.extension, *height, *short_schedule_runup_activation_height)
                     .map_err(|err| anyhow!("refusing to sign: {err}"))?;
             }
             // #3361 F3: a faucet binding is signed only for its row's chain
@@ -827,6 +851,7 @@ fn handle_schedule_extension_with_bindings(
             network_id,
             allowlist,
             carrying_height,
+            short_schedule_runup_activation_height,
         } => {
             let artifact: SignedFeatureScheduleExtension = read_json(signed, "signed extension")?;
             let allow = parse_allowlist(allowlist.as_ref())?;
@@ -849,7 +874,11 @@ fn handle_schedule_extension_with_bindings(
             };
             let verdict = verify_feature_schedule_extension(&artifact, &context).and_then(|()| {
                 match carrying_height {
-                    Some(height) => artifact.extension.check_activation_window(*height),
+                    Some(height) => check_window(
+                        &artifact.extension,
+                        *height,
+                        *short_schedule_runup_activation_height,
+                    ),
                     None => Ok(()),
                 }
             });
@@ -1155,6 +1184,48 @@ mod tests {
         path
     }
 
+    /// `short_schedule_runup_v1`: the signing tool allows 300 blocks only on chain 888,
+    /// and only when told the switch is active at the carrying height.
+    #[test]
+    fn schedule_extension_sign_allows_the_short_run_up_only_on_888_after_the_switch() {
+        use wrfcoin_shared_protocol::governance::schedule_extension::{
+            SHORT_RUNUP_GENESIS_HASH, ScheduleEntry,
+        };
+        let dir = temp_dir("sched-ext-short-runup");
+        let (key, _) = write_key(&dir, 21);
+        let sign = |chain: &str, genesis: &str, switch: Option<u64>, out: &str| {
+            let extension = FeatureScheduleExtension {
+                chain_id: chain.into(),
+                network_id: "testnet".into(),
+                genesis_hash: genesis.into(),
+                sequence: 0,
+                entries: vec![ScheduleEntry::new("verify_unit_pricing", 10_300)],
+                version_steps: Vec::new(),
+                min_protocol_version: 3,
+                release_commit: "ab1b1a4930000000000000000000000000000000".into(),
+            };
+            let path = dir.join(format!("{out}.in.json"));
+            fs::write(&path, serde_json::to_string(&extension).unwrap()).expect("write extension");
+            handle_schedule_extension(&ScheduleExtensionCommands::Sign {
+                extension: path,
+                signer: GovernanceSignerArgs::from_key_file(key.clone()),
+                out: dir.join(format!("{out}.json")),
+                carrying_height: Some(10_000),
+                station_submitter_key_activation_height: None,
+                device_submission_limit_activation_height: None,
+                short_schedule_runup_activation_height: switch,
+                faucet_pop: None,
+            })
+            .is_ok()
+        };
+        let g = SHORT_RUNUP_GENESIS_HASH;
+        assert!(sign("888", g, Some(9_000), "active"));
+        assert!(!sign("888", g, None, "untold"));
+        assert!(!sign("888", g, Some(10_001), "not-yet"));
+        assert!(!sign("777", g, Some(9_000), "other-chain"));
+        assert!(!sign("888", S1_GENESIS, Some(9_000), "other-genesis"));
+    }
+
     /// #3277 S1: sign then verify offline; a second signer appends; the same
     /// signer twice is refused. Never touches the launch API.
     #[test]
@@ -1172,6 +1243,7 @@ mod tests {
             carrying_height: Some(21_300),
             station_submitter_key_activation_height: None,
             device_submission_limit_activation_height: None,
+            short_schedule_runup_activation_height: None,
             faucet_pop: None,
         })
         .expect("sign");
@@ -1185,6 +1257,7 @@ mod tests {
             carrying_height: None,
             station_submitter_key_activation_height: None,
             device_submission_limit_activation_height: None,
+            short_schedule_runup_activation_height: None,
             faucet_pop: None,
         })
         .expect("second signature");
@@ -1196,6 +1269,7 @@ mod tests {
             carrying_height: None,
             station_submitter_key_activation_height: None,
             device_submission_limit_activation_height: None,
+            short_schedule_runup_activation_height: None,
             faucet_pop: None,
         })
         .expect_err("same signer twice");
@@ -1208,6 +1282,7 @@ mod tests {
             network_id: None,
             allowlist: Some(format!("{pub_a},{}", pub_b.to_ascii_uppercase())),
             carrying_height: Some(21_300),
+            short_schedule_runup_activation_height: None,
         })
         .expect("verify");
         assert_eq!(verdict["verdict"], json!("valid"));
@@ -1233,6 +1308,7 @@ mod tests {
                 carrying_height: Some(height - 3_000),
                 station_submitter_key_activation_height: prior,
                 device_submission_limit_activation_height: None,
+                short_schedule_runup_activation_height: None,
                 faucet_pop: None,
             })
             .map(|_| extension)
@@ -1261,6 +1337,7 @@ mod tests {
             network_id: Some(expected.network_id),
             allowlist: Some(public_key),
             carrying_height: Some(42_000),
+            short_schedule_runup_activation_height: None,
         })
         .unwrap();
         assert_eq!(verdict["verdict"], json!("valid"));
@@ -1289,6 +1366,7 @@ mod tests {
                 carrying_height: Some(height - 3_000),
                 station_submitter_key_activation_height: prior_keys,
                 device_submission_limit_activation_height: prior_limit,
+                short_schedule_runup_activation_height: None,
                 faucet_pop: None,
             })
             .map(|_| extension)
@@ -1326,6 +1404,7 @@ mod tests {
             network_id: Some(expected.network_id),
             allowlist: Some(public_key),
             carrying_height: Some(44_000),
+            short_schedule_runup_activation_height: None,
         })
         .unwrap();
         assert_eq!(verdict["verdict"], json!("valid"));
@@ -1345,6 +1424,7 @@ mod tests {
                 carrying_height: carrying,
                 station_submitter_key_activation_height: None,
                 device_submission_limit_activation_height: None,
+                short_schedule_runup_activation_height: None,
                 faucet_pop: None,
             })
             .expect_err("must refuse")
@@ -1404,6 +1484,7 @@ mod tests {
             carrying_height: None,
             station_submitter_key_activation_height: None,
             device_submission_limit_activation_height: None,
+            short_schedule_runup_activation_height: None,
             faucet_pop: None,
         })
         .expect_err("version step")
@@ -1424,6 +1505,7 @@ mod tests {
             carrying_height: None,
             station_submitter_key_activation_height: None,
             device_submission_limit_activation_height: None,
+            short_schedule_runup_activation_height: None,
             faucet_pop: None,
         })
         .expect("an unheld schedulable feature still signs");
@@ -1453,6 +1535,7 @@ mod tests {
             carrying_height: None,
             station_submitter_key_activation_height: None,
             device_submission_limit_activation_height: None,
+            short_schedule_runup_activation_height: None,
             faucet_pop: None,
         })
         .expect("sign");
@@ -1465,6 +1548,7 @@ mod tests {
                 network_id: None,
                 allowlist: Some(allow.into()),
                 carrying_height: carrying,
+                short_schedule_runup_activation_height: None,
             })
             .expect_err("must refuse")
             .to_string();
@@ -1481,6 +1565,7 @@ mod tests {
                 network_id: None,
                 allowlist: Some(pubkey.clone()),
                 carrying_height: None,
+                short_schedule_runup_activation_height: None,
             })
             .expect("case-normalised genesis hash verifies");
             assert_eq!(verdict["verdict"], json!("valid"));
@@ -1573,6 +1658,7 @@ mod tests {
                 carrying_height: Some(37_000),
                 station_submitter_key_activation_height: None,
                 device_submission_limit_activation_height: None,
+                short_schedule_runup_activation_height: None,
                 faucet_pop: pop,
             },
             rows,
@@ -1706,6 +1792,7 @@ mod tests {
             carrying_height: None,
             station_submitter_key_activation_height: None,
             device_submission_limit_activation_height: None,
+            short_schedule_runup_activation_height: None,
             faucet_pop: None,
         })
         .expect_err("no proof")
