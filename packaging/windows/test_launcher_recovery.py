@@ -122,8 +122,11 @@ $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Launcher, [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count -gt 0) { throw "wrfcoin-node.ps1 does not parse: $($parseErrors[0])" }
 foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
-    . ([scriptblock]::Create($fn.Extent.Text))
+    # The task cmdlets are renamed in the code under test. Stubs of the same name are not
+    # enough: Windows loads its module on first use and puts the real ones back over them.
+    . ([scriptblock]::Create(($fn.Extent.Text -creplace '\b(Register|Unregister|Get)-ScheduledTask\b', 'Test-$1Task')))
 }
+if (Get-Command -CommandType Function | Where-Object { $_.ScriptBlock.File -eq $null -and "$($_.ScriptBlock)" -cmatch '\b(Register|Unregister|Get)-ScheduledTask\b' -and -not $_.Module }) { throw 'the code under test can still reach the real tasks' }
 $Quiet = $true; $NoBrowser = $true; $Action = 'Recover'
 $DataDir = Join-Path $Root 'data'; $LogDir = Join-Path $Root 'logs'
 foreach ($d in $DataDir, $LogDir) { $null = New-Item -ItemType Directory -Path $d -Force }
@@ -274,11 +277,18 @@ $async = $hold.BeginInvoke(); Start-Sleep -Milliseconds 400; Pass 'file held'; $
 $results['held state'] = [System.IO.File]::ReadAllText($RecoveryStateFile)
 foreach ($bad in '{"restarts":[', '{}', '') { Fresh; Crash; [System.IO.File]::WriteAllText($RecoveryStateFile, $bad); Pass "bad state $bad" }
 
+# ---- the task's own settings, built for real and handed to a stub: nothing is registered ----
+$AppDir = $Root
+function Test-RegisterTask($TaskPath, $TaskName, $Action, $Trigger, $Settings, $Principal, $Description, [switch]$Force) {
+    $results['settings'] = [ordered]@{ name = $TaskName; priority = $Settings.Priority; limit = "$($Settings.ExecutionTimeLimit)"; level = "$($Principal.RunLevel)" }
+}
+Register-BackgroundTask
+
 # ---- the task: only by the user's choice, one for both jobs ----
-. ([scriptblock]::Create(($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Restore-BackgroundTask' }, $false))[0].Extent.Text))
+. ([scriptblock]::Create((($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Restore-BackgroundTask' }, $false))[0].Extent.Text -creplace '\b(Register|Unregister|Get)-ScheduledTask\b', 'Test-$1Task')))
 $script:Tasks = @{}; $script:Ran = @()
-function Get-ScheduledTask($TaskPath, $TaskName, $ErrorAction) { if ($script:Tasks.Contains($TaskName)) { return [pscustomobject]@{ Actions = @([pscustomobject]@{ Arguments = $script:Tasks[$TaskName] }) } } }
-function Unregister-ScheduledTask($TaskPath, $TaskName, [switch]$Confirm) { $script:Tasks.Remove($TaskName) }
+function Test-GetTask($TaskPath, $TaskName, $ErrorAction) { if ($script:Tasks.Contains($TaskName)) { return [pscustomobject]@{ Actions = @([pscustomobject]@{ Arguments = $script:Tasks[$TaskName] }) } } }
+function Test-UnregisterTask($TaskPath, $TaskName, [switch]$Confirm) { $script:Tasks.Remove($TaskName) }
 function Register-BackgroundTask { $script:Tasks[$BackgroundTaskName] = "-File `"$PSCommandPath`"" }
 function Invoke-Recover { $script:Ran += 'recovery' }
 function Invoke-AttesterAutoStart { $script:Ran += 'attester' }
@@ -405,6 +415,11 @@ class Behaviour(unittest.TestCase):
 
     def test_the_launcher_writes_what_setup_looks_for(self) -> None:
         self.assertIn('"recovery":true', self.r["choices"].replace(" ", ""))
+
+    def test_what_the_task_starts_runs_at_normal_priority(self) -> None:
+        # Task priorities 4 to 6 are the normal class; 7, the default, is below it.
+        self.assertIn(self.r["settings"]["priority"], (4, 5, 6))
+        self.assertEqual((self.r["settings"]["name"], self.r["settings"]["level"]), ("WRFCoin Background Check", "Limited"))
 
     def test_a_choice_made_during_a_pass_is_kept(self) -> None:
         self.assertEqual(self.r["off during a pass"], [False, True])

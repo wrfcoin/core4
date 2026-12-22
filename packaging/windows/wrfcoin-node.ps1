@@ -285,6 +285,9 @@ $AttesterSeatDepthBlocks = 3
 $BackgroundTaskPath = '\WRFCoin\'
 $BackgroundTaskName = 'WRFCoin Background Check'
 $BackgroundIntervalMinutes = 5
+# 4 to 6 is normal. The default, 7, runs a task below normal, and a node or
+# attester that it starts would inherit that.
+$BackgroundTaskPriority = 5
 # Preview 12 had a task for the attester alone; it becomes part of the one above.
 $LegacyAttesterTaskName = 'WRFCoin Attester'
 $BackgroundFile = Join-Path $Root 'background.json'
@@ -1583,6 +1586,7 @@ function Register-BackgroundTask {
         -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
     $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
+    $settings.Priority = $BackgroundTaskPriority
     Register-ScheduledTask -TaskPath $BackgroundTaskPath -TaskName $BackgroundTaskName -Action $taskAction -Trigger $trigger `
         -Settings $settings -Principal $principal -Description 'WRFCoin: starts the node again if it crashed, and the attester once its key is seated. Turn it on or off in the Start menu, WRFCoin Node.' -Force | Out-Null
 }
