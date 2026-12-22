@@ -3,11 +3,10 @@ name: Re-run pending repository-input admission
 # Re-evaluates a PENDING admission verdict when the integration ratchet completes (Refs #3446, #2433)
 #
 # WHY: `repository-input integration admission` reads the ratchet's run for the head through the API. If the ratchet
-# is still queued/running it fails PENDING (fail-closed, and it must not poll: that would hold a CT102 runner while
-# the ratchet queues behind it). Without this workflow that red stays until someone re-runs it by hand, so the
+# is still queued/running after the admission job's limited wait, it fails PENDING (fail-closed). Without this workflow that red stays until someone re-runs it by hand, so the
 # context was red purely on timing for about half of recent PRs. This workflow is the event-driven half: it fires
 # when "Integration Target Ratchet" COMPLETES and re-runs the admission JOB, so there is still ONE producer of the
-# context and nothing waits.
+# context.
 #
 # WHAT IT RE-RUNS: only the admission job of the newest admission run for the same head SHA and event, and only when
 # that job failed with the structured PENDING marker step (see scripts/rerun_pending_admission.py). A real REFUSE,
