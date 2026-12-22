@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Re-run the admission job that failed ONLY because the integration ratchet was still running (Refs #3446).
 
-The `repository-input integration admission` job refuses PENDING evidence and deliberately does not poll (it would
-hold a runner while the ratchet queues behind it). This script is the event-driven half: the
+The `repository-input integration admission` job waits for the ratchet for a limited time and then refuses PENDING
+evidence. This script is the event-driven half: the
 `rerun-pending-admission.yml` workflow calls it when the ratchet COMPLETES, for that run's head SHA.
 
 SELECTION (all must hold, otherwise nothing is re-run):
