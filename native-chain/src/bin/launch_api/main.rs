@@ -4596,6 +4596,8 @@ mod tests {
     mod forecast_late_score_route;
     #[path = "nft_action_route.rs"]
     mod nft_action_route;
+    #[path = "node_sdk_contract.rs"]
+    mod node_sdk_contract;
 
     #[path = "mainnet_station_settlement.rs"]
     mod mainnet_station_settlement;

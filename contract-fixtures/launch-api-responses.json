@@ -1,0 +1,673 @@
+{
+  "producer": "native-chain/src/bin/launch_api/tests/node_sdk_contract.rs",
+  "responses": [
+    {
+      "body": {
+        "chain_height": 2,
+        "chain_id": "777",
+        "disclaimer_url": "https://wrfcoin.com/testnet-disclaimer.html",
+        "genesis_hash": "0xb380dfbbe44c86ad9f235d9a770c9082ecb121a72a535a39db86d21b6aab6896",
+        "local_peer_id": null,
+        "network_id": "testnet",
+        "node_build": null,
+        "node_version": "0.12.0",
+        "peer_count": 0,
+        "sync_status": "synced",
+        "transfer_fee": {
+          "active": false,
+          "base_units": "0",
+          "burned": true,
+          "feature": "transfer_fee_burn",
+          "next_height": 3,
+          "scheduled": false,
+          "sponsorable": false,
+          "wrf": "0"
+        }
+      },
+      "method": "GET",
+      "name": "network info",
+      "operation_id": "networkInfo",
+      "role": "public",
+      "status": 200,
+      "uri": "/network/info"
+    },
+    {
+      "body": {
+        "data": {
+          "blocks": [
+            {
+              "hash": "b380dfbbe44c86ad9f235d9a770c9082ecb121a72a535a39db86d21b6aab6896",
+              "height": 1,
+              "prev_block_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+              "timestamp": "2026-12-22T21:21:31.166713066+00:00",
+              "tx_count": 0
+            },
+            {
+              "hash": "ea2b4c8fdbd889bf9199d26e52cf0826e5ec612a2c209ae2c2e5456632d58add",
+              "height": 2,
+              "prev_block_hash": "b380dfbbe44c86ad9f235d9a770c9082ecb121a72a535a39db86d21b6aab6896",
+              "timestamp": "2026-12-22T21:21:31.166732843+00:00",
+              "tx_count": 1
+            }
+          ],
+          "chain_height": 2,
+          "returned": 2
+        },
+        "error": null,
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3b0460d46d42b",
+          "timestamp": "2026-12-22T21:21:31Z"
+        },
+        "ok": true
+      },
+      "method": "GET",
+      "name": "blocks",
+      "operation_id": "listBlocks",
+      "role": "public",
+      "status": 200,
+      "uri": "/chain/blocks?limit=2"
+    },
+    {
+      "body": {
+        "data": {
+          "difficulty": 1,
+          "hash": "ea2b4c8fdbd889bf9199d26e52cf0826e5ec612a2c209ae2c2e5456632d58add",
+          "height": 2,
+          "metadata": {},
+          "nonce": 0,
+          "prev_block_hash": "b380dfbbe44c86ad9f235d9a770c9082ecb121a72a535a39db86d21b6aab6896",
+          "producer_pubkey": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "producer_sig": [],
+          "timestamp": "2026-12-22T21:21:31.166732843+00:00",
+          "transactions": [
+            {
+              "payload": {
+                "commit_id": "06dcecb4ce3444f96686fd769a33636e5b0ac4a20b2e6c1d00c83c6337cd95c9"
+              },
+              "sender": "0x0000000000000000000000000000000000000000",
+              "type": "ContributionReveal"
+            }
+          ],
+          "tx_count": 1,
+          "version": 1
+        },
+        "error": null,
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3b0460d483066",
+          "timestamp": "2026-12-22T21:21:31Z"
+        },
+        "ok": true
+      },
+      "method": "GET",
+      "name": "block",
+      "operation_id": "getBlock",
+      "role": "public",
+      "status": 200,
+      "uri": "/chain/block/2"
+    },
+    {
+      "body": {
+        "data": null,
+        "error": {
+          "code": "NOT_FOUND",
+          "message": "block not found at requested height (may have been evicted from in-memory window)"
+        },
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3b0460d48d700",
+          "timestamp": "2026-12-22T21:21:31Z"
+        },
+        "ok": false
+      },
+      "method": "GET",
+      "name": "block not found",
+      "operation_id": "getBlock",
+      "role": "public",
+      "status": 404,
+      "uri": "/chain/block/999"
+    },
+    {
+      "body": {
+        "data": {
+          "address": "0x3f995ceb27e8177077dbed8b1e4f696af74da492",
+          "balance": "1000000000",
+          "contribution_rewards": {
+            "real_decision_count": 0,
+            "real_paid": "0",
+            "real_pending": "0",
+            "synthetic_decision_count": 0,
+            "synthetic_paid": "0",
+            "unclassified_decision_count": 0,
+            "unclassified_paid": "0"
+          },
+          "earned_balance_total": "0",
+          "nonce": "7",
+          "spendable_balance": "1000000000",
+          "stake_locked": "0",
+          "stake_required": "0"
+        },
+        "error": null,
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3b0460d49cdac",
+          "timestamp": "2026-12-22T21:21:31Z"
+        },
+        "ok": true
+      },
+      "method": "GET",
+      "name": "account",
+      "operation_id": "getAddress",
+      "role": "reader",
+      "status": 200,
+      "uri": "/addresses/0x3f995ceb27e8177077dbed8b1e4f696af74da492"
+    },
+    {
+      "body": {
+        "data": null,
+        "error": {
+          "code": "NOT_FOUND",
+          "message": "address not found"
+        },
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3b0460d4a75e1",
+          "timestamp": "2026-12-22T21:21:31Z"
+        },
+        "ok": false
+      },
+      "method": "GET",
+      "name": "account not found",
+      "operation_id": "getAddress",
+      "role": "reader",
+      "status": 404,
+      "uri": "/addresses/0x9999999999999999999999999999999999999999"
+    },
+    {
+      "body": {
+        "elevation_meters": null,
+        "is_active": true,
+        "observed_at_height": 2,
+        "owner_address": "0x3f995ceb27e8177077dbed8b1e4f696af74da492",
+        "provenance_class": "real",
+        "settled_height": 0,
+        "state_root_hex": "20c942db847b101157d4e03a1279e756f9dcf34b2abcf41845fa52619d28626c",
+        "station_id": "PWS-EXAMPLE-AMBIENT-01"
+      },
+      "method": "GET",
+      "name": "station",
+      "operation_id": "getStationRegistration",
+      "role": "reader",
+      "status": 200,
+      "uri": "/transactions/station/registrations/PWS-EXAMPLE-AMBIENT-01"
+    },
+    {
+      "body": {
+        "data": {
+          "chain_height": 2,
+          "has_more": false,
+          "items": [
+            {
+              "attestation": null,
+              "commit_id": "06dcecb4ce3444f96686fd769a33636e5b0ac4a20b2e6c1d00c83c6337cd95c9",
+              "height": 2,
+              "observed_at": 1762646400,
+              "provenance_class": null,
+              "station_id": "PWS-EXAMPLE-AMBIENT-01",
+              "values": {
+                "dewpoint_c": null,
+                "humidity_percent": null,
+                "precipitation_mm": null,
+                "pressure_hpa": null,
+                "temperature_c": 20.5,
+                "wind_speed_ms": null
+              }
+            }
+          ],
+          "limit": 50,
+          "next_after": 2,
+          "next_offset": 0,
+          "scanned_transactions": 1,
+          "state_tip": "ea2b4c8fdbd889bf9199d26e52cf0826e5ec612a2c209ae2c2e5456632d58add"
+        },
+        "error": null,
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3b0460d4c398c",
+          "timestamp": "2026-12-22T21:21:31Z"
+        },
+        "ok": true
+      },
+      "method": "GET",
+      "name": "observations",
+      "operation_id": "listStationObservations",
+      "role": "reader",
+      "status": 200,
+      "uri": "/transactions/contributions/PWS-EXAMPLE-AMBIENT-01/observations"
+    },
+    {
+      "body": {
+        "approvals": 0,
+        "commit_expires_at": null,
+        "commit_id": "commit-fixture-1",
+        "committed_at": null,
+        "contribution_type": "contribution",
+        "has_quorum": false,
+        "oracle_quorum": 2,
+        "provenance_class": "real",
+        "rejections": 0,
+        "reveal_expires_at": null,
+        "revealed_at": null,
+        "reward_amount": "0",
+        "reward_finalized": true,
+        "reward_status": "finalized_zero",
+        "station_id": "PWS-EXAMPLE-AMBIENT-01",
+        "status": "reward_finalized"
+      },
+      "method": "GET",
+      "name": "commit status",
+      "operation_id": "getCommitStatus",
+      "role": "public",
+      "status": 200,
+      "uri": "/transactions/commit/commit-fixture-1/status"
+    },
+    {
+      "body": {
+        "approvals": 0,
+        "commit_expires_at": null,
+        "commit_id": "none",
+        "committed_at": null,
+        "contribution_type": null,
+        "has_quorum": false,
+        "oracle_quorum": 2,
+        "provenance_class": null,
+        "rejections": 0,
+        "reveal_expires_at": null,
+        "revealed_at": null,
+        "reward_amount": null,
+        "reward_finalized": false,
+        "reward_status": "not_evaluated",
+        "station_id": null,
+        "status": "not_found"
+      },
+      "method": "GET",
+      "name": "commit not found",
+      "operation_id": "getCommitStatus",
+      "role": "public",
+      "status": 404,
+      "uri": "/transactions/commit/none/status"
+    },
+    {
+      "body": {
+        "items": [
+          {
+            "approvals": 0,
+            "commit_expires_at": null,
+            "commit_id": "commit-fixture-1",
+            "committed_at": null,
+            "contribution_type": "contribution",
+            "has_quorum": false,
+            "oracle_quorum": 2,
+            "provenance_class": "real",
+            "rejections": 0,
+            "reveal_expires_at": null,
+            "revealed_at": null,
+            "reward_amount": "0",
+            "reward_finalized": true,
+            "reward_status": "finalized_zero",
+            "station_id": "PWS-EXAMPLE-AMBIENT-01",
+            "status": "reward_finalized"
+          }
+        ],
+        "limit": 50,
+        "offset": 0,
+        "total": 1
+      },
+      "method": "GET",
+      "name": "contribution statuses",
+      "operation_id": "listContributionStatuses",
+      "role": "reader",
+      "status": 200,
+      "uri": "/transactions/contributions/status"
+    },
+    {
+      "body": {
+        "data": {
+          "chain_id": "777",
+          "in_force_next_height": false,
+          "limits": {
+            "bucket_cap": "200000000",
+            "lead_hours": [
+              6,
+              12
+            ],
+            "max_forecasts_per_score_tx": 64,
+            "max_observation_signatures": 16,
+            "max_payload_bytes": 65536,
+            "max_score_txs_per_block": 8,
+            "max_window_readings": 768,
+            "paid": [
+              {
+                "data_key": "temp_c_centi",
+                "lead_hours": 6
+              },
+              {
+                "data_key": "temp_c_centi",
+                "lead_hours": 12
+              },
+              {
+                "data_key": "pressure_pa",
+                "lead_hours": 12
+              }
+            ],
+            "paid_per_bucket": 3,
+            "score_opens_after_secs": 2100,
+            "score_window_secs": 86400,
+            "skill_unit": "100000000",
+            "track_record_min_sum": 8000000
+          },
+          "network_id": "testnet",
+          "observed_at_height": 2,
+          "open_buckets": 1,
+          "oracle_quorum": 2,
+          "oracle_set": [],
+          "pending_forecasts": 0,
+          "records": 1
+        },
+        "error": null,
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3b0460d4e98c7",
+          "timestamp": "2026-12-22T21:21:31Z"
+        },
+        "ok": true
+      },
+      "method": "GET",
+      "name": "forecasts",
+      "operation_id": "forecastStatus",
+      "role": "public",
+      "status": 200,
+      "uri": "/forecast/late-score"
+    },
+    {
+      "body": {
+        "data": {
+          "bucket_id": "0000000069102de0-55a35d733b8f48ee1949607c483a019a",
+          "closes_at": 1762758000,
+          "forecasts": [
+            {
+              "commit_id": "forecast-fixture-1",
+              "record": {
+                "commit_height": 1,
+                "commit_time": 1762646400,
+                "forecaster": [
+                  85,
+                  85,
+                  85,
+                  85,
+                  85,
+                  85,
+                  85,
+                  85,
+                  85,
+                  85,
+                  85,
+                  85,
+                  85,
+                  85,
+                  85,
+                  85,
+                  85,
+                  85,
+                  85,
+                  85
+                ],
+                "lead_hours": 6,
+                "reveal_height": 2,
+                "skill": null,
+                "station_id": "PWS-EXAMPLE-AMBIENT-01",
+                "target": 1762668000,
+                "value": 1950,
+                "variable": "temperature_c"
+              }
+            }
+          ],
+          "hour": 1762668000,
+          "lead_hours": 6,
+          "observations": {},
+          "observed_at_height": 2,
+          "station_id": "PWS-EXAMPLE-AMBIENT-01",
+          "variable": "temperature_c"
+        },
+        "error": null,
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3b0460d4f832a",
+          "timestamp": "2026-12-22T21:21:31Z"
+        },
+        "ok": true
+      },
+      "method": "GET",
+      "name": "forecast bucket",
+      "operation_id": "getForecastBucket",
+      "role": "public",
+      "status": 200,
+      "uri": "/forecast/late-score/buckets/0000000069102de0-55a35d733b8f48ee1949607c483a019a"
+    },
+    {
+      "body": {
+        "data": {
+          "bucket_id": "0000000069102de0-55a35d733b8f48ee1949607c483a019a",
+          "commit_id": "forecast-fixture-1",
+          "observed_at_height": 2,
+          "record": {
+            "commit_height": 1,
+            "commit_time": 1762646400,
+            "forecaster": [
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85
+            ],
+            "lead_hours": 6,
+            "reveal_height": 2,
+            "skill": null,
+            "station_id": "PWS-EXAMPLE-AMBIENT-01",
+            "target": 1762668000,
+            "value": 1950,
+            "variable": "temperature_c"
+          },
+          "scored": false
+        },
+        "error": null,
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3b0460d50140c",
+          "timestamp": "2026-12-22T21:21:31Z"
+        },
+        "ok": true
+      },
+      "method": "GET",
+      "name": "forecast record",
+      "operation_id": "getForecastRecord",
+      "role": "public",
+      "status": 200,
+      "uri": "/forecast/late-score/records/forecast-fixture-1"
+    },
+    {
+      "body": {
+        "data": {
+          "status": "unknown",
+          "tx_id": "1111111111111111111111111111111111111111111111111111111111111111",
+          "window_limited": true
+        },
+        "error": null,
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3b0460d50fbcf",
+          "timestamp": "2026-12-22T21:21:31Z"
+        },
+        "ok": true
+      },
+      "method": "GET",
+      "name": "transaction unknown",
+      "operation_id": "getTransactionStatus",
+      "role": "reader",
+      "status": 200,
+      "uri": "/transactions/1111111111111111111111111111111111111111111111111111111111111111/status"
+    },
+    {
+      "body": {
+        "data": null,
+        "error": {
+          "code": "AUTHORIZATION_INVALID",
+          "message": "auth_signature does not verify for auth_pubkey over from|to|amount|nonce, or auth_pubkey does not derive to from"
+        },
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3b0460d5392c5",
+          "timestamp": "2026-12-22T21:21:31Z"
+        },
+        "ok": false
+      },
+      "method": "POST",
+      "name": "transfer refused",
+      "operation_id": "submitTransaction",
+      "role": "contributor",
+      "status": 400,
+      "uri": "/transactions/submit"
+    },
+    {
+      "body": {
+        "data": {
+          "accepted": true,
+          "amount": "150000000",
+          "default_privacy_mode": "feature_disabled",
+          "fee": "0",
+          "fee_burned": false,
+          "fee_paid_by": null,
+          "from": "0x3f995ceb27e8177077dbed8b1e4f696af74da492",
+          "privacy_mode": "transparent_opt_out",
+          "sponsored": false,
+          "to": "0x2222222222222222222222222222222222222222",
+          "transparent_mode_note": "supported transfers require transparent_opt_out=true with from-account authorization (#1727)",
+          "transparent_opt_out": true,
+          "tx_id": "d8cb1e7d4dc9d97b7f30da4d90d87423f39fb74871ca7017fb2435d8fc2e6fbe",
+          "tx_type": "Transfer"
+        },
+        "error": null,
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3b0460d615e78",
+          "timestamp": "2026-12-22T21:21:31Z"
+        },
+        "ok": true
+      },
+      "method": "POST",
+      "name": "transfer",
+      "operation_id": "submitTransaction",
+      "role": "contributor",
+      "status": 202,
+      "uri": "/transactions/submit"
+    },
+    {
+      "body": {
+        "data": {
+          "status": "pending",
+          "tx_id": "d8cb1e7d4dc9d97b7f30da4d90d87423f39fb74871ca7017fb2435d8fc2e6fbe",
+          "tx_type": "Transfer",
+          "window_limited": true
+        },
+        "error": null,
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3b0460d626943",
+          "timestamp": "2026-12-22T21:21:31Z"
+        },
+        "ok": true
+      },
+      "method": "GET",
+      "name": "transaction pending",
+      "operation_id": "getTransactionStatus",
+      "role": "reader",
+      "status": 200,
+      "uri": "/transactions/d8cb1e7d4dc9d97b7f30da4d90d87423f39fb74871ca7017fb2435d8fc2e6fbe/status"
+    },
+    {
+      "body": {
+        "data": {
+          "block_evidence": null,
+          "block_height": 3,
+          "status": "included",
+          "tx_id": "d8cb1e7d4dc9d97b7f30da4d90d87423f39fb74871ca7017fb2435d8fc2e6fbe",
+          "tx_type": "Transfer",
+          "window_limited": true
+        },
+        "error": null,
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3b0460d6390e4",
+          "timestamp": "2026-12-22T21:21:31Z"
+        },
+        "ok": true
+      },
+      "method": "GET",
+      "name": "transaction included",
+      "operation_id": "getTransactionStatus",
+      "role": "reader",
+      "status": 200,
+      "uri": "/transactions/d8cb1e7d4dc9d97b7f30da4d90d87423f39fb74871ca7017fb2435d8fc2e6fbe/status"
+    }
+  ],
+  "schema": "wrfcoin.launch-api-responses/1"
+}
