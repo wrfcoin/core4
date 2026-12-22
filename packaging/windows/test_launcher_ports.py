@@ -85,7 +85,10 @@ class Source(unittest.TestCase):
     def test_windows_smoke_and_doc_cover_two_nodes_on_one_pc(self) -> None:
         self.assertIn("WRFCOIN_API_PORT=8566`r`nWRFCOIN_P2P_PORT=9010", WORKFLOW)
         self.assertIn("http://127.0.0.1:8566/network/info", WORKFLOW)
-        self.assertIn("-LocalPort 9010 -State Listen", WORKFLOW)
+        self.assertIn("            Wait-Listener 9010 ", WORKFLOW)
+        self.assertIn("            Wait-Listener 9000 '0.0.0.0' ", WORKFLOW)
+        # No other place looks at a listener, and only once.
+        self.assertEqual(WORKFLOW.count("Get-NetTCPConnection"), 1)
         self.assertIn("another program already answers on http://127.0.0.1:8556", WORKFLOW)
         self.assertIn("## Two nodes on one PC", DOC)
         self.assertIn("WRFCOIN_API_PORT=8566", DOC)
@@ -211,6 +214,55 @@ class Behaviour(unittest.TestCase):
             with self.subTest(name):
                 self.assertFalse(self.cases[name]["ok"])
                 self.assertIn("cannot be set there", self.cases[name]["error"])
+
+
+WAIT_HARNESS = r"""
+$ErrorActionPreference = 'Stop'
+function Get-Process { [pscustomobject]@{ Id = 4242 } }
+function Conn($Address, $Port) { [pscustomobject]@{ LocalAddress = $Address; LocalPort = $Port; OwningProcess = 4242 } }
+function Get-NetTCPConnection { [CmdletBinding()] param($State) $script:Looks++; & $script:Net }
+#WAIT
+function Try-Wait($Name, $Net, $Port, $Address, $Seconds) {
+    $script:Net = $Net; $script:Looks = 0
+    try { Wait-Listener $Port $Address $Seconds 6>$null; $end = 'ok' } catch { $end = "$($_.Exception.Message)" }
+    "$Name|$script:Looks|$end"
+}
+Try-Wait 'late' { Conn '127.0.0.1' 8556; if ($script:Looks -ge 3) { Conn '0.0.0.0' 9000 } } 9000 '0.0.0.0' 20
+Try-Wait 'loopback only' { Conn '127.0.0.1' 8556; Conn '127.0.0.1' 9000 } 9000 '0.0.0.0' 1
+Try-Wait 'query fails' { Write-Error 'the query broke' } 9010 '' 1
+Try-Wait 'any address' { Conn '127.0.0.1' 9010 } 9010 '' 1
+Try-Wait 'other port' { Conn '0.0.0.0' 9000 } 9010 '' 1
+"""
+
+
+class HostedListenerWait(unittest.TestCase):
+    """The hosted smoke test's own Wait-Listener, against a scripted listener list."""
+
+    def test_it_waits_and_then_says_what_is_listening(self) -> None:
+        body = re.search(r"\n          function Wait-Listener\(.*?\n          }\n", WORKFLOW, re.S).group(0)
+        self.assertIn("[int]$Seconds = 20)", body)
+        ps = find_powershell()
+        if ps is None:
+            self.skipTest("PowerShell not available (the Windows CI job runs this)")
+        exe, windows_paths = ps
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "wait.ps1"
+            script.write_text(WAIT_HARNESS.replace("#WAIT", body), encoding="utf-8")
+            path = str(script)
+            if windows_paths:
+                path = subprocess.run(["wslpath", "-w", path], check=True, capture_output=True, text=True).stdout.strip()
+            out = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path],
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        r = {name: (int(looks), end) for name, looks, end in (line.split("|", 2) for line in out.stdout.splitlines() if line)}
+        self.assertEqual(r["late"], (3, "ok"))
+        self.assertEqual(r["any address"], (1, "ok"))
+        looks, end = r["loopback only"]
+        self.assertGreater(looks, 1)
+        for words in ("not listening on 0.0.0.0:9000", "On port 9000: [127.0.0.1 pid 4242]", "listens on [127.0.0.1:8556, 127.0.0.1:9000]"):
+            self.assertIn(words, end)
+        self.assertIn("errors [the query broke]", r["query fails"][1])
+        self.assertIn("not listening on any address:9010", r["other port"][1])
 
 
 if __name__ == "__main__":

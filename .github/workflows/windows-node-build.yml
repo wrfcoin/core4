@@ -334,6 +334,28 @@ jobs:
           }
           $nodeLog = Join-Path $root 'logs\node.log'
           function Show-NodeLog { Write-Host '::group::node.log (tail)'; Get-Content $nodeLog -Tail 80 -ErrorAction SilentlyContinue; Write-Host '::endgroup::' }
+          function Wait-Listener([int]$Port, [string]$Address = '', [int]$Seconds = 20) {
+            # The API answers before P2P has its port, and one query can miss it.
+            $until = (Get-Date).AddSeconds($Seconds)
+            for ($looks = 1; ; $looks++) {
+              $problem = @()
+              $all = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue -ErrorVariable problem)
+              $onPort = @($all | Where-Object LocalPort -eq $Port)
+              if (@($onPort | Where-Object { -not $Address -or $_.LocalAddress -eq $Address }).Count -gt 0) {
+                Write-Host "port ${Port}: listening, seen at look $looks"
+                return
+              }
+              if ((Get-Date) -ge $until) { break }
+              Start-Sleep -Milliseconds 500
+            }
+            # A second source, in case the query is what fails.
+            $net = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object Port -eq $Port
+            $node = @(Get-Process launch_api -ErrorAction SilentlyContinue | ForEach-Object Id)
+            throw ("P2P is not listening on $(if ($Address) { $Address } else { 'any address' }):$Port after $Seconds s ($looks looks). " +
+              "On port ${Port}: [$(($onPort | ForEach-Object { "$($_.LocalAddress) pid $($_.OwningProcess)" }) -join ', ')]; .NET sees [$($net -join ', ')]. " +
+              "Node pid [$($node -join ', ')] listens on [$(($all | Where-Object OwningProcess -in $node | ForEach-Object { "$($_.LocalAddress):$($_.LocalPort)" }) -join ', ')]. " +
+              "Query: $($all.Count) listeners, errors [$($problem -join '; ')]")
+          }
 
           try {
             # Start exactly as the Start-menu entry does (it returns once the API answers).
@@ -614,8 +636,7 @@ jobs:
             Invoke-Shortcut 'WRFCoin Node.lnk' '-NoBrowser -Quiet'
             $peer = Invoke-RestMethod http://127.0.0.1:8556/network/peer_id -TimeoutSec 10
             if ("$($peer.external_addr)" -notlike "$extAddr/p2p/*") { throw "external_addr is '$($peer.external_addr)', expected $extAddr/p2p/<id>" }
-            $listen = @(Get-NetTCPConnection -LocalPort 9000 -State Listen -ErrorAction SilentlyContinue | Where-Object LocalAddress -eq '0.0.0.0')
-            if ($listen.Count -eq 0) { throw 'P2P is not listening on 0.0.0.0:9000 with WRFCOIN_P2P_HOST=0.0.0.0' }
+            Wait-Listener 9000 '0.0.0.0'   # WRFCOIN_P2P_HOST=0.0.0.0
             $dash = Invoke-WebRequest http://127.0.0.1:8556/dashboard -UseBasicParsing
             if (-not $dash.Content.Contains('id="fact-reach"') -or -not $dash.Content.Contains("peer: '/network/peer_id'")) { throw 'dashboard has no "Reachable at" fact' }
             Invoke-Shortcut 'Stop WRFCoin Node.lnk' '-Quiet'
@@ -672,7 +693,7 @@ jobs:
             $defaultAnswers = $true
             try { $null = Invoke-WebRequest http://127.0.0.1:8556/health -UseBasicParsing -TimeoutSec 3 } catch { $defaultAnswers = $false }
             if ($defaultAnswers) { throw 'the default API port 8556 still answers with WRFCOIN_API_PORT=8566' }
-            if (@(Get-NetTCPConnection -LocalPort 9010 -State Listen -ErrorAction SilentlyContinue).Count -eq 0) { throw 'P2P is not listening on port 9010 with WRFCOIN_P2P_PORT=9010' }
+            Wait-Listener 9010   # WRFCOIN_P2P_PORT=9010
             Invoke-Shortcut 'WRFCoin Node Status.lnk' '-NoBrowser -Quiet'
             Remove-Item -LiteralPath $autoLog -ErrorAction SilentlyContinue
             & $ps -NoProfile -ExecutionPolicy Bypass -File $launcherPs1 -Action AttesterAutoStart -Quiet
