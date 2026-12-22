@@ -3270,8 +3270,8 @@ mod tests {
     #[test]
     fn sync_catches_up_after_arbitrary_timeout_patterns() {
         let blocks = range_order_blocks(800);
-        for seed in 1..=30u64 {
-            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for pattern in 1..=30u64 {
+            let mut rng = pattern.wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let mut roll = || {
                 rng ^= rng << 13;
                 rng ^= rng >> 7;
@@ -3310,11 +3310,11 @@ mod tests {
                         .iter()
                         .zip(mgr.pending_ranges.iter().skip(1))
                         .all(|(a, b)| (a.start, a.end) < (b.start, b.end)),
-                    "seed {seed} step {step}: pending ranges out of order"
+                    "pattern {pattern} step {step}: pending ranges out of order"
                 );
                 now += Duration::from_millis(100);
             }
-            assert_eq!(mgr.local_height(), 800, "seed {seed} stalled");
+            assert_eq!(mgr.local_height(), 800, "pattern {pattern} stalled");
         }
     }
 
