@@ -88,6 +88,14 @@ jobs:
           esac
       - name: Workspace library unit tests
         run: cargo test --locked --workspace --lib --all-features
+      # Inventory only: compares Cargo's test targets with the reviewed manifest.
+      # Builds and runs nothing. Last, and run even after a failure above, so neither
+      # result hides the other. The full ratchet stays post-merge.
+      - name: Integration test inventory (no build)
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m pip install pyyaml==6.0.2
+          python3 scripts/integration_test_ratchet.py --validate-only
 
   policy:
     name: public workflow policy
