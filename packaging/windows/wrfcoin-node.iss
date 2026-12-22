@@ -83,6 +83,8 @@ Source: "{#SourceAttester}"; DestDir: "{app}"; DestName: "oracle_attester.exe"; 
 Source: "chain-888.conf"; DestDir: "{app}"; Flags: ignoreversion
 Source: "attester-888.conf"; DestDir: "{app}"; Flags: ignoreversion
 Source: "wrfcoin-node.ps1"; DestDir: "{app}"; Flags: ignoreversion
+; Not installed: setup runs it from its temporary folder before it replaces anything.
+Source: "wrfcoin-setup-check.ps1"; Flags: dontcopy
 
 [InstallDelete]
 ; Earlier versions wrote a fixed http://127.0.0.1:8556 shortcut; the Status entry now asks the
@@ -125,18 +127,61 @@ Type: files; Name: "{app}\WRFCoin Node Status.url"
 
 [Code]
 // Upgrading over a running node: stop it cleanly first, so its files can be
-// replaced without killing it mid-checkpoint.
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+// replaced without killing it mid-checkpoint. Setup continues only when its own
+// check answers that nothing of this install is running. An error, or any other
+// answer, stops setup with nothing changed.
+function RunPowerShell(Arguments: String): Integer;
 var
-  Script: String;
   ResultCode: Integer;
 begin
+  Result := -1;
+  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+       '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass ' + Arguments,
+       '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Result := ResultCode;
+end;
+
+// 10: nothing of this install is running. 11: something is.
+function CheckRunning: Integer;
+begin
+  Result := RunPowerShell('-File "' + ExpandConstant('{tmp}\wrfcoin-setup-check.ps1') + '" -InstallDir "' + ExpandConstant('{app}') + '"');
+  Log('Running-node check: ' + IntToStr(Result));
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  State: Integer;
+  Installed: String;
+begin
   Result := '';
-  Script := ExpandConstant('{app}\wrfcoin-node.ps1');
-  if FileExists(Script) then
-    Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-         '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + Script + '" -Action Stop -Quiet',
-         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  ExtractTemporaryFile('wrfcoin-setup-check.ps1');
+  ExtractTemporaryFile('wrfcoin-node.ps1');
+  State := CheckRunning;
+  if State = 11 then
+  begin
+    Installed := ExpandConstant('{app}\wrfcoin-node.ps1');
+    if FileExists(Installed) then
+      RunPowerShell('-File "' + Installed + '" -Action Stop -Quiet');
+    State := CheckRunning;
+  end;
+  // The installed launcher could not do it (damaged install). The copy this setup
+  // carries stops the node the same clean way. Ask first; a silent setup refuses.
+  if State = 11 then
+    if not WizardSilent then
+      if SuppressibleMsgBox('WRFCoin is still running and the installed Stop did not work.' + #13#10#13#10 +
+           'Setup can stop it cleanly with the copy it carries. Stop it now and continue?',
+           mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
+      begin
+        RunPowerShell('-File "' + ExpandConstant('{tmp}\wrfcoin-node.ps1') + '" -Action Stop -Quiet -InstallDir "' + ExpandConstant('{app}') + '"');
+        State := CheckRunning;
+      end;
+  if State = 11 then
+    Result := 'WRFCoin is still running, so nothing was changed. Run setup again with its normal window and answer Yes when it asks to stop the node. ' +
+      'If that does not work: press Ctrl+Shift+Esc, open the Details tab, select launch_api.exe and oracle_attester.exe, choose End task, then run setup again. ' +
+      'If they belong to another Windows user, have that user sign out first.'
+  else if State <> 10 then
+    Result := 'Setup could not check whether WRFCoin is running (code ' + IntToStr(State) + '), so nothing was changed. ' +
+      'Restart Windows without starting WRFCoin Node, then run setup again.';
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
