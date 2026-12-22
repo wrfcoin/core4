@@ -365,6 +365,10 @@ impl SyncWatch {
         );
         let decision = recovery.check(height, still, hold, clocks.unix);
         progress.resets = recovery.view();
+        if matches!(decision, ResetDecision::Reset(_)) {
+            // Each restart gets its own 30 minutes to work, the last one too.
+            progress.clock = None;
+        }
         drop(progress);
         if decision == self.last_decision {
             return;
@@ -429,7 +433,7 @@ pub struct BackgroundCheck {
     pub last_check_unix: Option<i64>,
 }
 
-fn launcher_file(name: &str) -> Option<PathBuf> {
+pub fn launcher_file(name: &str) -> Option<PathBuf> {
     // determinism-ok: operator config for local recovery and the status page, never a consensus input.
     std::env::var_os(LAUNCHER_DIR_ENV).map(|dir| PathBuf::from(dir).join(name))
 }
@@ -754,5 +758,38 @@ mod tests {
         refusing.progress.lock().expect("lock").refused =
             Some((BEHIND.height + 1, ImportRefusal::Validation));
         assert!(restarts(&mut refusing, Instant::now(), 0, 86_400, |_| BEHIND).is_empty());
+    }
+
+    /// The seconds right after the third restart: it must get its 30 minutes
+    /// before the node gives up, and must not give up if it worked.
+    #[::core::prelude::v1::test]
+    fn the_last_restart_gets_its_full_time() {
+        for works in [true, false] {
+            let t0 = Instant::now();
+            let mut watch = SyncWatch::isolated(true);
+            let gave_up = |watch: &SyncWatch| {
+                watch
+                    .recovery
+                    .as_ref()
+                    .and_then(SyncRecovery::view)
+                    .expect("history")
+                    .gave_up
+            };
+            let third = *restarts(&mut watch, t0, 0, 10_820, |_| BEHIND)
+                .last()
+                .expect("third");
+            assert_eq!(third, 10_810);
+            restarts(&mut watch, t0, 10_820, 1790, |_| BEHIND);
+            assert!(
+                !gave_up(&watch),
+                "gave up before the third restart had its time"
+            );
+            let after = |_| NodeView {
+                height: BEHIND.height + u64::from(works),
+                ..BEHIND
+            };
+            restarts(&mut watch, t0, 12_610, 60, after);
+            assert_eq!(gave_up(&watch), !works);
+        }
     }
 }
