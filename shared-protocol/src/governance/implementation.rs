@@ -2,6 +2,8 @@
 //!
 //! This module provides the implementation mechanisms for governance proposals.
 
+#[cfg(feature = "governance")]
+use super::GovernanceArithmeticError;
 use crate::governance::proposal::{Proposal, ProposalType};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -387,7 +389,10 @@ mod tests {
 impl<I: GovernanceImplementor> GovernanceImplementor for DelayedImplementation<I> {
     async fn implement_proposal(&mut self, proposal: &Proposal) -> Result<()> {
         // Queue the proposal for implementation at a future height
-        let implementation_height = self.current_height + 100; // Example: implement after 100 blocks
+        let implementation_height = self
+            .current_height
+            .checked_add(100)
+            .ok_or(GovernanceArithmeticError::ImplementationHeightOverflow)?;
         self.implementation_queue
             .push((proposal.clone(), implementation_height));
 
@@ -576,6 +581,23 @@ mod delayed_queue_tests {
             "a transient inner status error must not hide a queued proposal"
         );
         assert_eq!(delayed.queued(), before);
+    }
+
+    #[tokio::test]
+    async fn enqueue_rejects_unrepresentable_height_without_changing_queue() {
+        let mut d = DelayedImplementation::new(100);
+        d.update_height(u64::MAX - 100);
+        d.implement_proposal(&prop("boundary")).await.unwrap();
+        let before = d.queued();
+        assert_eq!(before, vec![("boundary".to_string(), u64::MAX)]);
+
+        d.update_height(u64::MAX - 99);
+        let error = d.implement_proposal(&prop("too-late")).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<GovernanceArithmeticError>(),
+            Some(&GovernanceArithmeticError::ImplementationHeightOverflow)
+        );
+        assert_eq!(d.queued(), before);
     }
 
     #[tokio::test]

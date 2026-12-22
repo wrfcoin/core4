@@ -2,6 +2,7 @@
 //!
 //! This module provides the proposal data structures and functionality.
 
+use super::GovernanceArithmeticError;
 use crate::governance::voting::{Vote, VotingPower};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -150,43 +151,47 @@ impl Proposal {
     }
 
     /// Count the total votes on the proposal
-    pub fn total_votes(&self) -> VotingPower {
-        self.votes
+    pub fn total_votes(&self) -> Result<VotingPower, GovernanceArithmeticError> {
+        let value = self
+            .votes
             .values()
-            .fold(VotingPower::default(), |acc, (_, power)| VotingPower {
-                value: acc.value + power.value,
-            })
+            .try_fold(0u64, |total, (_, power)| total.checked_add(power.value))
+            .ok_or(GovernanceArithmeticError::TotalVotingPowerOverflow)?;
+        Ok(VotingPower { value })
     }
 
     /// Count the votes by type
-    pub fn count_votes(&self) -> (VotingPower, VotingPower, VotingPower, VotingPower) {
+    pub fn count_votes(
+        &self,
+    ) -> Result<(VotingPower, VotingPower, VotingPower, VotingPower), GovernanceArithmeticError>
+    {
         let mut yes = VotingPower::default();
         let mut no = VotingPower::default();
         let mut abstain = VotingPower::default();
         let mut veto = VotingPower::default();
 
         for (vote, power) in self.votes.values() {
-            match vote {
-                Vote::Yes => yes.value += power.value,
-                Vote::No => no.value += power.value,
-                Vote::Abstain => abstain.value += power.value,
-                Vote::Veto => veto.value += power.value,
-            }
+            let tally = match vote {
+                Vote::Yes => &mut yes.value,
+                Vote::No => &mut no.value,
+                Vote::Abstain => &mut abstain.value,
+                Vote::Veto => &mut veto.value,
+            };
+            *tally = tally
+                .checked_add(power.value)
+                .ok_or(GovernanceArithmeticError::VoteTallyOverflow)?;
         }
 
-        (yes, no, abstain, veto)
+        Ok((yes, no, abstain, veto))
     }
 
     /// Calculate the approval percentage (Yes votes / (Yes + No + Veto))
-    pub fn approval_percentage(&self) -> u64 {
-        let (yes, no, _, veto) = self.count_votes();
-        let total = yes.value + no.value + veto.value;
-
-        if total == 0 {
-            return 0;
-        }
-
-        (yes.value * 100) / total
+    pub fn approval_percentage(&self) -> Result<u64, GovernanceArithmeticError> {
+        let (yes, no, _, veto) = self.count_votes()?;
+        let yes = u128::from(yes.value);
+        let total = yes + u128::from(no.value) + u128::from(veto.value);
+        // `yes <= total`, so the quotient fits in 0..=100.
+        Ok((yes * 100).checked_div(total).unwrap_or(0) as u64)
     }
 
     /// Check if a voter has already voted
@@ -240,12 +245,12 @@ mod tests {
         p.add_vote("c".into(), Vote::Abstain, power(10)).unwrap();
         p.add_vote("d".into(), Vote::Veto, power(50)).unwrap();
 
-        let (yes, no, abstain, veto) = p.count_votes();
+        let (yes, no, abstain, veto) = p.count_votes().unwrap();
         assert_eq!(yes.value, 100);
         assert_eq!(no.value, 40);
         assert_eq!(abstain.value, 10);
         assert_eq!(veto.value, 50);
-        assert_eq!(p.total_votes().value, 200);
+        assert_eq!(p.total_votes().unwrap().value, 200);
     }
 
     #[test]
@@ -256,13 +261,57 @@ mod tests {
         p.add_vote("c".into(), Vote::Abstain, power(999)).unwrap();
 
         // 60 / (60 + 30 + 0 veto) = 66%
-        assert_eq!(p.approval_percentage(), 66);
+        assert_eq!(p.approval_percentage().unwrap(), 66);
     }
 
     #[test]
     fn approval_percentage_zero_when_no_votes() {
         let p = make_proposal("alice");
-        assert_eq!(p.approval_percentage(), 0);
+        assert_eq!(p.approval_percentage().unwrap(), 0);
+    }
+
+    #[test]
+    fn total_votes_reports_overflow_across_ballot_choices() {
+        let mut p = make_proposal("alice");
+        p.add_vote("a".into(), Vote::Yes, power(u64::MAX)).unwrap();
+        p.add_vote("b".into(), Vote::No, power(1)).unwrap();
+        assert_eq!(
+            p.total_votes().unwrap_err(),
+            GovernanceArithmeticError::TotalVotingPowerOverflow
+        );
+    }
+
+    #[test]
+    fn per_choice_tally_reports_overflow() {
+        for vote in [Vote::Yes, Vote::No, Vote::Abstain, Vote::Veto] {
+            let mut p = make_proposal("alice");
+            p.add_vote("a".into(), vote, power(u64::MAX)).unwrap();
+            p.add_vote("b".into(), vote, power(1)).unwrap();
+            assert_eq!(
+                p.count_votes().unwrap_err(),
+                GovernanceArithmeticError::VoteTallyOverflow
+            );
+            assert_eq!(
+                p.approval_percentage().unwrap_err(),
+                GovernanceArithmeticError::VoteTallyOverflow
+            );
+        }
+    }
+
+    #[test]
+    fn approval_percentage_handles_large_numerator() {
+        let mut p = make_proposal("alice");
+        p.add_vote("a".into(), Vote::Yes, power(u64::MAX)).unwrap();
+        assert_eq!(p.approval_percentage().unwrap(), 100);
+    }
+
+    #[test]
+    fn approval_percentage_handles_large_denominator() {
+        let mut p = make_proposal("alice");
+        p.add_vote("a".into(), Vote::Yes, power(u64::MAX)).unwrap();
+        p.add_vote("b".into(), Vote::No, power(u64::MAX)).unwrap();
+        p.add_vote("c".into(), Vote::Veto, power(1)).unwrap();
+        assert_eq!(p.approval_percentage().unwrap(), 49);
     }
 
     #[test]
@@ -271,7 +320,7 @@ mod tests {
         p.add_vote("a".into(), Vote::No, power(100)).unwrap();
         p.add_vote("a".into(), Vote::Yes, power(100)).unwrap();
 
-        let (yes, no, _, _) = p.count_votes();
+        let (yes, no, _, _) = p.count_votes().unwrap();
         assert_eq!(yes.value, 100);
         assert_eq!(no.value, 0, "second vote must overwrite first");
     }
