@@ -606,6 +606,10 @@ mod tests {
             external_reserved_tags(REGISTRY_DOC).contains(&"wrfcoin.join_archive.v1"),
             "archive domain reservation absent"
         );
+        assert!(
+            external_reserved_tags(REGISTRY_DOC).contains(&"wrfcoin_station_archive_consent_v1"),
+            "station archive consent label reservation absent"
+        );
     }
 
     #[test]
