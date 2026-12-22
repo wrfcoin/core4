@@ -97,11 +97,9 @@ can't be owned only used.
 
 ## One-Command Deployment
 
-```bash
-npx wrfcoin-core install --mainnet --hardware-security --geographic-redundancy
-```
+The one-command installer is not published yet.
 
-This single command creates a sovereign node with:
+It is meant to create a sovereign node with:
 
 - Complete Docker infrastructure
 - IPFS distributed storage

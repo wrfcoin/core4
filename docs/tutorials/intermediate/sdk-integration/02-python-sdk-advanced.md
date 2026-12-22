@@ -1,5 +1,7 @@
 # Advanced Python SDK Integration
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 Master advanced patterns and features of the WRFCoin Python SDK for climate research and data
 science applications.
 
@@ -37,10 +39,6 @@ from typing import Dict, Optional, List, Any
 import aiohttp
 import pandas as pd
 import numpy as np
-from wrfcoin_sdk import WrfcoinClient
-from wrfcoin_sdk.exceptions import (
-    NetworkError, ValidationError, RateLimitError, InsufficientBalanceError
-)
 
 @dataclass
 class PerformanceMetrics:

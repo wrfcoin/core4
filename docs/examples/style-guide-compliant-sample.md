@@ -1,5 +1,7 @@
 # Quick Start: Weather Data API Integration
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 Get started with the WRFCoin platform weather data API in under 10 minutes.
 
 ## Overview
@@ -23,9 +25,7 @@ Before you begin, ensure you have:
 
 Install the official WRFCoin platform SDK using npm:
 
-```bash
-npm install @wrfcoin/sdk
-```
+Developer kits are not published yet.
 
 **Expected Output:**
 
@@ -39,8 +39,6 @@ added 15 packages from 8 contributors
 Create a configuration file with your API credentials:
 
 ```typescript
-import { WRFCoinSDK } from '@wrfcoin/sdk';
-
 const sdk = new WRFCoinSDK({
   apiKey: process.env.WRFCOIN_API_KEY,
   environment: 'production',

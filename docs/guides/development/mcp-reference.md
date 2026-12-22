@@ -1,5 +1,7 @@
 # Model Context Protocol (MCP) Reference
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 This reference document explains Wrfcoin's Model Context Protocol (MCP), which provides structured
 contextual information to AI models for weather data analysis, forecasting, and blockchain
 operations.
@@ -404,8 +406,6 @@ Provides current and historical weather data, including:
 **Usage example:**
 
 ```javascript
-const { WeatherContextProvider } = require('@wrfcoin/mcp');
-
 const weatherProvider = new WeatherContextProvider({
   historyDepth: 72, // hours
   includeClimateNormals: true,
@@ -436,8 +436,6 @@ Provides blockchain status and metrics:
 **Usage example:**
 
 ```javascript
-const { BlockchainContextProvider } = require('@wrfcoin/mcp');
-
 const blockchainProvider = new BlockchainContextProvider({
   includeTransactions: true,
   includeGovernance: true,
@@ -462,8 +460,6 @@ Provides information about the environmental and geographical characteristics:
 **Usage example:**
 
 ```javascript
-const { EnvironmentalContextProvider } = require('@wrfcoin/mcp');
-
 const envProvider = new EnvironmentalContextProvider();
 
 const envContext = await envProvider.getContext({
@@ -487,8 +483,6 @@ Provides time-related information:
 **Usage example:**
 
 ```javascript
-const { TemporalContextProvider } = require('@wrfcoin/mcp');
-
 const temporalProvider = new TemporalContextProvider({
   timezone: 'America/New_York',
 });
@@ -507,8 +501,6 @@ The MCP supports integration with various AI models from different providers:
 ### OpenAI Integration
 
 ```javascript
-const { ModelContextManager, OpenAIAdapter } = require('@wrfcoin/mcp');
-
 // Initialize the context manager
 const contextManager = new ModelContextManager({
   providers: ['weather', 'blockchain', 'temporal'],
@@ -548,8 +540,6 @@ console.log('Weather analysis:', analysis);
 ### Anthropic Integration
 
 ```javascript
-const { ModelContextManager, AnthropicAdapter } = require('@wrfcoin/mcp');
-
 // Initialize the context manager
 const contextManager = new ModelContextManager({
   providers: ['weather', 'blockchain', 'environmental'],
@@ -589,8 +579,6 @@ console.log('Climate analysis:', analysis);
 ### Local Model Integration
 
 ```javascript
-const { ModelContextManager, LocalModelAdapter } = require('@wrfcoin/mcp');
-
 // Initialize the context manager
 const contextManager = new ModelContextManager({
   providers: ['weather', 'blockchain'],
@@ -630,8 +618,6 @@ console.log('Blockchain analysis:', analysis);
 ### Custom Model Integration
 
 ```javascript
-const { ModelContextManager, CustomModelAdapter } = require('@wrfcoin/mcp');
-
 // Create a custom model adapter
 class MyCustomAdapter extends CustomModelAdapter {
   async processWithContext({ prompt, context }) {
@@ -919,8 +905,6 @@ The MCP is designed to be extensible. You can create custom components to extend
 ### Creating a Custom Context Provider
 
 ```javascript
-const { BaseContextProvider } = require('@wrfcoin/mcp');
-
 class CustomDataProvider extends BaseContextProvider {
   constructor(options = {}) {
     super();
@@ -992,9 +976,6 @@ class CustomDataProvider extends BaseContextProvider {
   }
 }
 
-// Register the custom provider
-const { ModelContextManager } = require('@wrfcoin/mcp');
-
 const manager = new ModelContextManager();
 manager.registerProvider(
   'custom',
@@ -1015,8 +996,6 @@ const context = await manager.getContext({
 ### Creating a Custom Model Adapter
 
 ```javascript
-const { BaseModelAdapter } = require('@wrfcoin/mcp');
-
 class CustomModelAdapter extends BaseModelAdapter {
   constructor(options = {}) {
     super();

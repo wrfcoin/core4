@@ -210,8 +210,6 @@ Use backticks for:
 
 ```typescript
 // ✅ Complete example
-import { WRFCoinSDK } from '@wrfcoin/sdk';
-
 const sdk = new WRFCoinSDK({
   apiKey: 'your-api-key',
   environment: 'production',

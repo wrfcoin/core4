@@ -145,13 +145,7 @@ POST /api/carbon/trade
 
 ### Official SDKs
 
-| Language                  | Package                     | Documentation              | Examples                         |
-| ------------------------- | --------------------------- | -------------------------- | -------------------------------- |
-| **JavaScript/TypeScript** | `@wrfcoin/sdk`              | [Docs](../sdk/javascript/) | [Examples](examples/javascript/) |
-| **Python**                | `wrfcoin-python`            | [Docs](../sdk/python/)     | [Examples](examples/python/)     |
-| **Go**                    | `github.com/wrfcoin/go-sdk` | [Docs](../sdk/go/)         | [Examples](examples/go/)         |
-| **Java**                  | `org.wrfcoin:java-sdk`      | [Docs](../sdk/java/)       | [Examples](examples/java/)       |
-| **C#**                    | `WRFCoin.SDK`               | [Docs](../sdk/csharp/)     | [Examples](examples/csharp/)     |
+Developer kits are not published yet.
 
 ### Community SDKs
 

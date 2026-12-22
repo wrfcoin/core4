@@ -1,5 +1,7 @@
 # [API Name] Reference
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 [Brief description of the API's purpose and main functionality]
 
 <!--
@@ -124,8 +126,6 @@ curl -X POST https://api.wrfcoin.com/v1/endpoint \
 ### JavaScript/TypeScript
 
 ```typescript
-import { WRFCoinSDK } from '@wrfcoin/sdk';
-
 const sdk = new WRFCoinSDK({
   apiKey: 'your-api-key',
   environment: 'production',
@@ -145,8 +145,6 @@ try {
 ### Python
 
 ```python
-from wrfcoin import WRFCoinSDK
-
 sdk = WRFCoinSDK(
     api_key='your-api-key',
     environment='production'
@@ -169,7 +167,6 @@ package main
 
 import (
     "fmt"
-    "github.com/wrfcoin/go-sdk"
 )
 
 func main() {

@@ -31,9 +31,6 @@ The governance system covers:
 ### Setting Up Governance Participation
 
 ```bash
-# Install governance CLI tools
-npm install -g @wrfcoin/governance-cli
-
 # Connect your wallet
 wrfcoin-gov wallet connect --type hardware
 

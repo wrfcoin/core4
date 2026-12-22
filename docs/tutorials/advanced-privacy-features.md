@@ -1,5 +1,7 @@
 # Advanced Privacy Features - Zero-Knowledge Climate Data
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 ## 🔒 **Privacy-First Climate Computing**
 
 ### **Zero-Knowledge Proof Implementation**
@@ -38,8 +40,6 @@ async function submitPrivateClimateData(sensorData) {
 ### **Confidential Climate Data Processing**
 
 ```python
-from wrfcoin.privacy import ConfidentialComputing, HomomorphicEncryption
-
 class PrivateClimateProcessor:
     def __init__(self, client):
         self.client = client

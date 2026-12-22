@@ -1,5 +1,7 @@
 # Go SDK for Wrfcoin - Enterprise Microservices
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 ## 🚀 **Go SDK Installation & Setup**
 
 ### **Module Installation**
@@ -7,9 +9,6 @@
 ```bash
 # Initialize Go module
 go mod init your-climate-app
-
-# Add Wrfcoin Go SDK
-go get github.com/wrfcoin/go-sdk@latest
 
 # Install common dependencies
 go get github.com/gin-gonic/gin
@@ -26,8 +25,6 @@ import (
     "context"
     "log"
 
-    "github.com/wrfcoin/go-sdk/client"
-    "github.com/wrfcoin/go-sdk/config"
 )
 
 func main() {
@@ -67,7 +64,6 @@ import (
     "time"
 
     "github.com/gin-gonic/gin"
-    "github.com/wrfcoin/go-sdk/climate"
     "go.uber.org/zap"
 )
 
@@ -194,7 +190,6 @@ import (
     "sync"
 
     "github.com/gorilla/websocket"
-    "github.com/wrfcoin/go-sdk/streaming"
     "go.uber.org/zap"
 )
 
@@ -479,7 +474,6 @@ import (
     "time"
 
     "github.com/gin-gonic/gin"
-    "github.com/wrfcoin/go-sdk/client"
 )
 
 type HealthChecker struct {

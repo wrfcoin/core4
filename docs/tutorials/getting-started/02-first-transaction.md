@@ -1,5 +1,7 @@
 # Your First WRFCoin Transaction
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 Learn how to send your first transaction on the WRFCoin blockchain. This tutorial builds on the
 environment setup from the previous guide.
 
@@ -28,7 +30,6 @@ Create `examples/first-transaction.js`:
 ```javascript
 // examples/first-transaction.js
 require('dotenv').config();
-const { WrfcoinClient } = require('@wrfcoin/sdk');
 
 async function firstTransactionTutorial() {
   console.log('💸 Your First WRFCoin Transaction\n');
@@ -247,7 +248,6 @@ Create `examples/first_transaction.py`:
 import asyncio
 import os
 from dotenv import load_dotenv
-from wrfcoin_sdk import WrfcoinClient
 
 load_dotenv()
 
@@ -342,7 +342,6 @@ async def explain_python_features():
     print("📊 Data Analysis Integration:")
     print("   import pandas as pd")
     print("   import numpy as np")
-    print("   from wrfcoin_sdk import WrfcoinClient")
     print("")
     print("   # Load climate data")
     print("   data = pd.read_csv('weather_data.csv')")

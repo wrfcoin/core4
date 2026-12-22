@@ -1,13 +1,12 @@
 # Python SDK for Wrfcoin - Complete Developer Guide
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 ## 🐍 **Python SDK Installation & Setup**
 
 ### **Quick Start Installation**
 
 ```bash
-# Install via pip
-pip install wrfcoin-python-sdk
-
 # Or install from source
 git clone https://github.com/wrfcoin/python-sdk
 cd python-sdk
@@ -17,9 +16,6 @@ pip install -e .
 ### **Development Environment Setup**
 
 ```python
-import wrfcoin
-from wrfcoin import WeatherClient, ClimateComputation, CrossChainBridge
-
 # Initialize the Wrfcoin client
 client = wrfcoin.Client(
     network='testnet',  # or 'mainnet'
@@ -37,8 +33,6 @@ print(f"Connected to Wrfcoin {client.get_network_info()}")
 ```python
 import pandas as pd
 import numpy as np
-from wrfcoin.data import WeatherDataClient
-from wrfcoin.analytics import ClimateAnalytics
 
 # Initialize weather data client
 weather_client = WeatherDataClient(client)
@@ -66,9 +60,6 @@ print(f"Detected {len(anomalies)} climate anomalies")
 ### **Carbon Credit Calculation Engine**
 
 ```python
-from wrfcoin.carbon import CarbonCreditCalculator
-from wrfcoin.verification import DataVerification
-
 # Initialize carbon credit calculator
 calculator = CarbonCreditCalculator(client)
 
@@ -97,7 +88,6 @@ if verification.is_valid:
 
 ```python
 import joblib
-from wrfcoin.ml import ModelDeployment, PredictionOracle
 from sklearn.ensemble import RandomForestRegressor
 
 # Load your trained model
@@ -144,7 +134,6 @@ print(f"24h temperature forecast: {prediction['temperature_forecast']:.1f}°C")
 %matplotlib inline
 import matplotlib.pyplot as plt
 import seaborn as sns
-from wrfcoin.jupyter import WrfcoinNotebook
 
 # Initialize notebook helper
 wrf_nb = WrfcoinNotebook(client)

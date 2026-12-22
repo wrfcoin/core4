@@ -41,26 +41,7 @@ mvn clean deploy
 
 Refer to the [OSSRH Guide](http://central.sonatype.org/pages/ossrh-guide.html) for more information.
 
-### Maven users
-
-Add this dependency to your project's POM:
-
-```xml
-<dependency>
-  <groupId>com.wrfcoin</groupId>
-  <artifactId>wrfcoin-sdk</artifactId>
-  <version>1.0.0</version>
-  <scope>compile</scope>
-</dependency>
-```
-
-### Gradle users
-
-Add this dependency to your project's build file:
-
-```groovy
-compile "com.wrfcoin:wrfcoin-sdk:1.0.0"
-```
+Developer kits are not published yet. Build the JAR yourself:
 
 ### Others
 

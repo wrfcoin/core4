@@ -1,5 +1,7 @@
 # WRFCoin Developer Getting Started Guide
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 **Complete guide to building on the WRFCoin climate-focused blockchain platform**
 
 ## Table of Contents
@@ -79,40 +81,13 @@ curl -X POST http://localhost:3001/api/developer/api-keys \
 
 ### 2. Install the SDK
 
-#### JavaScript/TypeScript
-
-```bash
-npm install @wrfcoin/sdk
-# or
-yarn add @wrfcoin/sdk
-```
-
-#### Python
-
-```bash
-pip install wrfcoin-sdk
-```
-
-#### Rust
-
-```toml
-[dependencies]
-wrfcoin-sdk = "0.3.0"
-```
-
-#### Go
-
-```bash
-go get github.com/wrfcoin/sdk-go
-```
+Developer kits are not published yet.
 
 ### 3. Initialize the SDK
 
 #### JavaScript/TypeScript
 
 ```javascript
-import { WRFCoinSDK } from '@wrfcoin/sdk';
-
 const sdk = new WRFCoinSDK({
   apiKey: 'your-api-key',
   network: 'mainnet', // or 'testnet'
@@ -123,8 +98,6 @@ const sdk = new WRFCoinSDK({
 #### Python
 
 ```python
-from wrfcoin_sdk import WRFCoinClient
-
 client = WRFCoinClient(
     api_key='your-api-key',
     network='mainnet',
@@ -135,8 +108,6 @@ client = WRFCoinClient(
 #### Rust
 
 ```rust
-use wrfcoin_sdk::WRFCoinClient;
-
 let client = WRFCoinClient::new(
     "your-api-key",
     "mainnet",
@@ -147,8 +118,6 @@ let client = WRFCoinClient::new(
 #### Go
 
 ```go
-import "github.com/wrfcoin/sdk-go"
-
 client := wrfcoin.NewClient(&wrfcoin.Config{
     APIKey:   "your-api-key",
     Network:  "mainnet",
@@ -302,20 +271,7 @@ client = WRFCoinClient(
 
 ## SDKs & Integration Options
 
-WRFCoin provides SDKs for all major programming languages and frameworks.
-
-### Available SDKs
-
-| Language              | Status            | Version | Package                     |
-| --------------------- | ----------------- | ------- | --------------------------- |
-| JavaScript/TypeScript | ✅ Available      | 1.2.3   | `@wrfcoin/sdk`              |
-| React/Vue Components  | Retired examples  | -       | Not published               |
-| Python                | ✅ Available      | 1.0.5   | `wrfcoin-sdk`               |
-| Rust                  | ✅ Available      | 0.3.0   | `wrfcoin-sdk`               |
-| Go                    | ✅ Available      | 1.0.2   | `github.com/wrfcoin/sdk-go` |
-| Java                  | 🚧 Coming Q4 2024 | -       | -                           |
-| C#                    | 🚧 Coming Q1 2025 | -       | -                           |
-| Swift                 | 🚧 Coming Q2 2025 | -       | -                           |
+Developer kits are not published yet.
 
 ### SDK Downloads
 
@@ -411,7 +367,6 @@ This example shows how to:
 #### JavaScript/TypeScript Implementation
 
 ```javascript
-import { WRFCoinSDK } from '@wrfcoin/sdk';
 import dotenv from 'dotenv';
 
 dotenv.config();
@@ -529,7 +484,6 @@ import os
 import time
 import random
 from datetime import datetime
-from wrfcoin_sdk import WRFCoinClient
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -629,7 +583,6 @@ if __name__ == "__main__":
 #### Rust Implementation
 
 ```rust
-use wrfcoin_sdk::{WRFCoinClient, WeatherData, Result};
 use tokio::time::{sleep, Duration};
 use rand::Rng;
 use chrono::Utc;
@@ -1085,7 +1038,6 @@ const testSdk = new WRFCoinSDK({
 
 ```javascript
 import { describe, it, expect, beforeEach } from 'jest';
-import { WRFCoinSDK } from '@wrfcoin/sdk';
 
 describe('WRFCoin SDK', () => {
   let sdk;
@@ -1134,7 +1086,6 @@ describe('WRFCoin SDK', () => {
 ```python
 import pytest
 import asyncio
-from wrfcoin_sdk import WRFCoinClient
 
 class TestWRFCoinSDK:
     @pytest.fixture

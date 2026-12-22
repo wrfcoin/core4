@@ -1,5 +1,7 @@
 # Basic Smart Contract Interaction
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 Learn how to interact with WRFCoin's core smart contracts for climate data, governance, and DeFi
 operations.
 
@@ -25,9 +27,6 @@ operations.
 ### Core Contract Overview
 
 ```javascript
-// contracts/core-contracts.js
-const { WrfcoinClient } = require('@wrfcoin/sdk');
-
 class WrfcoinContracts {
   constructor(client) {
     this.client = client;
@@ -427,7 +426,6 @@ class ContractDataReader {
 
 // Usage example
 async function demonstrateContractReading() {
-  const { WrfcoinClient } = require('@wrfcoin/sdk');
 
   try {
     // Initialize client
@@ -932,7 +930,6 @@ class ContractWriter {
 
 // Usage example
 async function demonstrateContractWriting() {
-  const { WrfcoinClient } = require('@wrfcoin/sdk');
 
   try {
     // Initialize client and wallet

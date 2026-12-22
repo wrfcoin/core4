@@ -19,11 +19,10 @@ weather data, carbon credits, DeFi operations, and IoT sensor management.
 
 ### Installation
 
-Add the WRFCoin SDK to your `build.gradle.kts` (Module: app):
+Developer kits are not published yet. An app also needs these in its `build.gradle.kts` (Module: app):
 
 ```kotlin
 dependencies {
-    implementation("com.wrfcoin:sdk-android:1.0.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
     implementation("com.squareup.retrofit2:retrofit:2.9.0")
     implementation("com.squareup.retrofit2:converter-gson:2.9.0")

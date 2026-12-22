@@ -1,5 +1,7 @@
 # Wrfcoin Cross-Chain Capabilities
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 This guide explains how to leverage Wrfcoin's cross-chain capabilities to interact with other
 blockchain networks.
 
@@ -138,8 +140,6 @@ Wrfcoin supports bi-directional token transfers with other blockchain networks.
 JavaScript SDK example for sending WRF tokens to Ethereum:
 
 ```javascript
-const { WrfcoinSDK } = require('@wrfcoin/sdk');
-
 // Initialize SDK
 const sdk = new WrfcoinSDK({
   network: 'mainnet',
@@ -165,8 +165,6 @@ console.log('Expected completion time:', bridgeResult.estimatedCompletionTime);
 Python SDK example for receiving tokens from Cosmos:
 
 ```python
-from wrfcoin_sdk import WrfcoinSDK
-
 # Initialize SDK
 sdk = WrfcoinSDK(
     network='mainnet',
@@ -295,9 +293,6 @@ Example of a cross-chain weather data contract:
 ```solidity
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.0;
-
-import "@wrfcoin/contracts/crosschain/IAxelarExecutable.sol";
-import "@wrfcoin/contracts/crosschain/IAxelarGateway.sol";
 
 contract CrossChainWeatherOracle is IAxelarExecutable {
     struct WeatherData {
@@ -503,14 +498,9 @@ console.log('Test results:', testResult);
 
 ### Local Development
 
-For local development, Wrfcoin provides a cross-chain simulator:
+A cross-chain simulator for local development is planned but not published.
 
-```bash
-# Start a local cross-chain test environment
-npx wrfcoin-crosschain-simulator start
-```
-
-This sets up:
+It is meant to set up:
 
 - A local Wrfcoin node
 - Simulated target chains

@@ -1,12 +1,12 @@
 # Enterprise Integration Examples
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 ## 🏢 **Insurance Company Integration**
 
 ### **Real-Time Risk Assessment Platform**
 
 ```python
-from wrfcoin.enterprise import InsuranceAPI, RiskCalculator, WeatherOracle
-
 class InsuranceRiskPlatform:
     def __init__(self, client, insurance_config):
         self.client = client
@@ -242,8 +242,6 @@ class GovernmentClimateMonitor {
 ### **Climate Research Data Platform**
 
 ```python
-from wrfcoin.research import ResearchAPI, DataCollaboration, PeerReview
-
 class ClimateResearchPlatform:
     def __init__(self, client, institution_config):
         self.client = client

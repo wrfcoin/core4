@@ -1,5 +1,7 @@
 # Advanced JavaScript SDK Integration
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 Learn advanced patterns and features of the WRFCoin JavaScript SDK for building production-ready
 applications.
 
@@ -26,9 +28,6 @@ applications.
 ### Production-Ready Setup
 
 ```javascript
-// config/wrfcoin-config.js
-const { WrfcoinClient } = require('@wrfcoin/sdk');
-
 class WrfcoinManager {
   constructor(config = {}) {
     this.config = {
