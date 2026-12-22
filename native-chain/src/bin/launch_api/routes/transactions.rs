@@ -2079,6 +2079,19 @@ fn display_values(
     })
 }
 
+/// Whether a phone station's temperature, humidity, wind and rain are filler, for read-only answers.
+///
+/// A phone with only a barometer still signs five fields, so the other four arrive as 0. When all
+/// four are 0 they were not measured. If any is not 0, or missing, the reading counts as it is. The
+/// `mob-` ids are reserved for phones: a weather station's 0 C is always a reading.
+fn phone_filler(station_id: &str, data: &serde_json::Value) -> bool {
+    station_id.trim().to_ascii_lowercase().starts_with("mob-")
+        && ["temperature_c", "humidity_pct", "wind_mps", "rainfall_mm"].iter().all(|key| {
+            // determinism-ok: zero test in a read-only API projection; never consensus arithmetic
+            data.get(key).and_then(serde_json::Value::as_f64) == Some(0.0)
+        })
+}
+
 /// `after` is the last fully scanned height; `offset` resumes within after+1.
 /// Copy both returned cursor fields. Work is bounded even for sparse stations.
 #[derive(Debug, Deserialize)]
@@ -2130,7 +2143,11 @@ pub async fn get_station_observations(
             if reveal.station_id != *station || reveal.contribution_type != "contribution" { continue; }
             let Ok(Some(parsed)) = wrfcoin_shared_protocol::weather::schema::parse_weather_payload(&reveal.data)
                 else { continue; };
-            let observation = parsed.observation;
+            let mut observation = parsed.observation;
+            let phone_filler = phone_filler(&reveal.station_id, &reveal.data);
+            if phone_filler {
+                observation.temperature_c = None;
+            }
             let display_values = display_values(&reveal.data, &observation);
             // Explicit numeric allowlist: never echo arbitrary payload keys,
             // provenance blobs, radio/MAC metadata, owners or account balances.
@@ -2153,7 +2170,7 @@ pub async fn get_station_observations(
             items.push(serde_json::json!({
                 "commit_id": reveal.commit_id, "station_id": reveal.station_id,
                 "height": height, "observed_at": reveal.timestamp, "values": values,
-                "display_values": display_values,
+                "display_values": display_values, "phone_filler": phone_filler,
                 "provenance_class": provenance, "attestation": attestation,
             }));
         }
@@ -2277,6 +2294,10 @@ pub async fn get_all_contribution_observations(
             let Some(temperature_c) = parsed.observation.temperature_c else {
                 continue;
             };
+            // This feed carries temperatures only, so a phone that measured none has no item.
+            if phone_filler(&reveal.station_id, &reveal.data) {
+                continue;
+            }
             if !temperature_c.is_finite() {
                 continue;
             }
@@ -2326,6 +2347,8 @@ pub async fn get_all_contribution_observations(
                 "block_timestamp": block_timestamp,
                 "observed_at": reveal.timestamp,
                 "temperature_c": temperature_c,
+                // Never true here; tells the reader this node applied the phone filler rule.
+                "phone_filler": false,
                 "provenance_class": provenance.map(|p| p.as_str()),
                 "has_quorum": has_quorum,
             }));

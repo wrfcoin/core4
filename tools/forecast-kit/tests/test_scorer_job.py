@@ -87,6 +87,43 @@ class TruthIgnoresDisplayValues(unittest.TestCase):
             self.assertEqual(sorted(json.loads(before)["forecasts"][0]["variables"]), ["pressure_hpa", "temperature_c"], source)
 
 
+class PhoneFiller(unittest.TestCase):
+    """A phone's temperature, humidity, wind and rain count unless all four are 0."""
+
+    PHONE, WEATHER = "mob-example0000000000000001", "PWS-EXAMPLE-01"
+    ZERO = {"temperature_c": 0.0, "humidity_percent": 0.0, "wind_speed_ms": 0.0, "precipitation_mm": 0.0, "pressure_hpa": 1012.0}
+    ALL = ["humidity_pct", "pressure_hpa", "temperature_c"]
+
+    def fetched(self, station, values=None, **extra):
+        def fake_get(url, bearer_env=None, timeout=60):
+            if url.endswith("/network/info"):
+                return {"chain_height": 10}
+            if "/chain/blocks" in url:
+                return {"data": {"blocks": []}}
+            return {"data": {"has_more": False, "items": [{"observed_at": 60, "values": {**self.ZERO, **(values or {})}, **extra}]}}
+        original, job.kit.http_get_json = job.kit.http_get_json, fake_get
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                return sorted(job.kit.fetch_node("http://example.invalid", station, 1, "READER", 0, 5)[0][1])
+        finally:
+            job.kit.http_get_json = original
+
+    def test_all_zero_from_a_phone_leaves_only_pressure(self):
+        self.assertEqual(self.fetched(self.PHONE), ["pressure_hpa"])
+        self.assertEqual(self.fetched(self.PHONE, phone_filler=True), ["pressure_hpa"])
+        today = {"humidity_percent": None, "wind_speed_ms": None, "precipitation_mm": None}
+        self.assertEqual(self.fetched(self.PHONE, today), ["pressure_hpa"])
+
+    def test_a_phone_that_measured_counts(self):
+        for values in ({"temperature_c": 12.3}, {"humidity_percent": 71.0}, {"wind_speed_ms": 0.4}, {"precipitation_mm": 0.2}):
+            self.assertEqual(self.fetched(self.PHONE, values), self.ALL, values)
+        self.assertEqual(self.fetched(self.PHONE, phone_filler=False), self.ALL)
+
+    def test_a_weather_station_is_never_affected(self):
+        self.assertEqual(self.fetched(self.WEATHER), self.ALL)
+        self.assertEqual(self.fetched(self.WEATHER, phone_filler=True), self.ALL)
+
+
 class Gates(unittest.TestCase):
     def test_switched_off_without_the_enable_flag(self):
         for env in ({}, {"FORECAST_SIGNER_ENABLED": "0", "SKILL_DEFINITION": "rmse_sigma"}, {"FORECAST_SIGNER_ENABLED": "true"}):

@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use wrfcoin_cli::forecast_late_score::{
     CommitBlock, RelayStep, ScoredState, SubmitAnswer, TypedSample, attest_observation, build_score_payload,
     build_score_transaction, classify_submit, default_oracle_identity, relay_step, score_window,
-    sign_observation, weather_readings_only,
+    sign_observation, weather_readings_only, without_phone_filler,
 };
 use wrfcoin_cli::forecast_submission::read_signer;
 use wrfcoin_cli::{ApiClient, ApiConfig};
@@ -322,11 +322,13 @@ pub async fn handle_forecast_score_command(command: &ForecastScoreCommands) -> R
             network_id,
         } => {
             let samples: Vec<TypedSample> = read_json(samples, "a JSON array of chain samples")?;
+            let variable = parse_variable(variable)?;
+            let samples = without_phone_filler(samples, station_id, variable)?;
             let filtered = weather_readings_only(samples, *allow_untyped)?;
             let samples = filtered.kept;
             let block = CommitBlock {
                 station_id: station_id.trim().to_string(),
-                variable: parse_variable(variable)?,
+                variable,
                 lead_hours: *lead_hours,
                 commit_height: *commit_height,
                 commit_time: *commit_time,

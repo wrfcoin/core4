@@ -39,6 +39,7 @@ import shlex
 import stat
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -153,6 +154,22 @@ def merge_rows(rows: dict[int, dict], new_rows: list[tuple[int, dict]]) -> int:
     return added
 
 
+def is_phone_filler(station: str, item: dict) -> bool:
+    """Whether a phone station's temperature, humidity, wind and rain were not measured: all four are 0.
+
+    `mob-` ids are reserved for phones; a weather station's 0 C is always a reading. The node says so in
+    `phone_filler`. Older nodes do not, and hide a phone's wind, rain and humidity: there a phone's exact 0 C
+    with nothing else visible is taken as filler. The public API already leaves filler out.
+    """
+    if not unicodedata.normalize("NFKC", station).strip().lower().startswith("mob-"):
+        return False
+    if isinstance(item.get("phone_filler"), bool):
+        return item["phone_filler"]
+    values, display = item.get("values") or {}, item.get("display_values") or {}
+    others = [values.get(k) for k in ("humidity_percent", "wind_speed_ms", "precipitation_mm")]
+    return values.get("temperature_c") == 0 and not any(others + [display.get("humidity_percent")])
+
+
 def fetch_public(api_base: str, alias: str) -> list[tuple[int, dict]]:
     """Backend `GET /api/stations/<alias>/observations`: the chain tail (~64 blocks).
 
@@ -201,9 +218,10 @@ def fetch_node(node_base: str, station_id: str, hours: int, bearer_env: str, sle
         requests_made += 1
         for item in data.get("items", []):
             values = {}
+            filler = is_phone_filler(station_id, item)
             for src, dst in NODE_FIELDS.items():
                 v = (item.get("values") or {}).get(src)
-                if v is not None:
+                if v is not None and not (filler and dst != "pressure_hpa"):
                     values[dst] = float(v)
             if values:
                 ts = int(item["observed_at"])
