@@ -401,7 +401,12 @@ impl SyncWatch {
         let Some(recovery) = &mut self.recovery else {
             return;
         };
-        let still = progress.no_progress_secs(height, clocks.monotonic);
+        // Without a peer a restart cannot help and would use up a try: wait for one.
+        let still = if peers == 0 {
+            0
+        } else {
+            progress.no_progress_secs(height, clocks.monotonic)
+        };
         let hold = hold(
             node.sync_state,
             node.state_diverged,
@@ -418,7 +423,8 @@ impl SyncWatch {
             progress.clock = None;
         }
         drop(progress);
-        if decision == self.last_decision {
+        // A short loss of peers is no news either: nothing is logged twice for it.
+        if peers == 0 || decision == self.last_decision {
             return;
         }
         self.last_decision = decision;
@@ -883,6 +889,22 @@ mod tests {
             fired[2] <= 11_000,
             "each comes as soon as it is due: {fired:?}"
         );
+    }
+
+    /// The third falls due while all peers are gone for 30 seconds.
+    #[::core::prelude::v1::test]
+    fn a_restart_that_falls_due_without_a_peer_waits_for_one() {
+        let mut watch = SyncWatch::isolated(true);
+        let view = |at: i64| NodeView {
+            peers: if (10_800..10_830).contains(&at) { 0 } else { 3 },
+            ..BEHIND
+        };
+        let t0 = Instant::now();
+        let fired = restarts(&mut watch, t0, 0, 10_830, view);
+        assert_eq!(fired.len(), 2, "one was used up without a peer: {fired:?}");
+        assert_eq!(watch.last_decision, ResetDecision::Wait);
+        let fired = restarts(&mut watch, t0, 10_830, 60, view);
+        assert_eq!(fired, [10_830]);
     }
 
     #[::core::prelude::v1::test]
