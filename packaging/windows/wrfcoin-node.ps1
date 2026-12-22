@@ -186,7 +186,8 @@
     node.exit          the exit code of the node's last run, if it ended by itself
     recovery.json      the last starts after a crash
     sync-recovery.json the node's own download restarts, and why it is halted if it is
-    background.json    what the background check does (your choice) and when it last ran
+    background.json    what the background check does (your choice)
+    background-check.json  when it last ran
     logs\recovery.log  one line per recovery decision
     attester.conf      attester settings the operator chooses (see StartAttester); only
                        these WRFCOIN_ATTESTER_* keys: REFERENCE_MODE, MAX_REFERENCE_KM,
@@ -287,6 +288,8 @@ $BackgroundIntervalMinutes = 5
 # Preview 12 had a task for the attester alone; it becomes part of the one above.
 $LegacyAttesterTaskName = 'WRFCoin Attester'
 $BackgroundFile = Join-Path $Root 'background.json'
+# Apart from the choices, so that a pass never writes over one made meanwhile.
+$BackgroundCheckFile = Join-Path $Root 'background-check.json'
 $NodeWantedFile = Join-Path $Root 'node.wanted'
 $NodeExitFile = Join-Path $Root 'node.exit'
 $RecoveryStateFile = Join-Path $Root 'recovery.json'
@@ -1552,14 +1555,12 @@ function Invoke-Recover {
 function Read-Background {
     # What the background check does. Anything but a clear 'true' is off.
     $json = Read-JsonFile $BackgroundFile
-    return @{ recovery = ((Get-JsonField $json 'recovery') -eq $true); attester = ((Get-JsonField $json 'attester') -eq $true)
-        last_check_unix = (Get-JsonField $json 'last_check_unix') }
+    return @{ recovery = ((Get-JsonField $json 'recovery') -eq $true); attester = ((Get-JsonField $json 'attester') -eq $true) }
 }
 
 function Invoke-BackgroundCheck {
     $background = Read-Background
-    $background.last_check_unix = Get-UnixNow
-    try { Write-JsonFile $BackgroundFile $background } catch { }   # only the page's "last check"
+    try { Write-JsonFile $BackgroundCheckFile @{ last_check_unix = (Get-UnixNow) } } catch { }   # only for the status page
     if ($background.recovery) { Invoke-Recover }
     if ($background.attester) { Invoke-AttesterAutoStart }
 }

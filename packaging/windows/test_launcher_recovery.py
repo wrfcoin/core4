@@ -271,13 +271,19 @@ function Invoke-Recover { $script:Ran += 'recovery' }
 function Invoke-AttesterAutoStart { $script:Ran += 'attester' }
 function Task([string]$Name) {
     $script:Ran = @(); Invoke-BackgroundCheck; $b = Read-Background
-    $results["task: $Name"] = [ordered]@{ tasks = (@($script:Tasks.Keys | Sort-Object) -join ','); ran = ($script:Ran -join ','); last = $b.last_check_unix }
+    $results["task: $Name"] = [ordered]@{ tasks = (@($script:Tasks.Keys | Sort-Object) -join ','); ran = ($script:Ran -join ','); last = (Get-JsonField (Read-JsonFile $BackgroundCheckFile) 'last_check_unix') }
 }
 Restore-BackgroundTask; Task 'nothing chosen'
 Set-BackgroundChoice 'recovery' $true; Task 'recovery on'
 Set-BackgroundChoice 'attester' $true; Task 'both on'
 Stop-BackgroundCheck | Out-Null; Task 'removed by setup'
 Restore-BackgroundTask; Task 'back at the next start'
+# 'Off' clicked while a pass is writing: the click must win.
+$clock = ${function:Get-UnixNow}
+function Get-UnixNow { Set-BackgroundChoice 'recovery' $false; $script:Now }
+Invoke-BackgroundCheck; $b = Read-Background
+${function:Get-UnixNow} = $clock
+$results['off during a pass'] = @($b.recovery, $b.attester)
 Set-BackgroundChoice 'recovery' $false; Task 'recovery off'
 Set-BackgroundChoice 'attester' $false; Task 'both off'
 Restore-BackgroundTask; Task 'both off, next start'
@@ -382,6 +388,9 @@ class Behaviour(unittest.TestCase):
                 step = self.r[f"task: {name}"]
                 self.assertEqual((step["tasks"], step["ran"]), want)
         self.assertGreater(self.r["task: recovery on"]["last"], 0, "the page shows when it last ran")
+
+    def test_a_choice_made_during_a_pass_is_kept(self) -> None:
+        self.assertEqual(self.r["off during a pass"], [False, True])
 
     def test_a_pass_never_overlaps_a_start_or_stop(self) -> None:
         self.assert_untouched("another start or stop", "is under way")

@@ -477,8 +477,21 @@ pub struct BackgroundCheck {
     pub recovery: bool,
     #[serde(default)]
     pub attester: bool,
-    #[serde(default)]
+    /// From a file of its own, which each pass writes.
+    #[serde(skip_deserializing)]
     pub last_check_unix: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LastCheck {
+    last_check_unix: Option<i64>,
+}
+
+fn read_background(choices: &Path, last_check: &Path) -> Option<BackgroundCheck> {
+    let mut background: BackgroundCheck = read_small_json(choices)?;
+    background.last_check_unix =
+        read_small_json::<LastCheck>(last_check).and_then(|check| check.last_check_unix);
+    Some(background)
 }
 
 pub fn launcher_file(name: &str) -> Option<PathBuf> {
@@ -508,7 +521,9 @@ pub struct ProgressReport {
 
 pub fn report(height: u64) -> ProgressReport {
     let auto_restart = launcher_file("recovery.json").and_then(|path| read_small_json(&path));
-    let background_check = launcher_file("background.json").and_then(|path| read_small_json(&path));
+    let background_check = launcher_file("background.json")
+        .zip(launcher_file("background-check.json"))
+        .and_then(|(choices, last_check)| read_background(&choices, &last_check));
     let progress = lock();
     // determinism-ok: monotonic clock for operator telemetry; never a consensus input.
     let no_progress_secs = progress.no_progress_secs(height, Instant::now());
@@ -700,6 +715,21 @@ mod tests {
         }
         let padding = " ".repeat(MAX_LAUNCHER_FILE_BYTES as usize);
         assert_eq!(read(format!("{{}}{padding}")), None, "oversized");
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_last_check_comes_from_its_own_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (choices, check) = (dir.path().join("a.json"), dir.path().join("b.json"));
+        assert_eq!(read_background(&choices, &check), None, "nothing chosen yet");
+        std::fs::write(&choices, r#"{"recovery":true,"attester":false,"last_check_unix":1}"#)
+            .expect("write");
+        let read = |last_check_unix| {
+            Some(BackgroundCheck { recovery: true, attester: false, last_check_unix })
+        };
+        assert_eq!(read_background(&choices, &check), read(None));
+        std::fs::write(&check, r#"{"last_check_unix":1800000000}"#).expect("write");
+        assert_eq!(read_background(&choices, &check), read(Some(T0)));
     }
 
     const T0: i64 = 1_800_000_000;
