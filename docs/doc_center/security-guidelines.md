@@ -190,7 +190,6 @@ Additional resources for securing your participation in the Wrfcoin ecosystem:
 - [Wrfcoin Security Center](https://security.wrfcoin.org)
 - [Vulnerability Disclosure Program](https://security.wrfcoin.org/vulnerability)
 - [Security Advisories](https://security.wrfcoin.org/advisories)
-- [Bug Bounty Program](https://security.wrfcoin.org/bounty)
 - [Security Incident Response Team](https://security.wrfcoin.org/sirt)
 
 Remember that security is an ongoing process. Stay informed about best practices and emerging

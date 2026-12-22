@@ -85,7 +85,6 @@ process. DO NOT disclose security issues publicly until they have been handled b
 Vulnerabilities can be reported to:
 
 - security@wrfcoin.com
-- Through our bug bounty program: [Wrfcoin Bug Bounty Program](https://bounty.wrfcoin.org)
 
 ## Security Best Practices for Users
 

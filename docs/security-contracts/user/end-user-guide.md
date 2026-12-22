@@ -610,11 +610,7 @@ Possible Causes:
 
 #### Security Vulnerabilities
 
-**Bug Bounty Program:**
-
-- Submit security reports: security@wrfcoin.network
-- PGP Key: Available at https://wrfcoin.network/pgp
-- Rewards: Up to $50,000 for critical vulnerabilities
+Report them privately, as the [security policy](../../../SECURITY.md) describes. No bounty or payment is promised.
 
 #### General Issues
 
