@@ -394,7 +394,11 @@ pub const NEIGHBOUR_FLAG_SIGMAS: f64 = 3.0;
 pub fn neighbour_agreement(variable: Variable, value: f64, neighbours: &[NeighbourReading]) -> PlausibilityCheck {
     let usable: Vec<&NeighbourReading> = neighbours
         .iter()
-        .filter(|n| n.distance_km.is_finite() && n.distance_km <= NEIGHBOUR_MAX_DISTANCE_KM && n.value.is_finite())
+        .filter(|n| {
+            (0.0..=NEIGHBOUR_MAX_DISTANCE_KM).contains(&n.distance_km)
+                // An impossible reading is not evidence about anyone else's.
+                && !physical_range(variable, n.value).outcome.is_fail()
+        })
         .collect();
     if usable.len() < NEIGHBOUR_MIN_COUNT || !value.is_finite() {
         return PlausibilityCheck::pass(CheckKind::NeighbourAgreement, 0.0);
@@ -438,7 +442,11 @@ pub const DIURNAL_MIN_AMPLITUDE_C: f64 = 1.0;
 /// whose confidence grows with the span observed. Too little data is an
 /// uninformative pass, not a flag.
 pub fn diurnal_pattern(samples: &[(Timestamp, f64)]) -> PlausibilityCheck {
-    let finite: Vec<(Timestamp, f64)> = samples.iter().copied().filter(|(_, v)| v.is_finite()).collect();
+    let finite: Vec<(Timestamp, f64)> = samples
+        .iter()
+        .copied()
+        .filter(|(_, v)| !physical_range(Variable::TemperatureC, *v).outcome.is_fail())
+        .collect();
     if finite.len() < DIURNAL_MIN_SAMPLES {
         return PlausibilityCheck::pass(CheckKind::DiurnalPattern, 0.0);
     }
@@ -912,5 +920,28 @@ mod tests {
             assert!(pair[0].proposed_reward_weight_bps() < pair[1].proposed_reward_weight_bps());
             assert!(rank(pair[0].quality_tier_ceiling()) < rank(pair[1].quality_tier_ceiling()));
         }
+    }
+
+    #[test]
+    fn an_impossible_neighbour_or_distance_does_not_count_as_evidence() {
+        let near = |value| NeighbourReading { distance_km: 5.0, value };
+        // One -999.9 "missing" marker must not make an honest reading disagree.
+        let honest = neighbour_agreement(Variable::TemperatureC, 20.0, &[near(20.1), near(19.9), near(-999.9)]);
+        assert_eq!(honest.outcome, CheckOutcome::Pass);
+        assert_eq!(honest.confidence, 0.4);
+        // A distance of -1 used to give an infinite weight and a NaN consensus, which passed.
+        let bad = |value| NeighbourReading { distance_km: -1.0, value };
+        let wrong = neighbour_agreement(Variable::TemperatureC, 60.0, &[bad(20.0), near(20.0), near(20.0)]);
+        assert!(wrong.outcome.is_flag());
+        let none = neighbour_agreement(Variable::TemperatureC, 20.0, &[near(-999.9), near(1e308)]);
+        assert_eq!((none.outcome, none.confidence), (CheckOutcome::Pass, 0.0));
+    }
+
+    #[test]
+    fn a_flat_series_with_a_missing_marker_is_still_flagged_as_flat() {
+        let mut series: Vec<(Timestamp, f64)> = (0..72).map(|h| (ts(h * 3_600), 21.0)).collect();
+        assert!(diurnal_pattern(&series).outcome.is_flag());
+        series[30].1 = -999.9;
+        assert!(diurnal_pattern(&series).outcome.is_flag());
     }
 }
