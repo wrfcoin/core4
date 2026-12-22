@@ -29,7 +29,7 @@ fn make_pairs(sensor: &[f64], reference: &[f64]) -> Vec<SensorReferencePair> {
 }
 
 // ---------------------------------------------------------------------------
-// Test 1: Temperature accuracy from realistic Jon WS-5000 data
+// Test 1: Temperature accuracy from realistic WS-5000 data
 // ---------------------------------------------------------------------------
 
 #[test]
