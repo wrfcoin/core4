@@ -589,11 +589,12 @@ block): the status page says **Stuck at block X for N minutes** from 10 minutes 
 After 30 minutes the node restarts its own download: it forgets what it had asked
 for, reconnects, and asks again from its last block. The program keeps running. A
 slow PC adds a block every 8 to 12 seconds, so slow is not stuck, and time asleep
-does not count. The decisions are in `logs\node.log`, marked `[sync-recovery]`.
+or without a connection does not count. The decisions are in `logs\node.log`, marked `[sync-recovery]`.
 
 **Crashed:** if you switch on **crash recovery**, a background check starts the node
 again. You choose it with a checkbox during setup, or later with Start menu →
-**Crash Recovery On** and **Crash Recovery Off**. While it is on there is one
+**Crash Recovery On** and **Crash Recovery Off**. Running setup again shows the
+choice as it is now. While it is on there is one
 Windows task, **WRFCoin Background Check** (in Task Scheduler, under `WRFCoin`), that
 runs every 5 minutes while you are signed in, without administrator rights. The
 attester's auto-start uses the same task. The status page says whether it is on,

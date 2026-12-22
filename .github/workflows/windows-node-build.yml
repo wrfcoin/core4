@@ -429,7 +429,8 @@ jobs:
             Disable-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Background Check' | Out-Null
             Start-Sleep 2   # cmd.exe writes the exit code just after the node ends
             Remove-Item -LiteralPath $recLog -ErrorAction SilentlyContinue
-            Invoke-RecoveryPass 0 'left stopped: it was stopped cleanly'
+            if ((Get-Content -LiteralPath (Join-Path $root 'node.wanted') -Raw).Trim() -ne 'stopped') { throw 'the dashboard Stop was not recorded as the user''s stop' }
+            Invoke-RecoveryPass 0 'nothing to do: you stopped the node'
             Invoke-Shortcut 'WRFCoin Node.lnk' '-NoBrowser -Quiet'
             Add-Type -Namespace Ci -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool TerminateProcess(System.IntPtr h, uint code);'
             $victim = Get-Process launch_api
@@ -837,6 +838,16 @@ jobs:
           $setup = (Get-ChildItem target\installer\*-setup.exe).FullName
           .\packaging\windows\smoke_upgrade.ps1 -Setup $setup
           if (-not $?) { throw 'upgrade and repair cases failed' }
+      # From the published Preview 12, whose checksum the script checks before it runs it.
+      - name: Preview 12 upgrade smoke test
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem target\installer\*-setup.exe).FullName
+          $old = Join-Path $env:RUNNER_TEMP 'preview12-setup.exe'
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri 'https://github.com/wrfcoin/core4/releases/download/v888-windows-preview-12/wrfcoin-node-0.12.0-gf1fc7adb-windows-x86_64-setup.exe' -OutFile $old
+          .\packaging\windows\smoke_preview12_upgrade.ps1 -Setup $setup -Preview12 $old
+          if (-not $?) { throw 'Preview 12 upgrade cases failed' }
       - uses: actions/upload-artifact@v7
         with:
           name: wrfcoin-node-windows-x86_64
