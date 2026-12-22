@@ -625,6 +625,14 @@ pub enum P2pCommand {
     KickSync {
         observed_height: Option<u64>,
     },
+    /// Start block download over from the application's accepted tip and
+    /// reconnect every peer. For a node that has stood still for a long time
+    /// although peers are ahead. Ignored while sync is halted on purpose.
+    RestartSync {
+        accepted_height: u64,
+        accepted_tip_hash: [u8; 32],
+        accepted_state_root: [u8; 32],
+    },
     /// Drop and de-route a misbehaving peer (#1406). Issued by the launch_api
     /// P2P event consumer when accumulated `PeerPenalized` outcomes graylist a
     /// peer. The node event loop removes it from the kademlia routing table
@@ -2492,6 +2500,38 @@ async fn event_loop(
                             &mut outbound_sync_requests,
                             Instant::now(),
                         );
+                    }
+                    Some(P2pCommand::RestartSync {
+                        accepted_height,
+                        accepted_tip_hash,
+                        accepted_state_root,
+                    }) => {
+                        if !sync_manager.restart_downloads(accepted_height) {
+                            warn!("Sync restart ignored: sync is halted, and downloading again cannot cure that");
+                            continue;
+                        }
+                        // As after an authoritative rejection: the shadow goes back to the accepted tip.
+                        sync_chain = Blockchain::default();
+                        apply_authoritative_chain_state(
+                            &mut sync_chain,
+                            &mut advertised_status,
+                            &mut chain_status_interval,
+                            &mut chain_status_tick,
+                            accepted_height,
+                            accepted_tip_hash,
+                            accepted_state_root,
+                        );
+                        outbound_sync_requests.clear();
+                        ensure_gossip_subscriptions(&mut swarm, &tm);
+                        let peers: Vec<PeerId> = swarm.connected_peers().copied().collect();
+                        warn!(
+                            "Sync restarted from height {accepted_height}; reconnecting {} peer(s)",
+                            peers.len()
+                        );
+                        // Bootstrap redial brings them back, each with a fresh ChainStatus.
+                        for peer in peers {
+                            let _ = swarm.disconnect_peer_id(peer);
+                        }
                     }
                     Some(P2pCommand::DisconnectPeer { peer_id, reason }) => {
                         // #1406: evict a graylisted peer. Log first (Display

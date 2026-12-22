@@ -807,6 +807,29 @@ impl SyncManager {
         if attribution.penalizes_peer() {
             self.penalize_peer(peer_id);
         }
+        self.replan_from(accepted_height);
+    }
+
+    /// Start the download over from `accepted_height`: forget every queued,
+    /// held and running request, the orphans, and any open backtrack, then plan
+    /// again from the peers' advertisements. Peer health and bans are kept.
+    ///
+    /// For a node that has stood still for a long time. Refused (`false`) while
+    /// a halt is latched: downloading again cannot cure either halt, and the
+    /// halt must stay visible.
+    pub fn restart_downloads(&mut self, accepted_height: u64) -> bool {
+        if self.validation_halt.is_some() || self.missing_genesis_parent.is_some() {
+            return false;
+        }
+        self.fork_backtrack = None;
+        self.fork_passes.clear();
+        self.refresh_after = None;
+        self.idle_probe = None;
+        self.replan_from(accepted_height);
+        true
+    }
+
+    fn replan_from(&mut self, accepted_height: u64) {
         self.local_height = accepted_height;
         self.target_height = accepted_height;
         self.pending_ranges.clear();
@@ -3263,6 +3286,58 @@ mod tests {
         assert_eq!(applied, (1..=800).collect::<Vec<_>>(), "no height skipped or repeated");
         assert_eq!(mgr.state(), &SyncState::Complete);
         assert_eq!(replies, 8, "each range is downloaded once");
+    }
+
+    /// A queue that can never reach the next block, as a wedged downloader
+    /// leaves it: a restart must bring back exactly the missing blocks.
+    #[test]
+    fn restarting_downloads_frees_a_wedged_queue() {
+        let mut mgr = SyncManager::new(0);
+        let now = Instant::now();
+        let peer = fake_peer();
+        mgr.record_peer_status_at(peer, 800, now);
+        mgr.pending_ranges.clear();
+        mgr.pending_ranges.push_back(HeightRange { start: 201, end: 800 });
+        let far = now + Duration::from_secs(86_400);
+        mgr.deferred_ranges.push((HeightRange { start: 1, end: 200 }, far, None));
+        let wedged = mgr.plan_requests(now);
+        assert!(wedged.iter().all(|plan| plan.request.start_height > 1), "{wedged:?}");
+
+        assert!(mgr.restart_downloads(0));
+        let plan = mgr.plan_requests(now);
+        assert_eq!(plan[0].request.start_height, 1);
+        assert_eq!((mgr.local_height(), mgr.target_height()), (0, 800));
+        assert!(mgr.deferred_ranges.is_empty());
+    }
+
+    #[test]
+    fn restarting_downloads_never_clears_a_halt_or_a_ban() {
+        let now = Instant::now();
+        let mut halted = SyncManager::new(10);
+        let peers = [fake_peer(), fake_peer()];
+        for peer in peers {
+            halted.record_peer_status_at(peer, 20, now);
+        }
+        for peer in peers {
+            halted.note_rule_rejection_at(&peer, 11, [7; 32], now);
+        }
+        assert!(halted.validation_halt().is_some(), "control: the halt latched");
+        assert!(!halted.restart_downloads(10));
+        assert!(halted.validation_halt().is_some());
+        assert!(halted.plan_requests(now).is_empty());
+
+        let mut stalled = SyncManager::new(0);
+        stalled.missing_genesis_parent = Some(hash_bytes(b"parent"));
+        assert!(!stalled.restart_downloads(0));
+        assert!(stalled.missing_genesis_parent().is_some());
+
+        let mut banned = SyncManager::new(0);
+        banned.record_peer_status_at(peers[0], 20, now);
+        while !banned.peer_metrics(&peers[0]).unwrap().banned {
+            banned.penalize_peer(&peers[0]);
+        }
+        assert!(banned.restart_downloads(0));
+        assert!(banned.peer_metrics(&peers[0]).unwrap().banned);
     }
 
     /// Whatever pattern of timeouts and batch splits came before, once peers

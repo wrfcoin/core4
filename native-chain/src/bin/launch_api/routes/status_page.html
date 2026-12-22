@@ -277,6 +277,7 @@ footer { margin-top: var(--s-xl); color: var(--muted); font-size: 0.8125rem; dis
     <div class="bar big" id="sync-bar" role="progressbar" aria-label="Sync progress" aria-valuemin="0" aria-valuemax="100"><i id="sync-fill"></i></div>
     <p class="sync-detail" id="sync-detail">Waiting for the first answer from the node.</p>
     <p class="sync-detail" id="recovery-note" hidden></p>
+    <p class="sync-detail" id="background-note" hidden></p>
     <dl class="facts">
       <div class="fact"><dt>Other nodes</dt><dd id="fact-peers">—</dd></div>
       <div class="fact"><dt>Chain</dt><dd id="fact-chain">—</dd></div>
@@ -1025,21 +1026,30 @@ function stuckMinutes(sync) {
   const secs = sync?.progress?.no_progress_secs;
   return Number.isFinite(secs) && secs >= STUCK_SECS ? Math.floor(secs / 60) : null;
 }
-// The Windows launcher's last automatic restart; null on every other node.
-function recoveryNote(auto) {
-  if (!auto) return '';
-  let note = '';
-  if (Number.isFinite(auto.last_restart_unix)) {
-    const ago = compactDuration(Math.max(0, Date.now() / 1000 - auto.last_restart_unix));
-    const why = auto.last_reason === 'crash' ? 'the node had crashed'
-      : auto.last_reason === 'stuck' ? 'the node was stuck' + (Number.isFinite(auto.last_height) ? ' at block ' + fmtInt(auto.last_height) : '')
-      : 'the reason was not recorded';
-    note = 'Last automatic restart: ' + ago + ' ago, because ' + why + '.';
+const agoText = (unix) => compactDuration(Math.max(0, Date.now() / 1000 - unix)) + ' ago';
+// What the node and the Windows launcher did by themselves; empty elsewhere.
+function recoveryNote(progress) {
+  const reset = progress?.sync_reset, start = progress?.auto_restart, notes = [];
+  if (Number.isFinite(reset?.last_reset_unix)) {
+    notes.push('The node last restarted its download ' + agoText(reset.last_reset_unix) + ', because it was stuck'
+      + (Number.isFinite(reset.last_height) ? ' at block ' + fmtInt(reset.last_height) : '') + '.');
   }
-  if (auto.gave_up === true) {
-    note += ' Automatic recovery has stopped trying, because restarting did not help. Stop the node and start it again to turn it back on.';
+  if (Number.isFinite(start?.last_restart_unix)) {
+    notes.push('Crash recovery last started the node ' + agoText(start.last_restart_unix) + ', because it had crashed.');
   }
-  return note.trim();
+  return notes.join(' ');
+}
+// The Windows background task: what it does, by the user's choice, and its last run.
+function backgroundNote(check) {
+  if (!check) return '';
+  const jobs = [];
+  if (check.recovery === true) jobs.push('starts the node again if it crashed');
+  if (check.attester === true) jobs.push('starts the attester once its key is seated');
+  if (!jobs.length) return 'Background check: off. Nothing starts the node again if it crashes. To turn it on: Start menu \u2192 Crash Recovery On.';
+  const off = [check.recovery === true ? 'Crash Recovery Off' : '', check.attester === true ? 'Attester Auto-Start Off' : ''].filter(Boolean);
+  return 'Background check: on. Every 5 minutes, the Windows task \u201cWRFCoin Background Check\u201d ' + jobs.join(' and ') + '. '
+    + (Number.isFinite(check.last_check_unix) ? 'Last check ' + agoText(check.last_check_unix) + '. ' : 'It has not run yet. ')
+    + 'To turn it off: Start menu \u2192 ' + off.join(' and ') + '.';
 }
 function renderHero() {
   const info = last.info, sync = last.sync, stats = last.stats;
@@ -1088,14 +1098,15 @@ function renderHero() {
     detail = 'The node is retrying the missing data before it can continue.';
     cls = 'warn';
   } else if (target > height && stuckMinutes(sync) !== null) {
-    const auto = sync.progress.auto_restart;
+    const reset = sync.progress.sync_reset;
     text = 'Stuck at block ' + fmtInt(height) + ' for ' + fmtInt(stuckMinutes(sync)) + ' minutes';
     cls = 'bad';
     pct = height / target * 100;
     detail = 'Other nodes have blocks up to ' + fmtInt(target) + ' and this node is connected to '
       + fmtInt(peers) + ' of them, but it has not added a block in that time.'
       + (sync.progress.import_refused ? ' It is refusing the next block, so a restart will not help. The node\'s log says why.'
-        : auto && !auto.gave_up ? ' If automatic recovery is on, it restarts the node after about 30 minutes.'
+        : reset && !reset.gave_up ? ' After 30 minutes the node restarts its download by itself.'
+        : reset ? ' It restarted its download 3 times and has stopped trying. Stop the node and start it again.'
         : ' Stop the node and start it again.');
   } else if (target && target > height) {
     const gap = target - height;
@@ -1149,7 +1160,10 @@ function renderHero() {
   }
   $('sync-text').textContent = text;
   $('sync-detail').textContent = detail.trim();
-  const note = 'sync' in failed || unreachable ? '' : recoveryNote(sync?.progress?.auto_restart);
+  const progress = 'sync' in failed || unreachable ? null : sync?.progress;
+  const note = recoveryNote(progress), background = backgroundNote(progress?.background_check);
+  $('background-note').textContent = background;
+  $('background-note').hidden = background === '';
   $('recovery-note').textContent = note;
   $('recovery-note').hidden = note === '';
   setSyncBar(unreachable ? null : pct, cls);

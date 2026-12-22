@@ -3,12 +3,13 @@
 //! `/node/sync/status` reports heights and the downloader's state, but neither
 //! says how long the applied height has stood still, or that this node keeps
 //! refusing the next block. This module keeps both facts for the status page
-//! and for the Windows launcher's recovery check, which restarts a stuck node
-//! and must never restart one that stopped on purpose.
+//! and for [`SyncRecovery`], which restarts the block download of a stuck node
+//! and must never touch one that stands still on purpose.
 //!
 //! Node-local operator telemetry: nothing here is read by block validation,
 //! state apply, the wire protocol or storage.
 
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -19,9 +20,9 @@ pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 /// A longer gap between samples means the PC slept (or the process was
 /// suspended): that time proves nothing, so the clock starts again.
 const MAX_SAMPLE_GAP: Duration = Duration::from_secs(60);
-/// Names the launcher's `recovery.json`. Unset on every other node.
-const AUTO_RESTART_FILE_ENV: &str = "WRFCOIN_AUTO_RESTART_STATUS_FILE";
-const MAX_AUTO_RESTART_FILE_BYTES: u64 = 16 * 1024;
+/// The Windows launcher's per-user folder. Unset on every other node.
+const LAUNCHER_DIR_ENV: &str = "WRFCOIN_LAUNCHER_STATE_DIR";
+const MAX_LAUNCHER_FILE_BYTES: u64 = 16 * 1024;
 
 /// Why this node itself refused a block it was given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -47,6 +48,8 @@ struct Progress {
     clock: Option<Clock>,
     /// The last block this node refused: its height and why.
     refused: Option<(u64, ImportRefusal)>,
+    /// What [`SyncRecovery`] last did, for the status route.
+    resets: Option<SyncReset>,
 }
 
 impl Progress {
@@ -54,6 +57,7 @@ impl Progress {
         Self {
             clock: None,
             refused: None,
+            resets: None,
         }
     }
 
@@ -120,7 +124,172 @@ pub fn note_import_refused(block_height: u64, why: ImportRefusal) {
     lock().refused = Some((block_height, why));
 }
 
-/// The launcher's last automatic restart, as the status page may show it.
+/// Why the node stands still on purpose. Nothing may restart it then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hold {
+    ValidationHalt,
+    MissingGenesisParent,
+    StateDivergence,
+    RefusesNextBlock,
+}
+
+/// The current hold, from the downloader's state, the divergence latch and the
+/// last refused block.
+pub fn hold(height: u64, sync_state: &str, state_diverged: bool) -> Option<Hold> {
+    match sync_state {
+        "validation_halted" => Some(Hold::ValidationHalt),
+        "stalled" => Some(Hold::MissingGenesisParent),
+        _ if state_diverged => Some(Hold::StateDivergence),
+        _ => lock().refusal_at(height).map(|_| Hold::RefusesNextBlock),
+    }
+}
+
+/// Behind and connected without a block for this long: stuck. A slow laptop
+/// needs 8-12 s per block, and the downloader's longest retry cycle is 120 s.
+const STUCK_SECS: u64 = 1800;
+/// The least time since the previous reset before the 1st, 2nd and 3rd in a
+/// window. A further need within the window ends the attempts.
+const RESET_BACKOFF_SECS: [i64; 3] = [0, 1800, 7200];
+const RESET_WINDOW_SECS: i64 = 86_400;
+
+/// `sync-recovery.json`: the resets so far, and the hold for the launcher,
+/// which reads it if the node crashes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ResetHistory {
+    resets: Vec<i64>,
+    last_height: Option<u64>,
+    gave_up: bool,
+    hold: Option<Hold>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetDecision {
+    /// Not stuck.
+    None,
+    /// Not advancing on purpose: left alone.
+    Held(Hold),
+    /// Restart the download now; this is the n-th in 24 hours.
+    Reset(usize),
+    /// Stuck, and the next reset is not due yet.
+    Wait,
+    /// Stuck, and the limit is reached until the user starts the node.
+    GaveUp,
+    /// Stuck, but the history cannot be read or written, so no limit holds.
+    NoHistory,
+}
+
+/// Decides when a stuck node restarts its own block download.
+#[derive(Debug)]
+pub struct SyncRecovery {
+    path: Option<PathBuf>,
+    /// `None`: the file exists but cannot be read.
+    history: Option<ResetHistory>,
+}
+
+impl SyncRecovery {
+    /// Without a launcher directory the history lives as long as the process.
+    pub fn from_env() -> Self {
+        Self::load(launcher_file("sync-recovery.json"))
+    }
+
+    fn load(path: Option<PathBuf>) -> Self {
+        let history = match &path {
+            Some(path) if path.exists() => read_small_json(path),
+            _ => Some(ResetHistory::default()),
+        };
+        Self { path, history }
+    }
+
+    /// One check. A reset is on disk before it is returned, so it counts even
+    /// if the node dies during it.
+    pub fn check(
+        &mut self,
+        height: u64,
+        no_progress_secs: u64,
+        hold: Option<Hold>,
+        now: i64,
+    ) -> ResetDecision {
+        let stuck = no_progress_secs >= STUCK_SECS;
+        let Some(history) = &self.history else {
+            return match hold {
+                _ if !stuck => ResetDecision::None,
+                Some(hold) => ResetDecision::Held(hold),
+                None => ResetDecision::NoHistory,
+            };
+        };
+        let mut next = ResetHistory {
+            hold,
+            ..history.clone()
+        };
+        let decision = if !stuck {
+            ResetDecision::None
+        } else if let Some(hold) = hold {
+            ResetDecision::Held(hold)
+        } else if next.gave_up {
+            ResetDecision::GaveUp
+        } else {
+            // A time in the future (the clock was set back) still counts as recent.
+            next.resets
+                .retain(|at| now.saturating_sub(*at) < RESET_WINDOW_SECS);
+            match RESET_BACKOFF_SECS.get(next.resets.len()) {
+                None => {
+                    next.gave_up = true;
+                    ResetDecision::GaveUp
+                },
+                Some(wait)
+                    if next
+                        .resets
+                        .iter()
+                        .max()
+                        .is_some_and(|last| now.saturating_sub(*last) < *wait) =>
+                {
+                    ResetDecision::Wait
+                },
+                Some(_) => {
+                    next.resets.push(now);
+                    next.last_height = Some(height);
+                    ResetDecision::Reset(next.resets.len())
+                },
+            }
+        };
+        if Some(&next) != self.history.as_ref() {
+            if let Err(error) = self.save(&next) {
+                log::warn!("sync recovery history could not be written: {error}");
+                if matches!(decision, ResetDecision::Reset(_)) {
+                    return ResetDecision::NoHistory;
+                }
+            } else {
+                self.history = Some(next);
+            }
+        }
+        lock().resets = self.history.as_ref().map(|history| SyncReset {
+            last_reset_unix: history.resets.last().copied(),
+            last_height: history.last_height,
+            gave_up: history.gave_up,
+        });
+        decision
+    }
+
+    fn save(&self, history: &ResetHistory) -> std::io::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let aside = path.with_extension("json.tmp");
+        std::fs::write(&aside, serde_json::to_vec(history)?)?;
+        std::fs::rename(&aside, path)
+    }
+}
+
+/// The last download restarts, as the status page shows them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SyncReset {
+    pub last_reset_unix: Option<i64>,
+    pub last_height: Option<u64>,
+    pub gave_up: bool,
+}
+
+/// The Windows launcher's last start after a crash.
 ///
 /// Only these typed fields leave the file, so whatever else it holds (or
 /// becomes) is never served.
@@ -128,25 +297,30 @@ pub fn note_import_refused(block_height: u64, why: ImportRefusal) {
 pub struct AutoRestart {
     #[serde(default)]
     pub last_restart_unix: Option<i64>,
-    #[serde(default)]
-    pub last_reason: Option<RestartReason>,
-    #[serde(default)]
-    pub last_height: Option<u64>,
     /// The limit was reached; it waits for the user to start the node.
     #[serde(default)]
     pub gave_up: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RestartReason {
-    Crash,
-    Stuck,
+/// The Windows background check: what the user switched on, and its last run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundCheck {
+    #[serde(default)]
+    pub recovery: bool,
+    #[serde(default)]
+    pub attester: bool,
+    #[serde(default)]
+    pub last_check_unix: Option<i64>,
 }
 
-fn read_auto_restart(path: &std::path::Path) -> Option<AutoRestart> {
+fn launcher_file(name: &str) -> Option<PathBuf> {
+    // determinism-ok: operator config for local recovery and the status page, never a consensus input.
+    std::env::var_os(LAUNCHER_DIR_ENV).map(|dir| PathBuf::from(dir).join(name))
+}
+
+fn read_small_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_AUTO_RESTART_FILE_BYTES {
+    if !meta.is_file() || meta.len() > MAX_LAUNCHER_FILE_BYTES {
         return None;
     }
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
@@ -159,19 +333,27 @@ pub struct ProgressReport {
     pub no_progress_secs: u64,
     /// Set while this node refuses the very block it needs next.
     pub import_refused: Option<ImportRefusal>,
+    pub sync_reset: Option<SyncReset>,
     pub auto_restart: Option<AutoRestart>,
+    pub background_check: Option<BackgroundCheck>,
+}
+
+pub fn no_progress_secs(height: u64) -> u64 {
+    // determinism-ok: monotonic clock for operator telemetry; never a consensus input.
+    lock().no_progress_secs(height, Instant::now())
 }
 
 pub fn report(height: u64) -> ProgressReport {
-    // determinism-ok: operator config for the status page, never a consensus input.
-    let auto_restart = std::env::var_os(AUTO_RESTART_FILE_ENV)
-        .and_then(|path| read_auto_restart(std::path::Path::new(&path)));
+    let auto_restart = launcher_file("recovery.json").and_then(|path| read_small_json(&path));
+    let background_check = launcher_file("background.json").and_then(|path| read_small_json(&path));
+    let no_progress_secs = no_progress_secs(height);
     let progress = lock();
     ProgressReport {
-        // determinism-ok: monotonic clock for operator telemetry; never a consensus input.
-        no_progress_secs: progress.no_progress_secs(height, Instant::now()),
+        no_progress_secs,
         import_refused: progress.refusal_at(height),
+        sync_reset: progress.resets.clone(),
         auto_restart,
+        background_check,
     }
 }
 
@@ -248,28 +430,130 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn only_typed_fields_leave_the_launcher_file() {
+    fn only_typed_fields_leave_the_launcher_files() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("recovery.json");
-        assert_eq!(read_auto_restart(&path), None);
-        std::fs::write(
-            &path,
-            r#"{"restarts":[1],"last_restart_unix":1750000000,"last_reason":"stuck",
-                "last_height":66203,"gave_up":true,"hold":"x","operator_token":"nope"}"#,
-        )
-        .expect("write");
-        let read = read_auto_restart(&path).expect("parses");
+        let read = |text: String| {
+            std::fs::write(&path, text).expect("write");
+            read_small_json::<AutoRestart>(&path).map(|r| serde_json::to_value(r).expect("json"))
+        };
         assert_eq!(
-            serde_json::to_value(&read).expect("json"),
-            serde_json::json!({"last_restart_unix": 1_750_000_000_i64, "last_reason": "stuck",
-                "last_height": 66_203, "gave_up": true})
+            read(
+                r#"{"restarts":[1],"last_restart_unix":1750000000,"gave_up":true,"token":"nope"}"#
+                    .into()
+            ),
+            Some(serde_json::json!({"last_restart_unix": 1_750_000_000_i64, "gave_up": true}))
         );
-        for bad in [r#"{"last_reason":"<b>free text</b>"}"#, "not json", ""] {
-            std::fs::write(&path, bad).expect("write");
-            assert_eq!(read_auto_restart(&path), None, "{bad:?}");
+        for bad in [r#"{"last_restart_unix":"<b>text</b>"}"#, "not json", ""] {
+            assert_eq!(read(bad.into()), None, "{bad:?}");
         }
-        let padding = " ".repeat(MAX_AUTO_RESTART_FILE_BYTES as usize);
-        std::fs::write(&path, format!("{{}}{padding}")).expect("write");
-        assert_eq!(read_auto_restart(&path), None, "oversized");
+        let padding = " ".repeat(MAX_LAUNCHER_FILE_BYTES as usize);
+        assert_eq!(read(format!("{{}}{padding}")), None, "oversized");
+    }
+
+    const T0: i64 = 1_800_000_000;
+
+    #[::core::prelude::v1::test]
+    fn a_stuck_node_resets_three_times_with_backoff_then_stops() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = Some(dir.path().join("sync-recovery.json"));
+        // Loaded afresh each time: a node restart does not reset the limit.
+        let check = |now| SyncRecovery::load(path.clone()).check(66_203, STUCK_SECS, None, now);
+        assert_eq!(check(T0), ResetDecision::Reset(1));
+        assert_eq!(check(T0 + 1799), ResetDecision::Wait);
+        assert_eq!(check(T0 + 1800), ResetDecision::Reset(2));
+        assert_eq!(check(T0 + 8999), ResetDecision::Wait);
+        assert_eq!(check(T0 + 9000), ResetDecision::Reset(3));
+        assert_eq!(check(T0 + 40_000), ResetDecision::GaveUp);
+        assert_eq!(
+            check(T0 + 900_000),
+            ResetDecision::GaveUp,
+            "only the user's start ends it"
+        );
+        std::fs::remove_file(path.as_ref().expect("path")).expect("the launcher removes it");
+        assert_eq!(check(T0 + 900_010), ResetDecision::Reset(1));
+        // Resets older than a day no longer count.
+        assert_eq!(
+            check(T0 + 900_010 + RESET_WINDOW_SECS),
+            ResetDecision::Reset(1)
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_slow_or_deliberately_halted_node_is_never_reset() {
+        let mut recovery = SyncRecovery::load(None);
+        assert_eq!(
+            recovery.check(5, STUCK_SECS - 1, None, T0),
+            ResetDecision::None
+        );
+        for hold in [
+            Hold::ValidationHalt,
+            Hold::MissingGenesisParent,
+            Hold::StateDivergence,
+            Hold::RefusesNextBlock,
+        ] {
+            assert_eq!(
+                recovery.check(5, 86_400, Some(hold), T0),
+                ResetDecision::Held(hold)
+            );
+        }
+        assert_eq!(
+            recovery.check(5, STUCK_SECS, None, T0),
+            ResetDecision::Reset(1)
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn each_deliberate_halt_is_a_hold() {
+        let height = 9_000_000; // no other test refuses a block here
+        assert_eq!(
+            hold(height, "validation_halted", false),
+            Some(Hold::ValidationHalt)
+        );
+        assert_eq!(
+            hold(height, "stalled", false),
+            Some(Hold::MissingGenesisParent)
+        );
+        assert_eq!(
+            hold(height, "downloading", true),
+            Some(Hold::StateDivergence)
+        );
+        assert_eq!(hold(height, "downloading", false), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_hold_is_on_disk_for_the_launcher() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sync-recovery.json");
+        let mut recovery = SyncRecovery::load(Some(path.clone()));
+        let _ = recovery.check(5, 0, Some(Hold::ValidationHalt), T0);
+        assert!(
+            std::fs::read_to_string(&path)
+                .expect("file")
+                .contains(r#""hold":"validation_halt""#)
+        );
+        let _ = recovery.check(6, 0, None, T0);
+        assert!(
+            std::fs::read_to_string(&path)
+                .expect("file")
+                .contains(r#""hold":null"#)
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn without_a_usable_history_nothing_is_reset() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sync-recovery.json");
+        std::fs::write(&path, "not json").expect("write");
+        let mut unreadable = SyncRecovery::load(Some(path));
+        assert_eq!(
+            unreadable.check(5, STUCK_SECS, None, T0),
+            ResetDecision::NoHistory
+        );
+        let mut unwritable = SyncRecovery::load(Some(dir.path().join("missing").join("x.json")));
+        assert_eq!(
+            unwritable.check(5, STUCK_SECS, None, T0),
+            ResetDecision::NoHistory
+        );
     }
 }
