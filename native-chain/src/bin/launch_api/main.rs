@@ -4156,7 +4156,7 @@ async fn main() -> std::io::Result<()> {
 
     // The dashboard's Stop button (`POST /node/shutdown`, Operator) raises this;
     // the graceful-shutdown task below waits for it alongside the signals.
-    let node_shutdown = web::Data::new(routes::node_shutdown::NodeShutdown::new());
+    let node_shutdown = web::Data::new(routes::node_shutdown::NodeShutdown::for_launcher());
     let node_shutdown_app = node_shutdown.clone();
 
     let server = HttpServer::new(move || {
@@ -6552,6 +6552,33 @@ mod tests {
         assert_eq!(body["already_requested"], true);
     }
 
+    /// The page's Stop button is the user's stop: the launcher must find it on
+    /// disk before the shutdown begins, and never after a refused request.
+    #[actix_web::test]
+    async fn node_shutdown_records_the_users_stop_for_the_launcher() {
+        use routes::node_shutdown::NodeShutdown;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wanted = dir.path().join("node.wanted");
+        std::fs::write(&wanted, "running").expect("write");
+        let shutdown = web::Data::new(NodeShutdown::recording_to(Some(wanted.clone())));
+        let app = test::init_service(test_app(test_state(None)).app_data(shutdown.clone())).await;
+        for (token, expected) in [(TEST_READER_TOKEN, "running"), (TEST_OPERATOR_TOKEN, "stopped")] {
+            let request = test::TestRequest::post().uri("/node/shutdown")
+                .insert_header(("Authorization", format!("Bearer {token}"))) // secret-leak-ok: fixed test tokens, never deployed credentials.
+                .to_request();
+            test::call_service(&app, request).await;
+            assert_eq!(std::fs::read_to_string(&wanted).expect("read"), expected);
+        }
+        // An unwritable record never keeps the node from stopping.
+        let shutdown = web::Data::new(NodeShutdown::recording_to(Some(dir.path().join("no/such"))));
+        let app = test::init_service(test_app(test_state(None)).app_data(shutdown.clone())).await;
+        let request = test::TestRequest::post().uri("/node/shutdown")
+            .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}"))) // secret-leak-ok: fixed test bearer, never a deployed credential.
+            .to_request();
+        assert_eq!(test::call_service(&app, request).await.status(), StatusCode::ACCEPTED);
+        assert!(shutdown.is_requested());
+    }
+
     /// Without the shared request registered (no shutdown task to wake), the
     /// operator is told so instead of being answered "shutting down".
     #[actix_web::test]
@@ -6570,7 +6597,7 @@ mod tests {
         let code = strip_comments_and_literals(include_str!("main.rs"));
         let builder = code.find("let server = HttpServer::new(").expect("server builder");
         let created = code
-            .find("let node_shutdown = web::Data::new(routes::node_shutdown::NodeShutdown::new());")
+            .find("let node_shutdown = web::Data::new(routes::node_shutdown::NodeShutdown::for_launcher());")
             .expect("main creates one NodeShutdown");
         assert!(created < builder, "the request is created before the server factory");
         let run = code[builder..].find(".run();").expect("builder runs") + builder;

@@ -26,6 +26,9 @@ use wrfcoin_native_chain::security::api_auth::ApiRole;
 /// graceful-shutdown task (which waits for it). Registered once as app data.
 #[derive(Debug, Default)]
 pub struct NodeShutdown {
+    /// The Windows launcher's record of what the user wants of the node; `None`
+    /// on every other node.
+    wanted_file: Option<std::path::PathBuf>,
     requested: AtomicBool,
     notify: Notify,
 }
@@ -33,6 +36,25 @@ pub struct NodeShutdown {
 impl NodeShutdown {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Records the user's stop where the Windows launcher looks for it.
+    pub fn for_launcher() -> Self {
+        Self::recording_to(super::network::sync_progress::launcher_file("node.wanted"))
+    }
+
+    pub fn recording_to(wanted_file: Option<std::path::PathBuf>) -> Self {
+        Self { wanted_file, ..Self::default() }
+    }
+
+    /// Only the user stops the node through the API, so a crash while it shuts
+    /// down must not look like one to recover from. Never keeps it from stopping.
+    fn record_user_stop(&self) {
+        if let Some(path) = &self.wanted_file {
+            if let Err(error) = std::fs::write(path, "stopped") {
+                log::warn!("the stop could not be recorded for the launcher: {error}");
+            }
+        }
     }
 
     /// Raise the request. Returns `true` the first time, `false` when a stop
@@ -79,6 +101,7 @@ pub async fn shutdown_node(
             "this process has no graceful-shutdown task to signal",
         );
     };
+    shutdown.record_user_stop();
     let first = shutdown.request();
     if first {
         log::info!("Stop requested through POST /node/shutdown by the operator");
