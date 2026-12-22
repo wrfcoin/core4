@@ -3,12 +3,15 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-use crate::helpers::{envelope_error, envelope_success, law_book_error, law_book_ok, require_role, submit_protocol_transaction};
+use crate::helpers::{
+    envelope_error, envelope_redacted, envelope_success, law_book_error, law_book_ok, require_role,
+    submit_protocol_transaction,
+};
 use super::query_cost;
 use wrfcoin_native_chain::security::query_cost::{CostMeter, Cursor, QueryCost, page_size};
 use crate::state::{AppState, DEFAULT_LAW_BOOK_PAGE_SIZE, MAX_LAW_BOOK_PAGE_SIZE};
 use wrfcoin_native_chain::blockchain::state::{
-    GovernanceProposalStatus, LawEnforcementLevel, LawRecord, LawStatus,
+    GovernanceProposalStatus, LawEnforcementLevel, LawRecord, LawStatus, TreasuryTransactionRecord,
 };
 use wrfcoin_native_chain::blockchain::transaction::{
     GovernanceDelegatePayload, GovernanceExecutePayload, GovernanceFinalizePayload,
@@ -20,6 +23,7 @@ use wrfcoin_native_chain::governance::{
     build_trust_weight_parameter_preview,
 };
 use wrfcoin_native_chain::security::api_auth::ApiRole;
+use wrfcoin_native_chain::security::error_redaction::{ErrorKind, InternalError};
 
 /// Submit a governance proposal transaction.
 ///
@@ -1249,6 +1253,27 @@ pub async fn delegate_voting_power(
 // Treasury endpoints
 // ---------------------------------------------------------------------------
 
+fn treasury_history_totals(
+    history: &[TreasuryTransactionRecord],
+) -> Result<(u64, u64), InternalError> {
+    let mut deposits = 0u64;
+    let mut withdrawals = 0u64;
+    for record in history {
+        let total = match record.tx_type.as_str() {
+            "deposit" => &mut deposits,
+            "withdraw" => &mut withdrawals,
+            _ => continue,
+        };
+        *total = total.checked_add(record.amount).ok_or_else(|| {
+            InternalError::new(
+                ErrorKind::Internal,
+                "Treasury history total exceeds the supported range",
+            )
+        })?;
+    }
+    Ok((deposits, withdrawals))
+}
+
 /// Get governance treasury balance and info.
 ///
 /// GET /governance/treasury
@@ -1267,18 +1292,11 @@ pub async fn get_treasury(
         transaction_count: usize,
     }
 
-    let total_deposits: u64 = gov
-        .treasury_transactions
-        .iter()
-        .filter(|tx| tx.tx_type == "deposit")
-        .map(|tx| tx.amount)
-        .sum();
-    let total_withdrawals: u64 = gov
-        .treasury_transactions
-        .iter()
-        .filter(|tx| tx.tx_type == "withdraw")
-        .map(|tx| tx.amount)
-        .sum();
+    let (total_deposits, total_withdrawals) =
+        match treasury_history_totals(&gov.treasury_transactions) {
+            Ok(totals) => totals,
+            Err(error) => return envelope_redacted(&req, error),
+        };
 
     envelope_success(
         &req,

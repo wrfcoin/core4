@@ -2,6 +2,8 @@
 //!
 //! This module provides the implementation mechanisms for governance proposals.
 
+#[cfg(feature = "governance")]
+use super::GovernanceArithmeticError;
 use crate::governance::proposal::{Proposal, ProposalType};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -387,7 +389,10 @@ mod tests {
 impl<I: GovernanceImplementor> GovernanceImplementor for DelayedImplementation<I> {
     async fn implement_proposal(&mut self, proposal: &Proposal) -> Result<()> {
         // Queue the proposal for implementation at a future height
-        let implementation_height = self.current_height + 100; // Example: implement after 100 blocks
+        let implementation_height = self
+            .current_height
+            .checked_add(100)
+            .ok_or(GovernanceArithmeticError::ImplementationHeightOverflow)?;
         self.implementation_queue
             .push((proposal.clone(), implementation_height));
 
@@ -563,6 +568,36 @@ mod delayed_queue_tests {
         // Boundary characterization: u64::MAX - 50 + 100 overflows u64 (checked_add returns None).
         let boundary = u64::MAX - 50;
         assert_eq!(boundary.checked_add(100), None);
+    }
+
+    #[tokio::test]
+    async fn queued_status_remains_in_progress_if_inner_status_lookup_errors() {
+        let mut delayed = DelayedImplementation::new(100);
+        delayed.implement_proposal(&prop("queued")).await.unwrap();
+        let before = delayed.queued();
+        assert_eq!(
+            delayed.check_implementation_status("queued").await.unwrap(),
+            ImplementationStatus::InProgress,
+            "a transient inner status error must not hide a queued proposal"
+        );
+        assert_eq!(delayed.queued(), before);
+    }
+
+    #[tokio::test]
+    async fn enqueue_rejects_unrepresentable_height_without_changing_queue() {
+        let mut d = DelayedImplementation::new(100);
+        d.update_height(u64::MAX - 100);
+        d.implement_proposal(&prop("boundary")).await.unwrap();
+        let before = d.queued();
+        assert_eq!(before, vec![("boundary".to_string(), u64::MAX)]);
+
+        d.update_height(u64::MAX - 99);
+        let error = d.implement_proposal(&prop("too-late")).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<GovernanceArithmeticError>(),
+            Some(&GovernanceArithmeticError::ImplementationHeightOverflow)
+        );
+        assert_eq!(d.queued(), before);
     }
 
     #[tokio::test]

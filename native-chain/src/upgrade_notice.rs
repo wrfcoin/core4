@@ -611,4 +611,102 @@ mod tests {
         assert!(parse_notice_json(b"not json at all").is_err());
         assert!(read_notice_file(std::path::Path::new("/nonexistent/notice.json")).is_err());
     }
+
+    // The base schedule is process-wide and can be installed only once. Run
+    // each case in a fresh copy of the test binary, including in parallel CI.
+    #[test]
+    fn block_one_resolves_provisional_deadline_without_losing_notice() {
+        use crate::upgrade::{
+            production_refused_at, refresh_schedule_from_canonical_state,
+            reresolve_base_schedule_if_block1, upgrade_deadline,
+        };
+        use wrfcoin_shared_protocol::blockchain::{block::Block, state::State};
+        use wrfcoin_shared_protocol::crypto::{chain_binding as cb, hash::Hash};
+
+        const CASE: &str = "WRF_TEST_BLOCK_ONE_DEADLINE_CASE";
+        let Ok(case) = std::env::var(CASE) else {
+            let test_name = "upgrade_notice::tests::block_one_resolves_provisional_deadline_without_losing_notice";
+            for scenario in ["later", "earlier", "satisfied", "malformed", "unpinned"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", test_name, "--format=terse"])
+                    .env(CASE, scenario)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("1 passed"),
+                    "{scenario}: {stdout} {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            return;
+        };
+
+        assert!(cb::try_feature_schedule().is_none());
+        let identity = cb::ChainIdentity::new("999", "testnet");
+        let protocol = cb::resolve_uncut_chain_protocol_with_schedule(
+            None,
+            &identity,
+            Some("0:v1,100:bond_admission_key"),
+        )
+        .unwrap();
+        cb::install_uncut_chain_protocol(protocol);
+        assert!(cb::base_feature_schedule_is_provisional());
+        refresh_schedule_from_canonical_state(&State::new(), "test");
+        let height = || upgrade_deadline().map(|d| d.height);
+        assert_eq!(height(), Some(100));
+
+        // Exercise the handoff from an already installed notice. Admission
+        // and signature verification are separate from deadline composition.
+        let install = |at, version| {
+            install_upgrade_notice(Some(SignedUpgradeNotice {
+                notice: notice(at, version),
+                signatures: Vec::new(),
+            }));
+            sync_deadline_from_notice();
+        };
+        let supported = "0:v1,100:domain_separated_preimages";
+        let (schedule, expected) = match case.as_str() {
+            "later" => {
+                install(500, PROTOCOL_VERSION + 1);
+                (supported, Some(500))
+            }
+            "earlier" => {
+                install(50, PROTOCOL_VERSION + 1);
+                install(600, PROTOCOL_VERSION + 1);
+                (supported, Some(50))
+            }
+            "satisfied" => {
+                install(50, PROTOCOL_VERSION);
+                (supported, None)
+            }
+            "malformed" => ("invalid-schedule", Some(2)),
+            "unpinned" => ("0:v1,200:bond_admission_key", Some(200)),
+            _ => panic!("unknown deadline test scenario"),
+        };
+        let block = |h| {
+            let mut b = Block::new(1, Hash::default(), vec![], 1, h);
+            b.metadata.insert(cb::GENESIS_ACTIVATION_SCHEDULE_KEY.into(), schedule.into());
+            b.set_hash(Hash::from_bytes([h as u8; 32]));
+            b
+        };
+        reresolve_base_schedule_if_block1(&block(2));
+        assert!(cb::base_feature_schedule_is_provisional());
+        assert_eq!(height(), Some(if case == "earlier" { 50 } else { 100 }));
+
+        let first = block(1);
+        reresolve_base_schedule_if_block1(&first);
+        assert_eq!(height(), expected);
+        if case != "malformed" {
+            assert!(!cb::base_feature_schedule_is_provisional());
+            reresolve_base_schedule_if_block1(&first);
+            assert_eq!(height(), expected);
+        }
+        if let Some(stop) = expected {
+            assert!(production_refused_at(stop - 1).is_none());
+            assert!(production_refused_at(stop).is_some());
+        } else {
+            assert!(production_refused_at(u64::MAX).is_none());
+        }
+    }
 }

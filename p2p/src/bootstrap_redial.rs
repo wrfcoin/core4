@@ -203,6 +203,19 @@ mod tests {
     }
 
     #[test]
+    fn wake_makes_one_disconnected_seed_eligible_at_exact_boundary() {
+        let now = Instant::now();
+        let delay = Duration::from_secs(300);
+        let mut seeds = [BootstrapPeerRedial::new(
+            "/ip4/127.0.0.1/tcp/9000".parse().unwrap(), None, now, delay,
+        )];
+        resume_disconnected(&mut seeds, true, Duration::from_millis(119_999), now);
+        assert_eq!(seeds[0].next_attempt, now + delay);
+        resume_disconnected(&mut seeds, true, Duration::from_secs(120), now);
+        assert_eq!(seeds[0].next_attempt, now, "retry is eligible at the wake boundary");
+    }
+
+    #[test]
     fn preview12_wake_with_paused_clock_retries_one_seed_only_when_offline() {
         let now = Instant::now();
         let delay = Duration::from_secs(300);

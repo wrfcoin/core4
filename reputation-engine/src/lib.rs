@@ -695,6 +695,18 @@ mod tests {
     }
 
     #[test]
+    fn seeded_record_without_contribution_updates_timestamp_without_decay() {
+        let mut engine = ReputationEngine::default();
+        engine.seed_score("fixture", ContributorRole::Node, 80, 10).unwrap();
+        let before = engine.score_for("fixture");
+        engine.decay_scores(100);
+        let record = engine.record_for("fixture").unwrap();
+        assert_eq!(record.last_contribution_at, None);
+        assert_eq!(engine.score_for("fixture"), before);
+        assert_eq!(record.last_updated, 100, "decay pass must timestamp the seeded record");
+    }
+
+    #[test]
     fn decay_frequency_grace_boundary_and_half_life_options() {
         // Invalid half-life 0 rejected; half-life 1 accepted.
         assert_eq!(

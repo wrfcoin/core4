@@ -350,6 +350,35 @@ mod tests {
     }
 
     #[test]
+    fn failed_migration_keeps_committed_version_and_discards_partial_write() {
+        const DATA: TableDefinition<&str, u64> = TableDefinition::new("migration_fixture");
+        let mut runner = MigrationRunner::new(in_memory_db());
+        runner.register(Migration::new(1, "first", |tx| {
+            tx.open_table(DATA)?.insert("committed", 7)?;
+            Ok(())
+        }));
+        runner.register(Migration::new(2, "interrupted", |tx| {
+            tx.open_table(DATA)?.insert("partial", 9)?;
+            Err("synthetic migration error".into())
+        }));
+
+        assert!(
+            matches!(runner.run(), Err(MigrationError::MigrationFailed { version: 2, .. })),
+            "failed migration must return its own error"
+        );
+        let version = runner.current_version().unwrap();
+        let tx = runner.db.begin_read().unwrap();
+        let table = tx.open_table(DATA).unwrap();
+        let committed = table.get("committed").unwrap().map(|row| row.value());
+        let partial = table.get("partial").unwrap().map(|row| row.value());
+        assert_eq!(
+            (version, committed, partial),
+            (1, Some(7), None),
+            "failed migration must preserve the committed version and data"
+        );
+    }
+
+    #[test]
     fn test_fresh_db_version_is_zero() {
         let db = in_memory_db();
         let runner = MigrationRunner::new(db);
