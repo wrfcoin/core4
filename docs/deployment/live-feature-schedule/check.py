@@ -104,7 +104,9 @@ def expected_rows(record):
         need(isinstance(extension["entries"], list) and 0 < len(extension["entries"]) <= 8, "record entry count")
         for entry in extension["entries"]:
             height = uint(entry["activation_height"])
-            need(height >= carried + 2000, "record carry window")
+            # 300 once short_schedule_runup_v1 is in force at the carrying block (chain 888 only).
+            short = any(f == "short_schedule_runup_v1" and h <= carried for f, h, *_ in result)
+            need(height >= carried + (300 if short else 2000), "record carry window")
             result.append((entry["feature"], height, "extension", sequence, carried))
     names = [row[0] for row in result]
     need(all(isinstance(n, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", n) for n in names), "record feature name")

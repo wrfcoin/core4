@@ -1294,6 +1294,14 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "short_schedule_runup_v1"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "short_schedule_runup_v1_off_digest"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "producer_drops_unapplied_governance_txs"
     },
     {
@@ -1303,6 +1311,10 @@
     {
       "package": "wrfcoin-shared-protocol",
       "target": "state_root_check_v1"
+    },
+    {
+      "package": "wrfcoin-native-chain",
+      "target": "short_schedule_runup_v1_replay"
     },
     {
       "package": "wrfcoin-native-chain",

@@ -38,6 +38,7 @@ fn feature_is_registered_last_unscheduled_and_fail_closed() {
         ConsensusFeature::ProducerTurnOrderV1,
         ConsensusFeature::ProducerEquivocationV1,
         ConsensusFeature::AttesterEquivocationV1,
+        ConsensusFeature::ShortScheduleRunupV1,
     ];
     assert_eq!(&ConsensusFeature::ALL[ordinal + 1..], APPENDED_AFTER);
     // Every earlier ordinal is where it was.

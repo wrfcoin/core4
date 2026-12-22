@@ -28,8 +28,9 @@ use wrfcoin_native_chain::blockchain::state::State;
 use wrfcoin_native_chain::blockchain::transaction::Transaction;
 use wrfcoin_native_chain::security::api_auth::ApiRole;
 use wrfcoin_shared_protocol::governance::schedule_extension::{
-    MIN_RUNUP_BLOCKS, ScheduleEntry, SignedFeatureScheduleExtension, check_admission_policy,
-    extension_gate_active, schedule_extension_authority, validate_extension_against_state,
+    ScheduleEntry, SignedFeatureScheduleExtension, check_admission_policy, extension_gate_active,
+    latest_carrying_height, schedule_extension_authority, short_runup_activation,
+    validate_extension_against_state,
 };
 
 use crate::helpers::{envelope_error, require_role};
@@ -129,11 +130,26 @@ pub async fn submit_schedule_extension(
         );
     }
 
+    let short_from = {
+        let chain = state.blockchain.read().await;
+        short_runup_activation(
+            &State::base_feature_schedule(),
+            &chain.state.feature_schedule_extensions,
+        )
+    };
+    let context = authority.context();
     let latest_valid_carrying_height = signed
         .extension
         .entries
         .iter()
-        .map(|e| e.activation_height.saturating_sub(MIN_RUNUP_BLOCKS))
+        .map(|e| {
+            latest_carrying_height(
+                context.chain_id,
+                context.genesis_hash,
+                e.activation_height,
+                short_from,
+            )
+        })
         .min()
         .unwrap_or(next_height);
     HttpResponse::Created().json(ScheduleExtensionSubmitResponse {

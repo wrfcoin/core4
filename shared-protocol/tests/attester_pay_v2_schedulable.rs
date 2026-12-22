@@ -51,7 +51,7 @@ fn the_feature_is_registered_at_ordinal_42_schedulable_everywhere_and_unschedule
     // `attester_pay_v2` (42).
     // `station_registrar_web_v1` (46) and `passkey_station_owner` (47) follow,
     // `weather_contract_v1` (48) follows, and `nft_mutation_v1` (49) follows; the five open-production features (50..=54) are appended last.
-    assert_eq!(ConsensusFeature::ALL.len(), 55);
+    assert_eq!(ConsensusFeature::ALL.len(), 56);
     // Every earlier ordinal is where it was.
     for (ordinal, earlier) in ConsensusFeature::ALL.iter().enumerate().take(42) {
         assert_eq!(bincode::serialize(earlier).unwrap(), (ordinal as u32).to_le_bytes(), "{earlier}");

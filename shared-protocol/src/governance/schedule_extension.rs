@@ -100,6 +100,73 @@ pub const MAX_RELEASE_COMMIT_LEN: usize = 128;
 /// Byte length of a canonical genesis-hash hex string (32 bytes, lowercase).
 pub const GENESIS_HASH_HEX_LEN: usize = 64;
 
+/// Run-up on chain 888 for an extension carried while
+/// `short_schedule_runup_v1` is in force (owner decision 2026-12-21). Every
+/// other chain, and 888 below that activation, keeps [`MIN_RUNUP_BLOCKS`].
+/// Version steps are unaffected.
+pub const SHORT_RUNUP_BLOCKS: u64 = 300;
+
+/// The only chain the short run-up exists on: chain 888's block-1 hash.
+pub const SHORT_RUNUP_CHAIN_ID: &str = "888";
+pub const SHORT_RUNUP_GENESIS_HASH: &str =
+    "553a3758386d9631037d7469686acb4a121ced81dcf5cde256e2d05667c5f332"; // pragma: allowlist secret
+
+// Both floors must outlast any reorg (design §1.5).
+const _: () = assert!(SHORT_RUNUP_BLOCKS > MAX_REORG_DEPTH);
+const _: () = assert!(SHORT_RUNUP_BLOCKS < MIN_RUNUP_BLOCKS);
+
+/// The height `short_schedule_runup_v1` is scheduled at, from the base
+/// schedule and the extensions applied in the PARENT state. Chain data only:
+/// no process-wide schedule is read.
+pub fn short_runup_activation(
+    base_schedule: &[(String, u64)],
+    applied: &[AppliedExtension],
+) -> Option<u64> {
+    let name = crate::crypto::chain_binding::ConsensusFeature::ShortScheduleRunupV1.name();
+    base_schedule
+        .iter()
+        .map(|(n, h)| (n.as_str(), *h))
+        .chain(applied.iter().flat_map(|a| {
+            a.entries
+                .iter()
+                .map(|e| (e.feature.as_str(), e.activation_height))
+        }))
+        .find(|(n, _)| *n == name)
+        .map(|(_, height)| height)
+}
+
+/// The minimum run-up for an extension carried at `carrying_height`.
+pub fn min_runup_blocks(
+    chain_id: &str,
+    genesis_hash: &str,
+    carrying_height: u64,
+    short_runup_from: Option<u64>,
+) -> u64 {
+    if chain_id == SHORT_RUNUP_CHAIN_ID
+        && genesis_hash == SHORT_RUNUP_GENESIS_HASH
+        && short_runup_from.is_some_and(|from| carrying_height >= from)
+    {
+        SHORT_RUNUP_BLOCKS
+    } else {
+        MIN_RUNUP_BLOCKS
+    }
+}
+
+/// The last block that can still carry an activation at `activation_height`.
+pub fn latest_carrying_height(
+    chain_id: &str,
+    genesis_hash: &str,
+    activation_height: u64,
+    short_runup_from: Option<u64>,
+) -> u64 {
+    let short = activation_height.saturating_sub(SHORT_RUNUP_BLOCKS);
+    if min_runup_blocks(chain_id, genesis_hash, short, short_runup_from) == SHORT_RUNUP_BLOCKS {
+        short
+    } else {
+        activation_height.saturating_sub(MIN_RUNUP_BLOCKS)
+    }
+}
+
 // The determinism argument (design §1.5) needs the run-up to outlast any
 // reorg the node will perform, and the window to be non-empty.
 const _: () = assert!(MIN_RUNUP_BLOCKS > MAX_REORG_DEPTH);
@@ -279,7 +346,17 @@ impl FeatureScheduleExtension {
         &self,
         carrying_height: u64,
     ) -> Result<(), ScheduleExtensionError> {
-        let earliest = carrying_height.saturating_add(MIN_RUNUP_BLOCKS);
+        self.check_activation_window_with(carrying_height, MIN_RUNUP_BLOCKS)
+    }
+
+    /// [`Self::check_activation_window`] with the run-up [`min_runup_blocks`]
+    /// gave for this chain at `carrying_height`.
+    pub fn check_activation_window_with(
+        &self,
+        carrying_height: u64,
+        min_runup: u64,
+    ) -> Result<(), ScheduleExtensionError> {
+        let earliest = carrying_height.saturating_add(min_runup);
         let latest = carrying_height.saturating_add(MAX_HORIZON_BLOCKS);
         for entry in &self.entries {
             if entry.activation_height < earliest {
@@ -1451,7 +1528,8 @@ pub const SCHEDULE_EXTENSION_GOVERNANCE_PINS: &[GovernancePin] = &[GovernancePin
 /// longer co-signs, while blocks below it still verify with it. Then the
 /// service runs on the other slot.
 ///
-/// `MIN_RUNUP_BLOCKS` (2,000 blocks, ~43 h at 77 s/block) is only the FLOOR on
+/// `MIN_RUNUP_BLOCKS` (2,000 blocks, ~43 h at 77 s/block; `SHORT_RUNUP_BLOCKS`,
+/// ~6 h, on chain 888 under `short_schedule_runup_v1`) is only the FLOOR on
 /// that delay. Extensions are append-only in height (`NotAppendOrder`): a new
 /// extension's first activation may not lie below the latest activation
 /// already scheduled. If anything is scheduled far ahead (up to
@@ -1717,8 +1795,15 @@ pub fn validate_extension_against_state(
             found: extension.sequence,
         });
     }
-    // V7.
-    extension.check_activation_window(carrying_height)?;
+    // V7. `context.genesis_hash` is this node's chain; V2 above has already
+    // required the extension to name it.
+    let min_runup = min_runup_blocks(
+        context.chain_id,
+        context.genesis_hash,
+        carrying_height,
+        short_runup_activation(base_schedule, applied),
+    );
+    extension.check_activation_window_with(carrying_height, min_runup)?;
     // V6 and the cross-extension half of V8 over genesis ∪ bootstrap ∪ applied.
     let scheduled = base_schedule.iter().map(|(n, h)| (n.as_str(), *h)).chain(
         applied

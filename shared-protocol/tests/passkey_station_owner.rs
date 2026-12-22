@@ -155,7 +155,7 @@ fn feature_is_registered_unscheduled_and_not_live_schedulable() {
     assert_eq!(bincode::serialize(&f).unwrap(), 47u32.to_le_bytes(), "appended at ordinal 47");
     assert_eq!(ConsensusFeature::ALL.get(47), Some(&f));
     // `weather_contract_v1` (48), `nft_mutation_v1` (49) and the five open-production features (50..=54) are appended after it.
-    assert_eq!(ConsensusFeature::ALL.len(), 55);
+    assert_eq!(ConsensusFeature::ALL.len(), 56);
     assert!(KNOWN_FEATURES.contains(&"passkey_station_owner"));
     assert!(f.has_behaviour());
     assert!(!f.schedulable(None), "not live-schedulable in this slice");

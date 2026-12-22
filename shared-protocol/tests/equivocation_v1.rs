@@ -135,7 +135,7 @@ fn producer_feature_has_behaviour_and_attester_feature_is_registration_only() {
     assert!(!a.has_behaviour());
     assert!(!a.schedulable(None));
     assert_eq!(KNOWN_FEATURES.get(54), Some(&"attester_equivocation_v1"));
-    assert_eq!(ConsensusFeature::ALL.len(), 55);
+    assert_eq!(ConsensusFeature::ALL.len(), 56);
 }
 
 #[test]
