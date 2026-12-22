@@ -2054,6 +2054,31 @@ mod tests {
     }
 }
 
+/// Humidity and dew point of one reveal as the station recorded them, for display only.
+///
+/// The live collectors commit `humidity_pct` and `dew_point_c`, names the shared weather
+/// parser does not know, so `values` carries null for both. `values` stays as it is: the
+/// forecast scorers take their truth from it, and scoring on humidity is a separate,
+/// dated decision. This goes out beside it, as `display_values`.
+///
+/// The parser's value wins when there is one. Humidity must be above 0 and at most 100: the
+/// phone app commits exactly 0 as filler beside the pressure it measured. The dew point is
+/// the recorded number, unchecked, so a station owner can be told when it is impossible.
+fn display_values(
+    data: &serde_json::Value,
+    parsed: &wrfcoin_shared_protocol::weather::validation::WeatherObservation,
+) -> serde_json::Value {
+    let recorded = |key: &str| data.get(key).and_then(serde_json::Value::as_f64);
+    let humidity = parsed.humidity_percent.or_else(|| {
+        // determinism-ok: range check in a read-only API projection; never consensus arithmetic
+        recorded("humidity_pct").filter(|value| *value > 0.0 && *value <= 100.0)
+    });
+    serde_json::json!({
+        "humidity_percent": humidity,
+        "dewpoint_c": parsed.dewpoint_c.or_else(|| recorded("dew_point_c")),
+    })
+}
+
 /// `after` is the last fully scanned height; `offset` resumes within after+1.
 /// Copy both returned cursor fields. Work is bounded even for sparse stations.
 #[derive(Debug, Deserialize)]
@@ -2106,6 +2131,7 @@ pub async fn get_station_observations(
             let Ok(Some(parsed)) = wrfcoin_shared_protocol::weather::schema::parse_weather_payload(&reveal.data)
                 else { continue; };
             let observation = parsed.observation;
+            let display_values = display_values(&reveal.data, &observation);
             // Explicit numeric allowlist: never echo arbitrary payload keys,
             // provenance blobs, radio/MAC metadata, owners or account balances.
             let values = serde_json::json!({
@@ -2127,6 +2153,7 @@ pub async fn get_station_observations(
             items.push(serde_json::json!({
                 "commit_id": reveal.commit_id, "station_id": reveal.station_id,
                 "height": height, "observed_at": reveal.timestamp, "values": values,
+                "display_values": display_values,
                 "provenance_class": provenance, "attestation": attestation,
             }));
         }
