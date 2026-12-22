@@ -96,12 +96,10 @@ HARNESS = r"""
 param([string]$Launcher, [string]$Root, [string]$OutFile)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3.0
-$parseErrors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($Launcher, [ref]$null, [ref]$parseErrors)
-if ($parseErrors.Count -gt 0) { throw "wrfcoin-node.ps1 does not parse: $($parseErrors[0])" }
-foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
-    . ([scriptblock]::Create($fn.Extent.Text))
-}
+. (Join-Path (Split-Path -Parent $Launcher) 'launcher_test_guard.ps1')
+$safe = Get-SafeLauncher $Launcher $PSCommandPath
+$ast = $safe.Ast
+. ([scriptblock]::Create($safe.Code))
 # The launcher's own allow-lists, taken from its source.
 foreach ($name in 'ReachableKeys', 'PortKeys') {
     $assign = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and "$($n.Left)" -eq "`$$name" }, $false)

@@ -15,6 +15,7 @@ them). They register no task and touch no real node.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -129,15 +130,10 @@ HARNESS = r"""
 param([string]$Launcher, [string]$Conf, [string]$Root, [string]$OutFile)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3.0
-$parseErrors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($Launcher, [ref]$null, [ref]$parseErrors)
-if ($parseErrors.Count -gt 0) { throw "wrfcoin-node.ps1 does not parse: $($parseErrors[0])" }
-foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
-    # The task cmdlets are renamed in the code under test. Stubs of the same name are not
-    # enough: Windows loads its module on first use and puts the real ones back over them.
-    . ([scriptblock]::Create(($fn.Extent.Text -creplace '\b(Register|Unregister|Get)-ScheduledTask\b', 'Test-$1Task')))
-}
-if (Get-Command -CommandType Function | Where-Object { $_.ScriptBlock.File -eq $null -and "$($_.ScriptBlock)" -cmatch '\b(Register|Unregister|Get)-ScheduledTask\b' -and -not $_.Module }) { throw 'the code under test can still reach the real tasks' }
+. (Join-Path (Split-Path -Parent $Launcher) 'launcher_test_guard.ps1')
+$safe = Get-SafeLauncher $Launcher $PSCommandPath
+$ast = $safe.Ast
+. ([scriptblock]::Create($safe.Code))
 $Quiet = $true; $NoBrowser = $true; $Action = 'Recover'
 $DataDir = Join-Path $Root 'data'; $LogDir = Join-Path $Root 'logs'
 foreach ($d in $DataDir, $LogDir) { $null = New-Item -ItemType Directory -Path $d -Force }
@@ -145,7 +141,7 @@ $LogFile = Join-Path $LogDir 'node.log'
 # The launcher's own limits, file names and Ctrl+C helper, not copies of them.
 foreach ($a in $ast.EndBlock.Statements) {
     if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-        $a.Left.Extent.Text -match '^\$(Recovery|SyncRecovery|Background|Legacy|NodeWanted|NodeExit|NodeLock|script:NodeLock|script:FailThrows)') {
+        $a.Left.Extent.Text -match '^\$(Recovery|SyncRecovery|Background|Legacy|NodeWanted|NodeExit|NodeLock|script:NodeLock|script:FailThrows|ConsoleCtrl)') {
         . ([scriptblock]::Create($a.Extent.Text))
     }
 }
@@ -182,6 +178,7 @@ $server = [powershell]::Create().AddScript({
     }
 }).AddArgument($listener)
 $async = $server.BeginInvoke()
+$script:TestPorts = @($port)
 # This process holds the port, so it plays the node; any other id does not.
 $answers = @((Request-NodeStop ($PID + 1)), (Request-NodeStop $PID), (Request-NodeStop $PID))
 $results['requests'] = @($server.EndInvoke($async)); $listener.Stop()
@@ -196,37 +193,32 @@ $script:Up = 0; $script:HealthCalls = 0
 function Get-NodeProcess { if ($script:Up -gt 0) { @(1) } else { @() } }
 # Nothing else answers before the start; the node answers after it.
 function Test-Url([string]$Url) { $script:HealthCalls++; return ($script:HealthCalls -gt 1) }
-$Exe = Join-Path $Root 'fake node.cmd'
-function Start-Fake([string]$Code) {
-    [System.IO.File]::WriteAllText($Exe, "@echo ran`r`n@exit /b $Code`r`n")
-    $script:HealthCalls = 0
-    Start-Node | Out-Null
-    $deadline = (Get-Date).AddSeconds(20)
-    while ((Get-Date) -lt $deadline) {
-        try { $t = [System.IO.File]::ReadAllText($NodeExitFile).Trim(); if ($t) { return $t } } catch { }
-        Start-Sleep -Milliseconds 100
-    }
-    return 'no exit code'
-}
-$results['exit codes'] = @((Start-Fake '-1073740791'), (Start-Fake '70'), (Start-Fake '0'))
-$results['node log'] = [System.IO.File]::ReadAllText($LogFile).Trim()
+$Exe = Join-Path $Root 'fake node.exe'
+[System.IO.File]::WriteAllText($Exe, '')
+$script:Launched = @()
+function Test-StartProcess($Info) { $script:Launched += $Info.Arguments }
+Start-Node | Out-Null
+$results['launched'] = @($script:Launched)
 $results['after start'] = @([System.IO.File]::ReadAllText($NodeWantedFile), $script:Registered, ($null -eq $script:NodeLock), ($env:WRFCOIN_LAUNCHER_STATE_DIR -eq $Root))
+
 # Stop asks the API first and needs no Ctrl+C when it is taken.
 $script:Asked = 0; $script:Up = 1; $node = [pscustomobject]@{ Id = 4242 }
 function Get-NodeProcess { if ($script:Up -gt 0) { @($node) } else { @() } }
 function Stop-Attester([bool]$Report = $true) { }
 function Request-NodeStop([int]$NodeId) { $script:Asked = $NodeId; $script:Up = 0; return $true }
 Stop-Node | Out-Null
-$results['after stop'] = @([System.IO.File]::ReadAllText($NodeWantedFile), ($null -eq $script:NodeLock), $script:Asked, ($null -eq ('WrfcoinConsoleCtrl' -as [type])))
+$results['after stop'] = @([System.IO.File]::ReadAllText($NodeWantedFile), ($null -eq $script:NodeLock), $script:Asked, ((Test-Path -LiteralPath $LauncherLog) -and [System.IO.File]::ReadAllText($LauncherLog) -match 'sending Ctrl'))
 # Not taken: Ctrl+C on the node's console is the fallback.
-Add-Type -TypeDefinition 'public static class WrfcoinConsoleCtrl { public static uint Sent; public static int SendCtrlC(uint pid) { Sent = pid; return 0; } }'
 function Request-NodeStop([int]$NodeId) { return $false }
-$script:Up = 1; $script:FailThrows = $true; try { Stop-Node | Out-Null } catch { }; $script:FailThrows = $false; Exit-NodeLock; $script:Up = 0
-$results['fallback'] = [WrfcoinConsoleCtrl]::Sent
-Remove-Item -LiteralPath $NodeExitFile; $script:HealthCalls = 0
+$script:Signalled = 0; $script:Up = 1
+function Test-AddType($TypeDefinition) { }
+function Test-SendCtrlC($Id) { $script:Signalled = $Id; $script:Up = 0; return 0 }
+Stop-Node | Out-Null
+$results['fallback'] = @($script:Signalled, ([System.IO.File]::ReadAllText($LauncherLog) -match 'did not take the request; sending Ctrl\+C'))
+function Get-NodeProcess { if ($script:Up -gt 0) { @(1) } else { @() } }
+$script:HealthCalls = 0; $script:Launched = @()
 Start-Node $false | Out-Null
-Start-Sleep -Milliseconds 500
-$results['recovery start after a stop'] = (Test-Path -LiteralPath $NodeExitFile)
+$results['recovery start after a stop'] = $script:Launched.Count
 
 # ---- one pass at a time against a stubbed clock and node ----
 $script:Now = 1800000000; $script:Starts = 0; $script:UserStops = $false
@@ -288,15 +280,21 @@ $async = $hold.BeginInvoke(); Start-Sleep -Milliseconds 400; Pass 'file held'; $
 $results['held state'] = [System.IO.File]::ReadAllText($RecoveryStateFile)
 foreach ($bad in '{"restarts":[', '{}', '') { Fresh; Crash; [System.IO.File]::WriteAllText($RecoveryStateFile, $bad); Pass "bad state $bad" }
 
-# ---- the task's own settings, built for real and handed to a stub: nothing is registered ----
+# ---- the task's own settings ----
 $AppDir = $Root
+function Test-NewTaskAction($Execute, $Argument, $WorkingDirectory) { }
+function Test-NewTaskTrigger([switch]$Once, $At, $RepetitionInterval) { }
+function Test-NewTaskPrincipal($UserId, $LogonType, $RunLevel) { return [pscustomobject]@{ RunLevel = $RunLevel } }
+# As Windows makes them: priority 7 unless told otherwise.
+function Test-NewTaskSettings([switch]$StartWhenAvailable, [switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries, $MultipleInstances, $ExecutionTimeLimit) { return [pscustomobject]@{ Priority = 7; ExecutionTimeLimit = $ExecutionTimeLimit } }
 function Test-RegisterTask($TaskPath, $TaskName, $Action, $Trigger, $Settings, $Principal, $Description, [switch]$Force) {
     $results['settings'] = [ordered]@{ name = $TaskName; priority = $Settings.Priority; limit = "$($Settings.ExecutionTimeLimit)"; level = "$($Principal.RunLevel)" }
 }
 Register-BackgroundTask
 
 # ---- the task: only by the user's choice, one for both jobs ----
-. ([scriptblock]::Create((($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Restore-BackgroundTask' }, $false))[0].Extent.Text -creplace '\b(Register|Unregister|Get)-ScheduledTask\b', 'Test-$1Task')))
+. ([scriptblock]::Create($safe.Code))   # its own functions again, in place of the stubs above
+function Get-UnixNow { $script:Now }
 $script:Tasks = @{}; $script:Ran = @()
 function Test-GetTask($TaskPath, $TaskName, $ErrorAction) { if ($script:Tasks.Contains($TaskName)) { return [pscustomobject]@{ Actions = @([pscustomobject]@{ Arguments = $script:Tasks[$TaskName] }) } } }
 function Test-UnregisterTask($TaskPath, $TaskName, [switch]$Confirm) { $script:Tasks.Remove($TaskName) }
@@ -330,6 +328,47 @@ $script:Tasks[$LegacyAttesterTaskName] = 'old'; Restore-BackgroundTask; Task 'fr
 """
 
 
+REAL = r"""
+param([string]$Launcher, [string]$Root, [string]$OutFile)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 3.0
+. (Join-Path (Split-Path -Parent $Launcher) 'launcher_test_guard.ps1')
+$real = Get-RealLauncher $Launcher
+. ([scriptblock]::Create($real.Code))
+trap { [System.IO.File]::WriteAllText("$OutFile.error", "$_ $($_.InvocationInfo.PositionMessage)"); exit 1 }
+foreach ($a in $real.Ast.EndBlock.Statements) {
+    if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -eq '$ConsoleCtrl') { . ([scriptblock]::Create($a.Extent.Text)) }
+}
+$results = [ordered]@{}
+function Start-Hidden([string]$File, [string]$Arguments) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = Join-Path $env:SystemRoot "System32\$File"
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    return [System.Diagnostics.Process]::Start($psi)
+}
+# The command line that records the node's exit code.
+$exe = Join-Path $Root 'fake node.cmd'; $log = Join-Path $Root 'node.log'; $exit = Join-Path $Root 'node.exit'
+$results['exit codes'] = @(foreach ($code in '-1073740791', '70', '0') {
+    [System.IO.File]::WriteAllText($exe, "@echo ran`r`n@exit /b $code`r`n")
+    if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log }
+    $null = (Start-Hidden 'cmd.exe' (Get-NodeCommandLine $exe $log $exit)).WaitForExit(20000)
+    [System.IO.File]::ReadAllText($exit).Trim()
+})
+$results['node log'] = [System.IO.File]::ReadAllText($log).Trim()
+# A process that sent Ctrl+C must still start children that obey Ctrl+C.
+Add-Type -TypeDefinition $ConsoleCtrl
+$results['ctrl c'] = @(foreach ($i in 1, 2) {
+    $child = Start-Hidden 'ping.exe' '-n 60 127.0.0.1'
+    Start-Sleep -Seconds 1
+    $null = [WrfcoinConsoleCtrl]::SendCtrlC([uint32]$child.Id)
+    $child.WaitForExit(5000)
+    if (-not $child.HasExited) { $child.Kill() }
+})
+[System.IO.File]::WriteAllText($OutFile, (ConvertTo-Json -InputObject $results -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+"""
+
+
 def find_powershell() -> tuple[str, bool] | None:
     """(executable, needs Windows paths). Windows PowerShell first: the task runs under it."""
     for name in ("powershell", "pwsh"):
@@ -344,37 +383,57 @@ def find_powershell() -> tuple[str, bool] | None:
     return None
 
 
+def run_harness(text: str, conf: bool) -> dict:
+    ps = find_powershell()
+    if ps is None:
+        raise unittest.SkipTest("PowerShell not available (the Windows CI job runs these)")
+    exe, windows_paths = ps
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "state").mkdir()
+        harness = root / "harness.ps1"
+        harness.write_text(text, encoding="utf-8")
+
+        def arg(p: Path) -> str:
+            if not windows_paths:
+                return str(p)
+            return subprocess.run(["wslpath", "-w", str(p)], check=True, capture_output=True, text=True).stdout.strip()
+
+        out = subprocess.run(
+            [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", arg(harness),
+             "-Launcher", arg(LAUNCHER_PATH), *(["-Conf", arg(HERE / "chain-888.conf")] if conf else []),
+             "-Root", arg(root / "state"), "-OutFile", arg(root / "results.json")],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
+        )
+        if out.returncode != 0 or not (root / "results.json").exists():
+            error = root / "results.json.error"
+            detail = error.read_text(encoding="utf-8-sig") if error.exists() else (out.stderr or out.stdout)
+            raise AssertionError(f"harness failed ({out.returncode}): {detail}")
+        return json.loads((root / "results.json").read_text(encoding="utf-8-sig"))
+
+
+@unittest.skipUnless(os.environ.get("GITHUB_ACTIONS") == "true", "starts real processes: GitHub's Windows runner only")
+class RealProcesses(unittest.TestCase):
+    r: dict = {}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.r = run_harness(REAL, conf=False)
+
+    def test_cmd_records_the_exit_code(self) -> None:
+        self.assertEqual(self.r["exit codes"], ["-1073740791", "70", "0"])
+        self.assertEqual(self.r["node log"], "ran")
+
+    def test_a_node_started_after_a_ctrl_c_can_itself_be_stopped(self) -> None:
+        self.assertEqual(self.r["ctrl c"], [True, True])
+
+
 class Behaviour(unittest.TestCase):
     r: dict = {}
 
     @classmethod
     def setUpClass(cls) -> None:
-        ps = find_powershell()
-        if ps is None:
-            raise unittest.SkipTest("PowerShell not available (the Windows CI job runs these)")
-        exe, windows_paths = ps
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "state").mkdir()
-            harness = root / "harness.ps1"
-            harness.write_text(HARNESS, encoding="utf-8")
-
-            def arg(p: Path) -> str:
-                if not windows_paths:
-                    return str(p)
-                return subprocess.run(["wslpath", "-w", str(p)], check=True, capture_output=True, text=True).stdout.strip()
-
-            out = subprocess.run(
-                [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", arg(harness),
-                 "-Launcher", arg(LAUNCHER_PATH), "-Conf", arg(HERE / "chain-888.conf"), "-Root", arg(root / "state"),
-                 "-OutFile", arg(root / "results.json")],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
-            )
-            if out.returncode != 0 or not (root / "results.json").exists():
-                error = root / "results.json.error"
-                detail = error.read_text(encoding="utf-8-sig") if error.exists() else (out.stderr or out.stdout)
-                raise AssertionError(f"harness failed ({out.returncode}): {detail}")
-            cls.r = json.loads((root / "results.json").read_text(encoding="utf-8-sig"))
+        cls.r = run_harness(HARNESS, conf=True)
 
     def log(self, name: str) -> list[str]:
         log = self.r[name]["log"]
@@ -389,9 +448,9 @@ class Behaviour(unittest.TestCase):
 
     # a. only a node the user wants
     def test_start_and_stop_record_what_the_user_wants(self) -> None:
-        self.assertEqual(self.r["after start"], ["running", 3, True, True])
+        self.assertEqual(self.r["after start"], ["running", 1, True, True])
         self.assertEqual(self.r["after stop"][:2], ["stopped", True])
-        self.assertFalse(self.r["recovery start after a stop"], "a recovery start ran after the user's stop")
+        self.assertEqual(self.r["recovery start after a stop"], 0, "a recovery start ran after the user's stop")
 
     def test_a_stopped_node_stays_stopped(self) -> None:
         self.assert_untouched("crash after a user stop", "you stopped the node")
@@ -408,9 +467,9 @@ class Behaviour(unittest.TestCase):
         request = self.r["requests"][0]
         self.assertTrue(request.startswith("POST /node/shutdown HTTP/1.1"))
         self.assertIn("Authorization: Bearer test-operator-token", request)
-        # Taken: no Ctrl+C helper is even compiled. Not taken: Ctrl+C.
-        self.assertEqual(self.r["after stop"][2:], [4242, True])
-        self.assertEqual(self.r["fallback"], 4242)
+        # Taken: no Ctrl+C. Not taken: Ctrl+C, and the log says so.
+        self.assertEqual(self.r["after stop"][2:], [4242, False])
+        self.assertEqual(self.r["fallback"], [4242, True])
 
     def test_the_task_exists_only_by_choice_and_does_only_what_was_chosen(self) -> None:
         one = "WRFCoin Background Check"
@@ -439,9 +498,10 @@ class Behaviour(unittest.TestCase):
         self.assert_untouched("another start or stop", "is under way")
 
     # b. crash and stuck
-    def test_cmd_records_the_exit_code(self) -> None:
-        self.assertEqual(self.r["exit codes"], ["-1073740791", "70", "0"])
-        self.assertEqual(self.r["node log"], "ran")
+    def test_the_node_is_started_once_with_its_exit_code_recorded(self) -> None:
+        # That cmd.exe really does it is checked on the runner (RealProcesses).
+        self.assertEqual(len(self.r["launched"]), 1)
+        self.assertRegex(self.r["launched"][0], r'^/d /c ""[^"]+fake node\.exe" >> "[^"]+node\.log" 2>&1 & >"[^"]+node\.exit" call echo %\^ERRORLEVEL%"$')
 
     def test_a_crash_is_started_again(self) -> None:
         step = self.r["crash"]
