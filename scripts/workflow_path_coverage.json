@@ -82,6 +82,8 @@
         "shared-protocol/src/lib.rs",
         "p2p/src/lib.rs",
         "rust-toolchain.toml",
+        "contract-fixtures/launch-api-responses.json",
+        "docs/api/launch-api.uncovered.txt",
         "scripts/check_rpc_surface.py",
         "consensus-engines/src/selection/bft_finality.rs",
         "primitives/src/lib.rs",
@@ -318,9 +320,12 @@
       ]
     },
     ".github/workflows/sdks-extensions-javascript.yml": {
-      "why": "Builds the JavaScript SDK extension and enforces cross-chain release-surface parity.",
+      "why": "Builds the JavaScript SDK extension and enforces cross-chain release-surface parity; builds the TypeScript node kit against the node API contract.",
       "must_trigger": [
         "sdks/extensions/javascript/src/index.js",
+        "sdks/typescript/src/client.ts",
+        "contract-fixtures/launch-api-responses.json",
+        "docs/api/launch-api.openapi.yaml",
         "sdks/generated/typescript/api.ts",
         "docs/api/schemas/openapi.yaml",
         "native-chain/src/bin/launch_api/routes/chain.rs",

@@ -1,0 +1,96 @@
+import { concatBytes, utf8ToBytes } from '@noble/hashes/utils.js';
+import type { Account } from './account.js';
+import type { Network } from './network.js';
+
+const DOMAIN = utf8ToBytes('wrfcoin_transparent_transfer_auth_v2');
+const U64_MAX = 18_446_744_073_709_551_615n;
+
+/** Everything the signature covers. `amount` is in base units (1 WRF = 100000000). */
+export interface Transfer {
+  readonly network: Network;
+  readonly from: string;
+  readonly to: string;
+  readonly amount: bigint;
+  /** Must equal the sender account's current nonce. */
+  readonly nonce: bigint;
+}
+
+/** The body of `POST /transactions/submit`. It holds no secret. */
+export interface SignedTransfer {
+  readonly from: string;
+  readonly to: string;
+  readonly amount: number;
+  readonly nonce: string;
+  readonly transparent_opt_out: true;
+  readonly auth_pubkey: string;
+  readonly auth_signature: string;
+  /** Not signed. The node refuses the transfer if the chain now charges more than this. */
+  readonly fee?: number;
+}
+
+export function assertAddress(value: string, name = 'address'): void {
+  // The exact string is signed, so a differently written address would be a different message.
+  if (!/^0x[0-9a-f]{40}$/.test(value)) {
+    throw new TypeError(`${name} must be 0x followed by 40 lowercase hex digits`);
+  }
+}
+
+/** The node reads amounts as JSON numbers; above 2^53 a JSON number is no longer exact here. */
+export function toJsonInteger(value: bigint, name: string): number {
+  if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new RangeError(`${name} is out of range`);
+  }
+  return Number(value);
+}
+
+function u32(value: number): Uint8Array {
+  const bytes = new Uint8Array(4);
+  new DataView(bytes.buffer).setUint32(0, value, true);
+  return bytes;
+}
+
+function u64(value: bigint): Uint8Array {
+  const bytes = new Uint8Array(8);
+  new DataView(bytes.buffer).setBigUint64(0, value, true);
+  return bytes;
+}
+
+function framed(text: string): Uint8Array {
+  const bytes = utf8ToBytes(text);
+  return concatBytes(u32(bytes.length), bytes);
+}
+
+/** The exact bytes the node verifies, core4's `transparent_transfer_authorization_message`. */
+export function transferMessage(transfer: Transfer): Uint8Array {
+  // setBigUint64 wraps silently, which would sign another number than the caller gave.
+  for (const value of [transfer.amount, transfer.nonce]) {
+    if (value < 0n || value > U64_MAX) throw new RangeError('amount and nonce must fit in 64 bits');
+  }
+  return concatBytes(
+    DOMAIN,
+    framed(transfer.network.chainId),
+    framed(transfer.network.networkId),
+    framed(transfer.from),
+    framed(transfer.to),
+    u64(transfer.amount),
+    u64(transfer.nonce),
+  );
+}
+
+/** Sign locally. Works offline. */
+export function signTransfer(transfer: Transfer, account: Account, fee?: bigint): SignedTransfer {
+  assertAddress(transfer.from, 'from');
+  assertAddress(transfer.to, 'to');
+  if (transfer.from !== account.address) throw new Error('This account is not the sender');
+  if (transfer.amount <= 0n) throw new RangeError('amount must be positive');
+  return Object.freeze({
+    from: transfer.from,
+    to: transfer.to,
+    amount: toJsonInteger(transfer.amount, 'amount'),
+    nonce: transfer.nonce.toString(),
+    transparent_opt_out: true as const,
+    auth_pubkey: account.publicKey,
+    auth_signature: account.sign(transferMessage(transfer)),
+    ...(fee === undefined ? {} : { fee: toJsonInteger(fee, 'fee') }),
+  });
+}
