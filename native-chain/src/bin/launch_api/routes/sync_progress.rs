@@ -483,7 +483,7 @@ mod tests {
     fn a_slow_or_deliberately_halted_node_is_never_reset() {
         let mut recovery = SyncRecovery::load(None);
         assert_eq!(
-            recovery.check(5, STUCK_SECS - 1, None, T0),
+            recovery.check(5, 1799, None, T0),
             ResetDecision::None
         );
         for hold in [
@@ -498,7 +498,7 @@ mod tests {
             );
         }
         assert_eq!(
-            recovery.check(5, STUCK_SECS, None, T0),
+            recovery.check(5, 1800, None, T0),
             ResetDecision::Reset(1)
         );
     }
