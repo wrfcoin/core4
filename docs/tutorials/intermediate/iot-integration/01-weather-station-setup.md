@@ -130,9 +130,6 @@ npm install -g @wrfcoin/iot-station
 # or
 pip install wrfcoin-iot-station
 
-# For Raspberry Pi
-curl -sSL https://get.wrfcoin.network/iot-setup.sh | bash
-
 # Verify installation
 wrfcoin-station --version
 ```

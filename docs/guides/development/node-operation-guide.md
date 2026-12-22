@@ -126,23 +126,11 @@ Hardware requirements vary by node type:
 
 #### Linux (Ubuntu/Debian)
 
+To run a node on Linux or macOS, use the join script. It builds the node from source:
+
 ```bash
-# Add Wrfcoin repository
-curl -sSL https://dist.wrfcoin.network/setup.sh | sudo bash
-
-# Install Wrfcoin node
-sudo apt update
-sudo apt install wrfcoin-node
-
-# Install additional packages for specific node types
-# For validator:
-sudo apt install wrfcoin-validator-tools
-
-# For weather data node:
-sudo apt install wrfcoin-weather-tools
-
-# For computational node:
-sudo apt install wrfcoin-compute-tools
+git clone https://github.com/wrfcoin/infra.git wrfcoin/infra
+bash wrfcoin/infra/testnet/join.sh
 ```
 
 #### macOS
@@ -155,8 +143,8 @@ brew install wrfcoin-node
 
 #### Windows
 
-Download the installer from [https://wrfcoin.network/downloads](https://wrfcoin.network/downloads)
-and follow the installation wizard.
+Download the installer from [wrfcoin.com/downloads](https://wrfcoin.com/downloads). See the
+[Windows node guide](../../operator/windows-node.md).
 
 ### Docker Installation
 
