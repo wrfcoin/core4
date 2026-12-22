@@ -147,8 +147,9 @@
       "build-binaries",
       "generate-provenance",
       "sign-binaries",
+      "verify-signatures",
       "attach-to-release",
-      "verify-signatures"
+      "verify-published"
     ],
     "events": {
       "default": {
@@ -156,8 +157,9 @@
           "build-binaries",
           "generate-provenance",
           "sign-binaries",
+          "verify-signatures",
           "attach-to-release",
-          "verify-signatures"
+          "verify-published"
         ],
         "conditional": []
       }

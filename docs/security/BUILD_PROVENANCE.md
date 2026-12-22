@@ -70,7 +70,7 @@ matches its own statement, not that the statement's claims are independently att
 independent attestation is what the GPG signature over `SHA256SUMS` provides instead).
 
 CI verifies this same chain against the **published** release (not the pre-publish build
-artifact) as part of `release-signing.yml`'s `verify-signatures` job: it downloads the actual
+artifact) as part of `release-signing.yml`'s `verify-published` job: it downloads the actual
 release assets via `gh release download` and runs `scripts/verify_provenance.sh` against
 every `*.provenance.json` it finds, failing the workflow if any artifact is missing a
 statement or fails verification — "signing that nobody verifies is a no-op" applies to

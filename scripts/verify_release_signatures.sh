@@ -29,7 +29,8 @@
 #
 #   * every `wrfcoin-node-*` artifact that is not itself a
 #     .sha256/.sha512/.sig/.asc side-file, and
-#   * CHECKSUMS.txt
+#   * CHECKSUMS.txt, and
+#   * SHA256SUMS (#2151), which "Sign SHA256SUMS" also signs
 #
 # Structure is checked before crypto, deliberately: "no signature exists" and
 # "the signature is invalid" are different failures and a release manager needs
@@ -86,6 +87,12 @@ if [ -f CHECKSUMS.txt ]; then
     EXPECTED+=("CHECKSUMS.txt")
 else
     fail "CHECKSUMS.txt is missing; the release must publish a signed checksum file"
+fi
+
+if [ -f SHA256SUMS ]; then
+    EXPECTED+=("SHA256SUMS")
+else
+    fail "SHA256SUMS is missing; the release must publish a signed SHA256SUMS"
 fi
 
 echo "Expected signed artifacts (${#EXPECTED[@]}):"

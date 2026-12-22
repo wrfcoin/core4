@@ -69,6 +69,16 @@ jobs:
           fi
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
+      - name: Require the owner's candidate record
+        shell: bash
+        env:
+          WRFCOIN_CANDIDATE: ${{ vars.WRFCOIN_CANDIDATE }}
+          WRFCOIN_CANDIDATE_SHA256: ${{ vars.WRFCOIN_CANDIDATE_SHA256 }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
+        run: |
+          PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" scripts/release_candidate.py guard "$RELEASE_TAG" "$(git rev-parse HEAD)"
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -108,8 +118,13 @@ jobs:
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
             env_prefix="$env_prefix CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"
           fi
+          # The binary reports this as node_build; a stale cached build of another commit does not contain it.
+          export WRFCOIN_BUILD_COMMIT="$(git rev-parse HEAD)"
           "${build_cmd[@]}"
+          grep -qaF "$WRFCOIN_BUILD_COMMIT" "target/${{ matrix.target }}/release/${{ matrix.artifact_name }}" \
+            || { echo "::error::the binary does not carry commit $WRFCOIN_BUILD_COMMIT"; exit 1; }
           mkdir -p buildinfo
+          env_prefix="$env_prefix WRFCOIN_BUILD_COMMIT=$WRFCOIN_BUILD_COMMIT"
           printf '%s %s\n' "$env_prefix" "$(printf '%q ' "${build_cmd[@]}" | sed 's/ $//')" > buildinfo/build-command.txt
           rustc -vV > buildinfo/rustc-vV.txt
 
@@ -199,6 +214,16 @@ jobs:
         with:
           ref: ${{ github.event.inputs.release_tag || github.ref }}
 
+      - name: Require the owner's candidate record
+        shell: bash
+        env:
+          WRFCOIN_CANDIDATE: ${{ vars.WRFCOIN_CANDIDATE }}
+          WRFCOIN_CANDIDATE_SHA256: ${{ vars.WRFCOIN_CANDIDATE_SHA256 }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
+        run: |
+          PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" scripts/release_candidate.py guard "$RELEASE_TAG" "$(git rev-parse HEAD)"
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -224,9 +249,13 @@ jobs:
         run: |
           set -euo pipefail
           build_cmd=(cargo build --release --locked --bin launch_api --target "${{ matrix.target }}" --features "${RELEASE_NODE_FEATURES}")
+          # The binary reports this as node_build; a stale cached build of another commit does not contain it.
+          export WRFCOIN_BUILD_COMMIT="$(git rev-parse HEAD)"
           "${build_cmd[@]}"
+          grep -qaF "$WRFCOIN_BUILD_COMMIT" "target/${{ matrix.target }}/release/${{ matrix.artifact_name }}" \
+            || { echo "::error::the binary does not carry commit $WRFCOIN_BUILD_COMMIT"; exit 1; }
           mkdir -p buildinfo
-          printf 'RUSTFLAGS=%q %s\n' "$RUSTFLAGS" "$(printf '%q ' "${build_cmd[@]}" | sed 's/ $//')" > buildinfo/build-command.txt
+          printf 'RUSTFLAGS=%q WRFCOIN_BUILD_COMMIT=%s %s\n' "$RUSTFLAGS" "$WRFCOIN_BUILD_COMMIT" "$(printf '%q ' "${build_cmd[@]}" | sed 's/ $//')" > buildinfo/build-command.txt
           rustc -vV > buildinfo/rustc-vV.txt
 
       - name: Prepare binary
@@ -326,7 +355,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -f SHA256SUMS
-          for f in wrfcoin-node-* *.provenance.json; do
+          for f in wrfcoin-node-*; do
             [[ -f "$f" ]] || continue
             case "$f" in *.sha256|*.sha512|*.sig|*.asc) continue ;; esac
             sha256sum "$f" >> SHA256SUMS
@@ -403,42 +432,16 @@ jobs:
           path: artifacts/
           retention-days: 30
 
-  # Attach artifacts to release
-  attach-to-release:
-    name: Attach to Release
-    runs-on: ubuntu-latest
-    needs: sign-binaries
-    if: github.event_name == 'release'
-    permissions:
-      contents: write
-
-    steps:
-      - name: Download signed artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: signed-binaries
-          path: artifacts/
-
-      - name: Attach to release
-        uses: softprops/action-gh-release@v3
-        with:
-          files: |
-            artifacts/wrfcoin-node-*
-            artifacts/CHECKSUMS.txt
-            artifacts/CHECKSUMS.txt.asc
-            artifacts/SHA256SUMS
-            artifacts/SHA256SUMS.asc
-            artifacts/*.provenance.json
-          fail_on_unmatched_files: false
-
   # Verification job
   verify-signatures:
     name: Verify Signatures
     runs-on: ubuntu-latest
-    needs: attach-to-release
+    needs: sign-binaries
     if: github.event_name == 'release'
 
     steps:
+      - uses: actions/checkout@v7
+
       - name: Download artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -486,6 +489,72 @@ jobs:
         working-directory: artifacts
         run: sha256sum -c SHA256SUMS
 
+      # The platform list is stated here, not discovered from the files.
+      - name: Seal the exact set to be uploaded
+        env:
+          WRFCOIN_CANDIDATE: ${{ vars.WRFCOIN_CANDIDATE }}
+          WRFCOIN_CANDIDATE_SHA256: ${{ vars.WRFCOIN_CANDIDATE_SHA256 }}
+        run: |
+          python3 scripts/release_stage_check.py seal artifacts > staged-manifest.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: staged-manifest
+          path: staged-manifest.txt
+
+
+  # Attach artifacts to release
+  attach-to-release:
+    name: Attach to Release
+    runs-on: ubuntu-latest
+    needs: [sign-binaries, verify-signatures]
+    if: github.event_name == 'release'
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download signed artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: signed-binaries
+          path: artifacts/
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: staged-manifest
+
+      # The same directory the upload globs read, checked immediately before it.
+      - name: Refuse anything but the sealed bytes
+        run: python3 scripts/release_stage_check.py compare staged-manifest.txt artifacts
+
+      - name: Attach to release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            artifacts/wrfcoin-node-*
+            artifacts/CHECKSUMS.txt
+            artifacts/CHECKSUMS.txt.asc
+            artifacts/SHA256SUMS
+            artifacts/SHA256SUMS.asc
+            artifacts/*.provenance.json
+          fail_on_unmatched_files: true
+
+  # After upload: every asset on the release must be byte-identical to the sealed set.
+  verify-published:
+    name: Verify Published Assets
+    runs-on: ubuntu-latest
+    needs: attach-to-release
+    if: github.event_name == 'release'
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: staged-manifest
+
       - name: Download the JUST-PUBLISHED release assets and verify provenance (#2151)
         # Deliberately re-downloads from the Release page itself via `gh
         # release download`, not the internal `signed-binaries` CI artifact
@@ -500,6 +569,7 @@ jobs:
           set -euo pipefail
           mkdir -p published
           gh release download "$TAG" --repo "${{ github.repository }}" --dir published --skip-existing
+          python3 scripts/release_stage_check.py compare staged-manifest.txt published
           echo "Published release assets:"
           ls -la published/
           found=0
@@ -518,7 +588,7 @@ jobs:
 
   release-terminal-skip-guard:
     name: Release terminal skip guard
-    needs: [build-binaries, generate-provenance, sign-binaries, attach-to-release, verify-signatures]
+    needs: [build-binaries, generate-provenance, sign-binaries, verify-signatures, attach-to-release, verify-published]
     if: always() && github.event_name == 'release'
     runs-on: ubuntu-latest
     steps:
@@ -526,7 +596,7 @@ jobs:
       - name: Reject skipped required gates
         env:
           GATE_NEEDS: ${{ toJSON(needs) }}
-          GATE_REQUIRED: build-binaries generate-provenance sign-binaries attach-to-release verify-signatures
+          GATE_REQUIRED: build-binaries generate-provenance sign-binaries verify-signatures attach-to-release verify-published
           GATE_CONDITIONAL: ''
         run: python3 scripts/assert_gate_results.py
 

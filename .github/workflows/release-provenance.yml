@@ -79,6 +79,9 @@ jobs:
               *.sha256|*.sha512|*.sig|*.asc|*.provenance.json|*.buildinfo.json|*.build-manifest.env) continue ;;
             esac
             found=$((found + 1))
+            # The statement records $SOURCE_COMMIT: refuse a binary built from anything else.
+            grep -qx "SOURCE_COMMIT=$SOURCE_COMMIT" "${artifact}.build-manifest.env" \
+              || { echo "::error::${artifact} was built from another commit than this run records"; exit 1; }
             python3 scripts/generate_provenance.py \
               --artifact "$artifact" \
               --out "${artifact}.provenance.json" \

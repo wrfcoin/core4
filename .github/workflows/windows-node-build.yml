@@ -140,13 +140,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-node-build
+      # One revision for every binary and label: the tree that is checked out. On a
+      # pull_request run that is the merge commit, not the pull request's head.
+      - name: Resolve build revision
+        shell: bash
+        run: |
+          sha="$(git rev-parse HEAD)"
+          # The revision comes from the run, not from whatever is in the tree.
+          test "$sha" = "$GITHUB_SHA" || { echo "checkout $sha is not the run revision $GITHUB_SHA"; exit 1; }
+          changed="$(git status --porcelain --untracked-files=no)"
+          test -z "$changed" || { echo "tracked files changed before the build: $changed"; exit 1; }
+          echo "BUILD_SHA=$sha" >> "$GITHUB_ENV"
+          echo "WRFCOIN_BUILD_COMMIT=${sha:0:8}" >> "$GITHUB_ENV"
       - name: Build release binary
         shell: bash
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         # The node reports this short commit as node_build (/network/info, dashboard
         # "v0.12.0 (68f6d291)"), matching the installer's <VERSION>-g<commit> name.
-        run: WRFCOIN_BUILD_COMMIT="${HEAD_SHA:0:8}" cargo build --release --locked --bin launch_api --features full-mining,p2p,hsm
+        run: cargo build --release --locked --bin launch_api --features full-mining,p2p,hsm
       # The operator CLI (bond, receipts, grant request), shipped as wrfcoin.exe.
       # On Windows its key files are checked for an owner-only DACL instead of Unix
       # mode 0600. With `hsm` it can also read and sign with a PKCS#11 token
@@ -166,7 +176,14 @@ jobs:
         shell: bash
         run: |
           ls -l target/release/launch_api.exe target/release/wrfcoin.exe target/release/oracle_attester.exe
-          target/release/wrfcoin.exe --version
+          target/release/wrfcoin.exe --version | tee target/release/wrfcoin-version.txt
+          # --version prints "commit:    <40 hex>" and "tree:      <state>". An ordinary
+          # build says unverified; dirty and unknown are refused.
+          tr -d '\r' < target/release/wrfcoin-version.txt > target/release/wrfcoin-version.lf
+          grep -qx "commit:    $BUILD_SHA" target/release/wrfcoin-version.lf \
+            || { echo "wrfcoin.exe was not built from $BUILD_SHA"; exit 1; }
+          grep -qxE 'tree:      (clean|unverified)' target/release/wrfcoin-version.lf \
+            || { echo "wrfcoin.exe reports a dirty or unknown tree"; exit 1; }
           # Both carry the PKCS#11 signer (`hsm`): its module-not-found message is
           # compiled in only with that feature.
           for exe in launch_api wrfcoin; do
@@ -176,6 +193,8 @@ jobs:
           # Offline: --help touches no config, key or network.
           target/release/oracle_attester.exe --help | tee target/release/oracle_attester-help.txt
           grep -q WRFCOIN_ATTESTER_NODE_URL target/release/oracle_attester-help.txt
+          grep -q "(build $WRFCOIN_BUILD_COMMIT)" target/release/oracle_attester-help.txt \
+            || { echo "oracle_attester.exe was not built from $BUILD_SHA"; exit 1; }
           # With no environment it must refuse to start (non-zero), not run.
           if env -u WRFCOIN_ATTESTER_NODE_URL target/release/oracle_attester.exe 2> target/release/oracle_attester-noenv.txt; then
             echo 'oracle_attester.exe started with no configuration'; exit 1
@@ -185,46 +204,44 @@ jobs:
           if target/release/oracle_attester.exe foo --help > /dev/null 2>&1; then
             echo 'oracle_attester.exe accepted an unrecognised argument'; exit 1
           fi
-      - uses: actions/upload-artifact@v7
-        with:
-          name: wrfcoin-node-windows-x86_64
-          path: |
-            target/release/launch_api.exe
-            target/release/wrfcoin.exe
-            target/release/oracle_attester.exe
-          retention-days: 14
-
       # ---- Windows package (packaging/windows) --------------------------------
       - name: Dashboard recovery tests
         run: node --test packaging/windows/test_sync_status.cjs
       - name: Package config and launcher tests
         shell: bash
         run: python -m unittest discover -s packaging/windows -p 'test_*.py' -v
+      # The installer's scripts and config files carry no revision of their own.
+      - name: Installer inputs are unchanged
+        shell: bash
+        run: |
+          changed="$(git status --porcelain --untracked-files=no)"
+          test -z "$changed" || { echo "tracked files changed during the build: $changed"; exit 1; }
       - name: Build installer (Inno Setup 6)
         shell: pwsh
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
           if (-not (Test-Path $iscc)) {
             choco install innosetup --no-progress -y
             if ($LASTEXITCODE -ne 0) { throw 'Inno Setup install failed' }
           }
-          $version = "$((Get-Content VERSION -Raw).Trim())-g$($env:HEAD_SHA.Substring(0, 8))"
+          $version = "$((Get-Content VERSION -Raw).Trim())-g$($env:BUILD_SHA.Substring(0, 8))"
           & $iscc /Q "/DAppVersion=$version" "/DSourceExe=$PWD\target\release\launch_api.exe" "/DSourceCli=$PWD\target\release\wrfcoin.exe" "/DSourceAttester=$PWD\target\release\oracle_attester.exe" `
             "/DOutputDir=$PWD\target\installer" packaging\windows\wrfcoin-node.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+          # All four digests, from the step that builds the setup. The owner copies them from this log into
+          # the artifacts record; they are never computed from downloaded files.
+          $setup = (Get-ChildItem target\installer\*-setup.exe).FullName
+          python scripts/release_intake.py digests "setup=$setup" "node=$PWD\target\release\launch_api.exe" "cli=$PWD\target\release\wrfcoin.exe" "attester=$PWD\target\release\oracle_attester.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'could not print the four digests' }
           Get-ChildItem target\installer
       # Code-signing programmes require each signed file to carry a product name and
       # version. The installer's Windows version info (Properties > Details) must
       # name the product and carry VERSION, not Inno's 0.0.0.0 default.
       - name: Installer version info
         shell: pwsh
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           $base = (Get-Content VERSION -Raw).Trim()
-          $text = "$base-g$($env:HEAD_SHA.Substring(0, 8))"
+          $text = "$base-g$($env:BUILD_SHA.Substring(0, 8))"
           $vi = (Get-Item (Get-ChildItem target\installer\*-setup.exe).FullName).VersionInfo
           $vi | Format-List ProductName, ProductVersion, FileVersion, FileVersionRaw, ProductVersionRaw, CompanyName, FileDescription
           $raw = $vi.FileVersionRaw; $praw = $vi.ProductVersionRaw
@@ -336,6 +353,7 @@ jobs:
             $info | ConvertTo-Json -Depth 4
             if ("$($info.chain_id)" -ne '888') { throw "chain_id $($info.chain_id)" }
             if (("$($info.genesis_hash)".ToLower() -replace '^0x', '') -ne $cfg['WRFCOIN_GENESIS_HASH']) { throw "genesis_hash $($info.genesis_hash)" }
+            if ("$($info.node_build)" -cne $env:WRFCOIN_BUILD_COMMIT) { throw "node_build is '$($info.node_build)', expected $($env:WRFCOIN_BUILD_COMMIT)" }
             $dash = Invoke-WebRequest http://127.0.0.1:8556/dashboard -UseBasicParsing
             if ($dash.StatusCode -ne 200 -or $dash.Content -notmatch '<html') { throw 'dashboard' }
             foreach ($text in 'id="stop-btn"', "What's next", "shutdown: '/node/shutdown'") {
@@ -769,6 +787,21 @@ jobs:
           if (Test-Path $menu) { throw 'uninstall left the Start-menu folder' }
           if (-not (Test-Path (Join-Path $root 'data'))) { throw 'silent uninstall must keep the chain data' }
           Write-Host 'install / hidden start / chain-888 check / clean stop / dashboard Stop route / uninstall: OK'
+      # Upgrades over a running node, repairs of a damaged install, and the refusals (silent setups).
+      - name: Installer upgrade and repair smoke test
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem target\installer\*-setup.exe).FullName
+          .\packaging\windows\smoke_upgrade.ps1 -Setup $setup
+          if (-not $?) { throw 'upgrade and repair cases failed' }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wrfcoin-node-windows-x86_64
+          path: |
+            target/release/launch_api.exe
+            target/release/wrfcoin.exe
+            target/release/oracle_attester.exe
+          retention-days: 14
       - uses: actions/upload-artifact@v7
         with:
           name: wrfcoin-node-windows-x86_64-setup
