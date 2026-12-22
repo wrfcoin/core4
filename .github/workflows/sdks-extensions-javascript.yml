@@ -34,6 +34,11 @@ on:
       - 'native-chain/src/bin/launch_api/routes/**'
       - 'scripts/check-cross-chain-release-surface.mjs'
       - 'scripts/fixtures/cross-chain-release-surface/**'
+      - 'sdks/typescript/**'
+      - 'contract-fixtures/**'
+      - 'packaging/windows/chain-888.conf'
+      - 'scripts/generate_sdk_types.py'
+      - 'shared-protocol/tests/fixtures/golden/signing_preimage_v2.json'
       - '.github/workflows/sdks-extensions-javascript.yml'
   pull_request:
     paths:
@@ -58,6 +63,11 @@ on:
       - 'native-chain/src/bin/launch_api/routes/**'
       - 'scripts/check-cross-chain-release-surface.mjs'
       - 'scripts/fixtures/cross-chain-release-surface/**'
+      - 'sdks/typescript/**'
+      - 'contract-fixtures/**'
+      - 'packaging/windows/chain-888.conf'
+      - 'scripts/generate_sdk_types.py'
+      - 'shared-protocol/tests/fixtures/golden/signing_preimage_v2.json'
       - '.github/workflows/sdks-extensions-javascript.yml'
   workflow_dispatch: {}
 
@@ -118,3 +128,30 @@ jobs:
         # the logs, but do not fail the job until the follow-up lands.
         continue-on-error: true
         run: npm test --if-present
+
+  # The TypeScript kit for the node API. Its types come from the checked spec, its mock
+  # node serves answers captured from the real handlers, and its signatures are compared
+  # with core4's golden vectors.
+  node-sdk:
+    name: Node SDK (TypeScript)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Types match docs/api/launch-api.openapi.yaml
+        run: |
+          python3 -m pip install --quiet 'PyYAML==6.0.3'
+          python3 scripts/generate_sdk_types.py --check
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: sdks/typescript/package-lock.json
+
+      - name: Build and test
+        working-directory: sdks/typescript
+        run: |
+          npm ci --no-audit
+          npm test

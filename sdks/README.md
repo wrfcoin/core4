@@ -2,6 +2,10 @@
 
 # WRFCoin SDKs
 
+**Use [`typescript/`](typescript/README.md).** It is the kit that works against a testnet node: its types come from
+the checked node spec and it is tested against the node's own answers and signing vectors. The banner above and
+everything below describe the older trees.
+
 This directory contains all Software Development Kits (SDKs) for the WRFCoin blockchain platform.
 
 ## Structure
