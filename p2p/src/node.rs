@@ -13,6 +13,7 @@ use libp2p::{
     identity::Keypair,
     kad, noise, quic, relay, request_response,
     swarm::{
+        ConnectionError,
         ConnectionId,
         dial_opts::{DialOpts, PeerCondition},
     },
@@ -892,6 +893,43 @@ fn apply_authoritative_chain_state(
     if next_chain_status_interval != *chain_status_interval {
         *chain_status_interval = next_chain_status_interval;
         *chain_status_tick = new_chain_status_tick(height);
+    }
+}
+
+/// The line logged when a peer's last connection closes, with libp2p's reason.
+/// Without the reason a reset, a multiplexer fault and an idle timeout all read
+/// as the same "disconnected".
+fn connection_closed_line(peer_id: &PeerId, cause: Option<&ConnectionError>) -> String {
+    let reason = match cause {
+        None => "closed without an error".to_string(),
+        Some(ConnectionError::IO(error)) => format!("I/O error ({:?}): {error}", error.kind()),
+        Some(ConnectionError::KeepAliveTimeout) => "idle keep-alive timeout".to_string(),
+    };
+    format!("Connection closed with {peer_id}: {reason}")
+}
+
+#[cfg(test)]
+mod connection_closed_line_tests {
+    use super::{ConnectionError, PeerId, connection_closed_line};
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn each_close_reason_is_told_apart() {
+        let peer = PeerId::random();
+        let reset = ConnectionError::IO(Error::new(
+            ErrorKind::ConnectionReset,
+            "reset by the far end",
+        ));
+        let muxer = ConnectionError::IO(Error::new(ErrorKind::Other, "stream limit reached"));
+        let line = |cause: Option<&ConnectionError>| connection_closed_line(&peer, cause);
+
+        assert!(line(Some(&reset)).ends_with("I/O error (ConnectionReset): reset by the far end"));
+        assert!(line(Some(&muxer)).ends_with("I/O error (Other): stream limit reached"));
+        assert!(
+            line(Some(&ConnectionError::KeepAliveTimeout)).ends_with("idle keep-alive timeout")
+        );
+        assert!(line(None).ends_with("closed without an error"));
+        assert!(line(None).contains(&peer.to_string()));
     }
 }
 
@@ -1808,6 +1846,7 @@ async fn event_loop(
                     SwarmEvent::ConnectionClosed {
                         peer_id,
                         connection_id,
+                        cause,
                         ..
                     } => {
                         if peer_manager.peer_connection_closed(&peer_id, connection_id) {
@@ -1845,7 +1884,7 @@ async fn event_loop(
                                     }
                                 }
                             }
-                            debug!("Connection closed with {peer_id}");
+                            info!("{}", connection_closed_line(&peer_id, cause.as_ref()));
                         }
                     }
                     SwarmEvent::OutgoingConnectionError {
