@@ -293,7 +293,7 @@ jobs:
             if (-not $hsmOut.Contains($want)) { throw "installed wrfcoin.exe custody --check: '$want' missing from: $hsmOut" }
           }
           Write-Host 'installed wrfcoin.exe PKCS#11 (hsm) module error: OK'
-          foreach ($f in 'WRFCoin Node.lnk','Stop WRFCoin Node.lnk','WRFCoin Node Status.lnk','Uninstall WRFCoin Node.lnk','Create Attester Key.lnk','Start WRFCoin Attester.lnk','Stop WRFCoin Attester.lnk','Attester Auto-Start On.lnk','Attester Auto-Start Off.lnk','Automatic Recovery On.lnk','Automatic Recovery Off.lnk') {
+          foreach ($f in 'WRFCoin Node.lnk','Stop WRFCoin Node.lnk','WRFCoin Node Status.lnk','Uninstall WRFCoin Node.lnk','Create Attester Key.lnk','Start WRFCoin Attester.lnk','Stop WRFCoin Attester.lnk','Attester Auto-Start On.lnk','Attester Auto-Start Off.lnk','Crash Recovery On.lnk','Crash Recovery Off.lnk') {
             if (-not (Test-Path (Join-Path $menu $f))) { throw "missing Start-menu entry: $f" }
           }
           # The Status entry asks the launcher (it follows the API port in reachable.conf); no fixed-port .url file.
@@ -375,11 +375,13 @@ jobs:
             Assert-UserOnly $key
             if ((Get-Item $nodeLog).Length -eq 0) { throw 'node.log is empty' }
 
-            # Stop exactly as the Start-menu entry does: Ctrl+C on the node's hidden console.
+            # Stop exactly as the Start-menu entry does: through the node's API, no Ctrl+C needed.
             Invoke-Shortcut 'Stop WRFCoin Node.lnk' '-Quiet'
             if (@(Get-Process launch_api -ErrorAction SilentlyContinue).Count -ne 0) { throw 'node still running after Stop' }
             if (-not (Select-String -Path $nodeLog -Pattern 'initiating graceful shutdown' -Quiet)) { throw 'node.log shows no graceful shutdown' }
-            Write-Host 'Stop: graceful shutdown confirmed in node.log'
+            if (-not (Select-String -Path $nodeLog -Pattern 'POST /node/shutdown\), initiating graceful shutdown' -Quiet)) { throw 'Stop did not go through the API of a running node' }
+            if ((Get-Content -LiteralPath (Join-Path $root 'logs\launcher.log') -Raw -ErrorAction SilentlyContinue) -match 'sending Ctrl\+C') { throw 'Stop fell back to Ctrl+C for a running node' }
+            Write-Host 'Stop: graceful shutdown through the API confirmed in node.log'
 
             # The dashboard's Stop button: start again, then POST /node/shutdown the
             # way the page does - refused without the operator token, accepted with
@@ -402,28 +404,29 @@ jobs:
             if (-not (Select-String -Path $nodeLog -Pattern 'Graceful shutdown complete' -Quiet)) { throw 'node.log shows no completed graceful shutdown after the route' }
             Write-Host 'Dashboard Stop route: 401 without token, 403 wrong token, 202 + graceful shutdown with the operator token'
 
-            # Automatic recovery: node Start registered the per-user task by
-            # itself. A node stopped from the dashboard, refused or stopped from
-            # the Start menu stays stopped; one that really crashes comes back
-            # and can still be stopped cleanly.
+            # The background check: a silent setup and node Start create no task;
+            # 'Crash Recovery On' does. A node stopped from the dashboard or the
+            # Start menu stays stopped; one that really crashes comes back.
             $recLauncher = Join-Path $app 'wrfcoin-node.ps1'
             $recPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
             $recLog = Join-Path $root 'logs\recovery.log'
-            $task = Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Recovery' -ErrorAction SilentlyContinue
-            if (-not $task) { throw 'node Start did not register the recovery task' }
-            if ("$($task.Actions[0].Arguments)" -notlike '*-Action Recover -Quiet*') { throw "task arguments: $($task.Actions[0].Arguments)" }
+            if (Get-ScheduledTask -TaskPath '\WRFCoin\' -ErrorAction SilentlyContinue) { throw 'a task exists that nobody asked for' }
+            Invoke-Shortcut 'Crash Recovery On.lnk' '-Quiet'
+            $task = Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Background Check' -ErrorAction SilentlyContinue
+            if (-not $task) { throw 'Crash Recovery On did not register the task' }
+            if ("$($task.Actions[0].Arguments)" -notlike '*-Action BackgroundCheck -Quiet*') { throw "task arguments: $($task.Actions[0].Arguments)" }
             if ("$($task.Triggers[0].Repetition.Interval)" -ne 'PT5M') { throw "task interval: $($task.Triggers[0].Repetition.Interval)" }
             if ("$($task.Principal.RunLevel)" -ne 'Limited' -or "$($task.Principal.LogonType)" -ne 'Interactive') { throw "task principal: $($task.Principal.RunLevel) $($task.Principal.LogonType)" }
             function Invoke-RecoveryPass([int]$ExpectNodes, [string]$ExpectLog) {
-              & $recPs -NoProfile -ExecutionPolicy Bypass -File $recLauncher -Action Recover -Quiet
-              if ($LASTEXITCODE -ne 0) { throw "a recovery pass exited $LASTEXITCODE" }
+              & $recPs -NoProfile -ExecutionPolicy Bypass -File $recLauncher -Action BackgroundCheck -Quiet
+              if ($LASTEXITCODE -ne 0) { throw "a background check exited $LASTEXITCODE" }
               Get-Content -LiteralPath $recLog -Tail 3 | ForEach-Object { Write-Host "recovery.log: $_" }
               if (-not (Select-String -LiteralPath $recLog -Pattern $ExpectLog -Quiet)) { throw "recovery.log does not say '$ExpectLog'" }
               $n = @(Get-Process launch_api -ErrorAction SilentlyContinue).Count
-              if ($n -ne $ExpectNodes) { throw "after the pass $n node(s) run, expected $ExpectNodes" }
+              if ($n -ne $ExpectNodes) { throw "after the check $n node(s) run, expected $ExpectNodes" }
             }
             # Our own passes only: the task must not run one in between.
-            Disable-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Recovery' | Out-Null
+            Disable-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Background Check' | Out-Null
             Start-Sleep 2   # cmd.exe writes the exit code just after the node ends
             Remove-Item -LiteralPath $recLog -ErrorAction SilentlyContinue
             Invoke-RecoveryPass 0 'left stopped: it was stopped cleanly'
@@ -432,20 +435,19 @@ jobs:
             $victim = Get-Process launch_api
             if (-not [Ci.Native]::TerminateProcess($victim.Handle, [uint32]3221226505)) { throw 'could not end the node' }   # 0xC0000409
             $null = $victim.WaitForExit(30000); Start-Sleep 2
-            Invoke-RecoveryPass 1 'restarting \(1 of 3 in 24 hours\): the node crashed \(exit 0xC0000409\)'
-            $shown = (Invoke-RestMethod http://127.0.0.1:8556/node/sync/status -TimeoutSec 10).progress.auto_restart
-            if ("$($shown.last_reason)" -ne 'crash') { throw "the node does not report the restart: $($shown | ConvertTo-Json)" }
+            Invoke-RecoveryPass 1 'starting the node again \(1 of 3 in 24 hours\): the node crashed \(exit 0xC0000409\)'
+            $shown = (Invoke-RestMethod http://127.0.0.1:8556/node/sync/status -TimeoutSec 10).progress
+            if (-not $shown.auto_restart.last_restart_unix -or -not $shown.background_check.recovery) { throw "the node does not report the start or the check: $($shown | ConvertTo-Json)" }
             Invoke-Shortcut 'Stop WRFCoin Node.lnk' '-Quiet'
             if (@(Get-Process launch_api -ErrorAction SilentlyContinue).Count -ne 0) { throw 'a recovered node did not stop' }
             if (-not (Select-String -Path $nodeLog -Pattern 'Graceful shutdown complete' -Quiet)) { throw 'a recovered node did not stop cleanly' }
             Invoke-RecoveryPass 0 'nothing to do: you stopped the node'
-            Invoke-Shortcut 'Automatic Recovery Off.lnk' '-Quiet'
-            if (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Recovery' -ErrorAction SilentlyContinue) { throw 'Automatic Recovery Off left the task' }
-            Invoke-RecoveryPass 0 'automatic recovery is off'
-            Invoke-Shortcut 'Automatic Recovery On.lnk' '-Quiet'
-            if (-not (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Recovery' -ErrorAction SilentlyContinue)) { throw 'Automatic Recovery On did not register the task' }
-            if ((Get-Content -LiteralPath $recLog -Raw).Contains($tok)) { throw 'recovery.log contains the operator token' }
-            Write-Host 'automatic recovery: a crash is started again and stops cleanly, a stopped node stays stopped, Off sticks, On restores'
+            Invoke-Shortcut 'Crash Recovery Off.lnk' '-Quiet'
+            if (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Background Check' -ErrorAction SilentlyContinue) { throw 'Crash Recovery Off left the task' }
+            foreach ($log in $recLog, (Join-Path $root 'logs\launcher.log')) {
+              if ((Test-Path -LiteralPath $log) -and (Get-Content -LiteralPath $log -Raw).Contains($tok)) { throw "$log contains the operator token" }
+            }
+            Write-Host 'background check: exists only by choice, a crash is started again and stops cleanly, a stopped node stays stopped, Off removes it'
 
             # Testnet software server key (a bonded node's snapshot signer):
             # -Action ServerKey writes a user-only seed file, the next Start hands
@@ -566,19 +568,13 @@ jobs:
             }
             Write-Host 'attester: unset reference mode refused; runs on the user-only key file with its own token; Stop Attester and Stop (node) stop it'
 
-            # Attester auto-start: the node Start above (oracle.key present)
-            # registered the per-user, seat-gated task by itself. With the node
-            # stopped a pass is one quiet wait line; 'Attester Auto-Start Off'
-            # removes the task and sticks; 'On' brings it back; StopAttesterTimer
-            # (the uninstaller's step) removes it.
+            # Attester auto-start: off until 'Attester Auto-Start On', which uses
+            # the one background task. With the node stopped a pass is one quiet
+            # wait line; 'Off' removes the task again and sticks.
             $attLauncher = Join-Path $app 'wrfcoin-node.ps1'
             $autoLog = Join-Path $root 'logs\attester-auto.log'
             $optOut = Join-Path $root 'attester-autostart.off'
-            $task = Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Attester' -ErrorAction SilentlyContinue
-            if (-not $task) { throw 'node Start with oracle.key did not register the attester auto-start task' }
-            if ("$($task.Actions[0].Arguments)" -notlike '*-Action AttesterAutoStart -Quiet*') { throw "task arguments: $($task.Actions[0].Arguments)" }
-            if ("$($task.Triggers[0].Repetition.Interval)" -ne 'PT5M') { throw "task interval: $($task.Triggers[0].Repetition.Interval)" }
-            if ("$($task.Principal.RunLevel)" -ne 'Limited' -or "$($task.Principal.LogonType)" -ne 'Interactive') { throw "task principal: $($task.Principal.RunLevel) $($task.Principal.LogonType)" }
+            if (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Background Check' -ErrorAction SilentlyContinue) { throw 'node Start or Create Attester Key switched on a task by itself' }
             try {
               Remove-Item -LiteralPath $autoLog -ErrorAction SilentlyContinue
               foreach ($i in 1, 2) {
@@ -590,21 +586,21 @@ jobs:
               if ($lines.Count -ne 1 -or $lines[0] -notmatch 'waiting \(node not running\)') { throw 'attester-auto.log should hold one wait line for two identical passes' }
               if (@(Get-Process oracle_attester -ErrorAction SilentlyContinue).Count -ne 0) { throw 'an unseated pass started the attester' }
               Invoke-Shortcut 'Attester Auto-Start Off.lnk' '-Quiet'
-              if (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Attester' -ErrorAction SilentlyContinue) { throw 'Attester Auto-Start Off left the task' }
+              if (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Background Check' -ErrorAction SilentlyContinue) { throw 'Attester Auto-Start Off left the task' }
               if (-not (Test-Path -LiteralPath $optOut)) { throw 'Attester Auto-Start Off wrote no opt-out file' }
               & $ps -NoProfile -ExecutionPolicy Bypass -File $attLauncher -Action AttesterAutoStart -Quiet
               if ((Get-Content -LiteralPath $autoLog -Tail 1) -notmatch 'auto-start is off') { throw 'a pass after the opt-out did not say auto-start is off' }
               Invoke-Shortcut 'Attester Auto-Start On.lnk' '-Quiet'
-              if (-not (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Attester' -ErrorAction SilentlyContinue)) { throw 'Attester Auto-Start On did not register the task' }
+              if (-not (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Background Check' -ErrorAction SilentlyContinue)) { throw 'Attester Auto-Start On did not register the task' }
               if (Test-Path -LiteralPath $optOut) { throw 'Attester Auto-Start On left the opt-out file' }
               $logText = Get-Content -LiteralPath $autoLog -Raw
               if ($logText.Contains($tok) -or $logText.Contains($seed) -or $logText.Contains($oracleTok)) { throw 'attester-auto.log contains a token or the seed' }
             } finally {
-              & $ps -NoProfile -ExecutionPolicy Bypass -File $attLauncher -Action StopAttesterTimer -Quiet
+              & $ps -NoProfile -ExecutionPolicy Bypass -File $attLauncher -Action StopBackgroundCheck -Quiet
               $global:LASTEXITCODE = 0
             }
-            if (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Attester' -ErrorAction SilentlyContinue) { throw 'StopAttesterTimer left the task' }
-            Write-Host 'attester auto-start: registered by node Start once oracle.key exists, per user every 5 min, an unseated pass is one quiet wait line, Off sticks, On restores, removed by StopAttesterTimer'
+            if (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Background Check' -ErrorAction SilentlyContinue) { throw 'StopBackgroundCheck left the task' }
+            Write-Host 'attester auto-start: only by choice, in the one background task, an unseated pass is one quiet wait line, Off sticks, On restores'
 
             # reachable.conf ("Open your port"): the two allowed keys reach the node
             # and the dashboard shows the announced address; any other key stops
@@ -824,13 +820,14 @@ jobs:
             Get-Process launch_api -ErrorAction SilentlyContinue | Stop-Process -Force
           }
 
+          Invoke-Shortcut 'Crash Recovery On.lnk' '-Quiet'
           $un = Start-Process (Join-Path $app 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
           if ($un.ExitCode -ne 0) { throw "uninstaller exit $($un.ExitCode)" }
           Start-Sleep 3
           if (Test-Path (Join-Path $app 'launch_api.exe')) { throw 'uninstall left launch_api.exe' }
           if (Test-Path (Join-Path $app 'oracle_attester.exe')) { throw 'uninstall left oracle_attester.exe' }
           if (Test-Path $menu) { throw 'uninstall left the Start-menu folder' }
-          if (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Recovery' -ErrorAction SilentlyContinue) { throw 'uninstall left the recovery task' }
+          if (Get-ScheduledTask -TaskPath '\WRFCoin\' -ErrorAction SilentlyContinue) { throw 'uninstall left a task' }
           if (-not (Test-Path (Join-Path $root 'data'))) { throw 'silent uninstall must keep the chain data' }
           Write-Host 'install / hidden start / chain-888 check / clean stop / dashboard Stop route / uninstall: OK'
       # Upgrades over a running node, repairs of a damaged install, and the refusals (silent setups).

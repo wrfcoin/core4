@@ -17,9 +17,9 @@
       it from the address bar, so the page's Stop button and host panel work
       without copying the token by hand.
   -Action Stop
-      Sends the running node Ctrl+C on its own hidden console (the same signal
-      as pressing Ctrl+C in a node window) and waits for it to finish its
-      shutdown checkpoint and exit.
+      Asks the running node to stop through its own API (POST /node/shutdown with
+      the operator token), or, where that is not possible, sends it Ctrl+C on its
+      hidden console. Waits for it to finish its shutdown checkpoint and exit.
   -Action Setup
       Creates %LOCALAPPDATA%\WRFCoin, restricts it to the current user and
       creates the operator token. The installer runs this once.
@@ -86,12 +86,8 @@
   -Action StopAddressTimer
       Removes the address Scheduled Task (the uninstaller does this too).
   -Action AttesterTimer
-      Turns attester auto-start on: registers a per-user Scheduled Task,
-      \WRFCoin\WRFCoin Attester, that runs -Action AttesterAutoStart every 5
-      minutes while this user is signed in (no admin), and clears an earlier
-      opt-out. Needs oracle.key (testnet). Every node Start and 'Create
-      Attester Key' do this by themselves once oracle.key exists, unless
-      auto-start was turned off.
+      Turns attester auto-start on (testnet, needs oracle.key): from then on the
+      background check (see RecoveryTimer) also runs -Action AttesterAutoStart.
   -Action AttesterAutoStart
       One pass of the seat gate. Starts the attester only when this node's
       oracle id is in the chain's oracle set AND the tip is at least 3 blocks
@@ -100,29 +96,31 @@
       not seated it waits (leaving the set restarts the count; it never stops
       a running attester). One line per change in logs\attester-auto.log.
   -Action AttesterAutoStartOff
-      The opt-out: writes attester-autostart.off and removes the task. Node
-      Starts then never re-register it; -Action AttesterTimer turns it back on.
+      Turns it off: writes attester-autostart.off; -Action AttesterTimer turns it
+      back on. The task goes too, unless crash recovery still needs it.
       A running attester keeps running until stopped.
   -Action StopAttesterTimer
-      Removes the attester Scheduled Task only (the uninstaller does this).
+      The same as StopBackgroundCheck (kept for earlier uninstallers).
   -Action RecoveryTimer
-      Turns automatic recovery on: registers a per-user Scheduled Task,
-      \WRFCoin\WRFCoin Recovery, that runs -Action Recover every 5 minutes
-      while this user is signed in (no admin), and clears an earlier opt-out.
-      Every node Start does this by itself unless recovery was turned off.
-  -Action Recover
-      One recovery pass. Acts only on a node you started and did not stop. It
-      starts a node that crashed, and restarts (the clean Stop, then Start) one
-      that has been connected and behind for 30 minutes without applying a
-      block. It never restarts a node that stopped itself on purpose or that is
-      refusing blocks, and stops trying after 3 restarts in 24 hours until you
-      start the node yourself. One line per decision in logs\recovery.log.
+      Turns crash recovery on (the installer's checkbox and the Start menu do
+      this; nothing turns it on by itself). Registers the per-user Scheduled
+      Task \WRFCoin\WRFCoin Background Check, which runs -Action BackgroundCheck
+      every 5 minutes while this user is signed in (no admin). It is the only
+      task for crash recovery and attester auto-start; the status page shows it.
+  -Action BackgroundCheck
+      One pass: crash recovery, then the attester's seat gate, each only if it is
+      switched on. Crash recovery starts the node again if it crashed. It leaves
+      a node alone that you stopped or that stopped itself on purpose, and stops
+      trying after 3 starts in 24 hours until you start the node yourself. One
+      line per decision in logs\recovery.log. (A node that runs but is stuck
+      restarts its own download; see logs\node.log.)
   -Action RecoveryOff
-      The opt-out: writes recovery.off and removes the task. Node Starts then
-      never re-register it; -Action RecoveryTimer turns it back on.
-  -Action StopRecoveryTimer
-      Removes the recovery Scheduled Task only (setup and the uninstaller do
-      this, after waiting for a pass that is under way).
+      Turns crash recovery off. The task goes too, unless attester auto-start
+      still needs it.
+  -Action StopBackgroundCheck
+      Removes the task and keeps your choices; the next node Start sets it up
+      again. Setup and the uninstaller do this, after waiting for a pass that is
+      under way.
   -Action Status
       Opens the running node's status page (the "WRFCoin Node Status" entry),
       on the API port reachable.conf chooses. Starts nothing.
@@ -186,8 +184,9 @@
     logs\attester-auto.log  one line per attester auto-start outcome
     node.wanted        'running' after you start the node, 'stopped' after you stop it
     node.exit          the exit code of the node's last run, if it ended by itself
-    recovery.json      the last automatic restarts (no secrets; the status page shows them)
-    recovery.off       present = automatic recovery turned off (opt-out)
+    recovery.json      the last starts after a crash
+    sync-recovery.json the node's own download restarts, and why it is halted if it is
+    background.json    what the background check does (your choice) and when it last ran
     logs\recovery.log  one line per recovery decision
     attester.conf      attester settings the operator chooses (see StartAttester); only
                        these WRFCOIN_ATTESTER_* keys: REFERENCE_MODE, MAX_REFERENCE_KM,
@@ -199,7 +198,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Start', 'Stop', 'Status', 'RecoveryTimer', 'Recover', 'RecoveryOff', 'StopRecoveryTimer', 'Setup', 'ServerKey', 'NewOracleKey', 'StartAttester', 'StopAttester', 'ReceiptTimer', 'Receipt', 'StopReceiptTimer', 'AddressTimer', 'PublishAddress', 'StopAddressTimer', 'AttesterTimer', 'AttesterAutoStart', 'AttesterAutoStartOff', 'StopAttesterTimer')]
+    [ValidateSet('Start', 'Stop', 'Status', 'RecoveryTimer', 'BackgroundCheck', 'RecoveryOff', 'StopBackgroundCheck', 'Setup', 'ServerKey', 'NewOracleKey', 'StartAttester', 'StopAttester', 'ReceiptTimer', 'Receipt', 'StopReceiptTimer', 'AddressTimer', 'PublishAddress', 'StopAddressTimer', 'AttesterTimer', 'AttesterAutoStart', 'AttesterAutoStartOff', 'StopAttesterTimer')]
     [string]$Action = 'Start',
     [switch]$NoBrowser,
     [switch]$Quiet,
@@ -275,29 +274,26 @@ $AddressTaskPath = '\WRFCoin\'
 $AddressTaskName = 'WRFCoin address'
 $AddressIntervalMinutes = 60
 # Attester auto-start (testnet): -Action AttesterTimer / AttesterAutoStart / AttesterAutoStartOff / StopAttesterTimer.
-$AttesterTaskPath = '\WRFCoin\'
-$AttesterTaskName = 'WRFCoin Attester'
-$AttesterIntervalMinutes = 5
 $AttesterSeatFile = Join-Path $Root 'attester-seat.json'
 $AttesterOptOutFile = Join-Path $Root 'attester-autostart.off'
 $AttesterAutoLog = Join-Path $LogDir 'attester-auto.log'
 $AttesterAutoLogMaxBytes = 1MB
 # The set change that seats the oracle must be at least this many blocks deep.
 $AttesterSeatDepthBlocks = 3
-# Automatic recovery: -Action RecoveryTimer / Recover / RecoveryOff / StopRecoveryTimer.
-$RecoveryTaskPath = '\WRFCoin\'
-$RecoveryTaskName = 'WRFCoin Recovery'
-$RecoveryIntervalMinutes = 5
+# The one background task: crash recovery and attester auto-start, each only if switched on.
+$BackgroundTaskPath = '\WRFCoin\'
+$BackgroundTaskName = 'WRFCoin Background Check'
+$BackgroundIntervalMinutes = 5
+# Preview 12 had a task for the attester alone; it becomes part of the one above.
+$LegacyAttesterTaskName = 'WRFCoin Attester'
+$BackgroundFile = Join-Path $Root 'background.json'
 $NodeWantedFile = Join-Path $Root 'node.wanted'
 $NodeExitFile = Join-Path $Root 'node.exit'
 $RecoveryStateFile = Join-Path $Root 'recovery.json'
-$RecoveryOptOutFile = Join-Path $Root 'recovery.off'
+$SyncRecoveryFile = Join-Path $Root 'sync-recovery.json'
 $RecoveryLog = Join-Path $LogDir 'recovery.log'
 $RecoveryLogMaxBytes = 1MB
-# A slow laptop applies a block in 8-12 s and the height moves with every block,
-# so half an hour without one is far past slow. The node keeps this clock.
-$RecoveryStuckSeconds = 1800
-# The least time since the previous automatic restart before the 1st, 2nd and
+# The least time since the previous start after a crash before the 1st, 2nd and
 # 3rd in a window. A further need within the window stops recovery.
 $RecoveryBackoffSeconds = @(0, 1800, 7200)
 $RecoveryWindowSeconds = 86400
@@ -514,7 +510,7 @@ function New-OracleKey {
     Initialize-UserState   # creates and locks oracle.token now that the key exists
     $public = Get-OraclePublicKey $OracleKeyFile
     Write-OraclePublic $public
-    Show-Message "Created the attester key: $OracleKeyFile. Oracle public key: $public (also in $OraclePublicFile). Restart the node so it picks up the attester token."
+    Show-Message "Created the attester key: $OracleKeyFile. Oracle public key: $public (also in $OraclePublicFile). Restart the node so it picks up the attester token. To have the attester start by itself once your key is seated: Start menu, 'Attester Auto-Start On'."
 }
 
 function Read-AttesterConfig {
@@ -805,7 +801,7 @@ function Show-StatusPage {
         if ((Test-NodeWanted) -and (Test-Path -LiteralPath $RecoveryLog)) {
             # You did not stop it: say what automatic recovery made of that.
             $last = Get-Content -LiteralPath $RecoveryLog -Tail 1 -ErrorAction SilentlyContinue
-            if ($last) { $note = "`n`nAutomatic recovery: $($last -replace '^\S+ ', '')" }
+            if ($last) { $note = "`n`nCrash recovery: $($last -replace '^\S+ ', '')" }
         }
         Show-Message "The WRFCoin node is not running: start it with 'WRFCoin Node'.$note"
         return
@@ -828,7 +824,7 @@ function Start-Node([bool]$ByUser = $true) {
     $api = Get-NodeApiUrl (Read-LocalNodeConfig $reach)
     if ($ByUser -and -not (Enter-NodeLock $NodeLockWaitMs)) { Fail 'another start or stop of the node is still under way; try again in a minute' }
     if (@(Get-NodeProcess).Count -gt 0) {
-        if ($ByUser) { Set-NodeWanted 'running'; Enable-Recovery; Exit-NodeLock }
+        if ($ByUser) { Set-NodeWanted 'running'; Restore-BackgroundTask; Exit-NodeLock }
         Open-StatusPage $api
         return
     }
@@ -860,10 +856,11 @@ function Start-Node([bool]$ByUser = $true) {
         Add-Content -LiteralPath $LauncherLog -Value "$(Get-Date -Format o) Start: bonded mode, service id $($reach['WRFCOIN_SERVICE_ID'])"
     }
 
-    # Where the status page finds the last automatic restart (see recovery.json).
-    [Environment]::SetEnvironmentVariable('WRFCOIN_AUTO_RESTART_STATUS_FILE', $RecoveryStateFile, 'Process')
+    # Where the node keeps sync-recovery.json, and finds what the status page
+    # shows of recovery.json and background.json.
+    [Environment]::SetEnvironmentVariable('WRFCOIN_LAUNCHER_STATE_DIR', $Root, 'Process')
 
-    if ($ByUser) { Set-NodeWanted 'running'; Reset-Recovery; Enable-Recovery } elseif (-not (Test-NodeWanted)) { return }
+    if ($ByUser) { Set-NodeWanted 'running'; Reset-Recovery; Restore-BackgroundTask } elseif (-not (Test-NodeWanted)) { return }
     if (Test-Path -LiteralPath $NodeExitFile) { Remove-Item -LiteralPath $NodeExitFile -Force }
     if (Test-Path -LiteralPath $LogFile) { Move-Item -LiteralPath $LogFile -Destination "$LogFile.1" -Force }
 
@@ -911,9 +908,6 @@ public static class WrfcoinConsoleCtrl {
         int err = GenerateConsoleCtrlEvent(0, 0) ? 0 : Marshal.GetLastWin32Error();
         System.Threading.Thread.Sleep(500);
         FreeConsole();
-        // Child processes inherit "ignore Ctrl+C". A node started from this
-        // process next (a recovery restart) could then never be stopped cleanly.
-        SetConsoleCtrlHandler(IntPtr.Zero, false);
         return err;
     }
 }
@@ -950,24 +944,47 @@ function Stop-Attester([bool]$Report = $true) {
     if ($Report) { Show-Message 'The WRFCoin attester has stopped.' }
 }
 
-function Stop-Node([bool]$ByUser = $true) {
-    if ($ByUser) {
-        # First of all: from here on no recovery pass may start the node again.
-        # Then let a pass that is mid-restart finish, so its node is stopped too.
-        # Neither may keep Stop from stopping.
-        try { Set-NodeWanted 'stopped' } catch { }
-        try { [void](Enter-NodeLock $NodeLockWaitMs) } catch { }
-    }
+function Request-NodeStop([int]$NodeId) {
+    # True once the node has accepted POST /node/shutdown. The token is read from
+    # its file and sent in a header, only to a port that this very node holds.
+    $throws = $script:FailThrows
+    $script:FailThrows = $true
+    try {
+        $cfg = Read-LocalNodeConfig
+        $owners = @(Get-NetTCPConnection -LocalPort ([int]$cfg['WRFCOIN_API_PORT']) -State Listen -ErrorAction Stop | ForEach-Object { [int]$_.OwningProcess })
+        if ($owners.Count -eq 0 -or @($owners | Where-Object { $_ -ne $NodeId }).Count -gt 0) { return $false }
+        $request = [System.Net.WebRequest]::Create("$(Get-NodeApiUrl $cfg)/node/shutdown")
+        $request.Method = 'POST'
+        $request.ContentLength = 0
+        $request.Timeout = 10000
+        $request.Proxy = $null
+        $request.AllowAutoRedirect = $false
+        $request.Headers.Add('Authorization', "Bearer $([System.IO.File]::ReadAllText($TokenFile).Trim())")
+        $response = $request.GetResponse()
+        try { return ([int]$response.StatusCode -eq 202) } finally { $response.Close() }
+    } catch { return $false } finally { $script:FailThrows = $throws }
+}
+
+function Stop-Node {
+    # First of all: from here on no background check may start the node again.
+    # Then let a check that is starting it finish, so that node is stopped too.
+    # Neither may keep Stop from stopping.
+    try { Set-NodeWanted 'stopped' } catch { }
+    try { [void](Enter-NodeLock $NodeLockWaitMs) } catch { }
     # The attester needs the node; stop it first (also lets an upgrade replace its file).
     Stop-Attester $false
     $nodes = @(Get-NodeProcess)
     if ($nodes.Count -eq 0) {
-        if ($ByUser) { Exit-NodeLock }
+        Exit-NodeLock
         Show-Message 'The WRFCoin node is not running.'
         return
     }
-    if (-not ('WrfcoinConsoleCtrl' -as [type])) { Add-Type -TypeDefinition $ConsoleCtrl }
     foreach ($node in $nodes) {
+        if (Request-NodeStop $node.Id) { continue }
+        # No API to ask: the node is still starting (it replays its chain first),
+        # does not answer, or this install is damaged.
+        try { Add-Content -LiteralPath $LauncherLog -Value "$(Get-Date -Format o) Stop: the node's API did not take the request; sending Ctrl+C" } catch { }
+        if (-not ('WrfcoinConsoleCtrl' -as [type])) { Add-Type -TypeDefinition $ConsoleCtrl }
         $err = [WrfcoinConsoleCtrl]::SendCtrlC([uint32]$node.Id)
         if ($err -ne 0) { Fail "could not signal the node (process $($node.Id), Win32 error $err)" }
     }
@@ -977,7 +994,7 @@ function Stop-Node([bool]$ByUser = $true) {
     if (@(Get-NodeProcess).Count -gt 0) {
         Fail "the node is still shutting down after $StopWaitSeconds s. Try again in a minute; see $LogFile"
     }
-    if ($ByUser) { Exit-NodeLock }
+    Exit-NodeLock
     Show-Message 'The WRFCoin node has stopped.'
 }
 
@@ -1367,56 +1384,19 @@ function Invoke-AttesterAutoStart {
     Write-AttesterAutoLog "seated (oracle $short): attester started"
 }
 
-function Register-AttesterTimer([bool]$Automatic = $false) {
+function Enable-AttesterAutoStart {
     if (-not (Test-OracleKey)) { Fail "no attester key yet: use 'Create attester key' first" }
     $cfg = Read-NodeConfig $Config
     if ($cfg['WRFCOIN_NETWORK_ID'] -ne 'testnet') { Fail 'the software oracle key is for testnet only' }
-    if (-not $Automatic -and (Test-Path -LiteralPath $AttesterOptOutFile)) { Remove-Item -LiteralPath $AttesterOptOutFile -Force }
-    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $argLine = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Action AttesterAutoStart -Quiet"
-    $taskAction = New-ScheduledTaskAction -Execute $ps -Argument $argLine -WorkingDirectory $AppDir
-    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
-        -RepetitionInterval (New-TimeSpan -Minutes $AttesterIntervalMinutes)
-    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 4)
-    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskPath $AttesterTaskPath -TaskName $AttesterTaskName -Action $taskAction -Trigger $trigger `
-        -Settings $settings -Principal $principal -Description 'WRFCoin attester: start the attester once this node''s oracle key is seated' -Force | Out-Null
-    if (-not $Automatic) {
-        Show-Message "Attester auto-start is on: checked every $AttesterIntervalMinutes minutes while you are signed in; the attester starts once your seat is $AttesterSeatDepthBlocks blocks deep. Log: $AttesterAutoLog"
-    }
-}
-
-function Enable-AttesterAutoStart {
-    # Called by node Start and 'Create Attester Key': registers the task once a
-    # key exists, unless the operator turned auto-start off. Never fails the
-    # caller; a problem is one launcher.log line.
-    try {
-        if ((Test-Path -LiteralPath $AttesterOptOutFile) -or -not (Test-OracleKey)) { return }
-        if (Get-ScheduledTask -TaskPath $AttesterTaskPath -TaskName $AttesterTaskName -ErrorAction SilentlyContinue) { return }
-        $script:FailThrows = $true
-        Register-AttesterTimer $true
-        Add-Content -LiteralPath $LauncherLog -Value "$(Get-Date -Format o) attester auto-start task registered"
-    } catch {
-        try { Add-Content -LiteralPath $LauncherLog -Value "$(Get-Date -Format o) attester auto-start not registered: $($_.Exception.Message)" } catch { }
-    } finally {
-        $script:FailThrows = $false
-    }
+    if (Test-Path -LiteralPath $AttesterOptOutFile) { Remove-Item -LiteralPath $AttesterOptOutFile -Force }
+    Set-BackgroundChoice 'attester' $true
+    Show-Message "Attester auto-start is on: checked every $BackgroundIntervalMinutes minutes while you are signed in; the attester starts once your seat is $AttesterSeatDepthBlocks blocks deep. Log: $AttesterAutoLog"
 }
 
 function Disable-AttesterAutoStart {
-    [System.IO.File]::WriteAllText($AttesterOptOutFile, "Attester auto-start was turned off. Remove this file or run -Action AttesterTimer to turn it on.`r`n")
-    $task = Get-ScheduledTask -TaskPath $AttesterTaskPath -TaskName $AttesterTaskName -ErrorAction SilentlyContinue
-    if ($task) { Unregister-ScheduledTask -TaskPath $AttesterTaskPath -TaskName $AttesterTaskName -Confirm:$false }
+    [System.IO.File]::WriteAllText($AttesterOptOutFile, "Attester auto-start was turned off. Run -Action AttesterTimer to turn it on.`r`n")
+    Set-BackgroundChoice 'attester' $false
     Show-Message 'Attester auto-start is off. A running attester keeps running until you stop it.'
-}
-
-function Unregister-AttesterTimer {
-    $task = Get-ScheduledTask -TaskPath $AttesterTaskPath -TaskName $AttesterTaskName -ErrorAction SilentlyContinue
-    if (-not $task) { Show-Message 'The WRFCoin attester auto-start task is not set up.'; return }
-    Unregister-ScheduledTask -TaskPath $AttesterTaskPath -TaskName $AttesterTaskName -Confirm:$false
-    Show-Message 'The WRFCoin attester auto-start task is removed.'
 }
 
 function Write-RecoveryLog([string]$Line) {
@@ -1433,41 +1413,20 @@ function Write-RecoveryLog([string]$Line) {
 
 function Get-UnixNow { return [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
 
-function New-RecoveryState {
-    # restarts: Unix times of automatic restarts. pending_unix: when a restart's
-    # stop was sent and its start is still owed. attester: restart that too.
-    # hold: why the last check that got an answer would not restart the node.
-    return @{ restarts = @(); last_restart_unix = $null; last_reason = $null; last_height = $null
-        gave_up = $false; pending_unix = 0; attester = $false; hold = '' }
+function Read-JsonFile([string]$Path) {
+    # The object in a small JSON file; $null if it is missing or cannot be read.
+    try { return (ConvertFrom-Json ([System.IO.File]::ReadAllText($Path))) } catch { return $null }
 }
 
-function Read-RecoveryState {
-    # $null = unreadable. The caller then does nothing: without the history the
-    # restart limit cannot be kept.
-    $state = New-RecoveryState
-    if (-not (Test-Path -LiteralPath $RecoveryStateFile)) { return $state }
-    try {
-        $json = ConvertFrom-Json ([System.IO.File]::ReadAllText($RecoveryStateFile))
-        foreach ($key in @($state.Keys)) {
-            if (-not $json.PSObject.Properties[$key]) { return $null }
-            $state[$key] = $json.PSObject.Properties[$key].Value
-        }
-        $state.restarts = @($state.restarts | ForEach-Object { [long]$_ })
-        $state.pending_unix = [long]$state.pending_unix
-        if ($state.gave_up -isnot [bool] -or $state.attester -isnot [bool]) { return $null }
-        return $state
-    } catch { return $null }
-}
-
-function Save-RecoveryState($State) {
+function Write-JsonFile([string]$Path, $Value) {
     # Written aside and moved into place, so the node never reads half a file.
     # A virus scanner or the node's own read can hold either file for a moment.
-    $tmp = "$RecoveryStateFile.tmp"
-    $text = ConvertTo-Json $State -Compress
+    $tmp = "$Path.tmp"
+    $text = ConvertTo-Json $Value -Compress
     foreach ($try in 1..10) {
         try {
             [System.IO.File]::WriteAllText($tmp, $text)
-            Move-Item -LiteralPath $tmp -Destination $RecoveryStateFile -Force
+            Move-Item -LiteralPath $tmp -Destination $Path -Force
             return
         } catch {
             if ($try -eq 10) { throw }
@@ -1476,16 +1435,24 @@ function Save-RecoveryState($State) {
     }
 }
 
+function Read-RecoveryState {
+    # restarts: Unix times of the starts after a crash. $null = unreadable; the
+    # caller then does nothing, as the limit cannot be kept without them.
+    if (-not (Test-Path -LiteralPath $RecoveryStateFile)) { return @{ restarts = @(); last_restart_unix = $null; gave_up = $false } }
+    $json = Read-JsonFile $RecoveryStateFile
+    $gaveUp = Get-JsonField $json 'gave_up'
+    if ($gaveUp -isnot [bool] -or -not $json.PSObject.Properties['restarts']) { return $null }
+    try { $restarts = @($json.restarts | ForEach-Object { [long]$_ }) } catch { return $null }
+    return @{ restarts = $restarts; last_restart_unix = (Get-JsonField $json 'last_restart_unix'); gave_up = $gaveUp }
+}
+
 function Reset-Recovery {
-    # You started the node yourself: a fresh set of restarts. The last restart
-    # stays on record for the status page. Never keeps the node from starting.
-    try {
-        $state = New-RecoveryState
-        $old = Read-RecoveryState
-        if ($old) { foreach ($key in 'last_restart_unix', 'last_reason', 'last_height') { $state[$key] = $old[$key] } }
-        Save-RecoveryState $state
-    } catch {
-        try { Add-Content -LiteralPath $LauncherLog -Value "$(Get-Date -Format o) recovery history not reset: $($_.Exception.Message)" } catch { }
+    # You started the node yourself: both limits start again. Never keeps the
+    # node from starting.
+    foreach ($file in $RecoveryStateFile, $SyncRecoveryFile) {
+        try { if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force } } catch {
+            try { Add-Content -LiteralPath $LauncherLog -Value "$(Get-Date -Format o) recovery history not reset: $($_.Exception.Message)" } catch { }
+        }
     }
 }
 
@@ -1498,12 +1465,12 @@ function Test-RestartAllowed($State, [long]$Now) {
             if ($recent.Count -eq 0) { return '' }
             $next = ($recent | Measure-Object -Maximum).Maximum + $RecoveryBackoffSeconds[$recent.Count]
             if ($Now -ge $next) { return '' }
-            return "waiting until $([DateTimeOffset]::FromUnixTimeSeconds($next).ToLocalTime().ToString('yyyy-MM-dd HH:mm')) before restart $($recent.Count + 1) of $($RecoveryBackoffSeconds.Count)"
+            return "waiting until $([DateTimeOffset]::FromUnixTimeSeconds($next).ToLocalTime().ToString('yyyy-MM-dd HH:mm')) before start $($recent.Count + 1) of $($RecoveryBackoffSeconds.Count)"
         }
         $State.gave_up = $true
-        Save-RecoveryState $State
+        Write-JsonFile $RecoveryStateFile $State
     }
-    return "stopped trying: $($RecoveryBackoffSeconds.Count) automatic restarts within 24 hours did not help. Start the node yourself to try again"
+    return "stopped trying: $($RecoveryBackoffSeconds.Count) starts within 24 hours did not help. Start the node yourself to try again"
 }
 
 function Get-NodeLogRefusal {
@@ -1513,6 +1480,14 @@ function Get-NodeLogRefusal {
         if ("$line" -cmatch $RecoveryNeverPattern) { return $Matches[0].Trim() }
     }
     return ''
+}
+
+function Get-NodeHold {
+    # Why the node was standing still on purpose when it last looked, or ''.
+    if (-not (Test-Path -LiteralPath $SyncRecoveryFile)) { return '' }
+    $json = Read-JsonFile $SyncRecoveryFile
+    if ($null -eq $json) { return 'sync-recovery.json cannot be read' }
+    return "$(Get-JsonField $json 'hold')"
 }
 
 function Get-ExitDecision([string]$ExitText, [string]$Hold) {
@@ -1530,135 +1505,34 @@ function Get-ExitDecision([string]$ExitText, [string]$Hold) {
         return @{ Restart = $false; Why = "exit ${code}: it refused to run or was ended by hand; see logs\node.log" }
     }
     $name = 'exit 0x{0:X8}' -f [int]$code
-    if ($Hold) { return @{ Restart = $false; Why = "$name, and before that: $Hold" } }
+    if ($Hold) { return @{ Restart = $false; Why = "$name, and before that the node had halted: $Hold" } }
     $refusal = Get-NodeLogRefusal
     if ($refusal) { return @{ Restart = $false; Why = "$name, and logs\node.log says '$refusal'" } }
     return @{ Restart = $true; Why = "the node crashed ($name)" }
 }
 
-function Read-NodeJson([string]$Url) {
-    # The JSON body of a local GET, or $null. /readyz answers 503 with its body
-    # when a check fails, which the web cmdlets report as an error.
-    try {
-        $request = [System.Net.WebRequest]::Create($Url)
-        $request.Timeout = 10000
-        $request.ReadWriteTimeout = 10000
-        $request.Proxy = $null
-        try { $response = $request.GetResponse() } catch {
-            $web = $_.Exception.GetBaseException()
-            if ($web -isnot [System.Net.WebException] -or -not $web.Response) { return $null }
-            $response = $web.Response
-        }
-        try {
-            $reader = New-Object System.IO.StreamReader($response.GetResponseStream())
-            return (ConvertFrom-Json $reader.ReadToEnd())
-        } finally { $response.Close() }
-    } catch { return $null }
-}
-
-function Get-StuckDecision($Ready, $Sync) {
-    # Hold is set when the node stands still on purpose. A fact this node does
-    # not report means no restart, never a guess.
-    $checks = Get-JsonField $Ready 'checks'
-    $divergence = Get-JsonField (Get-JsonField $checks 'state_divergence') 'status'
-    $states = @((Get-JsonField (Get-JsonField $checks 'block_sync') 'sync_state'), (Get-JsonField (Get-JsonField $Sync 'p2p_sync') 'state'))
-    $progress = Get-JsonField $Sync 'progress'
-    $facts = @((Get-JsonField $Sync 'chain_height'), (Get-JsonField (Get-JsonField $Sync 'p2p_sync') 'target_height'),
-        (Get-JsonField $Sync 'peer_count'), (Get-JsonField $progress 'no_progress_secs'))
-    $no = @{ Restart = $false; Hold = ''; Why = ''; Height = $null }
-    if ($divergence -and $divergence -cne 'ok') { $no.Hold = 'its state differs from its peers (state divergence)' }
-    elseif ($states -ccontains 'validation_halted') { $no.Hold = 'it stopped on a block that fails its checks (validation halt)' }
-    elseif ($states -ccontains 'stalled') { $no.Hold = 'the first block of the chain is missing from its peers (missing genesis parent)' }
-    elseif (Get-JsonField $progress 'import_refused') { $no.Hold = "it refuses the next block ($(Get-JsonField $progress 'import_refused')); see logs\node.log" }
-    if ($no.Hold) { $no.Why = "not restarting: $($no.Hold)"; return $no }
-    if (-not $divergence -or @($states | Where-Object { -not $_ }).Count -gt 0 -or @($facts | Where-Object { "$_" -cnotmatch '^[0-9]+$' }).Count -gt 0) {
-        $no.Why = 'not acting: this node does not report everything the check needs'
-        return $no
-    }
-    $height, $target, $peers, $still = $facts | ForEach-Object { [long]$_ }
-    if ($peers -eq 0) { $no.Why = 'running: no peers connected, waiting for the network'; return $no }
-    if ($target -le $height) { $no.Why = 'running: up to date with its peers'; return $no }
-    if ($still -lt $RecoveryStuckSeconds) { $no.Why = 'running: catching up'; return $no }
-    return @{ Restart = $true; Hold = ''; Height = $height
-        Why = "the node is stuck at block $height for $([Math]::Floor($still / 60)) minutes with $peers peer(s) and target $target" }
-}
-
-function Start-Recovered($State) {
-    # The owed start is settled before it happens: a start that cannot work is
-    # then reported once instead of being tried every pass.
-    $attester = $State.attester
-    $State.pending_unix = 0
-    $State.attester = $false
-    Save-RecoveryState $State
-    Start-Node $false | Out-Null
-    if (-not (Test-NodeWanted)) { Write-RecoveryLog 'not started again: you stopped the node'; return }
-    Write-RecoveryLog 'node started again'
-    if ($attester -and @(Get-AttesterProcess).Count -eq 0) {
-        # The clean stop takes the attester down with the node.
-        try { Start-Attester | Out-Null; Write-RecoveryLog 'attester started again' }
-        catch { Write-RecoveryLog "attester not started again: $("$($_.Exception.Message)" -replace '\s+', ' ')" }
-    }
-}
-
 function Invoke-RecoverLocked {
     if (-not (Test-NodeWanted)) { Write-RecoveryLog 'nothing to do: you stopped the node'; return }
+    if (@(Get-NodeProcess).Count -gt 0) { Write-RecoveryLog 'the node is running'; return }
     $state = Read-RecoveryState
-    if ($null -eq $state) { Write-RecoveryLog 'not acting: recovery.json cannot be read, so the restart limit cannot be kept. Start the node yourself to reset it'; return }
+    if ($null -eq $state) { Write-RecoveryLog 'not acting: recovery.json cannot be read, so the limit cannot be kept. Start the node yourself to reset it'; return }
+    $exit = ''
+    if (Test-Path -LiteralPath $NodeExitFile) { $exit = [System.IO.File]::ReadAllText($NodeExitFile).Trim() }
+    $decision = Get-ExitDecision $exit (Get-NodeHold)
+    if (-not $decision.Restart) { Write-RecoveryLog "left stopped: $($decision.Why)"; return }
     $now = Get-UnixNow
-    $running = @(Get-NodeProcess).Count -gt 0
-    if ($state.pending_unix -gt 0) {
-        if (-not $running) { Start-Recovered $state; return }
-        if ($now - $state.pending_unix -lt $RecoveryStuckSeconds) { Write-RecoveryLog 'waiting for the node to finish shutting down'; return }
-        $state.pending_unix = 0   # the stop had no effect: judge the node afresh
-        Save-RecoveryState $state
-    }
-    if ($running) {
-        $api = Get-NodeApiUrl (Read-LocalNodeConfig)
-        $ready = Read-NodeJson "$api/readyz"
-        $sync = Read-NodeJson "$api/node/sync/status"
-        if ($null -eq $ready -or $null -eq $sync) { Write-RecoveryLog 'not acting: the node runs but its API does not answer (starting or busy)'; return }
-        $decision = Get-StuckDecision $ready $sync
-        if ($decision.Restart) {
-            $refusal = Get-NodeLogRefusal
-            if ($refusal) {
-                $hold = "logs\node.log says '$refusal'"
-                $decision = @{ Restart = $false; Hold = $hold; Why = "not restarting a node without progress: $hold" }
-            }
-        }
-        if ("$($state.hold)" -cne $decision.Hold) { $state.hold = $decision.Hold; Save-RecoveryState $state }
-        $reason = 'stuck'
-    } else {
-        $exit = ''
-        if (Test-Path -LiteralPath $NodeExitFile) { $exit = [System.IO.File]::ReadAllText($NodeExitFile).Trim() }
-        $decision = Get-ExitDecision $exit "$($state.hold)"
-        if (-not $decision.Restart) { $decision.Why = "left stopped: $($decision.Why)" }
-        $decision.Height = $null
-        $reason = 'crash'
-    }
-    if (-not $decision.Restart) { Write-RecoveryLog $decision.Why; return }
     $refused = Test-RestartAllowed $state $now
-    if ($refused) { Write-RecoveryLog "$(if ($reason -eq 'crash') { 'the node crashed' } else { 'the node is stuck' }); $refused"; return }
-
-    # On record before anything happens, so a pass that dies here still counts.
+    if ($refused) { Write-RecoveryLog "the node crashed; $refused"; return }
+    # On record before the node starts, so a pass that dies here still counts.
     $state.restarts = @(@($state.restarts | Where-Object { $now - $_ -lt $RecoveryWindowSeconds }) + $now)
     $state.last_restart_unix = $now
-    $state.last_reason = $reason
-    $state.last_height = $decision.Height
-    $state.pending_unix = $now
-    $state.attester = ($running -and @(Get-AttesterProcess).Count -gt 0)
-    Save-RecoveryState $state
-    Write-RecoveryLog "restarting ($($state.restarts.Count) of $($RecoveryBackoffSeconds.Count) in 24 hours): $($decision.Why)"
-    if ($running) {
-        try { Stop-Node $false | Out-Null } catch {
-            Write-RecoveryLog "the node has not stopped yet; it is started again once it has: $("$($_.Exception.Message)" -replace '\s+', ' ')"
-            return
-        }
-    }
-    Start-Recovered $state
+    Write-JsonFile $RecoveryStateFile $state
+    Write-RecoveryLog "starting the node again ($($state.restarts.Count) of $($RecoveryBackoffSeconds.Count) in 24 hours): $($decision.Why)"
+    Start-Node $false | Out-Null
+    if (Test-NodeWanted) { Write-RecoveryLog 'node started again' } else { Write-RecoveryLog 'you stopped the node in the meantime' }
 }
 
 function Invoke-Recover {
-    if (Test-Path -LiteralPath $RecoveryOptOutFile) { Write-RecoveryLog 'automatic recovery is off (recovery.off)'; return }
     if (-not (Test-NodeWanted)) { Write-RecoveryLog 'nothing to do: you stopped the node'; return }
     if (-not (Enter-NodeLock 0)) { Write-RecoveryLog 'not acting: a start or stop of the node is under way'; return }
     $script:FailThrows = $true
@@ -1675,71 +1549,103 @@ function Invoke-Recover {
     }
 }
 
-function Register-RecoveryTimer([bool]$Automatic = $false) {
-    if (-not $Automatic -and (Test-Path -LiteralPath $RecoveryOptOutFile)) { Remove-Item -LiteralPath $RecoveryOptOutFile -Force }
+function Read-Background {
+    # What the background check does. Anything but a clear 'true' is off.
+    $json = Read-JsonFile $BackgroundFile
+    return @{ recovery = ((Get-JsonField $json 'recovery') -eq $true); attester = ((Get-JsonField $json 'attester') -eq $true)
+        last_check_unix = (Get-JsonField $json 'last_check_unix') }
+}
+
+function Invoke-BackgroundCheck {
+    $background = Read-Background
+    $background.last_check_unix = Get-UnixNow
+    try { Write-JsonFile $BackgroundFile $background } catch { }   # only the page's "last check"
+    if ($background.recovery) { Invoke-Recover }
+    if ($background.attester) { Invoke-AttesterAutoStart }
+}
+
+function Get-BackgroundTask([string]$Name = $BackgroundTaskName) {
+    return (Get-ScheduledTask -TaskPath $BackgroundTaskPath -TaskName $Name -ErrorAction SilentlyContinue)
+}
+
+function Remove-BackgroundTask([string]$Name = $BackgroundTaskName) {
+    if (Get-BackgroundTask $Name) { Unregister-ScheduledTask -TaskPath $BackgroundTaskPath -TaskName $Name -Confirm:$false }
+}
+
+function Register-BackgroundTask {
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $argLine = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Action Recover -Quiet"
+    $argLine = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Action BackgroundCheck -Quiet"
     $taskAction = New-ScheduledTaskAction -Execute $ps -Argument $argLine -WorkingDirectory $AppDir
-    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes($RecoveryIntervalMinutes) `
-        -RepetitionInterval (New-TimeSpan -Minutes $RecoveryIntervalMinutes)
-    # Longer than a whole restart: stop the attester and the node, start both.
+    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
+        -RepetitionInterval (New-TimeSpan -Minutes $BackgroundIntervalMinutes)
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
     $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskPath $RecoveryTaskPath -TaskName $RecoveryTaskName -Action $taskAction -Trigger $trigger `
-        -Settings $settings -Principal $principal -Description 'WRFCoin node: start it again after a crash, restart it when it is stuck' -Force | Out-Null
-    if (-not $Automatic) {
-        Show-Message "Automatic recovery is on: checked every $RecoveryIntervalMinutes minutes while you are signed in. Log: $RecoveryLog"
-    }
+    Register-ScheduledTask -TaskPath $BackgroundTaskPath -TaskName $BackgroundTaskName -Action $taskAction -Trigger $trigger `
+        -Settings $settings -Principal $principal -Description 'WRFCoin: starts the node again if it crashed, and the attester once its key is seated. Turn it on or off in the Start menu, WRFCoin Node.' -Force | Out-Null
 }
 
-function Enable-Recovery {
-    # Called by node Start. Never fails it; a problem is one launcher.log line.
+function Import-LegacyAttesterTask {
+    # Preview 12 registered this task for an attester. Its owner keeps the
+    # auto-start, as part of the one task.
+    if (-not (Get-BackgroundTask $LegacyAttesterTaskName)) { return }
+    $background = Read-Background
+    $background.attester = -not (Test-Path -LiteralPath $AttesterOptOutFile)
+    Write-JsonFile $BackgroundFile $background
+    Remove-BackgroundTask $LegacyAttesterTaskName
+}
+
+function Set-BackgroundChoice([string]$Part, [bool]$On) {
+    # The user's own choice: the only way a part is switched on.
+    Import-LegacyAttesterTask
+    $background = Read-Background
+    $background[$Part] = $On
+    Write-JsonFile $BackgroundFile $background
+    if ($background.recovery -or $background.attester) { Register-BackgroundTask } else { Remove-BackgroundTask }
+}
+
+function Restore-BackgroundTask {
+    # Called by node Start: puts back a task the user chose and setup removed, or
+    # that belongs to an earlier install folder. Never switches anything on, and
+    # never fails the start; a problem is one launcher.log line.
     try {
-        if (Test-Path -LiteralPath $RecoveryOptOutFile) { return }
-        $task = Get-ScheduledTask -TaskPath $RecoveryTaskPath -TaskName $RecoveryTaskName -ErrorAction SilentlyContinue
-        # A task of an earlier install in another folder is replaced.
+        Import-LegacyAttesterTask
+        $background = Read-Background
+        if (-not $background.recovery -and -not $background.attester) { return }
+        $task = Get-BackgroundTask
         if ($task -and "$($task.Actions[0].Arguments)".Contains("`"$PSCommandPath`"")) { return }
-        Register-RecoveryTimer $true
-        Add-Content -LiteralPath $LauncherLog -Value "$(Get-Date -Format o) recovery task registered"
+        Register-BackgroundTask
+        Add-Content -LiteralPath $LauncherLog -Value "$(Get-Date -Format o) background check task registered"
     } catch {
-        try { Add-Content -LiteralPath $LauncherLog -Value "$(Get-Date -Format o) recovery task not registered: $($_.Exception.Message)" } catch { }
+        try { Add-Content -LiteralPath $LauncherLog -Value "$(Get-Date -Format o) background check task not registered: $($_.Exception.Message)" } catch { }
     }
 }
 
-function Remove-RecoveryTask {
-    $task = Get-ScheduledTask -TaskPath $RecoveryTaskPath -TaskName $RecoveryTaskName -ErrorAction SilentlyContinue
-    if ($task) { Unregister-ScheduledTask -TaskPath $RecoveryTaskPath -TaskName $RecoveryTaskName -Confirm:$false }
-}
-
-function Disable-Recovery {
-    [System.IO.File]::WriteAllText($RecoveryOptOutFile, "Automatic recovery was turned off. Remove this file or run -Action RecoveryTimer to turn it on.`r`n")
-    Remove-RecoveryTask
-    Show-Message 'Automatic recovery is off. The node keeps running; nothing starts it again if it stops.'
-}
-
-function Unregister-RecoveryTimer {
+function Stop-BackgroundCheck {
     # Setup and the uninstaller, before files change. The node counts as stopped
-    # first, so even a task that cannot be removed does nothing; then a pass
-    # that is under way is waited for.
+    # first, so even a task that cannot be removed does nothing; then a pass that
+    # is under way is waited for. The user's choices stay.
     try { Set-NodeWanted 'stopped' } catch { }
     [void](Enter-NodeLock $NodeLockWaitMs)
-    try { Remove-RecoveryTask } finally { Exit-NodeLock }
-    Show-Message 'The WRFCoin recovery task is removed.'
+    try {
+        if (Test-Path -LiteralPath $Root) { Import-LegacyAttesterTask }
+        Remove-BackgroundTask
+    } finally { Exit-NodeLock }
+    Show-Message 'The WRFCoin background check is removed.'
 }
 
 try {
     if ($InstallDir -and $Action -ne 'Stop') { Fail '-InstallDir is for -Action Stop only' }
     # Stopping reads no configuration, and must work on a damaged install so that it can be reinstalled.
-    if (($Action -notin 'Stop', 'StopAttester', 'StopRecoveryTimer') -and -not (Test-Path -LiteralPath $Config)) { Fail "missing $Config - reinstall the package" }
+    if (($Action -notin 'Stop', 'StopAttester', 'StopBackgroundCheck') -and -not (Test-Path -LiteralPath $Config)) { Fail "missing $Config - reinstall the package" }
     switch ($Action) {
         'Setup' { Initialize-UserState }
         'ServerKey' { Initialize-UserState; New-ServerKey }
-        'NewOracleKey' { Initialize-UserState; New-OracleKey; Enable-AttesterAutoStart }
+        'NewOracleKey' { Initialize-UserState; New-OracleKey }
         'StartAttester' { Initialize-UserState; Start-Attester }
         'StopAttester' { Stop-Attester }
-        'Start' { Initialize-UserState; Start-Node; Enable-AttesterAutoStart }
+        'Start' { Initialize-UserState; Start-Node }
         'Stop'  { Stop-Node }
         'Status' { Show-StatusPage }
         'ReceiptTimer' { Initialize-UserState; Register-ReceiptTimer }
@@ -1748,14 +1654,22 @@ try {
         'AddressTimer' { Initialize-UserState; Register-AddressTimer }
         'PublishAddress' { Initialize-UserState; Invoke-AddressPublish }
         'StopAddressTimer' { Unregister-AddressTimer }
-        'AttesterTimer' { Initialize-UserState; Register-AttesterTimer }
+        'AttesterTimer' { Initialize-UserState; Enable-AttesterAutoStart }
         'AttesterAutoStart' { Initialize-UserState; Invoke-AttesterAutoStart }
         'AttesterAutoStartOff' { Initialize-UserState; Disable-AttesterAutoStart }
-        'StopAttesterTimer' { Unregister-AttesterTimer }
-        'RecoveryTimer' { Initialize-UserState; Register-RecoveryTimer }
-        'Recover' { Initialize-UserState; Invoke-Recover }
-        'RecoveryOff' { Initialize-UserState; Disable-Recovery }
-        'StopRecoveryTimer' { Unregister-RecoveryTimer }
+        'StopAttesterTimer' { Stop-BackgroundCheck }
+        'RecoveryTimer' {
+            Initialize-UserState
+            Set-BackgroundChoice 'recovery' $true
+            Show-Message "Crash recovery is on: checked every $BackgroundIntervalMinutes minutes while you are signed in. Log: $RecoveryLog"
+        }
+        'BackgroundCheck' { Initialize-UserState; Invoke-BackgroundCheck }
+        'RecoveryOff' {
+            Initialize-UserState
+            Set-BackgroundChoice 'recovery' $false
+            Show-Message 'Crash recovery is off. The node keeps running; nothing starts it again if it crashes.'
+        }
+        'StopBackgroundCheck' { Stop-BackgroundCheck }
     }
 } catch {
     Fail "$($_.Exception.Message) ($($_.InvocationInfo.PositionMessage))"

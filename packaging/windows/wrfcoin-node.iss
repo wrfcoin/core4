@@ -93,6 +93,7 @@ Type: files; Name: "{app}\WRFCoin Node Status.url"
 
 [Tasks]
 Name: "startup"; Description: "Start the WRFCoin node when I sign in to Windows"; Flags: unchecked
+Name: "recovery"; Description: "Start the node again if it crashes (a background check every 5 minutes; also in the Start menu)"
 
 [Icons]
 Name: "{group}\WRFCoin Node"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Start"; WorkingDir: "{app}"; IconFilename: "{app}\launch_api.exe"; Comment: "Start the WRFCoin sync node (chain 888) and open its status page"
@@ -102,8 +103,8 @@ Name: "{group}\Start WRFCoin Attester"; Filename: "{#Launcher}"; Parameters: "{#
 Name: "{group}\Stop WRFCoin Attester"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action StopAttester"; WorkingDir: "{app}"; IconFilename: "{app}\oracle_attester.exe"; Comment: "Stop the oracle attester cleanly"
 Name: "{group}\Attester Auto-Start On"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action AttesterTimer"; WorkingDir: "{app}"; IconFilename: "{app}\oracle_attester.exe"; Comment: "Start the attester by itself once your oracle key is seated"
 Name: "{group}\Attester Auto-Start Off"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action AttesterAutoStartOff"; WorkingDir: "{app}"; IconFilename: "{app}\oracle_attester.exe"; Comment: "Never start the attester by itself"
-Name: "{group}\Automatic Recovery On"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action RecoveryTimer"; WorkingDir: "{app}"; IconFilename: "{app}\launch_api.exe"; Comment: "Start the node again after a crash and restart it when it is stuck"
-Name: "{group}\Automatic Recovery Off"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action RecoveryOff"; WorkingDir: "{app}"; IconFilename: "{app}\launch_api.exe"; Comment: "Never start or restart the node by itself"
+Name: "{group}\Crash Recovery On"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action RecoveryTimer"; WorkingDir: "{app}"; IconFilename: "{app}\launch_api.exe"; Comment: "Start the node again if it crashes (a background check every 5 minutes)"
+Name: "{group}\Crash Recovery Off"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action RecoveryOff"; WorkingDir: "{app}"; IconFilename: "{app}\launch_api.exe"; Comment: "Never start the node by itself"
 Name: "{group}\WRFCoin Node Status"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Status"; WorkingDir: "{app}"; IconFilename: "{app}\launch_api.exe"; Comment: "Open the node's status page in your browser"
 Name: "{group}\WRFCoin Node Data Folder"; Filename: "{localappdata}\WRFCoin"; Comment: "Chain data, identity key and logs"
 Name: "{group}\Uninstall WRFCoin Node"; Filename: "{uninstallexe}"
@@ -112,19 +113,20 @@ Name: "{userstartup}\WRFCoin Node"; Filename: "{#Launcher}"; Parameters: "{#Laun
 [Run]
 ; Create %LOCALAPPDATA%\WRFCoin, lock it to this user and create the operator token.
 Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Setup -Quiet"; Flags: runhidden waituntilterminated; StatusMsg: "Preparing the node data folder..."
+; The checkbox above, as shown to the user. A silent setup shows none, so it changes no choice.
+Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action RecoveryTimer -Quiet"; Flags: runhidden waituntilterminated; Tasks: recovery; Check: not WizardSilent
+Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action RecoveryOff -Quiet"; Flags: runhidden waituntilterminated; Tasks: not recovery; Check: not WizardSilent
 Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Start"; WorkingDir: "{app}"; Description: "Start the WRFCoin node now"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
-; Remove the recovery Scheduled Task first, and wait for a pass that is under way, so nothing starts the node again.
-Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action StopRecoveryTimer -Quiet"; Flags: runhidden waituntilterminated; RunOnceId: "StopRecoveryTimer"
+; Remove the background check first, and wait for a pass that is under way, so nothing starts the node again.
+Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action StopBackgroundCheck -Quiet"; Flags: runhidden waituntilterminated; RunOnceId: "StopBackgroundCheck"
 ; Stop a running node cleanly (Ctrl+C on its hidden console) before its files go.
 Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Stop -Quiet"; Flags: runhidden waituntilterminated; RunOnceId: "StopNode"
 ; Remove the receipt Scheduled Task if this user set one up (-Action ReceiptTimer).
 Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action StopReceiptTimer -Quiet"; Flags: runhidden waituntilterminated; RunOnceId: "StopReceiptTimer"
 ; Remove the address Scheduled Task if this user set one up (-Action AddressTimer).
 Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action StopAddressTimer -Quiet"; Flags: runhidden waituntilterminated; RunOnceId: "StopAddressTimer"
-; Remove the attester auto-start Scheduled Task if one was registered (-Action AttesterTimer).
-Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action StopAttesterTimer -Quiet"; Flags: runhidden waituntilterminated; RunOnceId: "StopAttesterTimer"
 
 [UninstallDelete]
 Type: files; Name: "{app}\WRFCoin Node Status.url"
@@ -179,12 +181,12 @@ begin
         RunPowerShell('-File "' + ExpandConstant('{tmp}\wrfcoin-node.ps1') + '" -Action Stop -Quiet -InstallDir "' + ExpandConstant('{app}') + '"');
         State := CheckRunning;
       end;
-  // Nothing runs now. Before any file changes, make sure nothing starts either: remove the automatic
-  // recovery task (the next node start sets it up again), which waits for a pass that is under way, and
+  // Nothing runs now. Before any file changes, make sure nothing starts either: remove the background
+  // check (the next node start sets it up again), which waits for a pass that is under way, and
   // look again, as that pass may have started the node.
   if State = 10 then
   begin
-    Log('Recovery task removal: ' + IntToStr(RunPowerShell('-File "' + ExpandConstant('{tmp}\wrfcoin-node.ps1') + '" -Action StopRecoveryTimer -Quiet')));
+    Log('Background check removal: ' + IntToStr(RunPowerShell('-File "' + ExpandConstant('{tmp}\wrfcoin-node.ps1') + '" -Action StopBackgroundCheck -Quiet')));
     State := CheckRunning;
     if State = 11 then
     begin

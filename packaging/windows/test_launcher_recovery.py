@@ -1,13 +1,14 @@
-"""Checks on wrfcoin-node.ps1's automatic recovery (the WRFCoin Recovery task).
+"""Checks on wrfcoin-node.ps1's background check, crash recovery and clean stop.
 
--Action RecoveryTimer registers a per-user Scheduled Task, \\WRFCoin\\WRFCoin Recovery,
-that runs -Action Recover every 5 minutes. One pass starts a node that crashed and
-restarts one that is stuck, but only a node the user started and did not stop, at most
-3 times in 24 hours, and never one that stopped or refuses blocks for a reason of its own.
+One per-user Scheduled Task, \\WRFCoin\\WRFCoin Background Check, exists only while the
+user has crash recovery or attester auto-start switched on. A pass starts a node that
+crashed, but only one the user started and did not stop, at most 3 times in 24 hours,
+and never one that stopped for a reason of its own. (A stuck node restarts its own
+download: see sync_progress.rs.)
 
 The source checks need no PowerShell. The behaviour checks run the launcher's own
-functions, with its own limits, under PowerShell with the clock, the node and its
-answers stubbed; they are skipped where PowerShell is missing (the Windows CI job runs
+functions, with its own limits, under PowerShell with the clock, the node and the task
+cmdlets stubbed; they are skipped where PowerShell is missing (the Windows CI job runs
 them). They register no task and touch no real node.
 """
 
@@ -35,64 +36,69 @@ def function_body(name: str) -> str:
     return LAUNCHER[start:end]
 
 
-RECOVERY = LAUNCHER[LAUNCHER.index("function Write-RecoveryLog"):LAUNCHER.index("function Register-RecoveryTimer")]
+RECOVERY = LAUNCHER[LAUNCHER.index("function Write-RecoveryLog"):LAUNCHER.index("function Read-Background")]
 
 
 class Source(unittest.TestCase):
     def test_actions_are_offered_and_dispatched(self) -> None:
-        self.assertIn("'RecoveryTimer', 'Recover', 'RecoveryOff', 'StopRecoveryTimer', ", LAUNCHER)
-        self.assertIn("'RecoveryTimer' { Initialize-UserState; Register-RecoveryTimer }", LAUNCHER)
-        self.assertIn("'Recover' { Initialize-UserState; Invoke-Recover }", LAUNCHER)
-        self.assertIn("'RecoveryOff' { Initialize-UserState; Disable-Recovery }", LAUNCHER)
-        self.assertIn("'StopRecoveryTimer' { Unregister-RecoveryTimer }", LAUNCHER)
+        self.assertIn("'RecoveryTimer', 'BackgroundCheck', 'RecoveryOff', 'StopBackgroundCheck', ", LAUNCHER)
+        self.assertIn("'BackgroundCheck' { Initialize-UserState; Invoke-BackgroundCheck }", LAUNCHER)
+        self.assertIn("'StopBackgroundCheck' { Stop-BackgroundCheck }", LAUNCHER)
+        self.assertIn("Set-BackgroundChoice 'recovery' $true", LAUNCHER)
+        self.assertIn("Set-BackgroundChoice 'recovery' $false", LAUNCHER)
 
-    def test_task_is_per_user_limited_and_quiet(self) -> None:
-        body = function_body("Register-RecoveryTimer")
+    def test_there_is_one_background_task_and_it_is_per_user(self) -> None:
+        body = function_body("Register-BackgroundTask")
         self.assertIn("-LogonType Interactive -RunLevel Limited", body)
-        self.assertIn("-RepetitionInterval (New-TimeSpan -Minutes $RecoveryIntervalMinutes)", body)
         self.assertIn("-MultipleInstances IgnoreNew", body)
-        self.assertIn("-Action Recover -Quiet", body)
-        self.assertIn("-WindowStyle Hidden", body)
-        self.assertIn("$RecoveryIntervalMinutes = 5", LAUNCHER)
-        # Only an explicit "on" clears the opt-out, and node Start respects it.
-        self.assertIn("if (-not $Automatic -and (Test-Path -LiteralPath $RecoveryOptOutFile))", body)
-        self.assertIn("if (Test-Path -LiteralPath $RecoveryOptOutFile) { return }", function_body("Enable-Recovery"))
+        self.assertIn("-Action BackgroundCheck -Quiet", body)
+        self.assertIn("$BackgroundIntervalMinutes = 5", LAUNCHER)
+        # The bonded node's receipt and address tasks are the only others.
+        self.assertEqual(LAUNCHER.count("Register-ScheduledTask -TaskPath"), 3)
 
     def test_stop_marks_the_node_stopped_before_anything_else(self) -> None:
         body = function_body("Stop-Node")
         self.assertLess(body.index("Set-NodeWanted 'stopped'"), body.index("Enter-NodeLock"))
         self.assertLess(body.index("Enter-NodeLock"), body.index("Get-NodeProcess"))
 
-    def test_recovery_never_kills_or_touches_user_data(self) -> None:
-        for word in ("Stop-Process", "taskkill", ".Kill(", "Remove-Item", "$DataDir", "$TokenFile", "KeyFile", "$ReachableConfig"):
+    def test_recovery_never_stops_the_node_or_touches_user_data(self) -> None:
+        for word in ("Stop-", "taskkill", ".Kill(", "SendCtrlC", "$DataDir", "$TokenFile", "KeyFile", "$ReachableConfig"):
             self.assertNotIn(word, RECOVERY)
-        self.assertIn("Stop-Node $false", RECOVERY)
+
+    def test_the_token_goes_only_into_a_header(self) -> None:
+        body = function_body("Request-NodeStop")
+        self.assertEqual(body.count("$TokenFile"), 1)
+        self.assertIn("$request.Headers.Add('Authorization', \"Bearer $([System.IO.File]::ReadAllText($TokenFile)", body)
+        for word in ("Add-Content", "Write-", "Start-Process", "Show-Message"):
+            self.assertNotIn(word, body)
 
     def test_setup_removes_the_task_before_it_replaces_files(self) -> None:
         body = INSTALLER[INSTALLER.index("function PrepareToInstall"):INSTALLER.index("procedure CurUninstallStepChanged")]
-        removal = body.index("-Action StopRecoveryTimer -Quiet")
-        # Only once nothing runs, and what runs is checked again afterwards.
+        removal = body.index("-Action StopBackgroundCheck -Quiet")
         self.assertLess(body.index("if State = 10 then"), removal)
         self.assertIn("State := CheckRunning;", body[removal:])
         self.assertLess(removal, body.index("Result := 'WRFCoin is still running"))
         # The copy setup carries has no chain-888.conf beside it.
-        self.assertIn("'Stop', 'StopAttester', 'StopRecoveryTimer') -and", LAUNCHER)
+        self.assertIn("'Stop', 'StopAttester', 'StopBackgroundCheck') -and", LAUNCHER)
 
     def test_uninstall_removes_the_task_before_it_stops_the_node(self) -> None:
         section = INSTALLER[INSTALLER.index("[UninstallRun]"):INSTALLER.index("[UninstallDelete]")]
-        self.assertLess(section.index('RunOnceId: "StopRecoveryTimer"'), section.index('RunOnceId: "StopNode"'))
-        body = function_body("Unregister-RecoveryTimer")
+        self.assertLess(section.index('RunOnceId: "StopBackgroundCheck"'), section.index('RunOnceId: "StopNode"'))
+        body = function_body("Stop-BackgroundCheck")
         self.assertLess(body.index("Set-NodeWanted 'stopped'"), body.index("Enter-NodeLock"))
-        self.assertLess(body.index("Enter-NodeLock"), body.index("Remove-RecoveryTask"))
+        self.assertLess(body.index("Enter-NodeLock"), body.index("Remove-BackgroundTask"))
 
-    def test_start_menu_offers_on_and_off(self) -> None:
-        self.assertRegex(INSTALLER, r'Name: "\{group\}\\Automatic Recovery On";[^\n]*-Action RecoveryTimer"')
-        self.assertRegex(INSTALLER, r'Name: "\{group\}\\Automatic Recovery Off";[^\n]*-Action RecoveryOff"')
+    def test_only_a_shown_checkbox_or_the_start_menu_decides(self) -> None:
+        self.assertRegex(INSTALLER, r'Name: "recovery"; Description: "Start the node again if it crashes \(a background check every 5 minutes')
+        self.assertRegex(INSTALLER, r"-Action RecoveryTimer -Quiet\"[^\n]*Tasks: recovery; Check: not WizardSilent")
+        self.assertRegex(INSTALLER, r"-Action RecoveryOff -Quiet\"[^\n]*Tasks: not recovery; Check: not WizardSilent")
+        self.assertRegex(INSTALLER, r'Name: "\{group\}\\Crash Recovery On";[^\n]*-Action RecoveryTimer"')
+        self.assertRegex(INSTALLER, r'Name: "\{group\}\\Crash Recovery Off";[^\n]*-Action RecoveryOff"')
 
     def test_windows_smoke_exercises_a_real_crash(self) -> None:
-        self.assertIn("-TaskName 'WRFCoin Recovery'", WORKFLOW)
-        self.assertIn("-Action Recover -Quiet", WORKFLOW)
-        self.assertIn("'Automatic Recovery Off.lnk'", WORKFLOW)
+        self.assertIn("-TaskName 'WRFCoin Background Check'", WORKFLOW)
+        self.assertIn("-Action BackgroundCheck -Quiet", WORKFLOW)
+        self.assertIn("'Crash Recovery Off.lnk'", WORKFLOW)
 
 
 HARNESS = r"""
@@ -112,7 +118,7 @@ $LogFile = Join-Path $LogDir 'node.log'
 # The launcher's own limits, file names and Ctrl+C helper, not copies of them.
 foreach ($a in $ast.EndBlock.Statements) {
     if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-        $a.Left.Extent.Text -match '^\$(Recovery|NodeWanted|NodeExit|NodeLock|script:NodeLock|script:FailThrows|ConsoleCtrl)') {
+        $a.Left.Extent.Text -match '^\$(Recovery|SyncRecovery|Background|Legacy|NodeWanted|NodeExit|NodeLock|script:NodeLock|script:FailThrows)') {
         . ([scriptblock]::Create($a.Extent.Text))
     }
 }
@@ -126,34 +132,37 @@ $ServerKeyFile = Join-Path $Root 'server.key'
 $OraclePublicFile = Join-Path $Root 'oracle-public.txt'
 $ReachableKeys = @('WRFCOIN_API_PORT', 'WRFCOIN_P2P_PORT'); $PortKeys = $ReachableKeys
 $StopWaitSeconds = 2
+$AttesterOptOutFile = Join-Path $Root 'attester-autostart.off'
 [System.IO.File]::WriteAllText($TokenFile, 'test-operator-token')
 $results = [ordered]@{}
-# The Ctrl+C check gives up this process's console, so errors go to a file.
+# Kept apart from the output, which a native command may also use.
 trap { [System.IO.File]::WriteAllText("$OutFile.error", "$_ $($_.InvocationInfo.PositionMessage)"); exit 1 }
 
-# ---- the real pieces first: HTTP, the command line, start and stop ----
+# ---- the real pieces first: the stop request, the command line, start and stop ----
+$NodeConfig = $Config
 $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
 $listener.Start()
 $port = $listener.LocalEndpoint.Port
+[System.IO.File]::WriteAllText($ReachableConfig, "WRFCOIN_API_PORT=$port`r`nWRFCOIN_P2P_PORT=$(if ($port -eq 9010) { 9011 } else { 9010 })`r`n")
 $server = [powershell]::Create().AddScript({
     param($l)
-    foreach ($status in '503 Service Unavailable', '200 OK') {
+    foreach ($status in '202 Accepted', '403 Forbidden') {
         $c = $l.AcceptTcpClient(); $s = $c.GetStream()
-        $buf = New-Object byte[] 4096; $null = $s.Read($buf, 0, 4096)
-        $body = '{"status":"' + $status.Substring(0, 3) + '"}'
-        $bytes = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $status`r`nContent-Type: application/json`r`nContent-Length: $($body.Length)`r`nConnection: close`r`n`r`n$body")
+        $buf = New-Object byte[] 4096; $n = $s.Read($buf, 0, 4096)
+        [Text.Encoding]::ASCII.GetString($buf, 0, $n)
+        $bytes = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $status`r`nContent-Length: 2`r`nConnection: close`r`n`r`n{}")
         $s.Write($bytes, 0, $bytes.Length); $s.Flush(); $c.Close()
     }
 }).AddArgument($listener)
 $async = $server.BeginInvoke()
-$first = Read-NodeJson "http://127.0.0.1:$port/readyz"
-$second = Read-NodeJson "http://127.0.0.1:$port/readyz"
-$null = $server.EndInvoke($async); $listener.Stop()
-$none = Read-NodeJson "http://127.0.0.1:$port/readyz"
-$results['http'] = @((Get-JsonField $first 'status'), (Get-JsonField $second 'status'), ($null -eq $none))
+# This process holds the port, so it plays the node; any other id does not.
+$answers = @((Request-NodeStop ($PID + 1)), (Request-NodeStop $PID), (Request-NodeStop $PID))
+$results['requests'] = @($server.EndInvoke($async)); $listener.Stop()
+$results['stop answers'] = $answers + @((Request-NodeStop $PID))
+Remove-Item -LiteralPath $ReachableConfig
 
 $script:Registered = 0
-function Enable-Recovery { $script:Registered++ }
+function Restore-BackgroundTask { $script:Registered++ }
 function Test-OracleKey { $false }
 function Get-AttesterProcess { @() }
 $script:Up = 0; $script:HealthCalls = 0
@@ -174,107 +183,67 @@ function Start-Fake([string]$Code) {
 }
 $results['exit codes'] = @((Start-Fake '-1073740791'), (Start-Fake '70'), (Start-Fake '0'))
 $results['node log'] = [System.IO.File]::ReadAllText($LogFile).Trim()
-$results['after start'] = @([System.IO.File]::ReadAllText($NodeWantedFile), $script:Registered, ($null -eq $script:NodeLock), ($env:WRFCOIN_AUTO_RESTART_STATUS_FILE -eq $RecoveryStateFile))
+$results['after start'] = @([System.IO.File]::ReadAllText($NodeWantedFile), $script:Registered, ($null -eq $script:NodeLock), ($env:WRFCOIN_LAUNCHER_STATE_DIR -eq $Root))
+# Stop asks the API first and needs no Ctrl+C when it is taken.
+$script:Asked = 0; $script:Up = 1; $node = [pscustomobject]@{ Id = 4242 }
+function Get-NodeProcess { if ($script:Up -gt 0) { @($node) } else { @() } }
+function Stop-Attester([bool]$Report = $true) { }
+function Request-NodeStop([int]$NodeId) { $script:Asked = $NodeId; $script:Up = 0; return $true }
 Stop-Node | Out-Null
-$results['after stop'] = @([System.IO.File]::ReadAllText($NodeWantedFile), ($null -eq $script:NodeLock))
+$results['after stop'] = @([System.IO.File]::ReadAllText($NodeWantedFile), ($null -eq $script:NodeLock), $script:Asked, ($null -eq ('WrfcoinConsoleCtrl' -as [type])))
+# Not taken: Ctrl+C on the node's console is the fallback.
+Add-Type -TypeDefinition 'public static class WrfcoinConsoleCtrl { public static uint Sent; public static int SendCtrlC(uint pid) { Sent = pid; return 0; } }'
+function Request-NodeStop([int]$NodeId) { return $false }
+$script:Up = 1; $script:FailThrows = $true; try { Stop-Node | Out-Null } catch { }; $script:FailThrows = $false; Exit-NodeLock; $script:Up = 0
+$results['fallback'] = [WrfcoinConsoleCtrl]::Sent
 Remove-Item -LiteralPath $NodeExitFile; $script:HealthCalls = 0
 Start-Node $false | Out-Null
 Start-Sleep -Milliseconds 500
 $results['recovery start after a stop'] = (Test-Path -LiteralPath $NodeExitFile)
 
-# A process that sent Ctrl+C must still start children that obey Ctrl+C.
-Add-Type -TypeDefinition $ConsoleCtrl
-$obeyed = @()
-foreach ($i in 1, 2) {
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = Join-Path $env:SystemRoot 'System32\ping.exe'
-    $psi.Arguments = '-n 60 127.0.0.1'
-    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
-    $child = [System.Diagnostics.Process]::Start($psi)
-    Start-Sleep -Seconds 1
-    $null = [WrfcoinConsoleCtrl]::SendCtrlC([uint32]$child.Id)
-    $obeyed += $child.WaitForExit(5000)
-    if (-not $child.HasExited) { $child.Kill() }
-}
-$results['ctrl c'] = $obeyed
-
 # ---- one pass at a time against a stubbed clock and node ----
-$script:Now = 1800000000
-$script:Starts = 0; $script:Stops = 0; $script:AttUp = $false; $script:AttStarts = 0
-$script:StopWorks = $true; $script:UserStops = $false; $script:Answers = $true
+$script:Now = 1800000000; $script:Starts = 0; $script:UserStops = $false
 function Get-UnixNow { $script:Now }
-function Get-AttesterProcess { if ($script:AttUp) { @(1) } else { @() } }
-function Start-Attester { $script:AttUp = $true; $script:AttStarts++ }
 function Start-Node([bool]$ByUser = $true) {
     if ($ByUser) { Set-NodeWanted 'running'; Reset-Recovery } elseif (-not (Test-NodeWanted)) { return }
     if (Test-Path -LiteralPath $NodeExitFile) { Remove-Item -LiteralPath $NodeExitFile }
     $script:Up = 1; $script:Starts++
-}
-function Stop-Node([bool]$ByUser = $true) {
-    $script:Stops++; $script:AttUp = $false
     if ($script:UserStops) { Set-NodeWanted 'stopped' }
-    if (-not $script:StopWorks) { Fail 'the node is still shutting down after 120 s' }
-    $script:Up = 0
 }
-function Read-NodeJson([string]$Url) {
-    if (-not $script:Answers) { return $null }
-    if ($Url -like '*/readyz') { return $script:Ready }
-    return $script:Sync
-}
-function Healthy {
-    $script:Ready = ConvertFrom-Json '{"checks":{"state_divergence":{"status":"ok"},"block_sync":{"sync_state":"downloading"}}}'
-    $script:Sync = ConvertFrom-Json '{"chain_height":66203,"peer_count":3,"p2p_sync":{"state":"downloading","target_height":66900},"progress":{"no_progress_secs":1800,"import_refused":null,"auto_restart":null}}'
-}
-function Fresh([bool]$Running) {
+function Fresh {
     # A node the user started, with a clean history and log.
-    foreach ($f in $RecoveryStateFile, $NodeExitFile, $RecoveryLog, $LogFile, $RecoveryOptOutFile) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f } }
-    Healthy; Start-Node | Out-Null
-    $script:Up = [int]$Running; $script:Starts = 0; $script:Stops = 0; $script:AttUp = $false; $script:AttStarts = 0
-    $script:StopWorks = $true; $script:UserStops = $false; $script:Answers = $true
+    foreach ($f in $RecoveryStateFile, $NodeExitFile, $RecoveryLog, $LogFile, $SyncRecoveryFile) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f } }
+    $script:UserStops = $false
+    Start-Node | Out-Null
+    $script:Starts = 0
 }
 function Crash([string]$Code = '-1073740791') { $script:Up = 0; [System.IO.File]::WriteAllText($NodeExitFile, "$Code`r`n") }
 function Pass([string]$Name) {
     Invoke-Recover
     $lines = @(Get-Content -LiteralPath $RecoveryLog)
-    $results[$Name] = [ordered]@{ log = ($lines | ForEach-Object { $_ -replace '^\S+ ', '' }); starts = $script:Starts; stops = $script:Stops
-        up = $script:Up; att = $script:AttStarts; locked = ($null -ne $script:NodeLock) }
+    $results[$Name] = [ordered]@{ log = ($lines | ForEach-Object { $_ -replace '^\S+ ', '' }); starts = $script:Starts; up = $script:Up; locked = ($null -ne $script:NodeLock) }
 }
 
-Fresh $false; Crash; Pass 'crash'
-foreach ($c in '0', '1', '70', '71', '101', '-1', '-1073741510') { Fresh $false; Crash $c; Pass "exit $c" }
-Fresh $false; Pass 'exit not recorded'
-Fresh $false; Crash; Set-NodeWanted 'stopped'; Pass 'crash after a user stop'
-Fresh $false; Crash; Remove-Item -LiteralPath $NodeWantedFile; Pass 'never started'
-Fresh $false; Crash; [System.IO.File]::WriteAllText($RecoveryOptOutFile, 'off'); Pass 'opted out'
+Fresh; Crash; Pass 'crash'
+foreach ($c in '0', '1', '70', '71', '101', '-1', '-1073741510') { Fresh; Crash $c; Pass "exit $c" }
+Fresh; $script:Up = 0; Pass 'exit not recorded'
+Fresh; Crash; Set-NodeWanted 'stopped'; Pass 'crash after a user stop'
+Fresh; Crash; Remove-Item -LiteralPath $NodeWantedFile; Pass 'never started'
+Fresh; Pass 'running'
+Fresh; Crash; $script:UserStops = $true; Pass 'user stops during the start'
 foreach ($line in 'REFUSING TO START: x', 'P2P sync VALIDATION HALT at height 5', 'P2P checkpoint persistence failed source=x', 'redb storage error: x', 'EXIT_UPGRADE_REQUIRED: x') {
-    Fresh $false; Crash; [System.IO.File]::WriteAllText($LogFile, "ok`r`n$line`r`nthread panicked`r`n"); Pass "crash after log: $line"
+    Fresh; Crash; [System.IO.File]::WriteAllText($LogFile, "ok`r`n$line`r`nthread panicked`r`n"); Pass "crash after log: $line"
 }
-Fresh $true; $script:Sync.p2p_sync.state = 'validation_halted'; Pass 'halt seen'; Crash; Pass 'crash after a halt'
+Fresh; Crash; [System.IO.File]::WriteAllText($SyncRecoveryFile, '{"resets":[],"gave_up":false,"hold":"validation_halt"}'); Pass 'crash after a halt'
+Fresh; Crash; [System.IO.File]::WriteAllText($SyncRecoveryFile, '{"resets":[],"gave_up":false,"hold":null}'); Pass 'crash without a halt'
+Fresh; Crash; [System.IO.File]::WriteAllText($SyncRecoveryFile, 'not json'); Pass 'crash, hold unreadable'
 
-Fresh $true; Pass 'stuck'
-Fresh $true; $script:AttUp = $true; Pass 'stuck with attester'
-Fresh $true; $script:Sync.progress.no_progress_secs = 1799; Pass 'slow'
-Fresh $true; $script:Sync.peer_count = 0; Pass 'no peers'
-Fresh $true; $script:Sync.p2p_sync.target_height = 66203; Pass 'at the tip'
-Fresh $true; $script:Answers = $false; Pass 'api silent'
-Fresh $true; $script:Ready.checks.state_divergence.status = 'diverged'; Pass 'diverged'
-Fresh $true; $script:Ready.checks.block_sync.sync_state = 'validation_halted'; Pass 'validation halt'
-Fresh $true; $script:Ready.checks.block_sync.sync_state = 'stalled'; Pass 'missing genesis parent'
-Fresh $true; $script:Sync.progress.import_refused = 'local_failure'; Pass 'refuses the block'
-Fresh $true; [System.IO.File]::WriteAllText($LogFile, "Reorg aborted: failed to load checkpoint: x`r`n"); Pass 'storage error in the log'
-Fresh $true; $script:Sync = ConvertFrom-Json '{"chain_height":66203,"peer_count":3,"p2p_sync":{"state":"downloading","target_height":66900}}'; Pass 'older node'
-Fresh $true; $script:Ready = ConvertFrom-Json '{"status":"not_ready"}'; Pass 'readyz without checks'
-
-Fresh $true; $script:UserStops = $true; Pass 'user stops during the restart'
-Fresh $true; $script:StopWorks = $false; Pass 'slow stop'; Pass 'slow stop, next pass'
-$script:Up = 0; [System.IO.File]::WriteAllText($NodeExitFile, '0'); $script:Now += 300; Pass 'slow stop, gone'
-
-Fresh $true
+Fresh; Crash
 $other = [powershell]::Create().AddScript({ param($n) $m = New-Object System.Threading.Mutex($true, $n); Start-Sleep -Seconds 4; $m.ReleaseMutex() }).AddArgument($NodeLockName)
 $async = $other.BeginInvoke(); Start-Sleep -Seconds 2; Pass 'another start or stop'; $null = $other.EndInvoke($async)
 
 # Limits, on the launcher's own numbers, across passes that keep nothing in memory.
-Fresh $false; Crash; Pass 'limit: 1st'
+Fresh; Crash; Pass 'limit: 1st'
 $script:Now += 1799; Crash; Pass 'limit: too soon'
 $script:Now += 1; Pass 'limit: 2nd'
 $script:Now += 7199; Crash; Pass 'limit: too soon for the 3rd'
@@ -283,14 +252,38 @@ $script:Now += 20000; Crash; Pass 'limit: 4th'
 $script:Now += 864000; Pass 'limit: ten days on'
 $results['state'] = [System.IO.File]::ReadAllText($RecoveryStateFile)
 Start-Node | Out-Null; Crash; Pass 'limit: after a user start'
-Fresh $false; Crash; Pass 'window: 1st'; $script:Now += 90000; Crash; Pass 'window: next day'
+Fresh; Crash; Pass 'window: 1st'; $script:Now += 90000; Crash; Pass 'window: next day'
 $results['window state'] = [System.IO.File]::ReadAllText($RecoveryStateFile)
 # Something else holds the file for a moment: the pass waits and still counts.
-Fresh $false; Crash; [System.IO.File]::WriteAllText("$RecoveryStateFile.tmp", '{}')
+Fresh; Crash; [System.IO.File]::WriteAllText("$RecoveryStateFile.tmp", '{}')
 $hold = [powershell]::Create().AddScript({ param($p) $h = [System.IO.File]::Open($p, 'Open', 'Read', 'None'); Start-Sleep -Milliseconds 900; $h.Close() }).AddArgument("$RecoveryStateFile.tmp")
 $async = $hold.BeginInvoke(); Start-Sleep -Milliseconds 400; Pass 'file held'; $null = $hold.EndInvoke($async)
 $results['held state'] = [System.IO.File]::ReadAllText($RecoveryStateFile)
-foreach ($bad in '{"restarts":[', '{}', '') { Fresh $false; Crash; [System.IO.File]::WriteAllText($RecoveryStateFile, $bad); Pass "bad state $bad" }
+foreach ($bad in '{"restarts":[', '{}', '') { Fresh; Crash; [System.IO.File]::WriteAllText($RecoveryStateFile, $bad); Pass "bad state $bad" }
+
+# ---- the task: only by the user's choice, one for both jobs ----
+. ([scriptblock]::Create(($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Restore-BackgroundTask' }, $false))[0].Extent.Text))
+$script:Tasks = @{}; $script:Ran = @()
+function Get-ScheduledTask($TaskPath, $TaskName, $ErrorAction) { if ($script:Tasks.Contains($TaskName)) { return [pscustomobject]@{ Actions = @([pscustomobject]@{ Arguments = $script:Tasks[$TaskName] }) } } }
+function Unregister-ScheduledTask($TaskPath, $TaskName, [switch]$Confirm) { $script:Tasks.Remove($TaskName) }
+function Register-BackgroundTask { $script:Tasks[$BackgroundTaskName] = "-File `"$PSCommandPath`"" }
+function Invoke-Recover { $script:Ran += 'recovery' }
+function Invoke-AttesterAutoStart { $script:Ran += 'attester' }
+function Task([string]$Name) {
+    $script:Ran = @(); Invoke-BackgroundCheck; $b = Read-Background
+    $results["task: $Name"] = [ordered]@{ tasks = (@($script:Tasks.Keys | Sort-Object) -join ','); ran = ($script:Ran -join ','); last = $b.last_check_unix }
+}
+Restore-BackgroundTask; Task 'nothing chosen'
+Set-BackgroundChoice 'recovery' $true; Task 'recovery on'
+Set-BackgroundChoice 'attester' $true; Task 'both on'
+Stop-BackgroundCheck | Out-Null; Task 'removed by setup'
+Restore-BackgroundTask; Task 'back at the next start'
+Set-BackgroundChoice 'recovery' $false; Task 'recovery off'
+Set-BackgroundChoice 'attester' $false; Task 'both off'
+Restore-BackgroundTask; Task 'both off, next start'
+$script:Tasks[$LegacyAttesterTaskName] = 'old'; Restore-BackgroundTask; Task 'from preview 12'
+Set-BackgroundChoice 'attester' $false; [System.IO.File]::WriteAllText($AttesterOptOutFile, 'off')
+$script:Tasks[$LegacyAttesterTaskName] = 'old'; Restore-BackgroundTask; Task 'from preview 12, opted out'
 
 [System.IO.File]::WriteAllText($OutFile, (ConvertTo-Json -InputObject $results -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
 """
@@ -349,25 +342,46 @@ class Behaviour(unittest.TestCase):
     def assert_untouched(self, name: str, pattern: str) -> None:
         with self.subTest(name):
             step = self.r[name]
-            self.assertEqual((step["starts"], step["stops"]), (0, 0), step)
+            self.assertEqual(step["starts"], 0, step)
             self.assertRegex(self.log(name)[-1], pattern)
             self.assertFalse(step["locked"])
 
     # a. only a node the user wants
     def test_start_and_stop_record_what_the_user_wants(self) -> None:
         self.assertEqual(self.r["after start"], ["running", 3, True, True])
-        self.assertEqual(self.r["after stop"], ["stopped", True])
+        self.assertEqual(self.r["after stop"][:2], ["stopped", True])
         self.assertFalse(self.r["recovery start after a stop"], "a recovery start ran after the user's stop")
 
-    def test_a_stopped_or_opted_out_node_stays_stopped(self) -> None:
+    def test_a_stopped_node_stays_stopped(self) -> None:
         self.assert_untouched("crash after a user stop", "you stopped the node")
         self.assert_untouched("never started", "nothing to do")
-        self.assert_untouched("opted out", r"off \(recovery\.off\)")
+        self.assert_untouched("running", "the node is running")
 
-    def test_a_stop_during_a_restart_wins(self) -> None:
-        step = self.r["user stops during the restart"]
-        self.assertEqual((step["stops"], step["starts"], step["up"]), (1, 0, 0))
-        self.assertEqual(self.log("user stops during the restart")[-1], "not started again: you stopped the node")
+    def test_a_stop_during_a_start_wins(self) -> None:
+        self.assertEqual(self.log("user stops during the start")[-1], "you stopped the node in the meantime")
+
+    def test_stop_asks_the_api_of_our_own_node_first(self) -> None:
+        # Another process on the port: not asked. 202: taken. 403 and no answer: not taken.
+        self.assertEqual(self.r["stop answers"], [False, True, False, False])
+        self.assertEqual(len(self.r["requests"]), 2)
+        request = self.r["requests"][0]
+        self.assertTrue(request.startswith("POST /node/shutdown HTTP/1.1"))
+        self.assertIn("Authorization: Bearer test-operator-token", request)
+        # Taken: no Ctrl+C helper is even compiled. Not taken: Ctrl+C.
+        self.assertEqual(self.r["after stop"][2:], [4242, True])
+        self.assertEqual(self.r["fallback"], 4242)
+
+    def test_the_task_exists_only_by_choice_and_does_only_what_was_chosen(self) -> None:
+        one = "WRFCoin Background Check"
+        expected = {"nothing chosen": ("", ""), "recovery on": (one, "recovery"), "both on": (one, "recovery,attester"),
+                    "removed by setup": ("", "recovery,attester"), "back at the next start": (one, "recovery,attester"),
+                    "recovery off": (one, "attester"), "both off": ("", ""), "both off, next start": ("", ""),
+                    "from preview 12": (one, "attester"), "from preview 12, opted out": ("", "")}
+        for name, want in expected.items():
+            with self.subTest(name):
+                step = self.r[f"task: {name}"]
+                self.assertEqual((step["tasks"], step["ran"]), want)
+        self.assertGreater(self.r["task: recovery on"]["last"], 0, "the page shows when it last ran")
 
     def test_a_pass_never_overlaps_a_start_or_stop(self) -> None:
         self.assert_untouched("another start or stop", "is under way")
@@ -379,20 +393,9 @@ class Behaviour(unittest.TestCase):
 
     def test_a_crash_is_started_again(self) -> None:
         step = self.r["crash"]
-        self.assertEqual((step["starts"], step["stops"], step["up"]), (1, 0, 1))
-        self.assertEqual(self.log("crash"), ["restarting (1 of 3 in 24 hours): the node crashed (exit 0xC0000409)", "node started again"])
-
-    def test_a_stuck_node_is_stopped_cleanly_and_started(self) -> None:
-        step = self.r["stuck"]
-        self.assertEqual((step["starts"], step["stops"], step["up"], step["att"]), (1, 1, 1, 0))
-        self.assertIn("stuck at block 66203 for 30 minutes with 3 peer(s) and target 66900", self.log("stuck")[0])
-        self.assertEqual(self.r["stuck with attester"]["att"], 1, "the attester went down with the node and must come back")
-
-    def test_slow_offline_or_current_is_not_stuck(self) -> None:
-        self.assert_untouched("slow", "catching up")
-        self.assert_untouched("no peers", "no peers")
-        self.assert_untouched("at the tip", "up to date")
-        self.assert_untouched("api silent", "does not answer")
+        self.assertEqual((step["starts"], step["up"]), (1, 1))
+        self.assertEqual(self.log("crash"), ["starting the node again (1 of 3 in 24 hours): the node crashed (exit 0xC0000409)", "node started again"])
+        self.assertEqual(self.r["crash without a halt"]["starts"], 1)
 
     # c. never
     def test_a_deliberate_exit_is_left_alone(self) -> None:
@@ -406,32 +409,18 @@ class Behaviour(unittest.TestCase):
         self.assertEqual(len(names), 5)
         for name in names:
             self.assert_untouched(name, "^left stopped: exit 0xC0000409, and logs")
-        self.assert_untouched("crash after a halt", "before that: it stopped on a block that fails its checks")
-
-    def test_a_node_that_stands_still_on_purpose_is_left_alone(self) -> None:
-        self.assert_untouched("diverged", "state divergence")
-        self.assert_untouched("validation halt", "validation halt")
-        self.assert_untouched("halt seen", "validation halt")
-        self.assert_untouched("missing genesis parent", "missing genesis parent")
-        self.assert_untouched("refuses the block", r"refuses the next block \(local_failure\)")
-        self.assert_untouched("storage error in the log", "Reorg aborted: failed to load")
-
-    def test_a_missing_fact_means_no_restart(self) -> None:
-        self.assert_untouched("older node", "does not report everything")
-        self.assert_untouched("readyz without checks", "does not report everything")
-
-    def test_readyz_is_read_when_it_answers_503(self) -> None:
-        self.assertEqual(self.r["http"], ["503", "200", True])
+        self.assert_untouched("crash after a halt", "before that the node had halted: validation_halt")
+        self.assert_untouched("crash, hold unreadable", "sync-recovery.json cannot be read")
 
     # d. bounded, and a clean stop only
     def test_at_most_three_restarts_with_backoff_then_it_stops_trying(self) -> None:
         starts = {n: self.r[f"limit: {n}"]["starts"] for n in ("1st", "too soon", "2nd", "too soon for the 3rd", "3rd", "4th", "ten days on")}
         self.assertEqual(starts, {"1st": 1, "too soon": 1, "2nd": 2, "too soon for the 3rd": 2, "3rd": 3, "4th": 3, "ten days on": 3})
-        self.assertRegex(self.log("limit: too soon")[-1], r"^the node crashed; waiting until .* before restart 2 of 3$")
-        self.assertRegex(self.log("limit: 4th")[-1], "stopped trying: 3 automatic restarts within 24 hours did not help")
+        self.assertRegex(self.log("limit: too soon")[-1], r"^the node crashed; waiting until .* before start 2 of 3$")
+        self.assertRegex(self.log("limit: 4th")[-1], "stopped trying: 3 starts within 24 hours did not help")
         state = json.loads(self.r["state"])
         self.assertTrue(state["gave_up"])
-        self.assertEqual((len(state["restarts"]), state["last_reason"]), (3, "crash"))
+        self.assertEqual(len(state["restarts"]), 3)
         # Only the user's own start resets it (starts: 3 + theirs + 1).
         self.assertEqual(self.r["limit: after a user start"]["starts"], 5)
 
@@ -447,19 +436,10 @@ class Behaviour(unittest.TestCase):
         for bad in ('{"restarts":[', "{}", ""):
             self.assert_untouched(f"bad state {bad}", "recovery.json cannot be read")
 
-    def test_a_slow_stop_is_never_forced_and_is_finished_later(self) -> None:
-        self.assertEqual((self.r["slow stop"]["stops"], self.r["slow stop"]["starts"]), (1, 0))
-        self.assertEqual((self.r["slow stop, next pass"]["stops"], self.r["slow stop, next pass"]["starts"]), (1, 0))
-        self.assertEqual(self.log("slow stop, next pass")[-1], "waiting for the node to finish shutting down")
-        self.assertEqual((self.r["slow stop, gone"]["stops"], self.r["slow stop, gone"]["starts"]), (1, 1))
-
-    def test_a_node_started_after_a_ctrl_c_can_itself_be_stopped(self) -> None:
-        self.assertEqual(self.r["ctrl c"], [True, True])
-
     # e. one line per decision, nothing secret
     def test_each_decision_is_one_line_and_repeats_are_not_rewritten(self) -> None:
         for name, step in self.r.items():
-            if isinstance(step, dict):
+            if isinstance(step, dict) and "log" in step:
                 with self.subTest(name):
                     self.assertGreaterEqual(len(self.log(name)), 1)
                     self.assertNotIn("test-operator-token", "\n".join(self.log(name)))
