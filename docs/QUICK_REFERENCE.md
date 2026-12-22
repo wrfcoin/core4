@@ -23,7 +23,7 @@ npm run start:backend    # Simple API (port 3001)
 curl http://localhost:3001/health
 
 # Live weather data
-curl http://localhost:8000/api/pop/weather/bryan_acurite_iris_2025
+curl http://localhost:8000/api/pop/weather/example-acurite-station
 ```
 
 ## Discover Commands
@@ -185,7 +185,7 @@ curl -X POST http://localhost:4000/api/wallet/validate-mnemonic \
 
 ### Real Weather Data
 
-- **Live Station**: Bryan's AcuRite Iris 2025
+- **Live Station**: Example AcuRite Iris
 - **Update Frequency**: Every 60 seconds
 - **Reward Rate**: 0.1 WRF per reading
 - **Physics Validation**: Atmospheric science rules

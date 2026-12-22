@@ -1842,7 +1842,7 @@ async function run() {
         assert.strictEqual(multi.stationOutputKey(''), 'unknown');
     });
 
-    await test('writeStationDashboardFiles writes latest.json with the same shape fetch-ambient-weather.cjs uses for Jon', () => {
+    await test('writeStationDashboardFiles writes latest.json with the same shape fetch-ambient-weather.cjs uses', () => {
         const key = 'test-infra897-latest-only';
         const latestPath = path.join(multi.OUTPUT_DIR, `ambient-weather-${key}-latest.json`);
         const accuracyPath = path.join(multi.OUTPUT_DIR, `ambient-weather-${key}-accuracy.json`);
@@ -2156,7 +2156,7 @@ async function run() {
                     ok: true,
                     normalized: freshNormalizedReadings(1),
                     stale: false,
-                    stationName: 'Tioga',
+                    stationName: 'Example Station',
                     modelBinding: 'exact',
                     rawCount: 1,
                 }),
@@ -2608,14 +2608,14 @@ async function run() {
     // ---- #3285: pressure_sea_level_hpa from the REGISTERED elevation ----
 
     const SEA_LEVEL_STATION = {
-        stationId: 'PWS-EXAMPLE-WS5000', ownerAddress: '0xJON', appKey: 'k', apiKey: 'k',
+        stationId: 'PWS-EXAMPLE-WS5000', ownerAddress: '0xOWNER', appKey: 'k', apiKey: 'k',
         mac: '00:00:00:00:00:07', model: 'WS-5000', latitude: 46.83, longitude: -92.04,
     };
     const seaLevelFetchOpts = (extra = {}) => ({
         readingsLimit: 2,
         maxAgeMinutes: 100000,
         sleepMs: 0,
-        fetchDevices: async () => ({ status: 200, data: [makeDevice(SEA_LEVEL_STATION.mac, 'Jon')] }),
+        fetchDevices: async () => ({ status: 200, data: [makeDevice(SEA_LEVEL_STATION.mac, 'Example')] }),
         fetchDeviceHistory: async () => ({ status: 200, data: makeHistory(2) }),
         ...extra,
     });
@@ -2721,7 +2721,7 @@ async function run() {
             lookupRegisteredElevation: async (id) => ({ elevation_m: id === SEA_LEVEL_STATION.stationId ? 227.7 : null }),
             fetchStationReadings: async (station, opts) => {
                 seenLookup = opts.lookupRegisteredElevation;
-                return { ok: true, normalized: [], stale: false, stationName: 'jon', modelBinding: 'exact' };
+                return { ok: true, normalized: [], stale: false, stationName: 'example', modelBinding: 'exact' };
             },
             submitStationReadings: async () => ({}),
         });

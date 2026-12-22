@@ -27,9 +27,9 @@ Each weather station receives unique signing keys:
 
 ```yaml
 Station Registration:
-  bryan-acurite-iris-2025:
+  example-acurite-station:
     Hardware: AcuRite Iris Weather Station
-    Location: Bryan, Texas (coordinates protected)
+    Location: Example Town (coordinates protected)
     Firmware: 1.2.3
     Serial: WS94837
     Certification: WMO-compliant
@@ -73,7 +73,7 @@ Comprehensive verification ensures data authenticity:
 ```json
 {
   "valid": true,
-  "stationId": "bryan-acurite-iris-2025",
+  "stationId": "example-acurite-station",
   "timestamp": "2025-05-29T14:30:00Z",
   "algorithm": "RSA-PSS",
   "keyId": "a1b2c3d4e5f6",
@@ -139,7 +139,7 @@ Automated response to detected tampering attempts:
 ```json
 {
   "alertId": "tamper_a1b2c3d4",
-  "stationId": "bryan-acurite-iris-2025",
+  "stationId": "example-acurite-station",
   "detectionMethod": "accelerometer",
   "currentValue": 5.2,
   "baseline": 1.0,
@@ -174,7 +174,7 @@ X.509v3 certificates secure all communications:
 ```yaml
 Root CA: Wrfcoin Weather Authority
 ├── Intermediate CA: Weather Station Issuer
-│   ├── Station Certificate: bryan-acurite-iris-2025.weather.wrfcoin.com
+│   ├── Station Certificate: example-acurite-station.weather.wrfcoin.com
 │   ├── Station Certificate: weather-station-001.weather.wrfcoin.com
 │   └── Station Certificate: weather-station-002.weather.wrfcoin.com
 ```
@@ -272,7 +272,7 @@ Comprehensive scoring evaluates data quality:
 ```json
 {
   "validationId": "val_a1b2c3d4",
-  "stationId": "bryan-acurite-iris-2025",
+  "stationId": "example-acurite-station",
   "timestamp": "2025-05-29T14:30:00Z",
   "overallValid": true,
   "score": 95.8,
@@ -434,7 +434,7 @@ Weather data security API for developers:
 // Submit weather data with signature
 POST /api/v1/weather/submit
 {
-  "stationId": "bryan-acurite-iris-2025",
+  "stationId": "example-acurite-station",
   "data": {
     "temperature": 22.1,
     "humidity": 65.2,
