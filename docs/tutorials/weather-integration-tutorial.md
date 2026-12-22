@@ -1,5 +1,7 @@
 # WRFCoin Weather Integration Tutorial
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 **Build a complete weather station integration that submits data to the blockchain and earns WRF
 rewards**
 
@@ -47,7 +49,7 @@ cd wrfcoin-weather-station
 npm init -y
 
 # Install WRFCoin SDK and dependencies
-npm install @wrfcoin/sdk dotenv axios
+npm install dotenv axios
 npm install -D @types/node typescript
 
 # Create TypeScript config
@@ -65,7 +67,7 @@ python -m venv venv
 source venv/bin/activate  # On Windows: venv\Scripts\activate
 
 # Install dependencies
-pip install wrfcoin-sdk python-dotenv requests asyncio
+pip install python-dotenv requests asyncio
 ```
 
 #### Rust Setup
@@ -84,7 +86,6 @@ Add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-wrfcoin-sdk = "0.3.0"
 tokio = { version = "1.0", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -121,7 +122,6 @@ QUALITY_THRESHOLD=80     # Minimum quality score
 ```typescript
 // src/config.ts
 import dotenv from 'dotenv';
-import { WRFCoinSDK } from '@wrfcoin/sdk';
 
 dotenv.config();
 
@@ -152,7 +152,6 @@ export const sdk = new WRFCoinSDK({
 # src/config.py
 import os
 from dotenv import load_dotenv
-from wrfcoin_sdk import WRFCoinClient
 
 load_dotenv()
 

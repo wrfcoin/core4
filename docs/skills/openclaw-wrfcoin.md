@@ -320,7 +320,7 @@ The earning flow:
 ## Links
 
 - WRFCoin GitHub: https://github.com/wrfcoin/core4
-- WRFCoin CLI: `cargo install wrfcoin`
+- WRFCoin CLI: `cargo install --git https://github.com/wrfcoin/core4 wrfcoin_cli`
 - API Docs: http://localhost:4001/api-explorer
 - Weather Earnings API: http://localhost:8080
 - Supported IoT Platforms: AcuRite, Ambient Weather, Davis Instruments, Netatmo, Ecowitt, PurpleAir, Awair, The Things Network, Helium, IoTeX, Sensor.Community, OpenAQ, and 10+ more

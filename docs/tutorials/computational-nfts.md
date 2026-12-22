@@ -1,5 +1,7 @@
 # Computational NFTs
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 Discover the revolutionary world of Computational Non-Fungible Tokens (CNFTs) - NFTs that contain
 executable code and can process weather data in real-time.
 
@@ -29,9 +31,6 @@ contain:
 ### Prerequisites
 
 ```bash
-# Install CNFT development tools
-npm install -g @wrfcoin/cnft-cli
-
 # Create development workspace
 mkdir my-weather-cnft
 cd my-weather-cnft
@@ -307,9 +306,6 @@ wrfcoin-cnft schedule cancel --id "schedule-456"
 ### REST API Integration
 
 ```javascript
-// Integrate CNFTs into your application
-const WrfcoinCNFT = require('@wrfcoin/cnft-sdk');
-
 const cnft = new WrfcoinCNFT({
   apiKey: process.env.WRFCOIN_API_KEY,
   network: 'mainnet',

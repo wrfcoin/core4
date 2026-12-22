@@ -1,5 +1,7 @@
 # WRFCoin iOS SDK
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 The WRFCoin iOS SDK provides native iOS integration for the WRFCoin weather forecasting blockchain
 platform. Built with modern iOS development practices using Swift and SwiftUI, it offers seamless
 access to weather data, carbon credits, DeFi operations, and IoT sensor management.
@@ -28,33 +30,7 @@ access to weather data, carbon credits, DeFi operations, and IoT sensor manageme
 
 #### Swift Package Manager (Recommended)
 
-Add the WRFCoin SDK to your project using Xcode:
-
-1. In Xcode, go to **File → Add Package Dependencies**
-2. Enter the repository URL: `https://github.com/wrfcoin/ios-sdk`
-3. Select the version range and add to your target
-
-Or add to your `Package.swift`:
-
-```swift
-dependencies: [
-    .package(url: "https://github.com/wrfcoin/ios-sdk", from: "1.0.0")
-]
-```
-
-#### CocoaPods
-
-Add to your `Podfile`:
-
-```ruby
-pod 'WRFCoinSDK', '~> 1.0'
-```
-
-Then run:
-
-```bash
-pod install
-```
+Developer kits are not published yet.
 
 ### Configure App
 
@@ -75,7 +51,6 @@ Configure the SDK in your `App.swift`:
 
 ```swift
 import SwiftUI
-import WRFCoinSDK
 
 @main
 struct WRFCoinApp: App {
@@ -113,7 +88,6 @@ struct WRFCoinApp: App {
 
 ```swift
 import SwiftUI
-import WRFCoinSDK
 
 struct ContentView: View {
     @StateObject private var weatherViewModel = WeatherViewModel()
@@ -337,7 +311,6 @@ The SDK includes pre-built SwiftUI components following iOS design guidelines:
 
 ```swift
 import SwiftUI
-import WRFCoinSDK
 
 // Current Weather Card
 struct WeatherCardView: View {

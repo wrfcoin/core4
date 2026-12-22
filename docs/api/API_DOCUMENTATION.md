@@ -1,5 +1,7 @@
 # Carbon Credit Market API Documentation
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 ## Overview
 
 The Carbon Credit Market API provides comprehensive access to Wrfcoin's carbon credit
@@ -807,15 +809,11 @@ curl "https://api.wrfcoin.org/api/oracles/verification/VCS/VCS-001-2023"
 
 ## Installation
 
-```bash
-npm install @wrfcoin/carbon-credit-sdk
-```
+Developer kits are not published yet.
 
 ## Basic Usage
 
 ```typescript
-import { CarbonCreditSDK } from '@wrfcoin/carbon-credit-sdk';
-
 // Initialize SDK
 const sdk = new CarbonCreditSDK({
   apiBaseUrl: 'https://api.wrfcoin.org/api',
@@ -879,8 +877,6 @@ try {
 ## Utilities
 
 ```typescript
-import { CarbonCreditSDK } from '@wrfcoin/carbon-credit-sdk';
-
 // Validate Ethereum address
 const isValid = CarbonCreditSDK.isValidAddress('0x1234...');
 

@@ -1,5 +1,7 @@
 # Wrfcoin API Reference
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 **Date Created:** May 18, 2025  
 **Last Edited:** May 26, 2025
 
@@ -503,8 +505,6 @@ query WeatherData($location: LocationInput!, $period: String!) {
 ### JavaScript/TypeScript
 
 ```javascript
-import { WrfcoinAPI } from '@wrfcoin/sdk';
-
 const api = new WrfcoinAPI({
   apiKey: 'your-api-key',
   network: 'mainnet',
@@ -519,8 +519,6 @@ const weather = await api.weather.getCurrent({
 ### Python
 
 ```python
-from wrfcoin import WrfcoinAPI
-
 api = WrfcoinAPI(
     api_key='your-api-key',
     network='mainnet'

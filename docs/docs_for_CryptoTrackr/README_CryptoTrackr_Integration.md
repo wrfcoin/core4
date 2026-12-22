@@ -1,5 +1,7 @@
 # CryptoTrackr Integration Documentation
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 ![Wrfcoin Logo](../public/img/wrfcoin-logo.png)
 
 ## Overview
@@ -38,9 +40,6 @@ cp .env.example .env
 ### Connect to Wrfcoin Core
 
 ```javascript
-// Example connection to Wrfcoin Core
-import { WrfcoinClient } from '@wrfcoin/core-client';
-
 // Connect to local development node
 const client = new WrfcoinClient({
   apiUrl: 'http://localhost:3000/api',

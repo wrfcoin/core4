@@ -1,5 +1,7 @@
 # Wrfcoin Enterprise Quickstart Guide
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 **Date Created:** May 20, 2025  
 **Last Edited:** May 26, 2025
 
@@ -24,22 +26,11 @@ export WRFCOIN_NETWORK="mainnet"  # or "testnet"
 
 ### 2. Install SDK
 
-```bash
-# JavaScript/Node.js
-npm install @wrfcoin/enterprise-sdk
-
-# Python
-pip install wrfcoin-enterprise
-
-# Rust
-cargo add wrfcoin-sdk
-```
+Developer kits are not published yet.
 
 ### 3. Basic Integration
 
 ```javascript
-import { WrfcoinClient } from '@wrfcoin/enterprise-sdk';
-
 const client = new WrfcoinClient({
   apiKey: process.env.WRFCOIN_API_KEY,
   network: 'mainnet',

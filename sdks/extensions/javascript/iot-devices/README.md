@@ -1,5 +1,7 @@
 # Wrfcoin IoT Integration Libraries
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 This package provides JavaScript libraries for connecting IoT devices, particularly weather stations
 and air quality monitors, to the Wrfcoin blockchain network. These libraries make it easy to
 register devices, submit data, and handle various device operations.
@@ -19,9 +21,7 @@ register devices, submit data, and handle various device operations.
 
 ## Installation
 
-```bash
-npm install @wrfcoin/iot-sdk
-```
+Developer kits are not published yet.
 
 ## Usage
 
@@ -37,7 +37,6 @@ const {
   AirQualityMonitorClient,
   IoTDeviceManager,
 } = require('@wrfcoin/iot-sdk');
-const WrfcoinSDK = require('@wrfcoin/sdk');
 
 // Initialize the Wrfcoin SDK
 const sdk = new WrfcoinSDK({

@@ -1,5 +1,7 @@
 # Interactive API Explorer - Wrfcoin Climate Platform
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 ## 🚀 **Live API Testing Environment**
 
 ### **Getting Started with API Explorer**
@@ -370,8 +372,6 @@ const climate = await api.climate.getCurrent({
 #### **Python**
 
 ```python
-from wrfcoin import WrfcoinClient
-
 client = WrfcoinClient(api_key='your_api_key')
 
 # Submit climate data

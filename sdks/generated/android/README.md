@@ -37,33 +37,7 @@ mvn clean deploy
 
 Refer to the [OSSRH Guide](http://central.sonatype.org/pages/ossrh-guide.html) for more information.
 
-### Maven users
-
-Add this dependency to your project's POM:
-
-```xml
-<dependency>
-  <groupId>com.wrfcoin.android</groupId>
-  <artifactId>wrfcoin-android-sdk</artifactId>
-  <version>1.0.0</version>
-  <scope>compile</scope>
-</dependency>
-```
-
-### Gradle users
-
-Add this dependency to your project's build file:
-
-```groovy
-  repositories {
-    mavenCentral()     // Needed if the 'wrfcoin-android-sdk' jar has been published to maven central.
-    mavenLocal()       // Needed if the 'wrfcoin-android-sdk' jar has been published to the local maven repo.
-  }
-
-  dependencies {
-     implementation "com.wrfcoin.android:wrfcoin-android-sdk:1.0.0"
-  }
-```
+Developer kits are not published yet. Build the JAR yourself:
 
 ### Others
 

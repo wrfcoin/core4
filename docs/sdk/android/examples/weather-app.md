@@ -46,7 +46,6 @@ Add to your `build.gradle.kts` (Module: app):
 ```kotlin
 dependencies {
     // WRFCoin SDK
-    implementation("com.wrfcoin:sdk-android:1.0.0")
 
     // Android Core
     implementation("androidx.core:core-ktx:1.12.0")

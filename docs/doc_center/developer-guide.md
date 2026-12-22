@@ -1,5 +1,7 @@
 # Developer Guide
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 **Date Created:** May 17, 2025  
 **Last Edited:** May 26, 2025
 
@@ -83,12 +85,6 @@ query {
 The JavaScript SDK enables web and Node.js applications to interact with the Wrfcoin blockchain.
 
 ```javascript
-// Installation
-npm install @wrfcoin/sdk
-
-// Usage
-import { WrfcoinClient } from '@wrfcoin/sdk';
-
 const client = new WrfcoinClient({
   network: 'testnet',
   apiKey: 'your-api-key'
@@ -106,10 +102,6 @@ The native Rust SDK provides low-level access to blockchain functionality with m
 ```rust
 // In Cargo.toml
 [dependencies]
-wrfcoin_sdk = "0.5.2"
-
-// In your code
-use wrfcoin_sdk::Client;
 
 fn main() {
     let client = Client::new("testnet", Some("your-api-key"));
@@ -128,12 +120,6 @@ For data science, machine learning, and general scripting, the Python SDK provid
 to Wrfcoin.
 
 ```python
-# Installation
-pip install wrfcoin-sdk
-
-# Usage
-from wrfcoin import Client
-
 client = Client(network='testnet', api_key='your-api-key')
 account = 'wrf1abc123def456'
 

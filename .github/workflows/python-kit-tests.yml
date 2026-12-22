@@ -45,6 +45,12 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Before the path selection: any page can name a package.
+      - name: Install commands name only published packages
+        run: |
+          node --test scripts/check-package-commands.test.mjs
+          node scripts/check-package-commands.mjs
+
       - name: Select kit paths
         id: select
         shell: bash

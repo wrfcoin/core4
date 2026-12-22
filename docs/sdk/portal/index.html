@@ -477,22 +477,8 @@
             <div class="bg-gray-800 rounded-lg p-6 text-white">
               <div class="flex items-center justify-between mb-4">
                 <h3 class="text-lg font-semibold">Java Installation</h3>
-                <button
-                  onclick="copyCode('java-code')"
-                  class="text-sm bg-gray-700 px-3 py-1 rounded hover:bg-gray-600"
-                >
-                  <i class="fas fa-copy mr-1"></i> Copy
-                </button>
               </div>
-              <pre id="java-code"><code class="language-xml"><!-- Maven -->
-&lt;dependency&gt;
-    &lt;groupId&gt;com.wrfcoin&lt;/groupId&gt;
-    &lt;artifactId&gt;wrfcoin-sdk&lt;/artifactId&gt;
-    &lt;version&gt;1.0.0&lt;/version&gt;
-&lt;/dependency&gt;
-
-<!-- Gradle -->
-implementation 'com.wrfcoin:wrfcoin-sdk:1.0.0'</code></pre>
+              <p>Developer kits are not published yet.</p>
             </div>
 
             <div class="bg-gray-800 rounded-lg p-6 text-white mt-4">
@@ -518,20 +504,8 @@ weather.thenAccept(data -> {
             <div class="bg-gray-800 rounded-lg p-6 text-white">
               <div class="flex items-center justify-between mb-4">
                 <h3 class="text-lg font-semibold">C# Installation</h3>
-                <button
-                  onclick="copyCode('csharp-code')"
-                  class="text-sm bg-gray-700 px-3 py-1 rounded hover:bg-gray-600"
-                >
-                  <i class="fas fa-copy mr-1"></i> Copy
-                </button>
               </div>
-              <pre
-                id="csharp-code"
-              ><code class="language-bash"># NuGet Package Manager
-Install-Package WRFCoin.SDK
-
-# .NET CLI
-dotnet add package WRFCoin.SDK</code></pre>
+              <p>Developer kits are not published yet.</p>
             </div>
 
             <div class="bg-gray-800 rounded-lg p-6 text-white mt-4">
@@ -555,20 +529,8 @@ Console.WriteLine($"Temperature: {weather.Temperature}°C");</code></pre>
             <div class="bg-gray-800 rounded-lg p-6 text-white">
               <div class="flex items-center justify-between mb-4">
                 <h3 class="text-lg font-semibold">Android Installation</h3>
-                <button
-                  onclick="copyCode('android-code')"
-                  class="text-sm bg-gray-700 px-3 py-1 rounded hover:bg-gray-600"
-                >
-                  <i class="fas fa-copy mr-1"></i> Copy
-                </button>
               </div>
-              <pre
-                id="android-code"
-              ><code class="language-kotlin">// build.gradle.kts (Module: app)
-dependencies {
-    implementation("com.wrfcoin:sdk-android:1.0.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
-}</code></pre>
+              <p>Developer kits are not published yet.</p>
             </div>
 
             <div class="bg-gray-800 rounded-lg p-6 text-white mt-4">
@@ -597,20 +559,8 @@ lifecycleScope.launch {
             <div class="bg-gray-800 rounded-lg p-6 text-white">
               <div class="flex items-center justify-between mb-4">
                 <h3 class="text-lg font-semibold">iOS Installation</h3>
-                <button
-                  onclick="copyCode('ios-code')"
-                  class="text-sm bg-gray-700 px-3 py-1 rounded hover:bg-gray-600"
-                >
-                  <i class="fas fa-copy mr-1"></i> Copy
-                </button>
               </div>
-              <pre id="ios-code"><code class="language-swift">// Package.swift
-dependencies: [
-    .package(url: "https://github.com/wrfcoin/ios-sdk", from: "1.0.0")
-]
-
-// Or CocoaPods
-pod 'WRFCoinSDK', '~> 1.0'</code></pre>
+              <p>Developer kits are not published yet.</p>
             </div>
 
             <div class="bg-gray-800 rounded-lg p-6 text-white mt-4">
@@ -1398,25 +1348,6 @@ Task {
         // Show selected tab and mark button as active
         document.getElementById(tabId).classList.add('active');
         button.classList.add('active');
-      }
-
-      // Copy code functionality
-      function copyCode(elementId) {
-        const codeElement = document.getElementById(elementId);
-        const text = codeElement.textContent;
-
-        navigator.clipboard.writeText(text).then(() => {
-          // Show temporary feedback
-          const button = event.target.closest('button');
-          const originalText = button.innerHTML;
-          button.innerHTML = '<i class="fas fa-check mr-1"></i> Copied!';
-          button.classList.add('bg-green-600');
-
-          setTimeout(() => {
-            button.innerHTML = originalText;
-            button.classList.remove('bg-green-600');
-          }, 2000);
-        });
       }
 
       // Search functionality

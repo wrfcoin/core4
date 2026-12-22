@@ -41,7 +41,7 @@ and comprehensive IoT sensor network integrations.
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 # Install Wrfcoin CLI
-cargo install wrfcoin-cli
+cargo install --git https://github.com/wrfcoin/core4 wrfcoin_cli
 
 # Install development tools
 cargo install cargo-generate wasm-pack
@@ -51,9 +51,6 @@ cargo install cargo-generate wasm-pack
 
 ```bash
 # Create new contract project
-cargo generate --git https://github.com/wrfcoin/contract-template.git
-
-# Or start from scratch
 cargo new my-weather-contract --lib
 cd my-weather-contract
 ```
@@ -70,13 +67,10 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
-wrfcoin-std = "0.5.2"
-wrfcoin-contract = "0.5.2"
 serde = { version = "1.0", features = ["derive"] }
 cosmwasm-std = "1.0"
 
 [dev-dependencies]
-wrfcoin-testing = "0.5.2"
 ```
 
 ## Basic Contract Structure
