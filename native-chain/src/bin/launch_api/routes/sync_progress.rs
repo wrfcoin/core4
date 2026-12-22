@@ -113,12 +113,6 @@ fn lock() -> std::sync::MutexGuard<'static, Progress> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Record one sample of the applied height, the peers' target and the peer count.
-pub fn sample(height: u64, target: u64, peers: usize) {
-    // determinism-ok: monotonic clock for operator telemetry; never a consensus input.
-    lock().sample(height, target, peers, Instant::now());
-}
-
 /// Record that this node refused the block at `block_height`.
 pub fn note_import_refused(block_height: u64, why: ImportRefusal) {
     lock().refused = Some((block_height, why));
@@ -127,7 +121,7 @@ pub fn note_import_refused(block_height: u64, why: ImportRefusal) {
 /// Why the node stands still on purpose. Nothing may restart it then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Hold {
+enum Hold {
     ValidationHalt,
     MissingGenesisParent,
     StateDivergence,
@@ -135,13 +129,13 @@ pub enum Hold {
 }
 
 /// The current hold, from the downloader's state, the divergence latch and the
-/// last refused block.
-pub fn hold(height: u64, sync_state: &str, state_diverged: bool) -> Option<Hold> {
+/// refusal of the next block, if any.
+fn hold(sync_state: &str, state_diverged: bool, refusal: Option<ImportRefusal>) -> Option<Hold> {
     match sync_state {
         "validation_halted" => Some(Hold::ValidationHalt),
         "stalled" => Some(Hold::MissingGenesisParent),
         _ if state_diverged => Some(Hold::StateDivergence),
-        _ => lock().refusal_at(height).map(|_| Hold::RefusesNextBlock),
+        _ => refusal.map(|_| Hold::RefusesNextBlock),
     }
 }
 
@@ -164,7 +158,7 @@ struct ResetHistory {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResetDecision {
+enum ResetDecision {
     /// Not stuck.
     None,
     /// Not advancing on purpose: left alone.
@@ -181,7 +175,7 @@ pub enum ResetDecision {
 
 /// Decides when a stuck node restarts its own block download.
 #[derive(Debug)]
-pub struct SyncRecovery {
+struct SyncRecovery {
     path: Option<PathBuf>,
     /// `None`: the file exists but cannot be read.
     history: Option<ResetHistory>,
@@ -189,7 +183,7 @@ pub struct SyncRecovery {
 
 impl SyncRecovery {
     /// Without a launcher directory the history lives as long as the process.
-    pub fn from_env() -> Self {
+    fn from_env() -> Self {
         Self::load(launcher_file("sync-recovery.json"))
     }
 
@@ -203,7 +197,7 @@ impl SyncRecovery {
 
     /// One check. A reset is on disk before it is returned, so it counts even
     /// if the node dies during it.
-    pub fn check(
+    fn check(
         &mut self,
         height: u64,
         no_progress_secs: u64,
@@ -263,12 +257,15 @@ impl SyncRecovery {
                 self.history = Some(next);
             }
         }
-        lock().resets = self.history.as_ref().map(|history| SyncReset {
+        decision
+    }
+
+    fn view(&self) -> Option<SyncReset> {
+        self.history.as_ref().map(|history| SyncReset {
             last_reset_unix: history.resets.last().copied(),
             last_height: history.last_height,
             gave_up: history.gave_up,
-        });
-        decision
+        })
     }
 
     fn save(&self, history: &ResetHistory) -> std::io::Result<()> {
@@ -278,6 +275,125 @@ impl SyncRecovery {
         let aside = path.with_extension("json.tmp");
         std::fs::write(&aside, serde_json::to_vec(history)?)?;
         std::fs::rename(&aside, path)
+    }
+}
+
+/// What one look at the node sees.
+#[derive(Debug, Clone, Copy)]
+pub struct NodeView<'a> {
+    pub height: u64,
+    pub target: u64,
+    pub peers: usize,
+    pub sync_state: &'a str,
+    pub state_diverged: bool,
+}
+
+/// When it looked: the monotonic clock measures, the Unix time is kept on disk.
+#[derive(Debug, Clone, Copy)]
+pub struct Clocks {
+    pub monotonic: Instant,
+    pub unix: i64,
+}
+
+impl Clocks {
+    pub fn now() -> Self {
+        Self {
+            // determinism-ok: clocks for operator telemetry and the local reset limit; never a consensus input.
+            monotonic: Instant::now(),
+            // determinism-ok: as above.
+            unix: chrono::Utc::now().timestamp(),
+        }
+    }
+}
+
+/// Looks at the node every [`SAMPLE_INTERVAL`]: keeps the clock the status route
+/// reads and, on a node that only follows the chain, restarts a stuck download.
+pub struct SyncWatch {
+    progress: &'static Mutex<Progress>,
+    /// `None` on a producing node, whose download is never restarted.
+    recovery: Option<SyncRecovery>,
+    last_decision: ResetDecision,
+}
+
+impl SyncWatch {
+    pub fn new(sync_only: bool) -> Self {
+        Self::with(&PROGRESS, sync_only.then(SyncRecovery::from_env))
+    }
+
+    fn with(progress: &'static Mutex<Progress>, recovery: Option<SyncRecovery>) -> Self {
+        Self {
+            progress,
+            recovery,
+            last_decision: ResetDecision::None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn restarts_download(&self) -> bool {
+        self.recovery.is_some()
+    }
+
+    /// A watch with a clock and a history of its own.
+    #[cfg(test)]
+    fn isolated(sync_only: bool) -> Self {
+        let progress = Box::leak(Box::new(Mutex::new(Progress::new())));
+        Self::with(progress, sync_only.then(|| SyncRecovery::load(None)))
+    }
+
+    /// One look. Calls `restart` exactly when the download is to be restarted;
+    /// each change of decision is one log line.
+    pub fn step(&mut self, node: NodeView<'_>, clocks: Clocks, restart: impl FnOnce()) {
+        let NodeView {
+            height,
+            target,
+            peers,
+            ..
+        } = node;
+        let mut progress = self
+            .progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        progress.sample(height, target, peers, clocks.monotonic);
+        let Some(recovery) = &mut self.recovery else {
+            return;
+        };
+        let still = progress.no_progress_secs(height, clocks.monotonic);
+        let hold = hold(
+            node.sync_state,
+            node.state_diverged,
+            progress.refusal_at(height),
+        );
+        let decision = recovery.check(height, still, hold, clocks.unix);
+        progress.resets = recovery.view();
+        drop(progress);
+        if decision == self.last_decision {
+            return;
+        }
+        self.last_decision = decision;
+        match decision {
+            ResetDecision::None => {},
+            ResetDecision::Held(why) => log::warn!(
+                "[sync-recovery] no block applied for {still} s at height {height}; left alone: {why:?}"
+            ),
+            ResetDecision::Reset(n) => {
+                log::warn!(
+                    "[sync-recovery] no block applied for {still} s at height {height} with {peers} \
+                     peer(s) and target {target}: restarting the download ({n} of 3 in 24 hours)"
+                );
+                restart();
+            },
+            ResetDecision::Wait => log::warn!(
+                "[sync-recovery] still stuck at height {height}; the next download restart is not due yet"
+            ),
+            ResetDecision::GaveUp => log::error!(
+                "[sync-recovery] stuck at height {height}; 3 download restarts in 24 hours did not \
+                 help, so there will be no more until the node is started by hand"
+            ),
+            ResetDecision::NoHistory => log::error!(
+                "[sync-recovery] stuck at height {height}; not restarting the download, because \
+                 its history cannot be read or written"
+            ),
+        }
     }
 }
 
@@ -338,16 +454,12 @@ pub struct ProgressReport {
     pub background_check: Option<BackgroundCheck>,
 }
 
-pub fn no_progress_secs(height: u64) -> u64 {
-    // determinism-ok: monotonic clock for operator telemetry; never a consensus input.
-    lock().no_progress_secs(height, Instant::now())
-}
-
 pub fn report(height: u64) -> ProgressReport {
     let auto_restart = launcher_file("recovery.json").and_then(|path| read_small_json(&path));
     let background_check = launcher_file("background.json").and_then(|path| read_small_json(&path));
-    let no_progress_secs = no_progress_secs(height);
     let progress = lock();
+    // determinism-ok: monotonic clock for operator telemetry; never a consensus input.
+    let no_progress_secs = progress.no_progress_secs(height, Instant::now());
     ProgressReport {
         no_progress_secs,
         import_refused: progress.refusal_at(height),
@@ -482,10 +594,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn a_slow_or_deliberately_halted_node_is_never_reset() {
         let mut recovery = SyncRecovery::load(None);
-        assert_eq!(
-            recovery.check(5, 1799, None, T0),
-            ResetDecision::None
-        );
+        assert_eq!(recovery.check(5, 1799, None, T0), ResetDecision::None);
         for hold in [
             Hold::ValidationHalt,
             Hold::MissingGenesisParent,
@@ -497,28 +606,26 @@ mod tests {
                 ResetDecision::Held(hold)
             );
         }
-        assert_eq!(
-            recovery.check(5, 1800, None, T0),
-            ResetDecision::Reset(1)
-        );
+        assert_eq!(recovery.check(5, 1800, None, T0), ResetDecision::Reset(1));
     }
 
     #[::core::prelude::v1::test]
     fn each_deliberate_halt_is_a_hold() {
-        let height = 9_000_000; // no other test refuses a block here
+        let refused = Some(ImportRefusal::LocalFailure);
         assert_eq!(
-            hold(height, "validation_halted", false),
+            hold("validation_halted", false, None),
             Some(Hold::ValidationHalt)
         );
         assert_eq!(
-            hold(height, "stalled", false),
+            hold("stalled", false, None),
             Some(Hold::MissingGenesisParent)
         );
+        assert_eq!(hold("downloading", true, None), Some(Hold::StateDivergence));
         assert_eq!(
-            hold(height, "downloading", true),
-            Some(Hold::StateDivergence)
+            hold("downloading", false, refused),
+            Some(Hold::RefusesNextBlock)
         );
-        assert_eq!(hold(height, "downloading", false), None);
+        assert_eq!(hold("downloading", false, None), None);
     }
 
     #[::core::prelude::v1::test]
@@ -555,5 +662,97 @@ mod tests {
             unwritable.check(5, STUCK_SECS, None, T0),
             ResetDecision::NoHistory
         );
+    }
+
+    const BEHIND: NodeView<'static> = NodeView {
+        height: 66_203,
+        target: 66_900,
+        peers: 3,
+        sync_state: "downloading",
+        state_diverged: false,
+    };
+
+    /// Looks every 10 s for `secs`, `view` saying what each look sees, and
+    /// returns the seconds at which the download was restarted.
+    fn restarts<'a>(
+        watch: &mut SyncWatch,
+        t0: Instant,
+        from: i64,
+        secs: i64,
+        view: impl Fn(i64) -> NodeView<'a>,
+    ) -> Vec<i64> {
+        let mut fired = Vec::new();
+        for at in (from..from + secs).step_by(10) {
+            let clocks = Clocks {
+                monotonic: t0 + Duration::from_secs(at.unsigned_abs()),
+                unix: T0 + at,
+            };
+            watch.step(view(at), clocks, || fired.push(at));
+        }
+        fired
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_download_is_restarted_once_at_thirty_minutes() {
+        let mut watch = SyncWatch::isolated(true);
+        // Nothing more until the second is due, 30 minutes later.
+        assert_eq!(
+            restarts(&mut watch, Instant::now(), 0, 3590, |_| BEHIND),
+            [1800]
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn at_most_three_restarts_in_a_day_each_after_its_backoff() {
+        let mut watch = SyncWatch::isolated(true);
+        let fired = restarts(&mut watch, Instant::now(), 0, 86_400, |_| BEHIND);
+        assert_eq!(fired.len(), 3, "{fired:?}");
+        assert!(fired[1] - fired[0] >= 1800, "{fired:?}");
+        assert!(fired[2] - fired[1] >= 7200, "{fired:?}");
+        assert!(
+            fired[2] <= 11_000,
+            "each comes as soon as it is due: {fired:?}"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_advancing_node_is_never_restarted() {
+        let mut watch = SyncWatch::isolated(true);
+        // One block every 29 minutes: very slow, and not stuck.
+        let slow = |at: i64| NodeView {
+            height: 66_203 + at.unsigned_abs() / 1740,
+            ..BEHIND
+        };
+        assert!(restarts(&mut watch, Instant::now(), 0, 86_400, slow).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_producer_or_a_halted_node_is_never_restarted() {
+        let mut producer = SyncWatch::isolated(false);
+        assert!(restarts(&mut producer, Instant::now(), 0, 86_400, |_| BEHIND).is_empty());
+        for view in [
+            NodeView {
+                sync_state: "validation_halted",
+                ..BEHIND
+            },
+            NodeView {
+                sync_state: "stalled",
+                ..BEHIND
+            },
+            NodeView {
+                state_diverged: true,
+                ..BEHIND
+            },
+        ] {
+            let mut watch = SyncWatch::isolated(true);
+            assert!(
+                restarts(&mut watch, Instant::now(), 0, 86_400, |_| view).is_empty(),
+                "{view:?}"
+            );
+        }
+        let mut refusing = SyncWatch::isolated(true);
+        refusing.progress.lock().expect("lock").refused =
+            Some((BEHIND.height + 1, ImportRefusal::Validation));
+        assert!(restarts(&mut refusing, Instant::now(), 0, 86_400, |_| BEHIND).is_empty());
     }
 }

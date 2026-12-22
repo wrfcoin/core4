@@ -1889,6 +1889,12 @@ fn spawn_mempool_age_sweep(state: &web::Data<AppState>, node_role: NodeRole) {
     }
 }
 
+/// Only a node that follows the chain restarts its own download when stuck.
+#[cfg(feature = "p2p")]
+fn sync_watch(node_role: NodeRole) -> routes::network::sync_progress::SyncWatch {
+    routes::network::sync_progress::SyncWatch::new(node_role == NodeRole::SyncOnly)
+}
+
 /// Start the timed pass for `node_role`, or return `None` for a producing node.
 fn start_mempool_age_sweep(
     mempool: Arc<RwLock<Mempool>>,
@@ -3928,70 +3934,39 @@ async fn main() -> std::io::Result<()> {
     // behind and connected without applying a block.
     #[cfg(feature = "p2p")]
     if let Some(client) = state.p2p.clone() {
-        use routes::network::sync_progress::{self, ResetDecision};
+        use routes::network::sync_progress::{Clocks, NodeView, SAMPLE_INTERVAL};
         let blockchain = state.blockchain.clone();
         let state_diverged = state.state_diverged.clone();
-        // Only a node that follows the chain restarts its own download.
-        let mut recovery =
-            (node_role == NodeRole::SyncOnly).then(sync_progress::SyncRecovery::from_env);
-        let mut last_decision = ResetDecision::None;
+        let mut watch = sync_watch(node_role);
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(sync_progress::SAMPLE_INTERVAL);
+            let mut tick = tokio::time::interval(SAMPLE_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                let height = blockchain.read().await.height;
+                let (height, tip, state_root) = {
+                    let chain = blockchain.read().await;
+                    (chain.height, chain.tip, chain.state.state_root.0)
+                };
                 let stats = client.stats();
-                sync_progress::sample(height, stats.sync_target_height, stats.connected_peers);
-                let Some(recovery) = recovery.as_mut() else { continue };
-                let diverged = state_diverged.load(std::sync::atomic::Ordering::SeqCst);
-                let hold = sync_progress::hold(height, &stats.sync_state, diverged);
-                let still = sync_progress::no_progress_secs(height);
-                // determinism-ok: wall clock for the operator-facing reset limit, never a consensus input.
-                let now = chrono::Utc::now().timestamp();
-                let decision = recovery.check(height, still, hold, now);
-                if decision == last_decision {
-                    continue;
-                }
-                last_decision = decision;
-                match decision {
-                    ResetDecision::None => {},
-                    ResetDecision::Held(why) => log::warn!(
-                        "[sync-recovery] no block applied for {still} s at height {height}; left alone: {why:?}"
-                    ),
-                    ResetDecision::Reset(n) => {
-                        log::warn!(
-                            "[sync-recovery] no block applied for {still} s at height {height} with {} \
-                             peer(s) and target {}: restarting the download ({n} of 3 in 24 hours)",
-                            stats.connected_peers,
-                            stats.sync_target_height
-                        );
-                        let command = {
-                            let chain = blockchain.read().await;
-                            wrfcoin_p2p::P2pCommand::RestartSync {
-                                accepted_height: chain.height,
-                                accepted_tip_hash: chain.tip.into(),
-                                accepted_state_root: chain.state.state_root.0,
-                            }
-                        };
-                        // Never waits: a network task that does not read its
-                        // commands must not stop this clock too.
-                        if let Err(error) = client.command_tx.try_send(command) {
-                            log::error!("[sync-recovery] the network task did not take the restart: {error}");
-                        }
-                    },
-                    ResetDecision::Wait => log::warn!(
-                        "[sync-recovery] still stuck at height {height}; the next download restart is not due yet"
-                    ),
-                    ResetDecision::GaveUp => log::error!(
-                        "[sync-recovery] stuck at height {height}; 3 download restarts in 24 hours did not \
-                         help, so there will be no more until the node is started by hand"
-                    ),
-                    ResetDecision::NoHistory => log::error!(
-                        "[sync-recovery] stuck at height {height}; not restarting the download, because \
-                         its history cannot be read or written"
-                    ),
-                }
+                let node = NodeView {
+                    height,
+                    target: stats.sync_target_height,
+                    peers: stats.connected_peers,
+                    sync_state: &stats.sync_state,
+                    state_diverged: state_diverged.load(std::sync::atomic::Ordering::SeqCst),
+                };
+                watch.step(node, Clocks::now(), || {
+                    // Never waits: a network task that does not read its commands
+                    // must not stop this clock too.
+                    let command = wrfcoin_p2p::P2pCommand::RestartSync {
+                        accepted_height: height,
+                        accepted_tip_hash: tip.into(),
+                        accepted_state_root: state_root,
+                    };
+                    if let Err(error) = client.command_tx.try_send(command) {
+                        log::error!("[sync-recovery] the network task did not take the restart: {error}");
+                    }
+                });
             }
         });
     }
@@ -14138,6 +14113,18 @@ mod tests {
         assert!(progress.contains_key("import_refused"));
         for field in ["auto_restart", "background_check"] {
             assert!(progress[field].is_null(), "{field}: no launcher folder is configured");
+        }
+    }
+
+    #[cfg(feature = "p2p")]
+    #[::core::prelude::v1::test]
+    fn only_a_sync_only_node_restarts_its_download() {
+        for (role, restarts) in [
+            (NodeRole::SyncOnly, true),
+            (NodeRole::Producing, false),
+            (NodeRole::ReceiptConsumer, false),
+        ] {
+            assert_eq!(sync_watch(role).restarts_download(), restarts, "{role:?}");
         }
     }
 
