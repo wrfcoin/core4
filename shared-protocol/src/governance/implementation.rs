@@ -571,6 +571,19 @@ mod delayed_queue_tests {
     }
 
     #[tokio::test]
+    async fn queued_status_remains_in_progress_if_inner_status_lookup_errors() {
+        let mut delayed = DelayedImplementation::new(100);
+        delayed.implement_proposal(&prop("queued")).await.unwrap();
+        let before = delayed.queued();
+        assert_eq!(
+            delayed.check_implementation_status("queued").await.unwrap(),
+            ImplementationStatus::InProgress,
+            "a transient inner status error must not hide a queued proposal"
+        );
+        assert_eq!(delayed.queued(), before);
+    }
+
+    #[tokio::test]
     async fn enqueue_rejects_unrepresentable_height_without_changing_queue() {
         let mut d = DelayedImplementation::new(100);
         d.update_height(u64::MAX - 100);

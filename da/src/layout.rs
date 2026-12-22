@@ -134,6 +134,19 @@ mod tests {
     }
 
     #[test]
+    fn layout_refuses_first_byte_above_index_capacity() {
+        let max_len = CHUNK_SIZE * MAX_CHUNKS;
+        let payload = vec![1; max_len + 1];
+        assert!(matches!(
+            ChunkLayout::for_payload(&payload),
+            Err(ChunkLayoutError::TooLarge { len, needed })
+                if len == max_len + 1 && needed == MAX_CHUNKS + 1
+        ), "payload beyond chunk index capacity must be refused");
+        let exact = ChunkLayout::for_payload(&payload[..max_len]).unwrap();
+        assert_eq!(usize::from(exact.total_chunks()), MAX_CHUNKS);
+    }
+
+    #[test]
     fn chunk_count_zero_and_partial_single_byte_round_trip() {
         assert_eq!(chunk_count(0), 0);
         assert_eq!(chunk_count(CHUNK_SIZE), 1);

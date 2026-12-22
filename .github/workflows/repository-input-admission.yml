@@ -17,10 +17,11 @@ name: Repository-input integration admission
 # anything. It reads the integration ratchet's run for the exact head through the Actions API
 # (pure Python, stdlib). If the ratchet has not finished, a PR is REFUSED as PENDING; re-run THIS
 # job alone afterwards (its evidence is live by head SHA, so a re-run is not a replay of a stale
-# merge ref). It deliberately does not poll: a job that waits would hold a CT102 runner while the
-# ratchet queues behind it. On a main push a still-running ratchet is also a failing (incomplete) context.
-# The re-run is event-driven and holds no runner: rerun-pending-admission.yml fires when the ratchet COMPLETES and
-# re-runs this job only if it failed with the PENDING marker step below (Refs #3446).
+# merge ref). On a main push the job first waits for the ratchet, for at most 120 minutes, so an ordinary merge
+# is not red on timing alone. The limit keeps a burst of merges from filling the hosted runners with waiting jobs
+# while their ratchets queue. A ratchet still unfinished after that is a failing (incomplete) context, and
+# rerun-pending-admission.yml re-runs this job when the ratchet COMPLETES, only if it failed with the PENDING
+# marker step below (Refs #3446).
 #
 # BASE BINDING (SOL-R3 P1): evidence must be the merge of exactly this head into exactly this job's
 # (freshness-checked) base; the ratchet's checkout identity is read from the head of its job log.
@@ -37,7 +38,8 @@ on:
     branches: [main]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # One group per pushed commit: a waiting run must not displace, or be displaced by, the next merge's run.
+  group: ${{ github.workflow }}-${{ github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}  # #2945: unconditional cancellation would cancel the previous main verdict on every merge.
 
 permissions:
@@ -49,7 +51,8 @@ jobs:
     # The job name IS the status context the owner will require. Do not rename or embed a count (#2896).
     name: post-merge repository-input integration admission
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Leaves 30 minutes after the longest wait below, so the PENDING marker is always written.
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,6 +71,25 @@ jobs:
 
       - name: Unit tests (fail-closed evidence rules)
         run: python3 scripts/test_check_repository_input_admission.py
+
+      # Waiting only. The next step decides, from the same live evidence and with the same rules, so a
+      # ratchet that failed, was cancelled, never ran or is still running after this is refused as before.
+      # Without it every merge is red until rerun-pending-admission.yml re-runs this job, which hides a real red.
+      - name: Wait for the integration ratchet on this push
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          absent=0
+          for _ in $(seq 1 120); do
+            status=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/integration-ratchet.yml/runs?head_sha=${GITHUB_SHA}&event=push&per_page=1" \
+              --jq '.workflow_runs[0].status // "absent"') || status=unreadable
+            if [ "${status}" = completed ]; then sleep 60; break; fi  # the checker reads the job log next; let it publish
+            if [ "${status}" = absent ]; then absent=$((absent + 1)); else absent=0; fi
+            if [ "${absent}" -ge 5 ]; then break; fi
+            echo "integration ratchet: ${status}"
+            sleep 60
+          done
 
       - name: Classify the change and require integration evidence for relevant inputs
         id: verdict

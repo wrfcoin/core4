@@ -361,6 +361,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn constant_reference_scores_only_exact_readings_as_perfect() {
+        let exact = [SensorReferencePair::new(5.0, 5.0); 2];
+        let offset = [SensorReferencePair::new(5.5, 5.0); 2];
+        let exact = SensorAccuracyMetrics::from_pairs(&exact).unwrap();
+        let offset = SensorAccuracyMetrics::from_pairs(&offset).unwrap();
+        assert_eq!((exact.accuracy_score, offset.accuracy_score), (1.0, 0.0),
+            "a nonzero error against a constant reference must not score as perfect");
+        assert_eq!((exact.correlation, offset.correlation), (0.0, 0.0));
+    }
+
+    #[test]
     fn checked_correlation_surfaces_undefined_degenerate_cases() {
         assert_eq!(SensorAccuracyMetrics::checked_correlation(&[]), None);
         assert_eq!(
