@@ -249,6 +249,12 @@ impl LightClient {
         self
     }
 
+    /// Whether a finality verifier callback is configured. Does not assert
+    /// that any particular header has been finalized.
+    pub fn has_finality_verifier(&self) -> bool {
+        self.finality.is_some()
+    }
+
     pub fn checkpoint(&self) -> &LightCheckpoint {
         &self.checkpoint
     }
@@ -592,5 +598,41 @@ mod tests {
     fn sample_wire_bytes_is_chunk_plus_path() {
         assert_eq!(sample_wire_bytes(1), 1024 + 16);
         assert_eq!(sample_wire_bytes(1024), 1024 + 32 * 10 + 16);
+    }
+
+    struct DummyFinalityVerifier;
+    impl FinalityVerifier for DummyFinalityVerifier {
+        fn verify(&self, _: &Hash, _: u64, _: &[u8]) -> Result<(), SyncError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn has_finality_verifier_reports_configuration_on_new_and_resume() {
+        use wrfcoin_shared_protocol::consensus::producer_set::ProducerMember;
+        let cp = LightCheckpoint {
+            height: 0,
+            hash: Hash::default(),
+            producer_history: vec![ProducerSetChange {
+                epoch: 0,
+                effective_height: 0,
+                members: vec![ProducerMember {
+                    producer_id: "p1".into(),
+                    public_key: [1u8; 32],
+                    payout_address: "0x0000000000000000000000000000000000000001".into(),
+                }],
+            }],
+        };
+        let cfg = LightClientConfig {
+            sampling: SamplingConfig::default(),
+            identity: ChainIdentity::active().clone(),
+            da_policy: DaPolicy::Off,
+        };
+        let client = LightClient::new(cp.clone(), vec![9u8; 16], cfg.clone()).unwrap();
+        assert!(!client.has_finality_verifier());
+        let with_v = client.with_finality_verifier(Box::new(DummyFinalityVerifier));
+        assert!(with_v.has_finality_verifier());
+        let resumed = LightClient::resume(cp, vec![9u8; 16], cfg).unwrap();
+        assert!(!resumed.has_finality_verifier());
     }
 }

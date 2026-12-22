@@ -25,6 +25,12 @@ pub enum GeoGridError {
     /// Geohash string contained an invalid character.
     #[error("invalid geohash character encountered")]
     InvalidGeohashInput,
+    /// No grid cells were provided when computing bounds.
+    #[error("cannot compute bounds for an empty cell slice")]
+    EmptyCells,
+    /// Cells provided to bounds computation did not share a resolution.
+    #[error("cannot compute bounds for cells with mixed resolutions")]
+    ResolutionMismatch,
 }
 
 /// Axis-aligned geographic bounds.
@@ -105,6 +111,9 @@ impl GeoCell {
                     continue;
                 }
                 let next_lon = wrap_index(self.lon_idx + d_lon, lon_cells);
+                if next_lat == self.lat_idx && next_lon == self.lon_idx {
+                    continue;
+                }
                 if dedup.insert((next_lat, next_lon)) {
                     neighbors.push(GeoCell {
                         lat_idx: next_lat,
@@ -119,11 +128,25 @@ impl GeoCell {
     }
 
     /// Returns the center latitude/longitude of this cell.
+    ///
+    /// For partial cells at the upper latitude or longitude boundary, returns the
+    /// midpoint of the clipped span so `from_lat_lon` maps the center back to the
+    /// originating cell.
     pub fn center(&self) -> (f64, f64) {
         let step = cell_size_deg(self.resolution_km);
-        let lat = -90.0 + (f64::from(self.lat_idx) + 0.5) * step;
-        let lon = -180.0 + (f64::from(self.lon_idx) + 0.5) * step;
-        (lat.clamp(-90.0, 90.0), normalize_lon(lon))
+        let lat_lo = -90.0 + f64::from(self.lat_idx) * step;
+        let lat_hi = (lat_lo + step).min(90.0);
+        let lat = ((lat_lo + lat_hi) * 0.5).clamp(-90.0, 90.0);
+
+        let lon_lo = -180.0 + f64::from(self.lon_idx) * step;
+        let lon_hi = (lon_lo + step).min(180.0);
+        let lon_mid = (lon_lo + lon_hi) * 0.5;
+        let lon = if lon_mid >= 180.0 {
+            lon_lo.clamp(-180.0, 180.0)
+        } else {
+            normalize_lon(lon_mid)
+        };
+        (lat, lon)
     }
 }
 
@@ -225,58 +248,85 @@ pub fn haversine_km(a: (f64, f64), b: (f64, f64)) -> f64 {
     EARTH_RADIUS_KM * c
 }
 
+/// Compute axis-aligned bounds for a non-empty slice of cells sharing a single resolution.
+pub fn try_bounds_for_cells(cells: &[GeoCell]) -> Result<BoundingBox, GeoGridError> {
+    let first = *cells.first().ok_or(GeoGridError::EmptyCells)?;
+    if first.resolution_km == 0 {
+        return Err(GeoGridError::InvalidResolution);
+    }
+    let lat_cells = lat_cell_count(first.resolution_km);
+    let lon_cells = lon_cell_count(first.resolution_km);
+    for c in cells {
+        if c.resolution_km != first.resolution_km {
+            return Err(GeoGridError::ResolutionMismatch);
+        }
+        if c.lat_idx < 0 || c.lat_idx >= lat_cells {
+            return Err(GeoGridError::InvalidLatitude(f64::from(c.lat_idx)));
+        }
+        if c.lon_idx < 0 || c.lon_idx >= lon_cells {
+            return Err(GeoGridError::InvalidLongitude(f64::from(c.lon_idx)));
+        }
+    }
+    Ok(bounds_for_cells(cells))
+}
+
 fn bounds_for_cells(cells: &[GeoCell]) -> BoundingBox {
+    debug_assert!(!cells.is_empty());
     let first = cells[0];
-    let step = cell_size_deg(first.resolution_km) / 2.0;
-    let (first_lat, first_lon) = first.center();
-    let mut min_lat = first_lat - step;
-    let mut max_lat = first_lat + step;
-    let mut lons = vec![first_lon];
+    let step = cell_size_deg(first.resolution_km);
+    let cell_lat_bounds = |cell: GeoCell| -> (f64, f64) {
+        let lo = -90.0 + f64::from(cell.lat_idx) * step;
+        (lo.clamp(-90.0, 90.0), (lo + step).min(90.0))
+    };
+    let cell_lon_bounds = |cell: GeoCell| -> (f64, f64) {
+        let lo = (-180.0 + f64::from(cell.lon_idx) * step).clamp(-180.0, 180.0);
+        let hi = (lo + step).min(180.0);
+        (lo, hi)
+    };
+    let (mut min_lat, mut max_lat) = cell_lat_bounds(first);
+    let (mut raw_min_lon, mut raw_max_lon) = cell_lon_bounds(first);
+    let mut intervals = vec![(raw_min_lon, raw_max_lon)];
 
     for cell in &cells[1..] {
-        let (lat, lon) = cell.center();
-        min_lat = min_lat.min(lat - step);
-        max_lat = max_lat.max(lat + step);
-        lons.push(lon);
+        let (lo, hi) = cell_lat_bounds(*cell);
+        min_lat = min_lat.min(lo);
+        max_lat = max_lat.max(hi);
+        let (llo, lhi) = cell_lon_bounds(*cell);
+        raw_min_lon = raw_min_lon.min(llo);
+        raw_max_lon = raw_max_lon.max(lhi);
+        intervals.push((llo, lhi));
     }
 
-    let mut raw_min_lon = lons[0];
-    let mut raw_max_lon = lons[0];
-    for lon in &lons[1..] {
-        raw_min_lon = raw_min_lon.min(*lon);
-        raw_max_lon = raw_max_lon.max(*lon);
-    }
-
-    let mut shifted_lons: Vec<f64> = lons
-        .iter()
-        .map(|lon| if *lon < 0.0 { lon + 360.0 } else { *lon })
-        .collect();
-    shifted_lons.sort_by(|a, b| a.total_cmp(b));
-    let shifted_min = shifted_lons[0];
-    let shifted_max = shifted_lons[shifted_lons.len() - 1];
-
-    let normal_span = raw_max_lon - raw_min_lon;
-    let shifted_span = shifted_max - shifted_min;
-    let (min_lon, max_lon) = if shifted_span < normal_span {
-        (
-            normalize_lon(shifted_min - step),
-            normalize_lon(shifted_max + step),
-        )
-    } else {
-        (
-            normalize_lon(raw_min_lon - step),
-            normalize_lon(raw_max_lon + step),
-        )
-    };
-
-    if (max_lon - min_lon).abs() < f64::EPSILON {
+    if intervals.len() == 1 {
         return BoundingBox {
-            min_lat: min_lat.clamp(-90.0, 90.0),
-            max_lat: max_lat.clamp(-90.0, 90.0),
-            min_lon: -180.0,
-            max_lon: 180.0,
+            min_lat,
+            max_lat,
+            min_lon: raw_min_lon,
+            max_lon: raw_max_lon,
         };
     }
+
+    // Compare unshifted union span on [-180, 180] against dateline-wrapped span
+    // where negative-side intervals shift by +360.
+    let normal_span = raw_max_lon - raw_min_lon;
+    let can_shift = intervals.iter().all(|(lo, hi)| *lo >= 0.0 || *hi <= 0.0);
+    let (min_lon, max_lon) = if can_shift {
+        let (mut s_min, mut s_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (lo, hi) in &intervals {
+            let (sl, sh) = if *hi <= 0.0 { (lo + 360.0, hi + 360.0) } else { (*lo, *hi) };
+            s_min = s_min.min(sl);
+            s_max = s_max.max(sh);
+        }
+        let shifted_span = s_max - s_min;
+        if shifted_span < normal_span {
+            let wrap_hi = |v: f64| if v > 180.0 { v - 360.0 } else { v };
+            (wrap_hi(s_min), wrap_hi(s_max))
+        } else {
+            (raw_min_lon, raw_max_lon)
+        }
+    } else {
+        (raw_min_lon, raw_max_lon)
+    };
 
     BoundingBox {
         min_lat: min_lat.clamp(-90.0, 90.0),
@@ -357,6 +407,63 @@ impl LambertConformal {
         let lon = theta / n + lon0;
         (lat.to_degrees(), lon.to_degrees())
     }
+
+    fn cone_constant(&self) -> Option<f64> {
+        if !(self.sp1_deg.is_finite()
+            && self.sp2_deg.is_finite()
+            && self.lon0_deg.is_finite()
+            && self.lat0_deg.is_finite())
+        {
+            return None;
+        }
+        if self.sp1_deg.abs() >= 90.0
+            || self.sp2_deg.abs() >= 90.0
+            || self.lat0_deg.abs() >= 90.0
+        {
+            return None;
+        }
+        let sp1 = self.sp1_deg.to_radians();
+        let sp2 = self.sp2_deg.to_radians();
+        let n = if (sp1 - sp2).abs() < 1e-10 {
+            sp1.sin()
+        } else {
+            let denom = (std::f64::consts::FRAC_PI_4 + sp2 / 2.0).tan().ln()
+                - (std::f64::consts::FRAC_PI_4 + sp1 / 2.0).tan().ln();
+            if denom.abs() < 1e-12 {
+                return None;
+            }
+            (sp1.cos().ln() - sp2.cos().ln()) / denom
+        };
+        if !n.is_finite() || n.abs() < 1e-10 {
+            return None;
+        }
+        Some(n)
+    }
+
+    /// Checked forward projection returning `None` for degenerate parameters,
+    /// poles, or non-finite inputs/outputs.
+    pub fn try_project(&self, lat_deg: f64, lon_deg: f64) -> Option<(f64, f64)> {
+        if !(lat_deg.is_finite() && (-90.0..=90.0).contains(&lat_deg) && lon_deg.is_finite()) {
+            return None;
+        }
+        if lat_deg.abs() >= 90.0 {
+            return None;
+        }
+        let _ = self.cone_constant()?;
+        let (x, y) = self.project(lat_deg, lon_deg);
+        (x.is_finite() && y.is_finite()).then_some((x, y))
+    }
+
+    /// Checked inverse projection returning `None` for degenerate parameters or
+    /// non-finite inputs/outputs.
+    pub fn try_unproject(&self, x_km: f64, y_km: f64) -> Option<(f64, f64)> {
+        if !(x_km.is_finite() && y_km.is_finite()) {
+            return None;
+        }
+        let _ = self.cone_constant()?;
+        let (lat, lon) = self.unproject(x_km, y_km);
+        (lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat)).then_some((lat, lon))
+    }
 }
 
 const GEOHASH_CHARS: &[u8] = b"0123456789bcdefghjkmnpqrstuvwxyz";
@@ -371,7 +478,7 @@ pub fn geohash_encode(lat: f64, lon: f64, precision: usize) -> Result<String, Ge
     if !(-180.0..=180.0).contains(&lon) {
         return Err(GeoGridError::InvalidLongitude(lon));
     }
-    if precision == 0 {
+    if precision == 0 || precision > 12 {
         return Err(GeoGridError::InvalidResolution);
     }
     let bits = precision * 5;
@@ -420,13 +527,17 @@ pub fn geohash_encode(lat: f64, lon: f64, precision: usize) -> Result<String, Ge
 
 /// Decode a geohash string to (lat, lon) center point.
 pub fn geohash_decode(hash: &str) -> Result<(f64, f64), GeoGridError> {
+    if hash.is_empty() || hash.len() > 12 {
+        return Err(GeoGridError::InvalidGeohashInput);
+    }
     let mut lat_range = (-90.0_f64, 90.0_f64);
     let mut lon_range = (-180.0_f64, 180.0_f64);
     let mut use_lon = true;
     for ch in hash.chars() {
+        let byte = u8::try_from(ch).map_err(|_| GeoGridError::InvalidGeohashInput)?;
         let idx = GEOHASH_CHARS
             .iter()
-            .position(|&b| b == ch as u8)
+            .position(|&b| b == byte)
             .ok_or(GeoGridError::InvalidGeohashInput)?;
         let bits = idx as u8;
         for shift in (0..5).rev() {
@@ -623,5 +734,176 @@ mod tests {
 
         let dense = ScarcityRegion::new(cell, 500, 1_000.0);
         assert_eq!(dense.density, DataDensity::Dense);
+    }
+
+    #[test]
+    fn partial_edge_band_centers_round_trip_at_non_dividing_resolutions() {
+        for res in [10u8, 13, 50, 200, 254, 255] {
+            let last_lat = lat_cell_count(res) - 1;
+            let last_lon = lon_cell_count(res) - 1;
+            for (lat_idx, lon_idx) in [(last_lat, 0), (0, last_lon), (last_lat, last_lon)] {
+                let cell = GeoCell {
+                    lat_idx,
+                    lon_idx,
+                    resolution_km: res,
+                };
+                let (lat, lon) = cell.center();
+                assert!(lat.is_finite() && lon.is_finite());
+                let mapped = GeoCell::from_lat_lon(lat, lon, res).expect("center maps back");
+                assert_eq!(
+                    mapped, cell,
+                    "res={res} cell=({lat_idx},{lon_idx}) center=({lat},{lon}) -> ({},{})",
+                    mapped.lat_idx, mapped.lon_idx
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn antimeridian_equality_and_adjacent_sides() {
+        let west = GeoCell::from_lat_lon(0.0, -180.0, 10).unwrap();
+        let east = GeoCell::from_lat_lon(0.0, 180.0, 10).unwrap();
+        assert_eq!(west, east);
+        let just_west = GeoCell::from_lat_lon(0.0, -179.9999, 10).unwrap();
+        let just_east = GeoCell::from_lat_lon(0.0, 179.9999, 10).unwrap();
+        assert_ne!(just_west, just_east);
+    }
+
+    #[test]
+    fn coarsest_grid_neighbors_have_no_self_or_duplicates_and_clip_poles() {
+        let res = 255u8;
+        let last_lat = lat_cell_count(res) - 1;
+        let last_lon = lon_cell_count(res) - 1;
+        for (lat_idx, lon_idx) in [(0, 0), (last_lat, last_lon), (last_lat / 2, 0)] {
+            let cell = GeoCell { lat_idx, lon_idx, resolution_km: res };
+            let ns = cell.neighbors();
+            let unique: BTreeSet<_> = ns.iter().copied().collect();
+            assert_eq!(unique.len(), ns.len(), "duplicate neighbor");
+            assert!(!unique.contains(&cell), "neighbor list must not contain self");
+            assert!(ns.iter().all(|n| n.lat_idx >= 0 && n.lat_idx <= last_lat));
+            if lat_idx == 0 || lat_idx == last_lat {
+                assert!(ns.len() <= 5);
+            } else {
+                assert_eq!(ns.len(), 8);
+            }
+        }
+    }
+
+    #[test]
+    fn radius_query_matches_brute_force_across_dateline_and_threshold() {
+        let res = 255u8;
+        let lat_cells = lat_cell_count(res);
+        let lon_cells = lon_cell_count(res);
+        let center = GeoCell::from_lat_lon(0.0, 179.5, res).unwrap();
+
+        let brute = |radius: f64| -> BTreeSet<GeoCell> {
+            let cp = center.center();
+            let mut set = BTreeSet::new();
+            for lat_idx in 0..lat_cells {
+                for lon_idx in 0..lon_cells {
+                    let c = GeoCell { lat_idx, lon_idx, resolution_km: res };
+                    if haversine_km(cp, c.center()) <= radius {
+                        set.insert(c);
+                    }
+                }
+            }
+            set
+        };
+
+        let zero = GeoGrid::cells_within_radius(center, 0.0);
+        assert_eq!(zero.cells, vec![center]);
+        assert!(zero.bounds.min_lat <= center.center().0 && center.center().0 <= zero.bounds.max_lat);
+
+        let nearest_dist = center
+            .neighbors()
+            .into_iter()
+            .map(|n| haversine_km(center.center(), n.center()))
+            .fold(f64::INFINITY, f64::min);
+        let at_thresh = GeoGrid::cells_within_radius(center, nearest_dist + 1e-6);
+        let got: BTreeSet<_> = at_thresh.cells.iter().copied().collect();
+        assert_eq!(got, brute(nearest_dist + 1e-6));
+        assert!(got.len() > 1);
+
+        let wide = GeoGrid::cells_within_radius(center, 400.0);
+        let wide_set: BTreeSet<_> = wide.cells.iter().copied().collect();
+        assert_eq!(wide_set, brute(400.0));
+        assert!(wide_set.iter().any(|c| c.center().1 < 0.0) && wide_set.iter().any(|c| c.center().1 > 0.0));
+    }
+
+    #[test]
+    fn try_bounds_for_cells_rejects_empty_and_mixed_resolutions() {
+        assert_eq!(try_bounds_for_cells(&[]), Err(GeoGridError::EmptyCells));
+        let a = GeoCell::from_lat_lon(0.0, 0.0, 10).unwrap();
+        let b = GeoCell::from_lat_lon(0.0, 0.0, 20).unwrap();
+        assert_eq!(try_bounds_for_cells(&[a, b]), Err(GeoGridError::ResolutionMismatch));
+        assert!(try_bounds_for_cells(&[a]).is_ok());
+
+        // Zero resolution and out-of-range indices rejected.
+        let zero_res = GeoCell { lat_idx: 0, lon_idx: 0, resolution_km: 0 };
+        assert_eq!(try_bounds_for_cells(&[zero_res]), Err(GeoGridError::InvalidResolution));
+        let bad_lat = GeoCell { lat_idx: lat_cell_count(10), lon_idx: 0, resolution_km: 10 };
+        assert!(matches!(try_bounds_for_cells(&[bad_lat]), Err(GeoGridError::InvalidLatitude(_))));
+        let bad_lon = GeoCell { lat_idx: 0, lon_idx: -1, resolution_km: 10 };
+        assert!(matches!(try_bounds_for_cells(&[bad_lon]), Err(GeoGridError::InvalidLongitude(_))));
+
+        // Final-band singleton at lon=179.99, res=254 stays clipped at 180.0 (no dateline wrap).
+        let final_cell = GeoCell::from_lat_lon(0.0, 179.99, 254).unwrap();
+        let sb = try_bounds_for_cells(&[final_cell]).unwrap();
+        assert!(sb.min_lon > 170.0 && sb.max_lon == 180.0, "unexpected singleton bounds: {sb:?}");
+
+        // Genuine wrapped pair across the dateline.
+        let west_edge = GeoCell::from_lat_lon(0.0, -179.99, 254).unwrap();
+        let wb = try_bounds_for_cells(&[final_cell, west_edge]).unwrap();
+        assert!(wb.min_lon > 170.0 && wb.max_lon < -170.0, "unexpected wrapped bounds: {wb:?}");
+    }
+
+    #[test]
+    fn lambert_roundtrip_and_degenerate_inputs() {
+        let proj = LambertConformal {
+            sp1_deg: 25.0,
+            sp2_deg: 60.0,
+            lon0_deg: -95.0,
+            lat0_deg: 23.0,
+        };
+        for (lat, lon) in [(23.0, -95.0), (40.0, -105.0), (40.0, -85.0)] {
+            let (x, y) = proj.try_project(lat, lon).expect("valid projection");
+            let (lat2, lon2) = proj.try_unproject(x, y).expect("valid inverse");
+            assert!((lat2 - lat).abs() < 1e-6);
+            assert!((lon2 - lon).abs() < 1e-6);
+        }
+        let equator_tangent = LambertConformal { sp1_deg: 0.0, sp2_deg: 0.0, lon0_deg: 0.0, lat0_deg: 0.0 };
+        assert!(equator_tangent.try_project(10.0, 10.0).is_none());
+        let symmetric = LambertConformal { sp1_deg: 30.0, sp2_deg: -30.0, lon0_deg: 0.0, lat0_deg: 0.0 };
+        assert!(symmetric.try_project(10.0, 10.0).is_none());
+        assert!(proj.try_project(90.0, 0.0).is_none());
+        assert!(proj.try_project(f64::NAN, 0.0).is_none());
+        assert!(proj.try_unproject(f64::INFINITY, 0.0).is_none());
+    }
+
+    #[test]
+    fn geohash_rejects_non_ascii_empty_and_out_of_range_precision() {
+        assert_eq!(geohash_encode(0.0, 0.0, 0), Err(GeoGridError::InvalidResolution));
+        assert_eq!(geohash_encode(0.0, 0.0, 13), Err(GeoGridError::InvalidResolution));
+        assert_eq!(geohash_decode(""), Err(GeoGridError::InvalidGeohashInput));
+        assert_eq!(geohash_decode("0123456789abc"), Err(GeoGridError::InvalidGeohashInput));
+        // '\u{0130}' truncates to 0x30 ('0') via `as u8` and must be rejected.
+        assert_eq!(geohash_decode("\u{0130}"), Err(GeoGridError::InvalidGeohashInput));
+        assert_eq!(geohash_decode("a"), Err(GeoGridError::InvalidGeohashInput));
+        for p in 1..=12 {
+            let h = geohash_encode(37.7749, -122.4194, p).unwrap();
+            assert_eq!(h.len(), p);
+            let (dlat, dlon) = geohash_decode(&h).unwrap();
+            assert!(dlat.is_finite() && dlon.is_finite());
+        }
+    }
+
+    #[test]
+    fn scarcity_density_edge_cases_documented() {
+        // Documents current behavior: area <= 0 and NaN both classify as Dense; Inf classifies as Sparse.
+        assert_eq!(DataDensity::classify(0, 0.0), DataDensity::Dense);
+        assert_eq!(DataDensity::classify(0, -1.0), DataDensity::Dense);
+        assert_eq!(DataDensity::classify(0, f64::NAN), DataDensity::Dense);
+        assert_eq!(DataDensity::classify(0, f64::INFINITY), DataDensity::Sparse);
+        assert_eq!(DataDensity::classify(0, 1_000.0), DataDensity::Sparse);
     }
 }

@@ -693,4 +693,110 @@ mod tests {
         assert_eq!(score, 75 * SCORE_SCALE);
         assert_eq!(compute_tier(score), ReputationTier::Platinum);
     }
+
+    #[test]
+    fn decay_frequency_grace_boundary_and_half_life_options() {
+        // Invalid half-life 0 rejected; half-life 1 accepted.
+        assert_eq!(
+            ReputationEngine::with_options(ReputationEngineOptions {
+                inactivity_grace_ticks: 5,
+                inactivity_half_life_ticks: 0,
+            }),
+            Err(ReputationError::InvalidHalfLife)
+        );
+        let opts = ReputationEngineOptions {
+            inactivity_grace_ticks: 5,
+            inactivity_half_life_ticks: 10,
+        };
+        let mut once = ReputationEngine::with_options(opts).unwrap();
+        let mut stepped = ReputationEngine::with_options(opts).unwrap();
+        once.seed_score("a", ContributorRole::Node, 80, 0).unwrap();
+        stepped.seed_score("a", ContributorRole::Node, 80, 0).unwrap();
+        once.apply_event(ReputationEvent { oracle_id: "a".into(), delta: 0, reason: "t".into(), timestamp: 10 }).unwrap();
+        stepped.apply_event(ReputationEvent { oracle_id: "a".into(), delta: 0, reason: "t".into(), timestamp: 10 }).unwrap();
+
+        // Grace boundary: 10+4 and 10+5 unchanged; 10+6 decays.
+        stepped.decay_scores(14);
+        assert_eq!(stepped.score_for("a"), once.score_for("a"));
+        stepped.decay_scores(15);
+        assert_eq!(stepped.score_for("a"), once.score_for("a"));
+        stepped.decay_scores(16);
+        assert!(stepped.score_for("a").unwrap().0 < once.score_for("a").unwrap().0);
+
+        // Single jump vs per-tick decay DIVERGE drastically: apply_decay_record mutates
+        // component_scores in place without advancing last_contribution_at, so repeated calls
+        // compound the full elapsed decay every tick (27_397 vs 13_527_397 here).
+        for t in 17..=40 {
+            stepped.decay_scores(t);
+        }
+        once.decay_scores(40);
+        let stepped_score = stepped.score_for("a").unwrap().0;
+        let once_score = once.score_for("a").unwrap().0;
+        assert!(stepped_score < once_score);
+        assert_eq!(stepped_score, 27_397);
+        assert_eq!(once_score, 13_527_397);
+
+        // Identical tick compounds again because last_contribution_at did not advance.
+        once.decay_scores(40);
+        let s40_twice = once.score_for("a").unwrap().0;
+        assert!(s40_twice < once_score);
+        // Older tick (5 < 10) has saturating_sub == 0 inactivity: overwrites last_updated without restoring score.
+        once.decay_scores(5);
+        assert_eq!(once.record_for("a").unwrap().last_updated, 5);
+        assert_eq!(once.record_for("a").unwrap().last_contribution_at, Some(10));
+        assert_eq!(once.score_for("a").unwrap().0, s40_twice);
+
+        // Tier and multiplier stay consistent with score_for after decay.
+        let rec = stepped.record_for("a").unwrap();
+        assert_eq!(rec.tier, compute_tier(rec.composite_score));
+        assert_eq!(rec.bonus_multiplier, ReputationScore(rec.composite_score).bonus_multiplier_u64());
+    }
+
+    #[test]
+    fn history_eviction_duplicate_events_and_insertion_order() {
+        let mut engine = ReputationEngine::default();
+        for i in 0..(HISTORY_LIMIT + 5) {
+            engine
+                .apply_event(ReputationEvent {
+                    oracle_id: "h".into(),
+                    delta: 1,
+                    reason: format!("e-{i}"),
+                    timestamp: i as u64,
+                })
+                .unwrap();
+        }
+        let rec = engine.record_for("h").unwrap();
+        assert_eq!(rec.history.len(), HISTORY_LIMIT);
+        assert_eq!(rec.history[0].event_type, "e-5");
+        // Tenure is computed from pre-eviction history.len() + 1 (capped by HISTORY_LIMIT + 1, not lifetime count).
+        assert_eq!(rec.component_scores.tenure, compute_tenure_score(HISTORY_LIMIT + 1));
+
+        // Duplicate events apply twice (caller owns dedup).
+        let mut d = ReputationEngine::default();
+        let ev = ReputationEvent { oracle_id: "d".into(), delta: 10, reason: "dup".into(), timestamp: 1 };
+        d.apply_event(ev.clone()).unwrap();
+        let after_one = d.score_for("d").unwrap().0;
+        d.apply_event(ev).unwrap();
+        assert_eq!(d.score_for("d").unwrap().0, after_one + 10 * SCORE_SCALE);
+
+        // Extreme deltas saturate cleanly.
+        d.apply_event(ReputationEvent { oracle_id: "d".into(), delta: i32::MIN, reason: "min".into(), timestamp: 2 }).unwrap();
+        assert_eq!(d.score_for("d").unwrap().0, 0);
+        d.apply_event(ReputationEvent { oracle_id: "d".into(), delta: i32::MAX, reason: "max".into(), timestamp: 3 }).unwrap();
+        assert_eq!(d.score_for("d").unwrap().0, 100 * SCORE_SCALE);
+
+        // Two insertion orders yield identical per-contributor snapshots.
+        let mut ab = ReputationEngine::default();
+        let mut ba = ReputationEngine::default();
+        let e_a = ReputationEvent { oracle_id: "A".into(), delta: 20, reason: "a".into(), timestamp: 10 };
+        let e_b = ReputationEvent { oracle_id: "B".into(), delta: 40, reason: "b".into(), timestamp: 10 };
+        ab.apply_event(e_a.clone()).unwrap();
+        ab.apply_event(e_b.clone()).unwrap();
+        ba.apply_event(e_b).unwrap();
+        ba.apply_event(e_a).unwrap();
+        ab.decay_scores(80);
+        ba.decay_scores(80);
+        assert_eq!(ab.record_for("A"), ba.record_for("A"));
+        assert_eq!(ab.record_for("B"), ba.record_for("B"));
+    }
 }
