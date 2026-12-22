@@ -102,6 +102,8 @@ Name: "{group}\Start WRFCoin Attester"; Filename: "{#Launcher}"; Parameters: "{#
 Name: "{group}\Stop WRFCoin Attester"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action StopAttester"; WorkingDir: "{app}"; IconFilename: "{app}\oracle_attester.exe"; Comment: "Stop the oracle attester cleanly"
 Name: "{group}\Attester Auto-Start On"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action AttesterTimer"; WorkingDir: "{app}"; IconFilename: "{app}\oracle_attester.exe"; Comment: "Start the attester by itself once your oracle key is seated"
 Name: "{group}\Attester Auto-Start Off"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action AttesterAutoStartOff"; WorkingDir: "{app}"; IconFilename: "{app}\oracle_attester.exe"; Comment: "Never start the attester by itself"
+Name: "{group}\Automatic Recovery On"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action RecoveryTimer"; WorkingDir: "{app}"; IconFilename: "{app}\launch_api.exe"; Comment: "Start the node again after a crash and restart it when it is stuck"
+Name: "{group}\Automatic Recovery Off"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action RecoveryOff"; WorkingDir: "{app}"; IconFilename: "{app}\launch_api.exe"; Comment: "Never start or restart the node by itself"
 Name: "{group}\WRFCoin Node Status"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Status"; WorkingDir: "{app}"; IconFilename: "{app}\launch_api.exe"; Comment: "Open the node's status page in your browser"
 Name: "{group}\WRFCoin Node Data Folder"; Filename: "{localappdata}\WRFCoin"; Comment: "Chain data, identity key and logs"
 Name: "{group}\Uninstall WRFCoin Node"; Filename: "{uninstallexe}"
@@ -113,6 +115,8 @@ Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Setup -Quiet"; Fla
 Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Start"; WorkingDir: "{app}"; Description: "Start the WRFCoin node now"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
+; Remove the recovery Scheduled Task first, and wait for a pass that is under way, so nothing starts the node again.
+Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action StopRecoveryTimer -Quiet"; Flags: runhidden waituntilterminated; RunOnceId: "StopRecoveryTimer"
 ; Stop a running node cleanly (Ctrl+C on its hidden console) before its files go.
 Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Stop -Quiet"; Flags: runhidden waituntilterminated; RunOnceId: "StopNode"
 ; Remove the receipt Scheduled Task if this user set one up (-Action ReceiptTimer).
@@ -175,6 +179,19 @@ begin
         RunPowerShell('-File "' + ExpandConstant('{tmp}\wrfcoin-node.ps1') + '" -Action Stop -Quiet -InstallDir "' + ExpandConstant('{app}') + '"');
         State := CheckRunning;
       end;
+  // Nothing runs now. Before any file changes, make sure nothing starts either: remove the automatic
+  // recovery task (the next node start sets it up again), which waits for a pass that is under way, and
+  // look again, as that pass may have started the node.
+  if State = 10 then
+  begin
+    Log('Recovery task removal: ' + IntToStr(RunPowerShell('-File "' + ExpandConstant('{tmp}\wrfcoin-node.ps1') + '" -Action StopRecoveryTimer -Quiet')));
+    State := CheckRunning;
+    if State = 11 then
+    begin
+      RunPowerShell('-File "' + ExpandConstant('{tmp}\wrfcoin-node.ps1') + '" -Action Stop -Quiet -InstallDir "' + ExpandConstant('{app}') + '"');
+      State := CheckRunning;
+    end;
+  end;
   if State = 11 then
     Result := 'WRFCoin is still running, so nothing was changed. Run setup again with its normal window and answer Yes when it asks to stop the node. ' +
       'If that does not work: press Ctrl+Shift+Esc, open the Details tab, select launch_api.exe and oracle_attester.exe, choose End task, then run setup again. ' +

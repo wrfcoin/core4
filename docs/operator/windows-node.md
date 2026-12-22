@@ -225,6 +225,7 @@ go back to the defaults, remove the two lines.
 | Server key (only if you bond, below) | `%LOCALAPPDATA%\WRFCoin\server.key` |
 | Open-port settings (optional) | `%LOCALAPPDATA%\WRFCoin\reachable.conf` |
 | Node log, launcher errors | `%LOCALAPPDATA%\WRFCoin\logs\node.log`, `logs\launcher.log` |
+| Automatic recovery decisions | `%LOCALAPPDATA%\WRFCoin\logs\recovery.log` |
 
 `%LOCALAPPDATA%\WRFCoin` is restricted to your Windows account: the launcher
 removes inherited permissions and grants only your user, so other accounts on the
@@ -579,6 +580,38 @@ A running attester can still be waiting for sync. The attester card reports
 polling and inclusion in the local block window separately. To verify recovery,
 compare the same block hash with a synced node and check for a new attestation
 in a block produced after the catch-up.
+
+## Automatic recovery
+
+Starting the node also registers a per-user Scheduled Task,
+`\WRFCoin\WRFCoin Recovery` (no admin; it runs only while you are signed in).
+Every 5 minutes it checks the node you started:
+
+- **It crashed:** the node is started again.
+- **It is stuck:** it has been connected to other nodes that are ahead of it for
+  30 minutes without adding a single block. The node is stopped cleanly (as with
+  **Stop WRFCoin Node**) and started again. A slow PC adds a block every 8 to 12
+  seconds, so slow is not stuck. Time asleep does not count.
+
+It leaves the node alone when you stopped it, when Windows restarted or you signed
+out, and when the node stopped or refuses blocks for a reason of its own: a block
+that fails its checks, a state that differs from its peers, a required update, a
+refused start or a disk error. A restart cures none of those.
+
+It restarts the node at most 3 times in 24 hours, waiting longer each time (30
+minutes, then 2 hours). After that it stops trying until you start the node
+yourself. It never ends the program by force and never touches your chain data,
+keys or settings.
+
+The status page says **Stuck at block X for N minutes** once the node has made no
+progress for 10 minutes, and shows the last automatic restart and why. Each
+decision is one line in `logs\recovery.log`; a decision that repeats is not
+written again.
+
+To turn it off: Start menu → **Automatic Recovery Off**. This writes `recovery.off`
+and removes the task, and node starts then leave it off. **Automatic Recovery On**
+turns it back on. Installing an update or uninstalling removes the task first; the
+next node start sets it up again.
 
 ## Which version am I running? Updating
 

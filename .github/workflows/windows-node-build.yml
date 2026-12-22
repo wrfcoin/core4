@@ -293,7 +293,7 @@ jobs:
             if (-not $hsmOut.Contains($want)) { throw "installed wrfcoin.exe custody --check: '$want' missing from: $hsmOut" }
           }
           Write-Host 'installed wrfcoin.exe PKCS#11 (hsm) module error: OK'
-          foreach ($f in 'WRFCoin Node.lnk','Stop WRFCoin Node.lnk','WRFCoin Node Status.lnk','Uninstall WRFCoin Node.lnk','Create Attester Key.lnk','Start WRFCoin Attester.lnk','Stop WRFCoin Attester.lnk','Attester Auto-Start On.lnk','Attester Auto-Start Off.lnk') {
+          foreach ($f in 'WRFCoin Node.lnk','Stop WRFCoin Node.lnk','WRFCoin Node Status.lnk','Uninstall WRFCoin Node.lnk','Create Attester Key.lnk','Start WRFCoin Attester.lnk','Stop WRFCoin Attester.lnk','Attester Auto-Start On.lnk','Attester Auto-Start Off.lnk','Automatic Recovery On.lnk','Automatic Recovery Off.lnk') {
             if (-not (Test-Path (Join-Path $menu $f))) { throw "missing Start-menu entry: $f" }
           }
           # The Status entry asks the launcher (it follows the API port in reachable.conf); no fixed-port .url file.
@@ -401,6 +401,51 @@ jobs:
             if (-not (Select-String -Path $nodeLog -Pattern 'POST /node/shutdown\), initiating graceful shutdown' -Quiet)) { throw 'node.log shows no stop request from the route' }
             if (-not (Select-String -Path $nodeLog -Pattern 'Graceful shutdown complete' -Quiet)) { throw 'node.log shows no completed graceful shutdown after the route' }
             Write-Host 'Dashboard Stop route: 401 without token, 403 wrong token, 202 + graceful shutdown with the operator token'
+
+            # Automatic recovery: node Start registered the per-user task by
+            # itself. A node stopped from the dashboard, refused or stopped from
+            # the Start menu stays stopped; one that really crashes comes back
+            # and can still be stopped cleanly.
+            $recLauncher = Join-Path $app 'wrfcoin-node.ps1'
+            $recPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $recLog = Join-Path $root 'logs\recovery.log'
+            $task = Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Recovery' -ErrorAction SilentlyContinue
+            if (-not $task) { throw 'node Start did not register the recovery task' }
+            if ("$($task.Actions[0].Arguments)" -notlike '*-Action Recover -Quiet*') { throw "task arguments: $($task.Actions[0].Arguments)" }
+            if ("$($task.Triggers[0].Repetition.Interval)" -ne 'PT5M') { throw "task interval: $($task.Triggers[0].Repetition.Interval)" }
+            if ("$($task.Principal.RunLevel)" -ne 'Limited' -or "$($task.Principal.LogonType)" -ne 'Interactive') { throw "task principal: $($task.Principal.RunLevel) $($task.Principal.LogonType)" }
+            function Invoke-RecoveryPass([int]$ExpectNodes, [string]$ExpectLog) {
+              & $recPs -NoProfile -ExecutionPolicy Bypass -File $recLauncher -Action Recover -Quiet
+              if ($LASTEXITCODE -ne 0) { throw "a recovery pass exited $LASTEXITCODE" }
+              Get-Content -LiteralPath $recLog -Tail 3 | ForEach-Object { Write-Host "recovery.log: $_" }
+              if (-not (Select-String -LiteralPath $recLog -Pattern $ExpectLog -Quiet)) { throw "recovery.log does not say '$ExpectLog'" }
+              $n = @(Get-Process launch_api -ErrorAction SilentlyContinue).Count
+              if ($n -ne $ExpectNodes) { throw "after the pass $n node(s) run, expected $ExpectNodes" }
+            }
+            # Our own passes only: the task must not run one in between.
+            Disable-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Recovery' | Out-Null
+            Start-Sleep 2   # cmd.exe writes the exit code just after the node ends
+            Remove-Item -LiteralPath $recLog -ErrorAction SilentlyContinue
+            Invoke-RecoveryPass 0 'left stopped: it was stopped cleanly'
+            Invoke-Shortcut 'WRFCoin Node.lnk' '-NoBrowser -Quiet'
+            Add-Type -Namespace Ci -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool TerminateProcess(System.IntPtr h, uint code);'
+            $victim = Get-Process launch_api
+            if (-not [Ci.Native]::TerminateProcess($victim.Handle, [uint32]3221226505)) { throw 'could not end the node' }   # 0xC0000409
+            $null = $victim.WaitForExit(30000); Start-Sleep 2
+            Invoke-RecoveryPass 1 'restarting \(1 of 3 in 24 hours\): the node crashed \(exit 0xC0000409\)'
+            $shown = (Invoke-RestMethod http://127.0.0.1:8556/node/sync/status -TimeoutSec 10).progress.auto_restart
+            if ("$($shown.last_reason)" -ne 'crash') { throw "the node does not report the restart: $($shown | ConvertTo-Json)" }
+            Invoke-Shortcut 'Stop WRFCoin Node.lnk' '-Quiet'
+            if (@(Get-Process launch_api -ErrorAction SilentlyContinue).Count -ne 0) { throw 'a recovered node did not stop' }
+            if (-not (Select-String -Path $nodeLog -Pattern 'Graceful shutdown complete' -Quiet)) { throw 'a recovered node did not stop cleanly' }
+            Invoke-RecoveryPass 0 'nothing to do: you stopped the node'
+            Invoke-Shortcut 'Automatic Recovery Off.lnk' '-Quiet'
+            if (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Recovery' -ErrorAction SilentlyContinue) { throw 'Automatic Recovery Off left the task' }
+            Invoke-RecoveryPass 0 'automatic recovery is off'
+            Invoke-Shortcut 'Automatic Recovery On.lnk' '-Quiet'
+            if (-not (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Recovery' -ErrorAction SilentlyContinue)) { throw 'Automatic Recovery On did not register the task' }
+            if ((Get-Content -LiteralPath $recLog -Raw).Contains($tok)) { throw 'recovery.log contains the operator token' }
+            Write-Host 'automatic recovery: a crash is started again and stops cleanly, a stopped node stays stopped, Off sticks, On restores'
 
             # Testnet software server key (a bonded node's snapshot signer):
             # -Action ServerKey writes a user-only seed file, the next Start hands
@@ -785,6 +830,7 @@ jobs:
           if (Test-Path (Join-Path $app 'launch_api.exe')) { throw 'uninstall left launch_api.exe' }
           if (Test-Path (Join-Path $app 'oracle_attester.exe')) { throw 'uninstall left oracle_attester.exe' }
           if (Test-Path $menu) { throw 'uninstall left the Start-menu folder' }
+          if (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Recovery' -ErrorAction SilentlyContinue) { throw 'uninstall left the recovery task' }
           if (-not (Test-Path (Join-Path $root 'data'))) { throw 'silent uninstall must keep the chain data' }
           Write-Host 'install / hidden start / chain-888 check / clean stop / dashboard Stop route / uninstall: OK'
       # Upgrades over a running node, repairs of a damaged install, and the refusals (silent setups).
