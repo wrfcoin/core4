@@ -1,5 +1,9 @@
 # Smart Contract Development Guide
 
+> **Design only (2025), not built.** Chain 888 runs no smart contracts: it has no EVM, no WASM runtime
+> and no contract deployment. The `evm/` crate is a stub that stores a hash of its input and runs no
+> bytecode. Nothing described here is live or audited. See [FEATURE_FLAGS.md](FEATURE_FLAGS.md).
+
 **Date Created:** May 18, 2025  
 **Last Edited:** May 26, 2025
 

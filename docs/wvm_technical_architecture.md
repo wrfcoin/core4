@@ -1,5 +1,9 @@
 # Wrfcoin Virtual Machine (WVM) Technical Architecture
 
+> **Design only (2025), not built.** Chain 888 runs no smart contracts: it has no EVM, no WASM runtime
+> and no contract deployment. The `evm/` crate is a stub that stores a hash of its input and runs no
+> bytecode. Nothing described here is live or audited. See [FEATURE_FLAGS.md](FEATURE_FLAGS.md).
+
 ## Enterprise-Grade Climate Computing Platform
 
 ## Executive Summary
