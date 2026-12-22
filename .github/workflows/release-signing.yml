@@ -569,7 +569,7 @@ jobs:
           set -euo pipefail
           mkdir -p published
           gh release download "$TAG" --repo "${{ github.repository }}" --dir published --skip-existing
-          python3 scripts/release_stage_check.py compare staged-manifest.txt published
+          python3 scripts/release_stage_check.py published staged-manifest.txt published
           echo "Published release assets:"
           ls -la published/
           found=0

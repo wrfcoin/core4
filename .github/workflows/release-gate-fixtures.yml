@@ -22,6 +22,11 @@ on:
     branches: [main]
     paths:
       - 'scripts/test_release_gates.py'
+      - 'scripts/test_release_records.py'
+      - 'scripts/release_candidate.py'
+      - 'scripts/release_intake.py'
+      - 'scripts/release_stage_check.py'
+      - '.github/workflows/sbom-generate.yml'
       - 'scripts/verify_release_signatures.sh'
       - 'scripts/deploy_gate_smoke.sh'
       - '.github/workflows/release-signing.yml'
@@ -31,6 +36,11 @@ on:
     branches: [main]
     paths:
       - 'scripts/test_release_gates.py'
+      - 'scripts/test_release_records.py'
+      - 'scripts/release_candidate.py'
+      - 'scripts/release_intake.py'
+      - 'scripts/release_stage_check.py'
+      - '.github/workflows/sbom-generate.yml'
       - 'scripts/verify_release_signatures.sh'
       - 'scripts/deploy_gate_smoke.sh'
       - '.github/workflows/release-signing.yml'
@@ -74,3 +84,7 @@ jobs:
       - name: Run release/deploy gate fixtures
         # Fail-closed: the harness exits non-zero if either gate stops enforcing, failing this job.
         run: python3 scripts/test_release_gates.py
+
+      - name: Run release record fixtures
+        # Every refusal of the candidate record, the intake and the exact-set check has a case.
+        run: python3 scripts/test_release_records.py
