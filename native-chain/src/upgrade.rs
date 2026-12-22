@@ -105,27 +105,106 @@ static DEADLINE_SOURCES: RwLock<DeadlineSources> = RwLock::new(DeadlineSources {
 static HALT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static HALT: OnceLock<Arc<Notify>> = OnceLock::new();
 
-/// Install (or clear) the process-wide deadline, resetting both permanent and
-/// provisional sources. Production calls this at boot; tests may call it repeatedly.
-pub fn install_upgrade_deadline(deadline: Option<UpgradeDeadline>) {
-    if let Ok(mut sources) = DEADLINE_SOURCES.write() {
-        sources.permanent = deadline;
-        sources.provisional = None;
+/// Error returned when the process-wide upgrade deadline lock is poisoned
+/// after an unwinding panic. Callers must never treat this as clearance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadlineLockPoisoned;
+
+impl std::fmt::Display for DeadlineLockPoisoned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("upgrade deadline lock is poisoned")
     }
 }
 
+impl std::error::Error for DeadlineLockPoisoned {}
+
+fn try_install_upgrade_deadline_in(
+    lock: &RwLock<DeadlineSources>,
+    deadline: Option<UpgradeDeadline>,
+) -> Result<(), DeadlineLockPoisoned> {
+    let mut sources = lock.write().map_err(|_| DeadlineLockPoisoned)?;
+    sources.permanent = deadline;
+    sources.provisional = None;
+    Ok(())
+}
+
+fn try_upgrade_deadline_in(
+    lock: &RwLock<DeadlineSources>,
+) -> Result<Option<UpgradeDeadline>, DeadlineLockPoisoned> {
+    let sources = lock.read().map_err(|_| DeadlineLockPoisoned)?;
+    Ok(sources.effective())
+}
+
+fn try_tighten_permanent_in(
+    lock: &RwLock<DeadlineSources>,
+    candidate: UpgradeDeadline,
+) -> Result<(bool, Option<u64>), DeadlineLockPoisoned> {
+    let mut sources = lock.write().map_err(|_| DeadlineLockPoisoned)?;
+    let prev = sources.permanent.as_ref().map(|d| d.height);
+    let changed = DeadlineSources::tighten_slot(&mut sources.permanent, candidate);
+    Ok((changed, prev))
+}
+
+fn try_tighten_provisional_in(
+    lock: &RwLock<DeadlineSources>,
+    candidate: UpgradeDeadline,
+) -> Result<(bool, Option<u64>), DeadlineLockPoisoned> {
+    let mut sources = lock.write().map_err(|_| DeadlineLockPoisoned)?;
+    let prev = sources.provisional.as_ref().map(|d| d.height);
+    let changed = DeadlineSources::tighten_slot(&mut sources.provisional, candidate);
+    Ok((changed, prev))
+}
+
+fn try_take_provisional_in(
+    lock: &RwLock<DeadlineSources>,
+    promote: Option<UpgradeDeadline>,
+) -> Result<(Option<UpgradeDeadline>, Option<u64>), DeadlineLockPoisoned> {
+    let mut sources = lock.write().map_err(|_| DeadlineLockPoisoned)?;
+    let provisional = sources.provisional.take();
+    if let (Some(_), Some(updated)) = (&provisional, promote) {
+        DeadlineSources::tighten_slot(&mut sources.permanent, updated);
+    }
+    let remaining_permanent = sources.permanent.as_ref().map(|d| d.height);
+    Ok((provisional, remaining_permanent))
+}
+
+/// Fallible install/clear of the process-wide deadline, surfacing lock poisoning.
+pub fn try_install_upgrade_deadline(
+    deadline: Option<UpgradeDeadline>,
+) -> Result<(), DeadlineLockPoisoned> {
+    try_install_upgrade_deadline_in(&DEADLINE_SOURCES, deadline)
+}
+
+/// Install (or clear) the process-wide deadline, resetting both permanent and
+/// provisional sources. Production calls this at boot; tests may call it repeatedly.
+/// Panics if the deadline lock is poisoned (never swallows a failed update).
+pub fn install_upgrade_deadline(deadline: Option<UpgradeDeadline>) {
+    try_install_upgrade_deadline(deadline).expect("upgrade deadline lock poisoned");
+}
+
+/// Fallible read of the effective deadline. Surfaces lock poisoning as an
+/// explicit error so callers cannot mistake an unavailable guard for clearance.
+pub fn try_upgrade_deadline() -> Result<Option<UpgradeDeadline>, DeadlineLockPoisoned> {
+    try_upgrade_deadline_in(&DEADLINE_SOURCES)
+}
+
 /// The effective deadline (minimum height across permanent and provisional sources).
+/// Panics if the deadline lock is poisoned rather than reporting `None`.
 pub fn upgrade_deadline() -> Option<UpgradeDeadline> {
-    DEADLINE_SOURCES
-        .read()
-        .ok()
-        .and_then(|sources| sources.effective())
+    try_upgrade_deadline().expect("upgrade deadline lock poisoned")
+}
+
+/// Fallible check for whether a block at `height` is refused by an installed deadline.
+pub fn try_production_refused_at(
+    height: u64,
+) -> Result<Option<UpgradeDeadline>, DeadlineLockPoisoned> {
+    Ok(try_upgrade_deadline()?.filter(|d| d.refuses(height)))
 }
 
 /// The deadline that refuses a block at `height`, if one is installed and
 /// `height >= deadline.height`. The one question both entry points ask.
 pub fn production_refused_at(height: u64) -> Option<UpgradeDeadline> {
-    upgrade_deadline().filter(|d| d.refuses(height))
+    try_production_refused_at(height).expect("upgrade deadline lock poisoned")
 }
 
 /// The signal the shutdown task awaits. A permit is stored if the request
@@ -156,15 +235,12 @@ pub fn request_upgrade_halt(deadline: &UpgradeDeadline, at_height: u64, surface:
     message
 }
 
-/// Record `candidate` in the permanent deadline slot (keeping the earlier
-/// height if one is already recorded). Never erases or is shadowed out by a
-/// temporary pre-block-1 provisional deadline.
-pub fn tighten_upgrade_deadline(candidate: UpgradeDeadline, source: &str) -> bool {
-    let Ok(mut sources) = DEADLINE_SOURCES.write() else {
-        return false;
-    };
-    let prev = sources.permanent.as_ref().map(|d| d.height);
-    let changed = DeadlineSources::tighten_slot(&mut sources.permanent, candidate.clone());
+/// Fallible permanent-slot tightening, surfacing lock poisoning as an error.
+pub fn try_tighten_upgrade_deadline(
+    candidate: UpgradeDeadline,
+    source: &str,
+) -> Result<bool, DeadlineLockPoisoned> {
+    let (changed, prev) = try_tighten_permanent_in(&DEADLINE_SOURCES, candidate.clone())?;
     if changed {
         log::warn!(
             "{source} installs a clean-halt deadline at height {} (feature {:?}; was {:?}): \
@@ -177,15 +253,19 @@ pub fn tighten_upgrade_deadline(candidate: UpgradeDeadline, source: &str) -> boo
             candidate.height.saturating_sub(1)
         );
     }
-    changed
+    Ok(changed)
+}
+
+/// Record `candidate` in the permanent deadline slot (keeping the earlier
+/// height if one is already recorded). Never erases or is shadowed out by a
+/// temporary pre-block-1 provisional deadline.
+pub fn tighten_upgrade_deadline(candidate: UpgradeDeadline, source: &str) -> bool {
+    try_tighten_upgrade_deadline(candidate, source).expect("upgrade deadline lock poisoned")
 }
 
 fn tighten_provisional_pin_deadline(candidate: UpgradeDeadline, source: &str) -> bool {
-    let Ok(mut sources) = DEADLINE_SOURCES.write() else {
-        return false;
-    };
-    let prev = sources.provisional.as_ref().map(|d| d.height);
-    let changed = DeadlineSources::tighten_slot(&mut sources.provisional, candidate.clone());
+    let (changed, prev) = try_tighten_provisional_in(&DEADLINE_SOURCES, candidate.clone())
+        .expect("upgrade deadline lock poisoned");
     if changed {
         log::warn!(
             "{source} installs a provisional pre-block-1 clean-halt deadline at height {} \
@@ -354,29 +434,31 @@ pub fn reresolve_base_schedule_if_block1(block: &wrfcoin_shared_protocol::blockc
                 schedule.entries().len(),
                 if schedule.entries().len() == 1 { "y" } else { "ies" }
             );
-            if let Ok(mut sources) = DEADLINE_SOURCES.write() {
-                if let Some(provisional) = sources.provisional.take() {
-                    match wrfcoin_shared_protocol::crypto::protocol_support::upgrade_required_in_feature_schedule(&schedule) {
-                        None => {
-                            log::info!(
-                                "Cleared provisional pre-block-1 clean-halt deadline ({:?} at height {}); \
-                                 block 1 resolved all pinned features (remaining permanent={:?}) (#3093/#3277)",
-                                provisional.feature,
-                                provisional.height,
-                                sources.permanent.as_ref().map(|d| d.height)
-                            );
-                        },
-                        Some(still_required) => {
-                            let updated = UpgradeDeadline::from_required(&still_required);
-                            log::warn!(
-                                "Provisional pre-block-1 deadline promoted to permanent after block 1 \
-                                 ({:?} at height {}) (#3093/#3277)",
-                                updated.feature,
-                                updated.height
-                            );
-                            DeadlineSources::tighten_slot(&mut sources.permanent, updated);
-                        },
-                    }
+            let still_required =
+                wrfcoin_shared_protocol::crypto::protocol_support::upgrade_required_in_feature_schedule(&schedule);
+            let promote = still_required.as_ref().map(UpgradeDeadline::from_required);
+            let (provisional, remaining_permanent) =
+                try_take_provisional_in(&DEADLINE_SOURCES, promote.clone())
+                    .expect("upgrade deadline lock poisoned");
+            if let Some(provisional) = provisional {
+                match promote {
+                    None => {
+                        log::info!(
+                            "Cleared provisional pre-block-1 clean-halt deadline ({:?} at height {}); \
+                             block 1 resolved all pinned features (remaining permanent={:?}) (#3093/#3277)",
+                            provisional.feature,
+                            provisional.height,
+                            remaining_permanent
+                        );
+                    },
+                    Some(updated) => {
+                        log::warn!(
+                            "Provisional pre-block-1 deadline promoted to permanent after block 1 \
+                             ({:?} at height {}) (#3093/#3277)",
+                            updated.feature,
+                            updated.height
+                        );
+                    },
                 }
             }
         },
@@ -490,5 +572,82 @@ mod tests {
         }
         assert_eq!(upgrade_deadline(), Some(signed_notice));
         reset_for_tests();
+    }
+
+    #[test]
+    fn poisoned_deadline_lock_surfaces_error_on_reads_and_writes() {
+        let lock = RwLock::new(DeadlineSources {
+            permanent: Some(deadline(50)),
+            provisional: Some(deadline(2)),
+        });
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = lock.write().unwrap();
+            panic!("synthetic unwind while holding deadline write guard");
+        }));
+        assert!(lock.is_poisoned(), "synthetic unwind must poison the lock");
+
+        // Read boundary returns explicit Err(DeadlineLockPoisoned), never Ok(None) clearance.
+        assert_eq!(try_upgrade_deadline_in(&lock), Err(DeadlineLockPoisoned));
+        // Write boundaries also return explicit Err(DeadlineLockPoisoned).
+        assert_eq!(
+            try_install_upgrade_deadline_in(&lock, None),
+            Err(DeadlineLockPoisoned)
+        );
+        assert_eq!(
+            try_tighten_permanent_in(&lock, deadline(40)),
+            Err(DeadlineLockPoisoned)
+        );
+        assert_eq!(
+            try_tighten_provisional_in(&lock, deadline(1)),
+            Err(DeadlineLockPoisoned)
+        );
+        assert_eq!(
+            try_take_provisional_in(&lock, None),
+            Err(DeadlineLockPoisoned)
+        );
+    }
+
+    #[test]
+    fn barrier_interleaving_permanent_tightening_and_provisional_clear_preserves_earliest_permanent() {
+        use std::sync::{Arc, Barrier};
+
+        for _round in 0..32 {
+            let lock = Arc::new(RwLock::new(DeadlineSources {
+                permanent: Some(deadline(500)),
+                provisional: Some(deadline(2)),
+            }));
+            let barrier = Arc::new(Barrier::new(3));
+
+            let l1 = Arc::clone(&lock);
+            let b1 = Arc::clone(&barrier);
+            let t_tight_early = std::thread::spawn(move || {
+                b1.wait();
+                try_tighten_permanent_in(&l1, deadline(300)).unwrap();
+            });
+
+            let l2 = Arc::clone(&lock);
+            let b2 = Arc::clone(&barrier);
+            let t_tight_late = std::thread::spawn(move || {
+                b2.wait();
+                try_tighten_permanent_in(&l2, deadline(800)).unwrap();
+            });
+
+            let l3 = Arc::clone(&lock);
+            let b3 = Arc::clone(&barrier);
+            let t_clear_prov = std::thread::spawn(move || {
+                b3.wait();
+                try_take_provisional_in(&l3, None).unwrap();
+            });
+
+            t_tight_early.join().unwrap();
+            t_tight_late.join().unwrap();
+            t_clear_prov.join().unwrap();
+
+            assert_eq!(
+                try_upgrade_deadline_in(&lock).unwrap().map(|d| d.height),
+                Some(300),
+                "earliest permanent height (300) must survive every interleaving"
+            );
+        }
     }
 }
