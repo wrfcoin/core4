@@ -34,6 +34,7 @@ pub struct NodeShutdown {
 }
 
 impl NodeShutdown {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
