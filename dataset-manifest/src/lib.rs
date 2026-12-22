@@ -480,6 +480,25 @@ mod tests {
     }
 
     #[test]
+    fn recomputation_does_not_replace_missing_stored_admission() {
+        let receipt = ArchiveReceipt {
+            canonical_cid: "fixture".into(),
+            provider_receipts: vec![],
+            archived_at: 0,
+            providers_attempted: 0,
+            providers_succeeded: 0,
+            provenance_result: None,
+            admission_decision: None,
+        };
+        assert_eq!(receipt.validate_accounting(), Ok(0));
+        assert_eq!(
+            receipt.reconcile_admission(&AdmissionDecision::Accepted),
+            Err("missing stored admission decision (recomputed=Accepted)".into()),
+            "recomputed success cannot supply missing admission evidence"
+        );
+    }
+
+    #[test]
     fn archive_receipt_accounting_and_admission_reconciliation() {
         let base = ArchiveReceipt {
             canonical_cid: "cid-root".to_string(),

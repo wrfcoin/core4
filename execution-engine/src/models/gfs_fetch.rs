@@ -295,6 +295,24 @@ mod tests {
     }
 
     #[test]
+    fn valid_files_with_duplicate_forecast_hours_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for name in ["first.f003.grib2", "second.f003.grib2"] {
+            let path = tmp.path().join(name);
+            let mut data = vec![0_u8; 2048];
+            data[..4].copy_from_slice(b"GRIB");
+            std::fs::write(&path, data).unwrap();
+            paths.push(path);
+        }
+        validate_gfs_files(&paths[..1]).unwrap();
+        assert!(matches!(
+            validate_gfs_files(&paths),
+            Err(ExecutionError::InputDownload(msg)) if msg.contains("duplicate forecast hour 3")
+        ), "duplicate valid files must not count as separate hours");
+    }
+
+    #[test]
     fn validate_accepts_minimal_grib() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("gfs.t06z.pgrb2.0p25.f003.grib2");

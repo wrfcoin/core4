@@ -831,6 +831,19 @@ mod tests {
     }
 
     #[test]
+    fn checked_bounds_rejects_longitude_index_at_cell_count() {
+        let lon_cells = lon_cell_count(10);
+        let last = GeoCell { lat_idx: 0, lon_idx: lon_cells - 1, resolution_km: 10 };
+        assert!(try_bounds_for_cells(&[last]).is_ok());
+        let outside = GeoCell { lon_idx: lon_cells, ..last };
+        assert_eq!(
+            try_bounds_for_cells(&[outside]),
+            Err(GeoGridError::InvalidLongitude(f64::from(lon_cells))),
+            "the first longitude cell beyond the grid must be refused"
+        );
+    }
+
+    #[test]
     fn try_bounds_for_cells_rejects_empty_and_mixed_resolutions() {
         assert_eq!(try_bounds_for_cells(&[]), Err(GeoGridError::EmptyCells));
         let a = GeoCell::from_lat_lon(0.0, 0.0, 10).unwrap();
