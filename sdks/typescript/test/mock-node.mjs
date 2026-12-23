@@ -53,7 +53,10 @@ export async function startMockNode(override = () => undefined) {
     if (special) return send(special.status, special.body);
 
     const path = (uri) => uri.split('?')[0];
-    const match = responses.find((r) => r.method === req.method && path(r.uri) === path(req.url));
+    // Answers captured with another role (an operator sees more) are not what a kit user gets.
+    const match = responses.find(
+      (r) => r.role in RANK && r.method === req.method && path(r.uri) === path(req.url),
+    );
     if (!match) return send(404, captured('block not found').body);
     const error = (status, code) => send(status, { ok: false, data: null, error: { code, message: code } });
     if (match.role !== 'public' && !token) return error(401, 'UNAUTHORIZED');
