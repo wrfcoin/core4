@@ -102,16 +102,27 @@ EXCLUDED_DIR_PARTS = {"target", "node_modules", ".git"}
 # index.
 EXCLUDED_PATH_PREFIXES = ("sdks/generated/",)
 
+# The Rust node kit is a crate of its own that speaks only JSON with a node, and
+# its types share names with the node's (Block, BlockTransaction). Excluded only
+# while the crate does not mention bincode anywhere.
+JSON_ONLY_CRATES = ("sdks/rust-node/",)
+
+
+def _json_only(root: Path, prefix: str) -> bool:
+    files = [root / prefix / "Cargo.toml", *(root / prefix).rglob("*.rs")]
+    return all("bincode" not in f.read_text(encoding="utf-8") for f in files if f.is_file())
+
 
 def _iter_rust_files(root: Path) -> list[Path]:
     out = []
+    excluded = EXCLUDED_PATH_PREFIXES + tuple(p for p in JSON_ONLY_CRATES if _json_only(root, p))
     for path in root.rglob("*.rs"):
         rel = path.relative_to(root)
         parts = set(rel.parts)
         if parts & EXCLUDED_DIR_PARTS:
             continue
         relstr = rel.as_posix()
-        if any(relstr.startswith(p) for p in EXCLUDED_PATH_PREFIXES):
+        if any(relstr.startswith(p) for p in excluded):
             continue
         out.append(path)
     return out
@@ -758,6 +769,25 @@ def self_test() -> None:
             f"NotReachable is never serialized with bincode and must not be flagged: {names}"
         )
         assert "Envelope" in root_names, root_names
+
+        # A type of the same name in the JSON-only kit is not the wire type,
+        # until that kit itself uses bincode.
+        kit = root / "sdks" / "rust-node" / "src"
+        kit.mkdir(parents=True)
+        manifest = kit.parent / "Cargo.toml"
+        manifest.write_text("[dependencies]\nserde_json = \"1\"\n", encoding="utf-8")
+        (kit / "types.rs").write_text(
+            "#[derive(Serialize, Deserialize)]\n"
+            "pub struct Envelope {\n"
+            "    #[serde(default, skip_serializing_if = \"Option::is_none\")]\n"
+            "    pub extra: Option<String>,\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        found = lambda: {(v.type_name, v.field_name) for v in run(root)[0]}  # noqa: E731
+        assert ("Envelope", "extra") not in found(), "the JSON-only kit must be left out"
+        manifest.write_text("[dependencies]\nbincode = \"1\"\n", encoding="utf-8")
+        assert ("Envelope", "extra") in found(), "a kit that uses bincode must be checked"
 
 
 if __name__ == "__main__":
