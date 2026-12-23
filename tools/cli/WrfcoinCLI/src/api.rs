@@ -407,44 +407,6 @@ impl FeeEstimate {
     }
 }
 
-/// Swap quote returned by the DEX
-#[derive(Clone, Debug, Serialize, Deserialize)] // secret-leak-ok: from_token/to_token are DEX asset symbols (WRF, USDC), not credentials
-pub struct SwapQuote {
-    pub from_token: String,
-    pub to_token: String,
-    pub input_amount: f64,
-    pub output_amount: f64,
-    pub exchange_rate: f64,
-    pub price_impact: f64,
-    pub fee: f64,
-    pub route: Vec<String>,
-    pub expires_at: String,
-}
-
-/// Token price information
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TokenPrice {
-    pub pair: String,
-    pub price: f64,
-    pub change_24h: f64,
-    pub volume_24h: f64,
-    pub last_updated: String,
-}
-
-/// Liquidity pool information
-#[derive(Clone, Debug, Serialize, Deserialize)] // secret-leak-ok: token_a/token_b are DEX asset symbols, not credentials
-pub struct PoolLiquidity {
-    pub pair: String,
-    pub token_a: String,
-    pub token_b: String,
-    pub reserve_a: f64,
-    pub reserve_b: f64,
-    pub total_liquidity_usd: f64,
-    pub volume_24h: f64,
-    pub fee_tier: f64,
-    pub apy: f64,
-}
-
 /// Extract the human reason from backend's honest-gap 501 envelope
 /// (`server/utils/honest-gap.js`, backend#1118):
 /// `{ success:false, unavailable:true, reason, error:{ code:"NOT_IMPLEMENTED", ... } }`.
@@ -1430,44 +1392,6 @@ impl ApiClient {
         let amount_str = amount.to_string();
         let query = [("from", from), ("to", to), ("amount", amount_str.as_str())];
         self.get("/transactions/estimate-fee", Some(&query)).await
-    }
-
-    // ========== Swap / DEX API ==========
-
-    /// Get a swap quote
-    pub async fn get_swap_quote(&self, from: &str, to: &str, amount: f64) -> Result<SwapQuote> {
-        let amount_str = amount.to_string();
-        let query = [("from", from), ("to", to), ("amount", amount_str.as_str())];
-        self.get("/swap/quote", Some(&query)).await
-    }
-
-    /// Execute a swap
-    pub async fn execute_swap(
-        &self,
-        from: &str,
-        to: &str,
-        amount: f64,
-        slippage: f64,
-        signature: &str,
-    ) -> Result<Value> {
-        let body = json!({
-            "from_token": from,
-            "to_token": to,
-            "amount": amount,
-            "slippage": slippage,
-            "signature": signature
-        });
-        self.post("/swap/execute", Some(body)).await
-    }
-
-    /// Get token price
-    pub async fn get_token_price(&self, pair: &str) -> Result<TokenPrice> {
-        self.get(&format!("/swap/price/{pair}"), None).await
-    }
-
-    /// Get pool liquidity
-    pub async fn get_pool_liquidity(&self, pair: &str) -> Result<PoolLiquidity> {
-        self.get(&format!("/swap/liquidity/{pair}"), None).await
     }
 }
 
