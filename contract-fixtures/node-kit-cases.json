@@ -1,0 +1,60 @@
+{
+  "about": "What every developer kit must refuse, accept or call uncertain. Each kit's tests read this file. All values are made up.",
+  "tokens": {
+    "accepted": ["mock-token", "A9~._-+/="],
+    "refused": ["mock-token\n", "mock-token\r\nx-other: 1", "mock token", " mock-token", "mock-token ", "mock\u0000token", "mock-tök", "\t"]
+  },
+  "base_urls": {
+    "accepted_with_token": ["http://127.0.0.1:8556", "http://localhost:8556", "http://[::1]:8556/", "https://node.example", "https://node.example/api/"],
+    "refused_with_token": ["http://192.0.2.1:8556", "http://node.example", "http://127.0.0.1.node.example", "http://localhost.node.example"],
+    "refused_always": ["ftp://127.0.0.1", "file:///tmp/node", "https://node.example/?a=1", "https://node.example/#a", "127.0.0.1:8556", ""],
+    "login_parts": { "scheme": "https://", "user": "mock-user", "word": "mock-word", "host": "node.example" }
+  },
+  "wrf_amounts": {
+    "accepted": [
+      ["0", "0"],
+      ["0.00000001", "1"],
+      ["1.5", "150000000"],
+      ["90071992.54740993", "9007199254740993"],
+      ["184467440737.09551615", "18446744073709551615"]
+    ],
+    "refused": ["", " 1", "1 ", "1.", ".5", "-1", "+1", "1e3", "1,5", "0x1", "1.123456789", "１", "184467440737.09551616", "999999999999999999999"]
+  },
+  "transfer_amounts": {
+    "accepted": ["1", "9007199254740993", "18446744073709551615"],
+    "refused": ["0", "-1", "18446744073709551616"]
+  },
+  "node_integers": {
+    "accepted": ["0", "7", "18446744073709551615"],
+    "refused": ["", " ", "-1", "1.5", "0x10", "1e3", "18446744073709551616", null, 7, 1.5, true]
+  },
+  "submit_answers": {
+    "refused": [
+      { "status": 400, "body": { "ok": false, "data": null, "error": { "code": "TRANSACTION_REJECTED", "message": "m" } } },
+      { "status": 401, "body": { "ok": false, "data": null, "error": { "code": "UNAUTHORIZED", "message": "m" } } },
+      { "status": 422, "body": { "ok": false, "data": null, "error": { "code": "SEND_ALLOWLIST_DESTINATION_REFUSED", "message": "m" } } },
+      { "status": 429, "body": { "ok": false, "data": null, "error": { "code": "RATE_LIMITED", "message": "m" } } },
+      { "status": 503, "body": { "ok": false, "data": null, "error": { "code": "FEATURE_NOT_ACTIVE", "message": "m" } } }
+    ],
+    "uncertain": [
+      { "status": 409, "body": { "ok": false, "data": null, "error": { "code": "REPLAY_REJECTED", "message": "m" } } },
+      { "status": 400, "body": { "ok": false, "data": null, "error": { "code": "TRANSACTION_REJECTED", "message": "Failed to add transaction: Launch protocol replay detected" } } },
+      { "status": 400, "body": { "ok": false, "data": null, "error": { "code": "TRANSACTION_REJECTED", "message": "Failed to add transaction: Transaction already in mempool" } } },
+      { "status": 400, "body": "<html>bad request</html>" },
+      { "status": 403, "body": { "error": "blocked by a proxy" } },
+      { "status": 404, "body": "" },
+      { "status": 408, "body": { "error": { "code": "TIMEOUT", "message": "m" } } },
+      { "status": 429, "body": "slow down" },
+      { "status": 500, "body": { "ok": false, "data": null, "error": { "code": "INTERNAL_ERROR", "message": "m" } } },
+      { "status": 502, "body": "<html>bad gateway</html>" },
+      { "status": 503, "body": { "error": { "code": "FEATURE_NOT_ACTIVE", "message": "m" } } },
+      { "status": 504, "body": "" },
+      { "status": 202, "body": "{\"ok\":" },
+      { "status": 202, "body": { "ok": true, "data": null } },
+      { "status": 202, "body": { "ok": true, "data": { "accepted": false, "tx_id": "ab" } } },
+      { "status": 202, "body": { "ok": true, "data": { "accepted": true } } },
+      { "status": 200, "body": {} }
+    ],
+    "redirects": [301, 302, 303, 307, 308]
+  }
+}

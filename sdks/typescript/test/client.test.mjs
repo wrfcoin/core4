@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
 import { test } from 'node:test';
 import {
-  Account, NodeApiError, NotIncludedYetError, SubmitUncertainError, WrfcoinNode, WrongNetworkError,
+  Account, NodeApiError, NotIncludedYetError, WrfcoinNode, WrongNetworkError,
 } from '../dist/index.js';
 import { TOKENS, captured, fixture, startMockNode } from './mock-node.mjs';
 
@@ -84,7 +83,7 @@ test('waitForInclusion returns the block once the node reports it', () => {
 test('a changed transfer is refused by the node', () =>
   using(async (node) => {
     const signed = node.sign(await node.quote(from, to, amount), sender());
-    await assert.rejects(node.submit({ ...signed, amount: signed.amount + 1 }), (e) => e.code === 'AUTHORIZATION_INVALID');
+    await assert.rejects(node.submit({ ...signed, amount: String(BigInt(signed.amount) + 1n) }), (e) => e.code === 'AUTHORIZATION_INVALID');
   }));
 
 test('another chain or another genesis is refused before the account is read', async () => {
@@ -109,36 +108,4 @@ test('the fee counts toward the spendable balance', () => {
     assert.equal((await node.quote(from, to, spendable - 5000n)).fee, 5000n);
     await assert.rejects(node.quote(from, to, spendable - 4999n), /Not enough/);
   }, { override });
-});
-
-test('an unanswered submit is reported as uncertain, never as failed', async () => {
-  for (const answer of ['drop', { status: 502, body: '<html>bad gateway</html>' }, { status: 202, body: '{"ok":' }]) {
-    const override = ({ method }) => (method === 'POST' ? answer : undefined);
-    await using(async (node) => {
-      const signed = node.sign(await node.quote(from, to, amount), sender());
-      await assert.rejects(node.submit(signed), SubmitUncertainError);
-    }, { override });
-  }
-});
-
-test('the token is not sent in clear to another machine, nor along a redirect', async () => {
-  const token = 'secret';
-  assert.throws(() => new WrfcoinNode({ network, token, baseUrl: 'http://192.0.2.1:8556' }), /plain http/);
-  new WrfcoinNode({ network, baseUrl: 'http://192.0.2.1:8556' });
-  new WrfcoinNode({ network, token, baseUrl: 'https://node.example' });
-
-  let leaked = false;
-  const target = createServer((_, res) => { leaked = true; res.end('{}'); });
-  await new Promise((resolve) => target.listen(0, '127.0.0.1', resolve));
-  const source = createServer((_, res) => {
-    res.writeHead(307, { location: `http://127.0.0.1:${target.address().port}/` }).end();
-  });
-  await new Promise((resolve) => source.listen(0, '127.0.0.1', resolve));
-  try {
-    const node = new WrfcoinNode({ network, token, baseUrl: `http://127.0.0.1:${source.address().port}` });
-    await assert.rejects(node.account(from));
-    assert.equal(leaked, false);
-  } finally {
-    for (const server of [source, target]) server.close().closeAllConnections();
-  }
 });

@@ -14,19 +14,33 @@ import type {
   TransactionStatus,
   TransferAccepted,
 } from './api-types.js';
-import { NodeApiError, NotIncludedYetError, SubmitUncertainError, WrongNetworkError } from './errors.js';
+import {
+  NodeApiError,
+  NodeSyncingError,
+  NotIncludedYetError,
+  NotSettledYetError,
+  SubmitUncertainError,
+  TransferPendingError,
+  WrongNetworkError,
+} from './errors.js';
 import type { Network } from './network.js';
-import { assertAddress, signTransfer, toJsonInteger, type SignedTransfer, type Transfer } from './transfer.js';
+import {
+  assertAddress,
+  assertAmount,
+  exactInteger,
+  signTransfer,
+  transferBody,
+  type SignedTransfer,
+  type Transfer,
+} from './transfer.js';
 
 export interface NodeOptions {
   /** The chain you mean to use. Checked against the node before anything is signed. */
   readonly network: Network;
-  /** Your node, `http://127.0.0.1:8556` by default. */
+  /** Your node, `http://127.0.0.1:8556` by default. With a token, another machine needs https. */
   readonly baseUrl?: string;
   /** A token your node's operator set: Reader for account and station reads, Contributor to send. */
   readonly token?: string;
-  /** Send the token over plain http to another machine. Anyone on the path can read it. */
-  readonly allowInsecureToken?: boolean;
   readonly timeoutMs?: number;
   readonly fetch?: typeof fetch;
 }
@@ -34,10 +48,47 @@ export interface NodeOptions {
 export interface Quote extends Transfer {
   /** Burned network fee in base units, charged on top of `amount`. */
   readonly fee: bigint;
+  readonly quotedAtHeight: number;
 }
+
+/** One transfer to or from an address, newest first in `GET /addresses/{address}/transactions`. */
+export interface AddressTransaction {
+  readonly tx_id: string;
+  readonly tx_type: string;
+  readonly block_height: number;
+  readonly direction: string;
+  readonly from: string | null;
+  readonly to: string | null;
+  readonly amount_base_units: string | null;
+}
+
+export interface AddressTransactions {
+  readonly address: string;
+  readonly transactions: readonly AddressTransaction[];
+  readonly total_in_window: number;
+  /** The node keeps only its newest blocks in this list; this is the oldest of them. */
+  readonly window_start_height: number | null;
+}
+
+/** What became of a signed transfer. */
+export type Settlement =
+  /** Paid: a transfer with this sender, recipient and amount is in a block made after the quote. */
+  | { readonly state: 'included'; readonly txId: string; readonly blockHeight: number }
+  /** Not paid, and it never can be: another transfer from this account used its number. */
+  | { readonly state: 'replaced' }
+  /** Its number is used, but this node cannot show by which transfer. Look at the account before paying again. */
+  | { readonly state: 'unclear'; readonly candidates: readonly AddressTransaction[] };
 
 type Json = Record<string, unknown>;
 type Query = Record<string, string | number | undefined>;
+
+/** The node refuses a sender and nonce it has seen in the last 10 minutes, so a repeat before that is no use. */
+const REPLAY_WINDOW_MS = 10 * 60_000;
+/** After a refusal (a rate limit, say) the node has forgotten the transfer; it may be posted again soon. */
+const REFUSED_PAUSE_MS = 60_000;
+/** The waiting list's words for a transfer it already holds; the node gives them no code of their own. */
+const ALREADY_HELD = /replay detected|already in mempool/i;
+const HISTORY_PAGE = 100;
 
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
 const isObject = (value: unknown): value is Json =>
@@ -49,13 +100,19 @@ export class WrfcoinNode {
   readonly #token: string | undefined;
   readonly #timeoutMs: number;
   readonly #fetch: typeof fetch;
+  /** The last transfer of each account that this client posted and that was not refused. */
+  readonly #posted = new Map<string, SignedTransfer>();
 
   constructor(options: NodeOptions) {
-    const url = new URL(options.baseUrl ?? 'http://127.0.0.1:8556');
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new TypeError('baseUrl must be http or https');
-    if (options.token && url.protocol === 'http:' && !LOOPBACK.has(url.hostname) && !options.allowInsecureToken) {
+    const url = nodeUrl(options.baseUrl ?? 'http://127.0.0.1:8556');
+    // Checked here: a bad header value would otherwise be quoted in the error of every request.
+    if (options.token && !/^[\x21-\x7e]+$/.test(options.token)) {
+      throw new TypeError('The token must be plain characters with no spaces or line breaks');
+    }
+    if (options.token && url.protocol === 'http:' && !LOOPBACK.has(url.hostname)) {
       throw new Error('Refusing to send a token over plain http to another machine; use https or an SSH tunnel');
     }
+    if (url.protocol === 'http:' && LOOPBACK.has(url.hostname) && !options.fetch) assertNoProxy(url.hostname);
     this.network = Object.freeze({ ...options.network });
     this.#base = url.href.replace(/\/+$/, '');
     this.#token = options.token;
@@ -95,6 +152,14 @@ export class WrfcoinNode {
     assertAddress(address);
     return this.#data(`/addresses/${address}`);
   }
+  /** Transfers in the node's newest blocks, newest first. The node caps `limit` at 100. */
+  addressTransactions(
+    address: string,
+    page: { offset?: number; limit?: number } = {},
+  ): Promise<AddressTransactions> {
+    assertAddress(address);
+    return this.#data(`/addresses/${address}/transactions`, page);
+  }
   station(stationId: string): Promise<StationRegistration> {
     return this.#raw(`/transactions/station/registrations/${encodeURIComponent(stationId)}`);
   }
@@ -115,74 +180,199 @@ export class WrfcoinNode {
   // --- sending: Contributor token ---
 
   /**
-   * Read what a transfer would cost and need right now. Show it to the user, then
-   * `sign` it. Refuses a node on another chain and an amount the account cannot pay.
+   * Read what a transfer would cost and need right now. Show it to the user, then `sign` it. Refuses a node on
+   * another chain or behind it, an amount the account cannot pay, and a second transfer while this client's
+   * last one from the account is not in a block.
    */
   async quote(from: string, to: string, amount: bigint): Promise<Quote> {
     assertAddress(from, 'from');
     assertAddress(to, 'to');
-    if (amount <= 0n) throw new RangeError('amount must be positive');
-    toJsonInteger(amount, 'amount');
-    const info = await this.networkInfo();
-    this.#assertNetwork(info);
+    assertAmount(amount);
+    const info = await this.#checkedInfo();
     const state = await this.account(from);
-    const fee = BigInt(info.transfer_fee.base_units);
-    if (amount + fee > BigInt(state.spendable_balance)) {
-      throw new RangeError(`Not enough spendable balance: ${state.spendable_balance}, needed ${amount + fee}`);
+    const nonce = nodeInteger(state.nonce, 'nonce');
+    const spendable = nodeInteger(state.spendable_balance, 'spendable_balance');
+    const fee = nodeInteger(info.transfer_fee?.base_units, 'transfer_fee');
+    const last = this.#posted.get(from);
+    if (last && nonce <= BigInt(last.nonce)) throw new TransferPendingError(last);
+    if (amount + fee > spendable) {
+      throw new RangeError(`Not enough spendable balance: ${spendable}, needed ${amount + fee}`);
     }
-    return Object.freeze({ network: this.network, from, to, amount, nonce: BigInt(state.nonce), fee });
+    return Object.freeze({ network: this.network, from, to, amount, nonce, fee, quotedAtHeight: info.chain_height });
   }
 
   /** Sign a quote on this machine. */
   sign(quote: Quote, account: Account): SignedTransfer {
-    return signTransfer(quote, account, quote.fee);
+    return signTransfer(quote, account, quote.fee, quote.quotedAtHeight);
   }
 
-  /** Hand a signed transfer to the node. Accepted means in the mempool, not yet in a block. */
+  /**
+   * Hand a signed transfer to the node, once. Accepted means in the node's waiting list, not yet in a block.
+   * A `NodeApiError` means this node refused it. After a `SubmitUncertainError` call `settle`.
+   */
   async submit(signed: SignedTransfer): Promise<TransferAccepted> {
-    const unanswered = (cause: unknown) =>
-      new SubmitUncertainError(
-        'No readable answer from the node; the transfer may have been accepted. Submit the same signed transfer again.',
-        { cause },
-      );
+    const body = transferBody(signed);
+    const uncertain = (message: string, cause?: unknown) => {
+      this.#posted.set(signed.from, signed);
+      return new SubmitUncertainError(`${message} Keep this signed transfer and call settle() with it.`, signed, { cause });
+    };
     let response: Response;
-    let body: unknown;
+    let answer: unknown;
     try {
       response = await this.#request('/transactions/submit', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(signed),
+        body,
       });
-      body = await response.json();
+      answer = await response.json();
     } catch (cause) {
-      throw unanswered(cause);
+      throw uncertain('No readable answer from the node; the transfer may have been accepted.', cause);
     }
-    if (!response.ok) {
-      // A proxy's 5xx says nothing about what the node did with the transfer.
-      if (response.status >= 500 && !(isObject(body) && body.ok === false)) throw unanswered(body);
-      throw apiError(response, body);
+    if (response.ok) {
+      const data = isObject(answer) && answer.ok === true && isObject(answer.data) ? answer.data : {};
+      if (data.accepted !== true || typeof data.tx_id !== 'string' || !data.tx_id) {
+        throw uncertain('The answer does not say that the transfer was accepted.');
+      }
+      this.#posted.set(signed.from, signed);
+      return data as unknown as TransferAccepted;
     }
-    if (!isObject(body) || !isObject(body.data)) throw unanswered(body);
-    return body.data as unknown as TransferAccepted;
+    const error = apiError(response, answer);
+    if (error.code === 'REPLAY_REJECTED' || (error.code === 'TRANSACTION_REJECTED' && ALREADY_HELD.test(error.message))) {
+      throw uncertain('The node has already seen a transfer with this sender and nonce: this one or another.', error);
+    }
+    // Only the node's own words are a refusal. A proxy's 4xx, or a 500, says nothing about the transfer.
+    const nodeSpoke = isObject(answer) && answer.ok === false && isObject(answer.error);
+    if (!nodeSpoke || (response.status >= 500 && error.code !== 'FEATURE_NOT_ACTIVE')) {
+      throw uncertain(`The answer (HTTP ${response.status}) does not say what became of the transfer.`, error);
+    }
+    throw error;
   }
 
-  /** Poll until the transfer is in a block. A block takes about 77 seconds on testnet. */
+  /**
+   * Find out what became of a signed transfer, and post the same one again while that is safe. It never signs.
+   *
+   * While the account's nonce has not passed the transfer's, the transfer is in no block, and posting the same
+   * one again cannot pay twice: the chain takes each nonce once. Once the nonce has passed, it is never posted
+   * again; the account's history shows whether this transfer or another used the number.
+   *
+   * Single failed reads do not stop it. After `timeoutMs` it throws `NotSettledYetError`, which is not proof of
+   * failure: call it again later with the same signed transfer.
+   */
+  async settle(
+    signed: SignedTransfer,
+    { timeoutMs = 900_000, pollMs = 15_000 }: { timeoutMs?: number; pollMs?: number } = {},
+  ): Promise<Settlement> {
+    transferBody(signed); // refuses a damaged one before anything is sent
+    const nonce = BigInt(signed.nonce);
+    const deadline = Date.now() + timeoutMs;
+    let postAgainAt = 0;
+    let refusal: unknown;
+    let failure: unknown;
+    for (;;) {
+      failure = undefined;
+      try {
+        await this.#checkedInfo();
+        const current = nodeInteger((await this.account(signed.from)).nonce, 'nonce');
+        if (current > nonce) {
+          const result = await this.#whoUsedTheNonce(signed);
+          if (this.#posted.get(signed.from)?.nonce === signed.nonce) this.#posted.delete(signed.from);
+          return result;
+        }
+        if (Date.now() >= postAgainAt) {
+          postAgainAt = Date.now() + REPLAY_WINDOW_MS + 30_000;
+          try {
+            await this.submit(signed);
+            refusal = undefined;
+          } catch (error) {
+            // A refusal now does not undo an earlier post: a copy may still be waiting for a block.
+            refusal = error;
+            if (error instanceof NodeApiError) postAgainAt = Date.now() + REFUSED_PAUSE_MS;
+          }
+        }
+      } catch (error) {
+        if (error instanceof WrongNetworkError) throw error;
+        failure = error;
+      }
+      const stop = [failure, refusal].find(isTokenRefused);
+      if (stop) throw stop;
+      if (Date.now() + pollMs > deadline) {
+        throw new NotSettledYetError(
+          `The transfer is not in a block after ${timeoutMs} ms. It can still be paid; settle it again later.`,
+          signed,
+          { cause: failure ?? refusal },
+        );
+      }
+      await sleep(pollMs);
+    }
+  }
+
+  /**
+   * Poll until the transfer is in a block. A block takes about 77 seconds on testnet. Single failed reads and
+   * rate limits do not stop it.
+   */
   async waitForInclusion(
     txId: string,
     { timeoutMs = 600_000, pollMs = 10_000 }: { timeoutMs?: number; pollMs?: number } = {},
   ): Promise<TransactionStatus> {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
-      const status = await this.transactionStatus(txId);
-      if (status.status === 'included') return status;
-      if (Date.now() + pollMs > deadline) {
-        throw new NotIncludedYetError(`${txId} is ${status.status} after ${timeoutMs} ms; check the account nonce`);
+      let seen = 'not known';
+      let cause: unknown;
+      try {
+        const status = await this.transactionStatus(txId);
+        if (status.status === 'included') return status;
+        seen = status.status;
+      } catch (error) {
+        if (isTokenRefused(error) || (error instanceof NodeApiError && error.status === 400)) throw error;
+        cause = error;
       }
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      if (Date.now() + pollMs > deadline) {
+        throw new NotIncludedYetError(`${txId} is ${seen} after ${timeoutMs} ms; settle the signed transfer`, { cause });
+      }
+      await sleep(pollMs);
     }
   }
 
+  /** The account's nonce has passed the transfer's. Was it this transfer? The history rows carry no nonce. */
+  async #whoUsedTheNonce(signed: SignedTransfer): Promise<Settlement> {
+    const after = signed.quoted_at_height;
+    const candidates: AddressTransaction[] = [];
+    let start: number | null = null;
+    for (let offset = 0; ; offset += HISTORY_PAGE) {
+      const page = await this.addressTransactions(signed.from, { offset, limit: HISTORY_PAGE });
+      if (!Array.isArray(page.transactions)) {
+        throw new NodeApiError(200, 'BAD_RESPONSE', 'the node answered without transactions');
+      }
+      start = page.window_start_height ?? null;
+      const rows = page.transactions.filter((row) => after === undefined || row.block_height > after);
+      candidates.push(
+        ...rows.filter(
+          (row) => row.from === signed.from && row.to === signed.to && row.amount_base_units === signed.amount,
+        ),
+      );
+      if (rows.length < HISTORY_PAGE) break;
+    }
+    const first = candidates.at(-1);
+    // Without the height an older, equal payment cannot be told apart from this one.
+    if (after !== undefined && first) return { state: 'included', txId: first.tx_id, blockHeight: first.block_height };
+    // "Not there" is only an answer if the node still has every block since the quote.
+    if (!first && start !== null && start <= (after ?? 0) + 1) return { state: 'replaced' };
+    return { state: 'unclear', candidates };
+  }
+
   // --- transport ---
+
+  /** The node's state, if it is on the right chain and up to date. */
+  async #checkedInfo(): Promise<NetworkInfo> {
+    const info = await this.networkInfo();
+    this.#assertNetwork(info);
+    if (info.sync_status === 'syncing') {
+      throw new NodeSyncingError(
+        `The node is still catching up (height ${info.chain_height}); its balances are old. Try again when it is synced.`,
+      );
+    }
+    return info;
+  }
 
   #assertNetwork(info: NetworkInfo): void {
     const { chainId, networkId, genesisHash } = this.network;
@@ -225,6 +415,45 @@ export class WrfcoinNode {
     }
     return body.data as T;
   }
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function nodeUrl(text: string): URL {
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new TypeError('baseUrl is not an address'); // the platform's error would repeat it
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new TypeError('baseUrl must be http or https');
+  if (url.username || url.password) throw new TypeError('baseUrl must not hold a user name or password');
+  if (url.search || url.hash) throw new TypeError('baseUrl must not hold a query or fragment');
+  return url;
+}
+
+/** An amount or nonce as the node writes them. An empty one is an error, never 0. */
+function nodeInteger(value: unknown, name: string): bigint {
+  const number = exactInteger(value);
+  if (number === null) throw new NodeApiError(200, 'BAD_RESPONSE', `the node sent no usable ${name}`);
+  return number;
+}
+
+/** Asking again would get the same answer. */
+function isTokenRefused(error: unknown): boolean {
+  return error instanceof NodeApiError && (error.status === 401 || error.status === 403);
+}
+
+/**
+ * Node can be told to send `fetch` through the proxy named in the environment (`NODE_USE_ENV_PROXY`). For a node
+ * on this computer that would hand the token to the proxy.
+ */
+function assertNoProxy(host: string): void {
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+  if (env?.NODE_USE_ENV_PROXY !== '1' || !(env.http_proxy || env.HTTP_PROXY)) return;
+  const direct = (env.no_proxy ?? env.NO_PROXY ?? '').split(/[\s,]+/);
+  if (direct.includes('*') || direct.includes(host) || direct.includes(host.replace(/^\[|\]$/g, ''))) return;
+  throw new Error(`Requests to ${host} would go through your proxy; add it to NO_PROXY`);
 }
 
 function apiError(response: Response, body: unknown): NodeApiError {

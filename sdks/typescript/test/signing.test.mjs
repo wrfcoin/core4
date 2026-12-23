@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
-  Account, TESTNET_888, addressFromPublicKey, formatWrf, newRecoveryPhrase, parseWrf, signTransfer, transferMessage,
+  Account, TESTNET_888, addressFromPublicKey, newRecoveryPhrase, signTransfer, transferMessage,
 } from '../dist/index.js';
 import { fixture } from './mock-node.mjs';
 
@@ -44,7 +44,7 @@ test('the published chain-777 vector: the kit builds the body the node test admi
   assert.deepEqual(signTransfer(transfer, account), {
     from: vector.case.from,
     to: vector.case.to,
-    amount: vector.case.amount,
+    amount: String(vector.case.amount),
     nonce: String(vector.case.nonce),
     transparent_opt_out: true,
     auth_pubkey: vector.signer.ed25519_public_key_hex,
@@ -73,7 +73,7 @@ test('refuses what would sign something else than the caller meant', () => {
   const bad = (change) => () => signTransfer({ ...transfer, ...change }, account);
   assert.throws(bad({ amount: 0n }), RangeError);
   assert.throws(bad({ amount: -1n }), RangeError);
-  assert.throws(bad({ amount: 2n ** 53n }), RangeError);
+  assert.throws(bad({ amount: 2n ** 64n }), RangeError);
   assert.throws(bad({ nonce: 2n ** 64n }), RangeError);
   assert.throws(bad({ nonce: -1n }), RangeError);
   assert.throws(bad({ to: transfer.to.slice(2) }), TypeError);
@@ -89,14 +89,4 @@ test('refuses a mistyped phrase, and a destroyed account no longer signs', () =>
   assert.ok(!JSON.stringify(account).includes(phrase));
   account.destroy();
   assert.throws(() => account.sign(new Uint8Array()), /destroyed/);
-});
-
-test('amounts are exact', () => {
-  assert.equal(parseWrf('1.5'), 150_000_000n);
-  assert.equal(parseWrf('0.00000001'), 1n);
-  assert.equal(parseWrf('21000000'), 2_100_000_000_000_000n);
-  for (const text of ['', '1.', '.5', '1.123456789', '-1', '1e3', '1,5', ' 1']) {
-    assert.throws(() => parseWrf(text), TypeError, text);
-  }
-  for (const text of ['0', '1', '1.5', '0.00000001', '21000000']) assert.equal(formatWrf(parseWrf(text)), text);
 });
