@@ -108,7 +108,45 @@ def render_python(schemas: dict[str, dict]) -> str:
     return "\n".join(out)
 
 
+# Every other integer in the kits' answers is a height, a time, a count or a byte.
+RUST_SIGNED = {"value", "skill"}
+
+
+def rust_type(field: str, schema: dict) -> str:
+    if "$ref" in schema:
+        text = schema["$ref"].rsplit("/", 1)[1]
+    elif schema["type"] == "array":
+        text = f"Vec<{rust_type(field, schema['items'])}>"
+    elif schema["type"] == "integer":
+        text = "i64" if field in RUST_SIGNED else "u64"
+    else:
+        text = {"number": "f64", "string": "String", "boolean": "bool", "object": "serde_json::Value"}[schema["type"]]
+    return f"Option<{text}>" if schema.get("nullable") else text
+
+
+def render_rust(schemas: dict[str, dict]) -> str:
+    out = [f"//! {HEADER}", "", "use serde::{Deserialize, Serialize};", ""]
+    for name, schema in schemas.items():
+        out += ["#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]", f"pub struct {name} {{"]
+        for field, spec in schema["properties"].items():
+            text = rust_type(field, spec)
+            notes = [spec["description"]] if spec.get("description") else []
+            if "enum" in spec:
+                notes.append("One of: " + ", ".join(spec["enum"]))
+            out += [f"    /// {note}" for note in notes]
+            if field not in schema.get("required", []):
+                out.append('    #[serde(default, skip_serializing_if = "Option::is_none")]')
+                text = text if text.startswith("Option<") else f"Option<{text}>"
+            if field == "type":
+                out.append('    #[serde(rename = "type")]')
+                field = "kind"
+            out.append(f"    pub {field}: {text},")
+        out += ["}", ""]
+    return "\n".join(out[:-1]) + "\n"
+
+
 OUTPUTS = {
+    ROOT / "sdks/rust-node/src/api_types.rs": render_rust,
     ROOT / "sdks/typescript/src/api-types.ts": render_typescript,
     ROOT / "sdks/python-node/wrfcoin_node/api_types.py": render_python,
 }

@@ -4,7 +4,7 @@ The generated SDKs (except Java, see [`java/`](java/README.md)) and legacy OpenA
 repository do **not** describe the node API running on the WRFCoin testnet. Their historical server
 names and generated operations must not be used as evidence that a route is served.
 
-`sdks/typescript` and `sdks/python-node` are built from the checked node contract too.
+`sdks/typescript`, `sdks/python-node` and `sdks/rust-node` are built from the checked node contract too.
 
 The checked node contract is [`docs/api/launch-api.openapi.yaml`](../docs/api/launch-api.openapi.yaml).
 Its paths, methods and roles are verified against the source in

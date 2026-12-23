@@ -45,6 +45,9 @@ class SigningTest(unittest.TestCase):
         account = Account.from_recovery_phrase(f"  {WALLET['mnemonic'].upper()} ", WALLET["passphrase"])
         self.assertEqual(account.public_key, WALLET["ed25519_public_key_hex"])
         self.assertEqual(account.address, WALLET["address"])
+        # The vector has no passphrase. This address was computed with Node's own crypto.
+        account = Account.from_recovery_phrase(WALLET["mnemonic"], "TREZOR é")
+        self.assertEqual(account.address, "0xf52ab505adb4f544ce717125ed6c9a84b5054a8a")
 
     def test_the_kit_builds_the_body_the_node_test_admits(self):
         account = Account.from_recovery_phrase(VECTOR["signer"]["mnemonic"])
