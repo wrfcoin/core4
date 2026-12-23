@@ -339,9 +339,6 @@ npm run db:migrate
 
 # Backup database
 npm run db:backup
-
-# Run database migrations (using Drizzle ORM)
-npx drizzle-kit push:pg
 ```
 
 ### Database Queries
