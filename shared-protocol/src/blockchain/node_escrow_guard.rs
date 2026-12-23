@@ -5,6 +5,12 @@ use super::{GovernanceParameterUpdate, State, StateError, StateTransition};
 use crate::{common::types::Address, crypto::signature::PublicKey};
 
 impl State {
+    /// Whether `address` is reserved for node settlement. Read-only; always
+    /// `false` while node settlement is inactive.
+    pub fn is_node_protected_account(&self, address: &Address) -> bool {
+        self.node_protected_account(address)
+    }
+
     pub(super) fn node_protected_account(&self, address: &Address) -> bool {
         (self.node_fraud.is_some()
             && *address == crate::consensus::node_fraud::forfeiture_address())
