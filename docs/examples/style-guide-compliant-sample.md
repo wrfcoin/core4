@@ -112,8 +112,6 @@ limits.
 
 Now that you have weather data integration working, you can:
 
-- [Create computational NFTs](../tutorials/computational-nfts.md) - Learn to generate weather-based
-  NFTs
 - [Build weather applications](../examples/weather-dashboard.md) - See complete application examples
 - [Explore advanced features](../api/weather-oracle.md) - Access historical data and forecasts
 

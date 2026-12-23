@@ -254,7 +254,7 @@ Ready to start building? Choose your path:
   <a href="examples/authentication.md" class="btn-primary">Get API Key →</a>
   <a href="explorer/" class="btn-secondary">Try API Explorer →</a>
   <a href="examples/javascript/" class="btn-secondary">JavaScript Examples →</a>
-  <a href="../tutorials/getting-started/" class="btn-secondary">Full Tutorial →</a>
+  <a href="../first-transfer.md" class="btn-secondary">First Transfer →</a>
 </div>
 
 ---
