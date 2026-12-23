@@ -1,6 +1,7 @@
 //! Weather cover rules. Each approved rule has a test that fails without it.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
@@ -1298,18 +1299,18 @@ fn readings_that_land_after_a_late_seller_takeover_do_not_count() {
         if hand_back {
             w.change(END + 60, |s| s.owner = owner());
         }
-        let mut backdated = w.celsius("5.0", END - 1_800);
+        let mut late = w.celsius("5.0", END - 1_800);
         assert_eq!(
-            w.report(&id, &backdated, END + 120),
+            w.report(&id, &late, END + 120),
             Err(CoverError::StationOwner)
         );
         // In the very block of the takeover it is no different.
-        backdated.nonce = "n2".into();
-        w.land(&backdated, "station-a");
-        let landed = commit_id(&backdated, "station-a");
+        late.nonce = "n2".into();
+        w.land(&late, "station-a");
+        let landed = commit_id(&late, "station-a");
         w.chain.readings.get_mut(&landed).unwrap().landed_at_height = takeover;
         assert_eq!(
-            w.report(&id, &backdated, END + 120),
+            w.report(&id, &late, END + 120),
             Err(CoverError::StationOwner)
         );
         w.close(&id, OVER).unwrap();
@@ -1357,6 +1358,51 @@ fn a_late_seller_takeover_does_not_stop_reports() {
         w.report(&id, r, END).unwrap();
     }
     assert_eq!(both(&w), PAID);
+}
+
+/// Becoming owner after the window has the same effect for a seller as the station being
+/// switched off at that moment: what landed before counts, what lands later does not.
+#[test]
+fn a_late_seller_takeover_has_the_effect_of_a_switch_off() {
+    let change = |w: &mut World, how: &str, time: i64| match how {
+        "takeover" => w.change(time, |s| (s.owner, s.payee) = (seller(), seller())),
+        "off" => w.change(time, |s| s.open = false),
+        _ => {},
+    };
+    let mut a_later_reading_would_have_decided = false;
+    for time in [END, END + HOUR / 2, END + HOUR, OVER - 1] {
+        for reported in 0..=11 {
+            for hit in [false, true] {
+                for pending in [None, Some("-3.0"), Some("5.0")] {
+                    let [unchanged, takeover, off] = ["none", "takeover", "off"].map(|how| {
+                        let mut w = World::new();
+                        let id = w.sold();
+                        w.mild_blocks(&id, reported);
+                        if hit {
+                            let r = w.celsius("-3.0", START + 60);
+                            w.report(&id, &r, END - 60).unwrap();
+                        }
+                        change(&mut w, how, time);
+                        if let Some(value) = pending {
+                            // From the last block of the window, landing only now.
+                            let r = w.celsius(value, END - 60);
+                            let _ = w.report(&id, &r, time);
+                        }
+                        // Too late only where the second hit has already paid.
+                        let closed = w.close(&id, OVER);
+                        assert!(closed.is_ok() || w.outcome(&id) == Some(Outcome::Paid));
+                        both(&w)
+                    });
+                    let case = format!("{} {reported} {hit} {pending:?}", time - END);
+                    assert_eq!(takeover, off, "{case}");
+                    // The buyer never gets more by it than the own money back.
+                    assert!(takeover.1 <= unchanged.1.max(FUNDS), "{case}");
+                    a_later_reading_would_have_decided |= unchanged == PAID && takeover != PAID;
+                }
+            }
+        }
+    }
+    assert!(a_later_reading_would_have_decided);
 }
 
 #[test]
@@ -1640,6 +1686,197 @@ fn random_actions_never_create_lose_or_strand_money() {
         takeovers.iter().all(|n| *n >= 5),
         "every takeover must occur: {takeovers:?}"
     );
+}
+
+/// The rules written a second time, as plain bookkeeping for one standard cover. It
+/// shares no code with the engine and works from the events in their order.
+struct RuleTable {
+    owner: Address,
+    open: bool,
+    at_its_place: bool,
+    buyer_was_owner: bool,
+    seller_was_owner_in_time: bool,
+    seller_was_ever_owner: bool,
+    reported: BTreeSet<i64>,
+    hits: BTreeSet<i64>,
+}
+
+impl RuleTable {
+    fn new() -> Self {
+        Self {
+            owner: owner(),
+            open: true,
+            at_its_place: true,
+            buyer_was_owner: false,
+            seller_was_owner_in_time: false,
+            seller_was_ever_owner: false,
+            reported: BTreeSet::new(),
+            hits: BTreeSet::new(),
+        }
+    }
+    fn station_changed(&mut self, time: i64) {
+        self.buyer_was_owner |= self.owner == buyer() && time < OVER;
+        self.seller_was_owner_in_time |= self.owner == seller() && time < END;
+        self.seller_was_ever_owner |= self.owner == seller();
+    }
+    /// Whether a reading that lands now can count.
+    fn reading_counts(&self) -> bool {
+        self.open && self.at_its_place && !self.seller_was_ever_owner
+    }
+    /// Whether the report is accepted.
+    fn report(&mut self, reading: &Landed, time: i64) -> bool {
+        let observed = reading.revealed.timestamp;
+        if self.buyer_was_owner
+            || self.seller_was_owner_in_time
+            || time >= OVER
+            || !(START..END).contains(&observed)
+            || !reading.counts
+        {
+            return false;
+        }
+        let block = (observed - START) / BLOCK_SECS;
+        let first = self.reported.insert(block);
+        (reading.cold && self.hits.insert(block)) || first
+    }
+    /// How closing ends the cover now, or `None` while it is too early.
+    fn close(&self, time: i64) -> Option<Outcome> {
+        if self.buyer_was_owner {
+            Some(Outcome::Ended)
+        } else if self.seller_was_owner_in_time {
+            Some(Outcome::Paid)
+        } else if time < OVER {
+            None
+        } else if self.reported.len() >= 9 {
+            // 75% of the 12 blocks.
+            Some(Outcome::Ended)
+        } else {
+            Some(Outcome::Void)
+        }
+    }
+}
+
+struct Landed {
+    revealed: RevealedReading,
+    cold: bool,
+    counts: bool,
+}
+
+/// 20,000 covers with random station changes, readings, reports and closings. The seeds
+/// are fixed, so every run is the same.
+#[test]
+fn the_engine_agrees_with_the_rule_table() {
+    // By ending: all covers, and those whose seller became owner after the window.
+    let mut endings: BTreeMap<String, u32> = BTreeMap::new();
+    // Readings of a new block, refused only because the seller had become owner.
+    let mut refused_for_the_owner = 0;
+    for case in 0..20_000u64 {
+        let mut rng = StdRng::seed_from_u64(case);
+        let mut w = World::new();
+        let id = w.sold();
+        let mut table = RuleTable::new();
+        let mut waiting: Vec<Landed> = Vec::new();
+        // In every fourth cover the station is busy, and only the seller can become its
+        // owner, only after the window.
+        let busy = case % 4 == 0;
+        let party_percent = [0, 3, 12][case as usize % 3];
+        let cold_percent = [5, 20, 50][case as usize / 3 % 3];
+        let mut time = if rng.gen_bool(0.3) { T0 + DAY } else { START };
+        let mut ended = None;
+        for step in 0.. {
+            let longest = if time < START {
+                5 * DAY
+            } else if !busy {
+                5 * HOUR
+            } else if (END - HOUR..END + HOUR).contains(&time) {
+                HOUR / 6
+            } else {
+                2 * HOUR
+            };
+            time += rng.gen_range(1..longest);
+            match rng.gen_range(0..100) {
+                0..=11 => {
+                    let roll = rng.gen_range(0..100);
+                    if busy {
+                        if time >= END {
+                            table.owner = seller();
+                        }
+                    } else if roll < party_percent {
+                        table.owner = [buyer(), seller()][rng.gen_range(0..2)];
+                    } else if roll < 40 {
+                        table.owner = [owner(), stranger()][rng.gen_range(0..2)];
+                    } else if roll < 60 {
+                        table.open = !table.open;
+                    } else if roll < 80 {
+                        table.at_its_place = !table.at_its_place;
+                    } else {
+                        (table.open, table.at_its_place) = (true, true);
+                    }
+                    table.station_changed(time);
+                    w.change(time, |s| {
+                        (s.owner, s.payee, s.open) = (table.owner, table.owner, table.open);
+                        s.place = if table.at_its_place { PLACE } else { (1, 1) };
+                    });
+                },
+                12..=54 => {
+                    let cold = rng.gen_range(0..100) < cold_percent;
+                    let revealed = RevealedReading {
+                        data: json!({ "temperature_c": if cold { -3 } else { 5 } }),
+                        nonce: format!("n{step}"),
+                        timestamp: time - rng.gen_range(0..HOUR),
+                        contribution_type: "weather".into(),
+                    };
+                    w.height += 1;
+                    w.land(&revealed, "station-a");
+                    let counts = table.reading_counts();
+                    waiting.push(Landed {
+                        revealed,
+                        cold,
+                        counts,
+                    });
+                },
+                // In any order, some late, some never.
+                55..=92 if !waiting.is_empty() => {
+                    let reading = waiting.swap_remove(rng.gen_range(0..waiting.len()));
+                    let observed = reading.revealed.timestamp;
+                    let new_block = !table.reported.contains(&((observed - START) / BLOCK_SECS));
+                    let in_time = time < OVER && (START..END).contains(&observed);
+                    if busy && in_time && new_block && !reading.counts {
+                        refused_for_the_owner += 1;
+                    }
+                    let accepted = table.report(&reading, time);
+                    let result = w.report(&id, &reading.revealed, time);
+                    assert_eq!(result.is_ok(), accepted, "case {case}: {result:?}");
+                    if table.hits.len() >= 2 {
+                        ended = Some(Outcome::Paid);
+                    }
+                },
+                _ => {
+                    ended = table.close(time);
+                    let result = w.close(&id, time);
+                    assert_eq!(result.is_ok(), ended.is_some(), "case {case}: {result:?}");
+                },
+            }
+            assert_eq!(w.outcome(&id), ended, "case {case}");
+            if ended.is_some() {
+                break;
+            }
+        }
+        let ending = ended.expect("every cover ends");
+        let balances = match ending {
+            Outcome::Paid => PAID,
+            Outcome::Ended => ENDED,
+            Outcome::Void | Outcome::Withdrawn => (FUNDS, FUNDS),
+        };
+        assert_eq!(both(&w), balances, "case {case}");
+        *endings.entry(format!("{ending:?}")).or_default() += 1;
+        if table.seller_was_ever_owner && !table.seller_was_owner_in_time {
+            *endings.entry(format!("{ending:?}, late")).or_default() += 1;
+        }
+    }
+    // Every ending must really occur, or the comparison says little.
+    assert_eq!(endings.len(), 6, "{endings:?}");
+    assert!(endings.values().all(|n| *n >= 50), "{endings:?}");
+    assert!(refused_for_the_owner >= 50, "{refused_for_the_owner}");
 }
 
 #[test]
