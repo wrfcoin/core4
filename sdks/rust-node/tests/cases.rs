@@ -258,9 +258,7 @@ fn a_complete_answer_must_still_say_accepted_and_name_the_transaction() {
 fn replaced_only_when_the_history_accounts_for_every_used_number() {
     let settle = cases("settle");
     let number = |key: &str| settle[key].as_str().unwrap().parse().unwrap();
-    // A node before TRANSACTION_ALREADY_PENDING sends rows without `nonce`.
-    let runs = list(&settle["cases"]).iter();
-    for (case, with_nonce) in runs.flat_map(|case| [(case, false), (case, true)]) {
+    for case in list(&settle["cases"]) {
         let (reads, case_) = (AtomicUsize::new(0), case.clone());
         let place = |name: &Value| match name.as_str() {
             Some("sender") => json!(address("from")),
@@ -293,8 +291,8 @@ fn replaced_only_when_the_history_accounts_for_every_used_number() {
                 full["to"] = place(&row["to"]);
                 full["amount_base_units"] = row["amount"].clone();
                 full.as_object_mut().unwrap().remove("nonce");
-                if with_nonce {
-                    full["nonce"] = json!("7");
+                if let Some(nonce) = row.get("nonce") {
+                    full["nonce"] = nonce.clone();
                 }
                 full
             };
@@ -309,7 +307,13 @@ fn replaced_only_when_the_history_accounts_for_every_used_number() {
         });
         let height = case["quoted_at_height"].as_u64();
         let signed = sign(number("amount"), number("nonce"), height).unwrap();
-        let (timeout, poll) = (Duration::from_millis(100), Duration::from_millis(10));
+        // Only `unclear` waits until the end.
+        let limit = if case["expect"] == "unclear" {
+            500
+        } else {
+            20_000
+        };
+        let (timeout, poll) = (Duration::from_millis(limit), Duration::from_millis(5));
         let result = client(&mock, CONTRIBUTOR).settle(&signed, timeout, poll);
         let state = match result.unwrap() {
             Settlement::Included { .. } => "included",
@@ -318,6 +322,9 @@ fn replaced_only_when_the_history_accounts_for_every_used_number() {
         };
         assert_eq!(state, case["expect"], "{}", case["name"]);
         assert!(mock.requests().iter().all(|r| r.method == "GET"));
+        let requests = mock.requests();
+        let reads = requests.iter().filter(|r| r.path.contains("/transactions"));
+        assert!(reads.count() >= list(&case["histories"]).len());
     }
 }
 

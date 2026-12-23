@@ -56,9 +56,9 @@ export interface Quote extends Transfer {
 
 /** What became of a signed transfer. */
 export type Settlement =
-  /** Paid: a transfer with this sender, recipient and amount is in a block made after the quote. */
+  /** Paid: the history shows it, by its nonce or, on an older node, as an equal transfer made after the quote. */
   | { readonly state: 'included'; readonly txId: string; readonly blockHeight: number }
-  /** Not paid, and it never can be: every number used since the quote is shown to belong to another transfer. */
+  /** Not paid, and it never can be: the history shows that another transfer used its number. */
   | { readonly state: 'replaced' }
   /** Its number is used, but this node cannot show by which transfer. Look at the account before paying again. */
   | { readonly state: 'unclear'; readonly candidates: readonly AddressTransaction[] };
@@ -261,6 +261,7 @@ export class WrfcoinNode {
     let failure: unknown;
     let used = 0n; // the highest account nonce seen; a later, older answer does not undo it
     let unclear: Settlement | undefined;
+    const shown = { nonces: false };
     for (;;) {
       failure = undefined;
       try {
@@ -269,7 +270,7 @@ export class WrfcoinNode {
         if (current > used) used = current;
         if (used > nonce) {
           if (this.#posted.get(signed.from)?.nonce === signed.nonce) this.#posted.delete(signed.from);
-          const result = await this.#whoUsedTheNonce(signed, used);
+          const result = await this.#whoUsedTheNonce(signed, used, shown);
           // More reads can complete the history, but not supply a missing height.
           if (result.state !== 'unclear' || result.candidates.length > 0) return result;
           unclear = result;
@@ -330,30 +331,50 @@ export class WrfcoinNode {
   }
 
   /**
-   * The account's nonce, now `used`, has passed the transfer's. Was it this transfer? An older node's history
-   * rows do not say which nonce they used, so they are counted. The history may also come from a moment before
-   * `used` was read, so a missing payment proves nothing by itself:
-   * the rows must account for every number used since the quote. Other actions that use a number (a governance
-   * vote, for example) are not counted, which leaves the answer `unclear`.
+   * The account's nonce, now `used`, has passed the transfer's. Was it this transfer?
+   *
+   * The row that shows the transfer's nonce answers that. `shown.nonces` remembers that some answer of this
+   * `settle` had nonces. From then on only such a row counts, also when an older node answers next.
+   *
+   * An older node's rows do not say which nonce they used, so they are counted. The history may come from a
+   * moment before `used` was read, so a missing payment proves nothing by itself: the rows must account for every
+   * number used since the quote. Other actions that use a number (a governance vote, for example) are not
+   * counted, which leaves the answer `unclear`.
    */
-  async #whoUsedTheNonce(signed: SignedTransfer, used: bigint): Promise<Settlement> {
+  async #whoUsedTheNonce(signed: SignedTransfer, used: bigint, shown: { nonces: boolean }): Promise<Settlement> {
     const after = signed.quoted_at_height;
     const sent = new Map<string, AddressTransaction>(); // by id: a new block between two pages repeats a row
+    const exact = new Map<string, AddressTransaction>();
     for (let offset = 0; ; offset += HISTORY_PAGE) {
       const page = await this.addressTransactions(signed.from, { offset, limit: HISTORY_PAGE });
       if (!Array.isArray(page.transactions)) {
         throw new NodeApiError(200, 'BAD_RESPONSE', 'the node answered without transactions');
       }
-      const rows = page.transactions.filter((row) => after === undefined || row.block_height > after);
-      for (const row of rows) if (row.from === signed.from) sent.set(row.tx_id, row);
-      if (rows.length < HISTORY_PAGE) break;
+      let recent = 0;
+      for (const row of page.transactions) {
+        if (typeof row.nonce === 'string') shown.nonces = true; // an older node leaves it out
+        if (row.from === signed.from && row.nonce === signed.nonce) exact.set(row.tx_id, row);
+        if (after !== undefined && !(row.block_height > after)) continue;
+        recent += 1;
+        if (row.from === signed.from) sent.set(row.tx_id, row);
+      }
+      if (recent < HISTORY_PAGE) break;
     }
-    const candidates = [...sent.values()].filter(
-      (row) => row.to === signed.to && row.amount_base_units === signed.amount,
-    );
+    const equal = (rows: Map<string, AddressTransaction>) =>
+      [...rows.values()].filter((row) => row.to === signed.to && row.amount_base_units === signed.amount);
+    const included = (row: AddressTransaction): Settlement =>
+      ({ state: 'included', txId: row.tx_id, blockHeight: row.block_height });
+
+    if (shown.nonces) {
+      const [paid] = equal(exact);
+      if (paid && equal(exact).length === exact.size) return included(paid);
+      if (!paid && exact.size > 0) return { state: 'replaced' };
+      return { state: 'unclear', candidates: [] };
+    }
+    const candidates = equal(sent);
     const first = candidates.at(-1);
     // Without the height an older, equal payment cannot be told apart from this one.
-    if (after !== undefined && first) return { state: 'included', txId: first.tx_id, blockHeight: first.block_height };
+    if (after !== undefined && first) return included(first);
     // Without the height, count from the account's first number. More rows than numbers is no proof either.
     const numbers = after === undefined ? used : used - BigInt(signed.nonce);
     if (!first && BigInt(sent.size) === numbers) return { state: 'replaced' };
