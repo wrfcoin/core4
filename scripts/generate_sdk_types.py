@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Write the TypeScript kit's response types from docs/api/launch-api.openapi.yaml.
+"""Write the kits' response types from docs/api/launch-api.openapi.yaml.
 
-`--check` fails when the committed file is not what the spec produces.
+`--check` fails when a committed file is not what the spec produces.
 """
 
 from __future__ import annotations
 
 import argparse
+import keyword
 from pathlib import Path
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "docs/api/launch-api.openapi.yaml"
-OUTPUT = ROOT / "sdks/typescript/src/api-types.ts"
+HEADER = "Generated from docs/api/launch-api.openapi.yaml by scripts/generate_sdk_types.py. Do not edit."
 
 
 def ts_type(schema: dict) -> str:
@@ -39,7 +40,8 @@ def references(node: object) -> set[str]:
     return set()
 
 
-def render(document: dict) -> str:
+def kit_schemas(document: dict) -> dict[str, dict]:
+    """The schemas the kits' operations answer with, without the envelopes the kits unwrap."""
     schemas = document["components"]["schemas"]
     pending = set()
     for item in document["paths"].values():
@@ -52,14 +54,12 @@ def render(document: dict) -> str:
         if name not in wanted:
             wanted.add(name)
             pending |= references(schemas[name])
-    out = [
-        "// Generated from docs/api/launch-api.openapi.yaml by scripts/generate_sdk_types.py. Do not edit.",
-        "",
-    ]
-    for name in sorted(wanted):
-        schema = schemas[name]
-        if name.endswith("Envelope") or name == "Meta":
-            continue  # the client unwraps these
+    return {n: schemas[n] for n in sorted(wanted) if not n.endswith("Envelope") and n != "Meta"}
+
+
+def render_typescript(schemas: dict[str, dict]) -> str:
+    out = [f"// {HEADER}", ""]
+    for name, schema in schemas.items():
         out.append(f"export interface {name} {{")
         for field, spec in schema["properties"].items():
             if spec.get("description"):
@@ -70,19 +70,66 @@ def render(document: dict) -> str:
     return "\n".join(out)
 
 
+def py_type(schema: dict) -> str:
+    if "$ref" in schema:
+        return schema["$ref"].rsplit("/", 1)[1]
+    if "enum" in schema:
+        text = f"Literal[{', '.join(repr(value) for value in schema['enum'])}]"
+    elif schema["type"] == "array":
+        text = f"list[{py_type(schema['items'])}]"
+    else:
+        text = {"integer": "int", "number": "float", "string": "str", "boolean": "bool", "object": "dict[str, Any]"}[
+            schema["type"]
+        ]
+    return f"{text} | None" if schema.get("nullable") else text
+
+
+def render_python(schemas: dict[str, dict]) -> str:
+    out = [f'"""{HEADER}"""', "", "from __future__ import annotations", ""]
+    out += ["from typing import Any, Literal, NotRequired, TypedDict", ""]
+    for name, schema in schemas.items():
+        required = schema.get("required", [])
+        fields = {
+            field: py_type(spec) if field in required else f"NotRequired[{py_type(spec)}]"
+            for field, spec in schema["properties"].items()
+        }
+        out.append("")
+        if any(keyword.iskeyword(field) for field in fields):  # `from` cannot be a class attribute
+            out += [f'{name} = TypedDict(', f'    "{name}",', "    {"]
+            out += [f'        "{field}": "{text}",' for field, text in fields.items()]
+            out += ["    },", ")", ""]
+            continue
+        out.append(f"class {name}(TypedDict):")
+        for field, text in fields.items():
+            if schema["properties"][field].get("description"):
+                out.append(f"    # {schema['properties'][field]['description']}")
+            out.append(f"    {field}: {text}")
+        out.append("")
+    return "\n".join(out)
+
+
+OUTPUTS = {
+    ROOT / "sdks/typescript/src/api-types.ts": render_typescript,
+    ROOT / "sdks/python-node/wrfcoin_node/api_types.py": render_python,
+}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    text = render(yaml.safe_load(SPEC.read_text(encoding="utf-8")))
-    if args.check:
-        if not OUTPUT.is_file() or OUTPUT.read_text(encoding="utf-8") != text:
-            print(f"ERROR: {OUTPUT.relative_to(ROOT)} is stale; run scripts/generate_sdk_types.py")
-            return 1
+    schemas = kit_schemas(yaml.safe_load(SPEC.read_text(encoding="utf-8")))
+    stale = False
+    for path, render in OUTPUTS.items():
+        text = render(schemas)
+        if not args.check:
+            path.write_text(text, encoding="utf-8")
+        elif not path.is_file() or path.read_text(encoding="utf-8") != text:
+            print(f"ERROR: {path.relative_to(ROOT)} is stale; run scripts/generate_sdk_types.py")
+            stale = True
+    if args.check and not stale:
         print("SDK types match the spec")
-        return 0
-    OUTPUT.write_text(text, encoding="utf-8")
-    return 0
+    return int(stale)
 
 
 if __name__ == "__main__":

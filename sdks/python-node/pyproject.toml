@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wrfcoin-node-sdk"
+version = "0.1.0"
+description = "Read a WRFCoin node and send transfers signed with your own key"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = ["cryptography>=46.0.5", "mnemonic>=0.21"]
+classifiers = ["Private :: Do Not Upload"]
+
+[tool.setuptools]
+packages = ["wrfcoin_node"]
+
+[tool.setuptools.package-data]
+wrfcoin_node = ["py.typed"]

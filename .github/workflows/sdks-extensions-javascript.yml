@@ -35,6 +35,7 @@ on:
       - 'scripts/check-cross-chain-release-surface.mjs'
       - 'scripts/fixtures/cross-chain-release-surface/**'
       - 'sdks/typescript/**'
+      - 'sdks/python-node/**'
       - 'contract-fixtures/**'
       - 'packaging/windows/chain-888.conf'
       - 'scripts/generate_sdk_types.py'
@@ -64,6 +65,7 @@ on:
       - 'scripts/check-cross-chain-release-surface.mjs'
       - 'scripts/fixtures/cross-chain-release-surface/**'
       - 'sdks/typescript/**'
+      - 'sdks/python-node/**'
       - 'contract-fixtures/**'
       - 'packaging/windows/chain-888.conf'
       - 'scripts/generate_sdk_types.py'
@@ -155,3 +157,27 @@ jobs:
         run: |
           npm ci --no-audit
           npm test
+
+  # The same contract, tests and vectors for the Python kit.
+  python-node-sdk:
+    name: Node SDK (Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install the kit and its type checker
+        run: python -m pip install --quiet ./sdks/python-node 'mypy==2.5.0'
+
+      - name: Test and type-check
+        working-directory: sdks/python-node
+        run: |
+          set -o pipefail
+          python -m unittest discover -s tests 2>&1 | tee "$RUNNER_TEMP/kit.log"
+          # A discovery that finds nothing must not pass.
+          grep -Eq '^Ran [1-9][0-9]+ tests' "$RUNNER_TEMP/kit.log"
+          mypy --strict wrfcoin_node

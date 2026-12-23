@@ -339,6 +339,7 @@
       "must_trigger": [
         "sdks/extensions/javascript/src/index.js",
         "sdks/typescript/src/client.ts",
+        "sdks/python-node/wrfcoin_node/client.py",
         "contract-fixtures/launch-api-responses.json",
         "docs/api/launch-api.openapi.yaml",
         "sdks/generated/typescript/api.ts",
