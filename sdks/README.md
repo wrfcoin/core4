@@ -11,6 +11,9 @@
 node spec and they are tested against the node's own answers and signing vectors. The banner above and everything
 below, except the Java section, describe the older trees.
 
+**New here?** [Read a block and sign your first transfer](../docs/first-transfer.md), then
+[send one from your own node](../docs/send-test-transfer.md).
+
 This directory contains all Software Development Kits (SDKs) for the WRFCoin blockchain platform.
 
 ## Java: made for the testnet node

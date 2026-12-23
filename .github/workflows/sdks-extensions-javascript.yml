@@ -37,6 +37,11 @@ on:
       - 'sdks/typescript/**'
       - 'sdks/python-node/**'
       - 'sdks/rust-node/**'
+      - 'sdks/java/**'
+      - 'sdks/generated/java/**'
+      - 'docs/first-transfer.md'
+      - 'docs/send-test-transfer.md'
+      - 'scripts/check_first_transfer.py'
       - 'contract-fixtures/**'
       - 'packaging/windows/chain-888.conf'
       - 'scripts/generate_sdk_types.py'
@@ -68,6 +73,11 @@ on:
       - 'sdks/typescript/**'
       - 'sdks/python-node/**'
       - 'sdks/rust-node/**'
+      - 'sdks/java/**'
+      - 'sdks/generated/java/**'
+      - 'docs/first-transfer.md'
+      - 'docs/send-test-transfer.md'
+      - 'scripts/check_first_transfer.py'
       - 'contract-fixtures/**'
       - 'packaging/windows/chain-888.conf'
       - 'scripts/generate_sdk_types.py'
@@ -207,3 +217,33 @@ jobs:
           cargo test --locked 2>&1 | tee "$RUNNER_TEMP/kit.log"
           # The unit tests, three suites and the README; a run that finds no tests must not pass.
           test "$(grep -Ec '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/kit.log")" -eq 5
+
+  # The programs a newcomer copies from the two first-transfer pages, run against a stand-in node.
+  first-transfer-pages:
+    name: First transfer pages (runs their programs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.98.0'
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: sdks/java/pom.xml
+
+      - name: Run every program and compare its output with the page
+        run: python3 scripts/check_first_transfer.py

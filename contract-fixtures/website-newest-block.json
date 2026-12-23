@@ -1,0 +1,50 @@
+{
+  "about": "GET /api/blockchain/blocks?limit=1 of the website, answered by wrfcoin/backend 731e463 (server/routes/blockchain-routes.js) in front of the captured node answer `blocks`. BLOCK_HASH and PREVIOUS_HASH stand for the two hashes of that block. scripts/check_first_transfer.py fills them in and serves it.",
+  "body": {
+    "success": true,
+    "blocks": [
+      {
+        "height": 2,
+        "hash": "BLOCK_HASH",
+        "previousHash": "PREVIOUS_HASH",
+        "timestamp": "2026-12-22T21:21:31.166732843+00:00",
+        "transactions": 1,
+        "size": null,
+        "validator": null,
+        "difficulty": null,
+        "nonce": null,
+        "type": "standard",
+        "reward": null,
+        "gasUsed": null,
+        "gasLimit": null
+      }
+    ],
+    "data": [
+      {
+        "height": 2,
+        "hash": "BLOCK_HASH",
+        "previousHash": "PREVIOUS_HASH",
+        "timestamp": "2026-12-22T21:21:31.166732843+00:00",
+        "transactions": 1,
+        "size": null,
+        "validator": null,
+        "difficulty": null,
+        "nonce": null,
+        "type": "standard",
+        "reward": null,
+        "gasUsed": null,
+        "gasLimit": null
+      }
+    ],
+    "total": 3,
+    "pagination": {
+      "page": 1,
+      "limit": 1,
+      "offset": 0,
+      "total": 3,
+      "totalPages": 3,
+      "hasNext": true,
+      "hasPrev": false
+    }
+  }
+}
