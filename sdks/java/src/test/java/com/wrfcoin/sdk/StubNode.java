@@ -12,6 +12,7 @@ final class StubNode implements AutoCloseable {
     private final HttpServer server;
     private volatile int status;
     private volatile byte[] answer = new byte[0];
+    private volatile String location;
     volatile String method;
     volatile String uri;
     volatile String authorization;
@@ -26,13 +27,22 @@ final class StubNode implements AutoCloseable {
     void answer(int status, String json) {
         this.status = status;
         this.answer = json.getBytes(StandardCharsets.UTF_8);
-        method = uri = authorization = body = null;
+        location = method = uri = authorization = body = null;
+    }
+
+    /** Answers with a redirect to the same path on `other`, called by the name `host`. */
+    void redirect(int status, String host, StubNode other) {
+        answer(status, "{}");
+        location = "http://" + host + ":" + other.server.getAddress().getPort();
     }
 
     /** A client for this stub; `token` may be null. */
     ApiClient client(String token) {
-        ApiClient client = new ApiClient()
-            .setBasePath("http://" + server.getAddress().getHostString() + ":" + server.getAddress().getPort());
+        return client(new ApiClient(), token);
+    }
+
+    ApiClient client(ApiClient client, String token) {
+        client.setBasePath("http://" + server.getAddress().getHostString() + ":" + server.getAddress().getPort());
         return token == null ? client : client.setBearerToken(token);
     }
 
@@ -43,6 +53,9 @@ final class StubNode implements AutoCloseable {
             authorization = exchange.getRequestHeaders().getFirst("Authorization");
             body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             exchange.getResponseHeaders().set("Content-Type", "application/json");
+            if (location != null) {
+                exchange.getResponseHeaders().set("Location", location + uri);
+            }
             exchange.sendResponseHeaders(status, answer.length);
             exchange.getResponseBody().write(answer);
         } finally {

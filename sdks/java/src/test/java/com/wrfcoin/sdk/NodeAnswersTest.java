@@ -32,6 +32,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.stream.Stream;
+import org.apache.hc.client5.http.impl.classic.HttpClients;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DynamicTest;
@@ -300,5 +301,52 @@ class NodeAnswersTest {
             client.getObjectMapper().readValue(refused.getResponseBody(), ContributionStatus.class);
         assertEquals("not_found", status.getStatus());
         assertNull(node.authorization);
+    }
+
+    /** The token is for the node the user named, not for a server that node points to. */
+    @Test
+    void aRedirectNeverTakesTheTokenToAnotherServer() throws Exception {
+        eachRedirect((other, call) -> {
+            try {
+                call.with(node.client(TOKEN), null);
+            } catch (ApiException refused) {
+                assertNull(other.method);
+            }
+            assertEquals("Bearer " + TOKEN, node.authorization);
+            assertNull(other.authorization);
+        });
+    }
+
+    /** Set up as in the README, the client asks no other server and takes no answer from one. */
+    @Test
+    void theReadmeClientFollowsNoRedirect() throws Exception {
+        eachRedirect((other, call) -> {
+            ApiClient client = new ApiClient(HttpClients.custom().disableRedirectHandling().build());
+            ApiException refused =
+                assertThrows(ApiException.class, () -> call.with(node.client(client, TOKEN), null));
+            assertEquals(3, refused.getCode() / 100);
+            assertNull(other.method);
+        });
+    }
+
+    private interface RedirectCheck {
+        void run(StubNode other, Call call);
+    }
+
+    private void eachRedirect(RedirectCheck check) throws Exception {
+        List<Call> calls = List.of(
+            (c, x) -> new ReaderApi(c).getAddress("0x" + HEX),
+            (c, x) -> new ContributorApi(c).submitTransaction(transfer()));
+        try (StubNode other = new StubNode()) {
+            for (String host : List.of("127.0.0.1", "localhost")) {
+                for (int status : List.of(301, 302, 303, 307, 308)) {
+                    for (Call call : calls) {
+                        other.answer(200, "{}");
+                        node.redirect(status, host, other);
+                        check.run(other, call);
+                    }
+                }
+            }
+        }
     }
 }
