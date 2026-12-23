@@ -225,7 +225,9 @@ def main(binary: str, slow: bool) -> None:
 
                 lost = lost_transfer()
                 time.sleep(615)
-                assert uncertain(node.submit, lost).status in (400, 409)
+                cause = uncertain(node.submit, lost)
+                print("the same transfer again after 10 minutes, first copy still waiting:", cause)
+                assert cause.status in (400, 409)  # 400 from a node without TRANSACTION_ALREADY_PENDING
                 assert settles(lost, 7) == "included"
                 print("sent again after 10 minutes: settled as included, paid once")
             print("PASS")

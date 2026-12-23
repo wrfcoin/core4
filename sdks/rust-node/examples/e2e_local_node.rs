@@ -296,8 +296,11 @@ fn main() {
         let lost = new_transfer();
         post(&lost);
         std::thread::sleep(Duration::from_secs(615));
+        let cause = uncertain(node.submit(&lost));
+        println!("the same transfer again after 10 minutes, first copy still waiting: {cause}");
+        // 400 comes from a node without TRANSACTION_ALREADY_PENDING.
         assert!(matches!(
-            uncertain(node.submit(&lost)),
+            cause,
             Error::Api {
                 status: 400 | 409,
                 ..

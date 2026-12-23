@@ -7,6 +7,7 @@ import unittest
 from contextlib import contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from itertools import product
 
 from mock_node import TOKENS, MockNode, captured, fixture
 
@@ -176,12 +177,13 @@ class CasesTest(unittest.TestCase):
     def test_replaced_only_when_the_history_accounts_for_every_used_number(self):
         address = {"sender": SENDER, "recipient": TO, "other": OTHER}
         settle = CASES["settle"]
-        for case in settle["cases"]:
+        # A node before TRANSACTION_ALREADY_PENDING sends rows without `nonce`.
+        for case, extra in product(settle["cases"], ({}, {"nonce": "7"})):
             account = captured("account")["body"]
             account["data"]["nonce"] = case["account_nonce"]
             histories = list(case["histories"])
 
-            def override(method, path, body, account=account, histories=histories):
+            def override(method, path, body, account=account, histories=histories, extra=extra):
                 if path == f"/addresses/{SENDER}":
                     return 200, account
                 if not path.startswith(f"/addresses/{SENDER}/transactions"):
@@ -191,13 +193,13 @@ class CasesTest(unittest.TestCase):
                     {
                         "tx_id": row["id"], "tx_type": row["type"], "block_height": row["block_height"],
                         "from": address.get(row["from"]), "to": address.get(row["to"]),
-                        "amount_base_units": row["amount"],
+                        "amount_base_units": row["amount"], **extra,
                     }
                     for row in history
                 ]  # fmt: skip
                 return 200, {"ok": True, "data": {"address": SENDER, "transactions": rows}}
 
-            with self.subTest(case["name"]), answering(override) as (node, server):
+            with self.subTest(case["name"], extra=extra), answering(override) as (node, server):
                 signed = sign(int(settle["amount"]), int(settle["nonce"]), case["quoted_at_height"])
                 self.assertEqual(node.settle(signed, timeout=0.06, poll=0.01).state, case["expect"])
                 self.assertEqual({r["method"] for r in server.requests}, {"GET"})

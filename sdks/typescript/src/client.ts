@@ -330,8 +330,9 @@ export class WrfcoinNode {
   }
 
   /**
-   * The account's nonce, now `used`, has passed the transfer's. Was it this transfer? The history rows carry no
-   * nonce, and may come from a moment before `used` was read. So a missing payment proves nothing by itself:
+   * The account's nonce, now `used`, has passed the transfer's. Was it this transfer? An older node's history
+   * rows do not say which nonce they used, so they are counted. The history may also come from a moment before
+   * `used` was read, so a missing payment proves nothing by itself:
    * the rows must account for every number used since the quote. Other actions that use a number (a governance
    * vote, for example) are not counted, which leaves the answer `unclear`.
    */

@@ -147,7 +147,9 @@ test("only the node's own refusal is a refusal; everything else is uncertain and
 test('settle: "replaced" only when the history accounts for every used number', async () => {
   const { nonce, amount, cases: settles } = cases.settle;
   const address = { sender: from, recipient: to, other: '0x' + 'e'.repeat(40) };
-  for (const { name, quoted_at_height, account_nonce, histories, expect } of settles) {
+  // A node before TRANSACTION_ALREADY_PENDING sends rows without `nonce`.
+  const runs = settles.flatMap((settle) => [settle, { ...settle, name: `${settle.name}, with nonce`, extra: { nonce: '7' } }]);
+  for (const { name, quoted_at_height, account_nonce, histories, expect, extra } of runs) {
     let reads = 0;
     const account = structuredClone(captured('account').body);
     account.data.nonce = account_nonce;
@@ -156,7 +158,7 @@ test('settle: "replaced" only when the history accounts for every used number', 
       if (!url.startsWith(`/addresses/${from}/transactions`)) return undefined;
       const rows = histories[Math.min(reads++, histories.length - 1)].map((row) => ({
         tx_id: row.id, tx_type: row.type, block_height: row.block_height, from: address[row.from] ?? null,
-        to: address[row.to] ?? null, amount_base_units: row.amount,
+        to: address[row.to] ?? null, amount_base_units: row.amount, ...extra,
       }));
       return { status: 200, body: { ok: true, data: { address: from, transactions: rows, window_start_height: 1 } } };
     };
