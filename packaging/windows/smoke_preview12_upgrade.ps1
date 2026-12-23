@@ -69,7 +69,7 @@ try {
         if (-not $on) { Invoke-Launcher 'AttesterAutoStartOff'; Assert-Tasks '' 'on Preview 12, turned off' }
         $key = (Get-FileHash -LiteralPath "$root\oracle.key").Hash
         Invoke-Launcher 'Start'          # setup must stop a running Preview 12 node
-        if ((Get-Node).Count -ne 1) { throw 'Preview 12 did not start its node' }
+        if (@(Get-Node).Count -ne 1) { throw 'Preview 12 did not start its node' }
 
         Invoke-Setup $Setup "$name-13"
         if (Get-Node) { throw 'the Preview 12 node still runs after the upgrade' }
@@ -103,7 +103,7 @@ try {
     Assert-Tasks $check 'after a silent upgrade and a start'
 
     # What the task itself starts runs at normal priority. A runner may have no signed-in desktop for it.
-    $node = Get-Node
+    $node = @(Get-Node)
     Add-Type -Namespace P12 -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool TerminateProcess(System.IntPtr h, uint code);'
     if (-not [P12.Native]::TerminateProcess($node[0].Handle, [uint32]3221226505)) { throw 'could not end the node' }   # 0xC0000409
     $null = $node[0].WaitForExit(30000); Start-Sleep -Seconds 2
@@ -111,7 +111,7 @@ try {
     $until = (Get-Date).AddMinutes(3)
     while ((Get-Date) -lt $until -and -not (Get-Node)) { Start-Sleep -Seconds 5 }
     if (Get-Node) {
-        $class = (Get-Node)[0].PriorityClass
+        $class = @(Get-Node)[0].PriorityClass
         if ("$class" -ne 'Normal') { throw "the task started the node at priority $class" }
         Write-Host 'the task itself started the crashed node again, at normal priority'
     } else {
