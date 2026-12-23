@@ -11,6 +11,7 @@ on:
       - 'sdks/generated/java/**'
       - 'docs/api/launch-api.openapi.yaml'
       - 'contract-fixtures/launch-api-responses.json'
+      - 'contract-fixtures/node-kit-cases.json'
       - '.github/workflows/java-node-client.yml'
   push:
     branches: [main]
@@ -19,6 +20,7 @@ on:
       - 'sdks/generated/java/**'
       - 'docs/api/launch-api.openapi.yaml'
       - 'contract-fixtures/launch-api-responses.json'
+      - 'contract-fixtures/node-kit-cases.json'
       - '.github/workflows/java-node-client.yml'
   workflow_dispatch: {}
 

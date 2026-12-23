@@ -32,7 +32,6 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.stream.Stream;
-import org.apache.hc.client5.http.impl.classic.HttpClients;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DynamicTest;
@@ -115,6 +114,8 @@ class NodeAnswersTest {
         Map.entry("oracleStatus", (c, x) -> new ReaderApi(c).oracleStatus()),
         Map.entry("stakeStatus", (c, x) -> new ReaderApi(c).stakeStatus(x.segment(3))),
         Map.entry("getAddress", (c, x) -> new ReaderApi(c).getAddress(x.segment(2))),
+        Map.entry("listAddressTransactions",
+            (c, x) -> new ReaderApi(c).listAddressTransactions(x.segment(2), null, null, null, null)),
         Map.entry("getStationRegistration", (c, x) -> new ReaderApi(c).getStationRegistration(x.segment(4))),
         Map.entry("listStationObservations",
             (c, x) -> new ReaderApi(c).listStationObservations(x.segment(3), null, null, x.number("limit"))),
@@ -303,12 +304,12 @@ class NodeAnswersTest {
         assertNull(node.authorization);
     }
 
-    /** The token is for the node the user named, not for a server that node points to. */
+    /** The generated client on its own: the token stays with the node the user named. */
     @Test
     void aRedirectNeverTakesTheTokenToAnotherServer() throws Exception {
         eachRedirect((other, call) -> {
             try {
-                call.with(node.client(TOKEN), null);
+                call.with(new ApiClient().setBasePath(node.address()).setBearerToken(TOKEN), null);
             } catch (ApiException refused) {
                 assertNull(other.method);
             }
@@ -317,13 +318,12 @@ class NodeAnswersTest {
         });
     }
 
-    /** Set up as in the README, the client asks no other server and takes no answer from one. */
+    /** A NodeClient asks no other server and takes no answer from one. */
     @Test
-    void theReadmeClientFollowsNoRedirect() throws Exception {
+    void aNodeClientFollowsNoRedirect() throws Exception {
         eachRedirect((other, call) -> {
-            ApiClient client = new ApiClient(HttpClients.custom().disableRedirectHandling().build());
             ApiException refused =
-                assertThrows(ApiException.class, () -> call.with(node.client(client, TOKEN), null));
+                assertThrows(ApiException.class, () -> call.with(node.client(TOKEN), null));
             assertEquals(3, refused.getCode() / 100);
             assertNull(other.method);
         });

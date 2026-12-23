@@ -38,12 +38,11 @@ final class StubNode implements AutoCloseable {
 
     /** A client for this stub; `token` may be null. */
     ApiClient client(String token) {
-        return client(new ApiClient(), token);
+        return NodeClient.create(address(), token);
     }
 
-    ApiClient client(ApiClient client, String token) {
-        client.setBasePath("http://" + server.getAddress().getHostString() + ":" + server.getAddress().getPort());
-        return token == null ? client : client.setBearerToken(token);
+    String address() {
+        return "http://" + server.getAddress().getHostString() + ":" + server.getAddress().getPort();
     }
 
     private void handle(HttpExchange exchange) throws IOException {
