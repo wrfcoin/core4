@@ -4589,6 +4589,21 @@ impl Transaction {
         )
     }
 
+    /// Offline (CLI) form of
+    /// [`Self::verify_station_registration_authorization_with_domain`] against
+    /// the governance keys the caller names, lowercase hex, instead of the ones
+    /// this process resolves. An empty list authorizes nobody. No node calls it.
+    pub fn verify_station_registration_authorization_with_governance_keys(
+        &self,
+        chain_id: &str,
+        network_id: &str,
+        governance_keys: &[String],
+    ) -> bool {
+        self.verify_station_registration_authorization_for(chain_id, network_id, false, &|key| {
+            governance_keys.contains(&key.trim().to_ascii_lowercase())
+        })
+    }
+
     /// #3336: verify against the fixed-point governance preimage
     /// ([`station_registration_fixed_authorization_message_with_domain`]); a
     /// payload without a complete, in-range fixed-point set fails.

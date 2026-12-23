@@ -245,6 +245,7 @@ fn station_registrar_sign_help_and_clap_rules_match_service_contract() {
         "--check",
         "--web",
         "--key-file",
+        "--allowlist",
         "--mainnet-block-one",
         "--submitted-at",
         "--out",

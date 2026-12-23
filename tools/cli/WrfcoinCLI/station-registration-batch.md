@@ -53,8 +53,9 @@ transaction timestamp comes from its row's `submitted_at`. Single-row artifacts
 retain their original shape and deterministic bytes. The ownership signature
 covers identity and domain; governance authorizes the remaining station fields.
 Coordinate JSON stabilization and final protocol authorization checks apply to
-both input paths. The governance public key must be present in the local
-`WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS` allowlist. The command performs no network calls.
+both input paths. The governance public key must be in the list given with
+`--allowlist` or, without that option, in `WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS`; without a list
+the command refuses. The command performs no network calls.
 
 
 ## Phone-batch size calibration (777/testnet)

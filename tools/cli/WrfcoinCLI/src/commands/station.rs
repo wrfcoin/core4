@@ -35,11 +35,12 @@ use wrfcoin_shared_protocol::blockchain::transaction::{
     commit_authorization_message_with_domain, station_ownership_message_with_domain,
 };
 use wrfcoin_shared_protocol::crypto::domain_signing::{
-    CHAIN_ID_ENV, NETWORK_ID_ENV, is_authorized_oracle_governance, signing_chain_id,
+    CHAIN_ID_ENV, NETWORK_ID_ENV, signing_chain_id,
     signing_network_id,
 };
 use wrfcoin_shared_protocol::crypto::hash::hash_bytes;
 use wrfcoin_shared_protocol::crypto::{mainnet, signer::BlockSigner};
+use super::governance_keys::{governance_keys, is_governance_key};
 use super::hsm_args::Pkcs11SignerArgs;
 use wrfcoin_shared_protocol::crypto::signature::{PrivateKey, PublicKey, Signature};
 use wrfcoin_shared_protocol::station_registry::{
@@ -110,6 +111,12 @@ pub enum StationCommands {
 
         #[clap(flatten)]
         hsm: Pkcs11SignerArgs,
+
+        /// Governance public keys (hex, comma-separated) the self-check accepts
+        /// with --governance-key; defaults to WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS.
+        /// Mainnet uses the key in the verified block one instead.
+        #[clap(long, conflicts_with = "pkcs11_module")]
+        allowlist: Option<String>,
 
         /// Chain id the registration is signed for. Required, never inferred:
         /// it is folded into the signature preimage but not stored in the
@@ -232,6 +239,12 @@ pub enum StationCommands {
 
         #[clap(flatten)]
         hsm: super::hsm_args::Pkcs11SignerArgs,
+
+        /// Governance public keys (hex, comma-separated). The registrar key must
+        /// not be one of them. Needed to sign, not for --check. Required on
+        /// chain 111; elsewhere it defaults to WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS.
+        #[clap(long)]
+        allowlist: Option<String>,
 
         /// Transaction timestamp (unix seconds).
         #[clap(long, required_unless_present = "check")]
@@ -626,7 +639,7 @@ pub(crate) fn atomic_artifact_write(
 }
 
 enum RegistrationSigner<'a> {
-    Legacy(PrivateKey),
+    Legacy { key: PrivateKey, governance: Vec<String> },
     Mainnet { signer: Box<dyn BlockSigner>, pinned: &'a str },
 }
 
@@ -641,7 +654,7 @@ impl RegistrationSigner<'_> {
         let at = DateTime::from_timestamp(submitted_at, 0)
             .ok_or_else(|| anyhow!("submitted_at is outside the supported timestamp range"))?;
         let mut tx = match self {
-            Self::Legacy(key) => {
+            Self::Legacy { key, .. } => {
                 Transaction::new_station_registration_with_domain(chain, network, payload, key)
             },
             Self::Mainnet { signer, pinned } => {
@@ -658,19 +671,19 @@ impl RegistrationSigner<'_> {
         tx.timestamp = at;
         tx.set_id();
         match self {
-            Self::Legacy(gov_sk) => {
-                if !tx.verify_station_registration_authorization_with_domain(chain, network) {
+            Self::Legacy { key: gov_sk, governance } => {
+                if !tx.verify_station_registration_authorization_with_governance_keys(
+                    chain, network, governance,
+                ) {
                     // With the domain unified, a chain-identity mismatch can no
                     // longer cause this. Name the check that actually failed
                     // instead of guessing (#2744, same hazard family as #2713).
-                    if !is_authorized_oracle_governance(
-                        &PublicKey::from_private_key(gov_sk).to_hex(),
-                    ) {
+                    if !is_governance_key(governance, &PublicKey::from_private_key(gov_sk).to_hex()) {
                         return Err(anyhow!(
-                            "self-verification failed: the governance key is not in the \
-                         WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS allowlist. Export the allowlist \
-                         containing this key's PUBLIC hex and rebuild. (This is an offline \
-                         check — no API server is involved.)"
+                            "self-verification failed: the governance key is not in the allowlist \
+                         (--allowlist or WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS). Name this key's \
+                         PUBLIC hex there and rebuild. (This is an offline check — no API server \
+                         is involved.)"
                         ));
                     }
                     return Err(CliError::new(
@@ -728,6 +741,7 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
             batch,
             governance_key,
             hsm,
+            allowlist,
             chain_id,
             network_id,
             latitude,
@@ -783,8 +797,13 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
                     }
                     RegistrationSigner::Mainnet { signer: hsm.build_signer()?, pinned }
                 },
-                None => RegistrationSigner::Legacy(read_key(governance_key.as_ref()
-                    .ok_or_else(|| anyhow!("missing --governance-key"))?)?),
+                None => {
+                    // Before the key is read: without the list nothing can be checked.
+                    let governance = governance_keys(allowlist.as_deref(), chain_id)?;
+                    let key = read_key(governance_key.as_ref()
+                        .ok_or_else(|| anyhow!("missing --governance-key"))?)?;
+                    RegistrationSigner::Legacy { key, governance }
+                },
             };
             let mut transactions = Vec::new();
             let mut summaries = Vec::new();
@@ -873,6 +892,7 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
             key_file,
             mainnet_block_one,
             hsm,
+            allowlist,
             submitted_at,
             out,
             web,
@@ -887,6 +907,7 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
                 key_file: key_file.as_ref(),
                 mainnet_block_one: mainnet_block_one.as_ref(),
                 hsm,
+                allowlist: allowlist.as_deref(),
                 submitted_at: *submitted_at,
                 out: out.as_ref(),
                 web: *web,
@@ -1263,6 +1284,7 @@ mod tests {
                     batch: None,
                     governance_key: Some(governance_key.clone()),
                     hsm: Default::default(),
+                    allowlist: None,
                     chain_id: CHAIN.to_string(),
                     network_id: NETWORK.to_string(),
                     latitude: Some(latitude),
