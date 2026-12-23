@@ -65,19 +65,18 @@ impl ApiConfig {
 
 /// Which HTTP service a subcommand family talks to (#3204).
 ///
-/// `wrfcoin compute|storage|iot|aiml` were written against **backend's**
+/// `wrfcoin compute|iot|aiml` were written against **backend's**
 /// per-family microservices, not the node. Before #3204 they inherited the
 /// node default (`127.0.0.1:8556`) and 404ed against routes `launch_api`
 /// never served. Each family now has its own env var and a default that
 /// points at the backend service's documented port, with backend's `/api`
 /// prefix baked into the base URL so the command paths line up with the
-/// routes backend actually registers.
+/// routes backend actually registers. `wrfcoin storage` is not one of them:
+/// it talks to storage-providers' node, see [`crate::storage_node`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceTarget {
     /// backend `server/compute_networks_server.ts` (port 6000)
     Compute,
-    /// backend `server/storage_networks_server.js` (port 7000)
-    Storage,
     /// backend `server/iot_sensor_networks_server*.ts` (port 3002)
     Iot,
     /// backend `server/ai_ml_networks_server*.js` (port 6001)
@@ -89,7 +88,6 @@ impl ServiceTarget {
     pub const fn env_var(self) -> &'static str {
         match self {
             Self::Compute => "WRFCOIN_COMPUTE_API_URL",
-            Self::Storage => "WRFCOIN_STORAGE_API_URL",
             Self::Iot => "WRFCOIN_IOT_API_URL",
             Self::AiMl => "WRFCOIN_AIML_API_URL",
         }
@@ -97,11 +95,10 @@ impl ServiceTarget {
 
     /// Default base URL: backend's service port from its own service
     /// registry (`backend/server/CLAUDE.md`), plus the `/api` prefix all
-    /// four servers mount their routes under.
+    /// three servers mount their routes under.
     pub const fn default_base_url(self) -> &'static str {
         match self {
             Self::Compute => "http://127.0.0.1:6000/api",
-            Self::Storage => "http://127.0.0.1:7000/api",
             Self::Iot => "http://127.0.0.1:3002/api",
             Self::AiMl => "http://127.0.0.1:6001/api",
         }
@@ -111,7 +108,6 @@ impl ServiceTarget {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Compute => "backend compute-networks service",
-            Self::Storage => "backend storage-networks service",
             Self::Iot => "backend iot-sensor-networks service",
             Self::AiMl => "backend ai-ml-networks service",
         }
@@ -124,9 +120,6 @@ impl ServiceTarget {
         match self {
             Self::Compute => {
                 "backend#1118: generic compute submit/jobs/metrics answer 501 NOT_IMPLEMENTED (no provider client is wired); /compute/networks is a design catalog. Real routes on that service are /compute/forecast-jobs (backend#47) and /compute/tasks/* (backend#57)."
-            },
-            Self::Storage => {
-                "backend#1117 (blocked on storage-providers#65 / infra#944): the storage service is still a simulation — responses are not backed by IPFS/Filecoin/Arweave."
             },
             Self::Iot => {
                 "the iot service exposes /iot/networks and /iot/metrics only; device register/read/coverage have no backend route yet and will report NOT_FOUND."
@@ -1328,28 +1321,6 @@ impl ApiClient {
         self.post("/compute/tasks", Some(body)).await
     }
 
-    // ========== Storage Networks API ==========
-
-    /// Get storage network status
-    pub async fn get_storage_network_status(&self) -> Result<Value> {
-        self.get("/storage/status", None).await
-    }
-
-    /// Store data on distributed network
-    pub async fn store_data(
-        &self,
-        data: &str,
-        storage_type: &str,
-        redundancy: u32,
-    ) -> Result<Value> {
-        let body = json!({
-            "data": data,
-            "storageType": storage_type,
-            "redundancy": redundancy
-        });
-        self.post("/storage/store", Some(body)).await
-    }
-
     // ========== AI/ML Networks API ==========
 
     /// Get AI/ML network status
@@ -1639,7 +1610,6 @@ mod service_target_tests {
         let _g = ENV_LOCK.lock().unwrap();
         for target in [
             ServiceTarget::Compute,
-            ServiceTarget::Storage,
             ServiceTarget::Iot,
             ServiceTarget::AiMl,
         ] {
@@ -1649,10 +1619,6 @@ mod service_target_tests {
         assert_eq!(
             ApiConfig::for_service(ServiceTarget::Compute).base_url,
             "http://127.0.0.1:6000/api"
-        );
-        assert_eq!(
-            ApiConfig::for_service(ServiceTarget::Storage).base_url,
-            "http://127.0.0.1:7000/api"
         );
         assert_eq!(
             ApiConfig::for_service(ServiceTarget::Iot).base_url,
@@ -1692,7 +1658,7 @@ mod service_target_tests {
         assert!(ApiConfig::default().bearer_token.is_some()); // secret-leak-ok: test; asserts a bool (`is_some`), no token value formatted
         assert!(
             // secret-leak-ok: test; asserts a bool (`is_none`), no token value formatted
-            ApiConfig::for_service(ServiceTarget::Storage)
+            ApiConfig::for_service(ServiceTarget::Compute)
                 .bearer_token
                 .is_none()
         );

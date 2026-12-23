@@ -29,6 +29,8 @@ pub mod output;
 pub mod node_operator;
 pub mod security;
 pub mod security_key;
+pub mod service_url;
+pub mod storage_node;
 pub mod websocket;
 pub mod why_report;
 
