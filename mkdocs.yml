@@ -218,7 +218,8 @@ nav:
     
   - Development:
     - development/README.md
-    - Getting Started: developer-getting-started.md
+    - First Transfer: first-transfer.md
+    - Send a Test Transfer: send-test-transfer.md
     - TypeScript Roadmap: development/TYPESCRIPT_ROADMAP_2025.md
     - Compilation Fixes: development/COMPILATION_FIXES_REPORT.md
     - Error Analysis: development/TYPESCRIPT_ERROR_ANALYSIS.md
