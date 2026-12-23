@@ -373,7 +373,7 @@ impl WrfcoinNode {
         poll: Duration,
     ) -> Result<Settlement> {
         signed.body()?; // refuses a damaged one before anything is sent
-        let deadline = self.world.now() + timeout;
+        let deadline = self.world.now().saturating_add(timeout);
         let mut post_again_at = Duration::ZERO;
         let mut used = 0; // the highest account nonce seen; a later, older answer does not undo it
         let mut refused = None;
@@ -412,7 +412,7 @@ impl WrfcoinNode {
                     return Err(error.clone());
                 }
             }
-            if self.world.now() + poll > deadline {
+            if self.world.now().saturating_add(poll) > deadline {
                 if unclear {
                     return Ok(Settlement::Unclear { candidates: vec![] });
                 }
@@ -437,7 +437,7 @@ impl WrfcoinNode {
         timeout: Duration,
         poll: Duration,
     ) -> Result<api::TransactionStatus> {
-        let deadline = self.world.now() + timeout;
+        let deadline = self.world.now().saturating_add(timeout);
         loop {
             let seen = match self.transaction_status(tx_id) {
                 Ok(status) if status.status == "included" => return Ok(status),
@@ -446,7 +446,7 @@ impl WrfcoinNode {
                 Err(error) if token_refused(&error) => return Err(error),
                 Err(error) => format!("not known ({error})"),
             };
-            if self.world.now() + poll > deadline {
+            if self.world.now().saturating_add(poll) > deadline {
                 return Err(Error::NotIncludedYet(format!(
                     "{tx_id} is {seen} after {timeout:?}; settle the signed transfer"
                 )));

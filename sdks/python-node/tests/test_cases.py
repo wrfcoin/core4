@@ -115,6 +115,13 @@ class CasesTest(unittest.TestCase):
                 self.assertNotIn(word, printed(caught.exception))
                 self.assertNotIn(user, printed(caught.exception))
 
+    def test_the_address_that_was_checked_is_the_one_used(self):
+        # Python's parser drops a tab or line break inside an address.
+        with answering() as (_, server):
+            node = WrfcoinNode(NETWORK, server.base_url.replace("127.", "127\t.") + "/", TOKENS["reader"])
+            self.assertEqual(node.network_info(), captured("network info")["body"])
+            self.assertEqual(server.requests[0]["path"], "/network/info")
+
     def test_amounts_are_exact_up_to_64_bits(self):
         for text, units in CASES["wrf_amounts"]["accepted"]:
             self.assertEqual(parse_wrf(text), int(units))
