@@ -24,11 +24,13 @@ pub struct AddressTransaction {
     pub block_height: u64,
     /// One of: sent, received, self, unknown
     pub direction: String,
-    /// Null unless this is a transfer, like to, counterparty, amount_base_units and kind.
+    /// Null unless this is a transfer, like to, counterparty, amount_base_units, nonce and kind.
     pub from: Option<String>,
     pub to: Option<String>,
     pub counterparty: Option<String>,
     pub amount_base_units: Option<String>,
+    /// The number of the paying account that this transfer used.
+    pub nonce: Option<String>,
     /// One of: transfer
     pub kind: Option<String>,
     /// One of: included

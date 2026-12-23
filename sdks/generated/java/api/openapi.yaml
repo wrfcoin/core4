@@ -307,7 +307,7 @@ paths:
   /addresses/{address}/transactions:
     get:
       description: "Transactions of one address in the blocks this node keeps, newest\
-        \ first. A row does not carry the account nonce it used. A new block shifts\
+        \ first. A transfer's row carries the account nonce it used. A new block shifts\
         \ the offsets, so a row can appear on two pages; tx_id is unique."
       operationId: listAddressTransactions
       parameters:
@@ -413,8 +413,11 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
-          description: REPLAY_REJECTED. This node saw the same sender and nonce recently.
-            It does not say whether that transfer reached a block.
+          description: "No refusal of the payment. REPLAY_REJECTED: this node saw\
+            \ the same sender and nonce in the last 10 minutes; it does not say whether\
+            \ that transfer reached a block. TRANSACTION_ALREADY_PENDING: a transfer\
+            \ with this sender and nonce still waits in this node's mempool. In both\
+            \ cases it may be this transfer or another one."
         "422":
           description: Missing or malformed nonce
         "429":
@@ -2029,18 +2032,19 @@ components:
       type: object
     AddressTransaction:
       example:
-        event_id: event_id
         amount_base_units: amount_base_units
-        sender: sender
         kind: transfer
+        block_height: 0
+        tx_id: tx_id
+        nonce: nonce
+        settlement: included
+        event_id: event_id
+        sender: sender
         counterparty: counterparty
         from: from
-        block_height: 0
         to: to
-        tx_id: tx_id
         tx_type: tx_type
         direction: sent
-        settlement: included
       properties:
         event_id:
           type: string
@@ -2062,8 +2066,8 @@ components:
           - unknown
           type: string
         from:
-          description: "Null unless this is a transfer, like to, counterparty, amount_base_units\
-            \ and kind."
+          description: "Null unless this is a transfer, like to, counterparty, amount_base_units,\
+            \ nonce and kind."
           nullable: true
           type: string
         to:
@@ -2073,6 +2077,11 @@ components:
           nullable: true
           type: string
         amount_base_units:
+          nullable: true
+          pattern: "^[0-9]+$"
+          type: string
+        nonce:
+          description: The number of the paying account that this transfer used.
           nullable: true
           pattern: "^[0-9]+$"
           type: string
@@ -2093,6 +2102,7 @@ components:
       - event_id
       - from
       - kind
+      - nonce
       - sender
       - settlement
       - to
@@ -2105,30 +2115,32 @@ components:
         offset: 1
         credit_next_cursor: credit_next_cursor
         transactions:
-        - event_id: event_id
-          amount_base_units: amount_base_units
-          sender: sender
+        - amount_base_units: amount_base_units
           kind: transfer
+          block_height: 0
+          tx_id: tx_id
+          nonce: nonce
+          settlement: included
+          event_id: event_id
+          sender: sender
           counterparty: counterparty
           from: from
-          block_height: 0
           to: to
-          tx_id: tx_id
           tx_type: tx_type
           direction: sent
-          settlement: included
-        - event_id: event_id
-          amount_base_units: amount_base_units
-          sender: sender
+        - amount_base_units: amount_base_units
           kind: transfer
+          block_height: 0
+          tx_id: tx_id
+          nonce: nonce
+          settlement: included
+          event_id: event_id
+          sender: sender
           counterparty: counterparty
           from: from
-          block_height: 0
           to: to
-          tx_id: tx_id
           tx_type: tx_type
           direction: sent
-          settlement: included
         credit_order: credit_order
         credit_scan_limit: 7
         limit: 6
@@ -2199,30 +2211,32 @@ components:
           offset: 1
           credit_next_cursor: credit_next_cursor
           transactions:
-          - event_id: event_id
-            amount_base_units: amount_base_units
-            sender: sender
+          - amount_base_units: amount_base_units
             kind: transfer
+            block_height: 0
+            tx_id: tx_id
+            nonce: nonce
+            settlement: included
+            event_id: event_id
+            sender: sender
             counterparty: counterparty
             from: from
-            block_height: 0
             to: to
-            tx_id: tx_id
             tx_type: tx_type
             direction: sent
-            settlement: included
-          - event_id: event_id
-            amount_base_units: amount_base_units
-            sender: sender
+          - amount_base_units: amount_base_units
             kind: transfer
+            block_height: 0
+            tx_id: tx_id
+            nonce: nonce
+            settlement: included
+            event_id: event_id
+            sender: sender
             counterparty: counterparty
             from: from
-            block_height: 0
             to: to
-            tx_id: tx_id
             tx_type: tx_type
             direction: sent
-            settlement: included
           credit_order: credit_order
           credit_scan_limit: 7
           limit: 6

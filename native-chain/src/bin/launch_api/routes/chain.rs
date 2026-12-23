@@ -762,6 +762,7 @@ fn address_transaction_read_summary(
     summary["to"] = serde_json::Value::Null;
     summary["counterparty"] = serde_json::Value::Null;
     summary["amount_base_units"] = serde_json::Value::Null;
+    summary["nonce"] = serde_json::Value::Null;
     summary["kind"] = serde_json::Value::Null;
     summary["settlement"] = json!("included");
     if let Some((from, to, amount)) = transfer {
@@ -780,6 +781,8 @@ fn address_transaction_read_summary(
         summary["to"] = json!(to.to_string());
         summary["counterparty"] = json!(counterparty.to_string());
         summary["amount_base_units"] = json!(amount.to_string());
+        // The nonce the transfer's authorization covers and the account spends.
+        summary["nonce"] = json!(tx.nonce.to_string());
         summary["kind"] = json!("transfer");
         Some(summary)
     } else if tx.sender_address == address {

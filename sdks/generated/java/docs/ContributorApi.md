@@ -234,7 +234,7 @@ public class Example {
 | **400** | Refused; error.code says why |  -  |
 | **401** | No bearer token |  -  |
 | **403** | Token unknown or below Contributor |  -  |
-| **409** | REPLAY_REJECTED. This node saw the same sender and nonce recently. It does not say whether that transfer reached a block. |  -  |
+| **409** | No refusal of the payment. REPLAY_REJECTED: this node saw the same sender and nonce in the last 10 minutes; it does not say whether that transfer reached a block. TRANSACTION_ALREADY_PENDING: a transfer with this sender and nonce still waits in this node&#39;s mempool. In both cases it may be this transfer or another one. |  -  |
 | **422** | Missing or malformed nonce |  -  |
 | **429** | Rate limited |  -  |
 

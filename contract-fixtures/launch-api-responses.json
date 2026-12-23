@@ -648,6 +648,27 @@
     },
     {
       "body": {
+        "data": null,
+        "error": {
+          "code": "TRANSACTION_ALREADY_PENDING",
+          "message": "Failed to add transaction: Launch protocol replay detected"
+        },
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3d5031f16a82e",
+          "timestamp": "2026-12-23T08:34:45Z"
+        },
+        "ok": false
+      },
+      "method": "POST",
+      "name": "transfer still waiting",
+      "operation_id": "submitTransaction",
+      "role": "contributor",
+      "status": 409,
+      "uri": "/transactions/submit"
+    },
+    {
+      "body": {
         "data": {
           "status": "pending",
           "tx_id": "d8cb1e7d4dc9d97b7f30da4d90d87423f39fb74871ca7017fb2435d8fc2e6fbe",
@@ -713,13 +734,14 @@
               "block_height": 3,
               "counterparty": "0x2222222222222222222222222222222222222222",
               "direction": "sent",
-              "event_id": "transaction:ce80190de239f65c4801a40949e6f8a74521bdc7aaf6106d81fd493edbaa87e6",
+              "event_id": "transaction:5b0b9606a54fa21e30320def3eb7cedb0c4ed2ca8c6dfebe27d43e3d25aa3e8c",
               "from": "0x3f995ceb27e8177077dbed8b1e4f696af74da492",
               "kind": "transfer",
+              "nonce": "7",
               "sender": "0x3f995ceb27e8177077dbed8b1e4f696af74da492",
               "settlement": "included",
               "to": "0x2222222222222222222222222222222222222222",
-              "tx_id": "ce80190de239f65c4801a40949e6f8a74521bdc7aaf6106d81fd493edbaa87e6",
+              "tx_id": "5b0b9606a54fa21e30320def3eb7cedb0c4ed2ca8c6dfebe27d43e3d25aa3e8c",
               "tx_type": "Transfer"
             }
           ],
@@ -729,8 +751,8 @@
         "error": null,
         "meta": {
           "api_version": "v1",
-          "request_id": "req_18f3d2782a40310e",
-          "timestamp": "2026-12-23T07:48:09Z"
+          "request_id": "req_18f3d5031f19ad3b",
+          "timestamp": "2026-12-23T08:34:45Z"
         },
         "ok": true
       },
@@ -760,13 +782,14 @@
               "block_height": 2,
               "counterparty": null,
               "direction": "unknown",
-              "event_id": "transaction:d42bc8ff30ec8c0a638a6159519b3c4d4fad2cda2fad4906abad34b1e0964c2b",
+              "event_id": "transaction:c3755f26cbb6f9f573075838f04c34448adbebd2aeac19710c285a4961329be0",
               "from": null,
               "kind": null,
+              "nonce": null,
               "sender": "0x0000000000000000000000000000000000000000",
               "settlement": "included",
               "to": null,
-              "tx_id": "d42bc8ff30ec8c0a638a6159519b3c4d4fad2cda2fad4906abad34b1e0964c2b",
+              "tx_id": "c3755f26cbb6f9f573075838f04c34448adbebd2aeac19710c285a4961329be0",
               "tx_type": "ContributionReveal"
             }
           ],
@@ -776,8 +799,8 @@
         "error": null,
         "meta": {
           "api_version": "v1",
-          "request_id": "req_18f3d2782a4180e1",
-          "timestamp": "2026-12-23T07:48:09Z"
+          "request_id": "req_18f3d5031f1a4c33",
+          "timestamp": "2026-12-23T08:34:45Z"
         },
         "ok": true
       },

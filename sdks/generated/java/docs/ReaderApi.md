@@ -238,7 +238,7 @@ public class Example {
 
 
 
-Transactions of one address in the blocks this node keeps, newest first. A row does not carry the account nonce it used. A new block shifts the offsets, so a row can appear on two pages; tx_id is unique.
+Transactions of one address in the blocks this node keeps, newest first. A transfer&#39;s row carries the account nonce it used. A new block shifts the offsets, so a row can appear on two pages; tx_id is unique.
 
 ### Example
 
