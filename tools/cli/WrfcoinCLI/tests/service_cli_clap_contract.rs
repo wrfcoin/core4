@@ -1,5 +1,5 @@
 //! Contract check pinning the real `wrfcoin` binary's `--help` surface and
-//! clap argument-shape rules for `node bond admit` and `station registrar-sign`
+//! clap argument-shape rules for `node bond admit`, `station registrar-keys` and `station registrar-sign`
 //! against the flag sets invoked by the `bond-admission` and
 //! `station-registrar` services.
 //!
@@ -225,6 +225,27 @@ fn bond_admit_help_and_clap_rules_match_service_contract() {
         "--out",
         out_file,
     ]);
+}
+
+/// The station registrar service runs this first and reads both answers.
+#[test]
+fn station_registrar_keys_takes_the_arguments_the_service_sends() {
+    let governance = "61".repeat(32);
+    let run = |chain: [&str; 2], more: &[&str]| {
+        let args = [
+            &["--json", "station", "registrar-keys", "--chain-id", chain[0], "--network-id", chain[1]][..],
+            &["--genesis-hash", TEST_GENESIS_HASH, "--allowlist", &governance],
+            more,
+        ]
+        .concat();
+        let out = run_raw(&args);
+        assert_eq!(out.status.code(), Some(1), "parsed, then refused: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let testnet = run(["888", "testnet"], &[]);
+    assert!(testnet.contains("\"ok\":false") && testnet.contains("pins no station registrar key"), "{testnet}");
+    let mainnet = run(["111", "mainnet"], &["--mainnet-block-one", "/nonexistent/block-one.json"]);
+    assert!(mainnet.contains("cannot open mainnet block-one file"), "{mainnet}");
 }
 
 #[test]
