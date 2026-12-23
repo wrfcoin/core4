@@ -18,16 +18,9 @@ cd core4
 mvn -f sdks/java/pom.xml install
 ```
 
-This runs the tests and puts the client into your local Maven repository. Then add it to your
-project:
-
-```xml
-<dependency>
-    <groupId>com.wrfcoin</groupId>
-    <artifactId>wrfcoin-node-client</artifactId>
-    <version>0.1.0</version>
-</dependency>
-```
+This runs the tests and puts the client into your local Maven repository, the only place where Maven can
+find it. Then add a dependency to your project with group `com.wrfcoin`, artifact `wrfcoin-node-client`
+and version `0.1.0`.
 
 ## Use
 
