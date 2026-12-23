@@ -73,8 +73,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | `settle` says | Meaning |
 |---|---|
-| `Included` | Paid. A transfer with this sender, recipient and amount is in a block made after the quote. |
-| `Replaced` | Not paid, and it never will be: the account's history shows other transfers for every number used since the quote. |
+| `Included` | Paid. The account's history shows it with its number. An older node does not show numbers; there it is a transfer with this sender, recipient and amount in a block made after the quote. |
+| `Replaced` | Not paid, and it never will be: the account's history shows that another transfer used its number. |
 | `Unclear` | Its number is used, but the node's history does not show by what: it is behind or shortened, or another kind of action used it. Look at the account before you pay again. |
 | `Err(NotSettledYet)` | No final answer yet. It can still be paid: call `settle` with the same `signed` again. |
 
@@ -90,6 +90,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   is used, and never puts it in a block. `settle` checks the number first.
 - Point `base_url` at one node, not at a balancer. `settle` compares answers that must come from the same chain
   state; when they do not fit together it keeps reading until its time is up, then says `Unclear`.
+- A node older than `TRANSACTION_ALREADY_PENDING` does not show which number a transfer used. There `settle` counts:
+  `Replaced` needs other transfers for every number used since the quote. Once one answer has shown numbers, only the
+  number counts.
 - `serde_json::to_string(&signed)` is the form to save. The TypeScript, Python and Rust kits write and read the
   same one.
 - `submit` succeeding means "in this node's waiting list". A restarted node forgets that list. Only `settle` or
@@ -100,7 +103,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   a node that is still catching up, because its balances are old.
 - The phrase opens the same account as the WRFCoin web and phone wallets. It is never sent anywhere.
 - To sign on an offline machine, use `sign_transfer` with the nonce, fee and chain height you read elsewhere:
-  the nonce first, then the height. Without the height, `settle` can only answer `Replaced` or `Unclear`.
+  the nonce first, then the height. Without the height, `settle` can answer
+  only `Replaced` or `Unclear` on an older node, whose history does not show the numbers.
 - Accounts protected by a security key, or upgraded to a post-quantum key, cannot send with this kit yet; the
   node answers `SECURITY_KEY_REQUIRED` or `TAGGED_KEY_REQUIRED`. Passkey accounts have no recovery phrase and
   cannot be opened here.

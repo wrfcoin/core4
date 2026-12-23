@@ -60,7 +60,7 @@
     "redirects": [301, 302, 303, 307, 308]
   },
   "settle": {
-    "about": "A signed transfer of 5 base units with nonce 7, from sender to recipient. The account's nonce is already past 7, so the transfer must not be posted. The kit reads the history until it has an answer or its time is up; each read gets the next of `histories`, the last one again and again.",
+    "about": "A signed transfer of 5 base units with nonce 7, from sender to recipient. The account's nonce is already past 7, so the transfer must not be posted. The kit reads the history until it has an answer or its time is up; each read gets the next of `histories`, the last one again and again. A row without `nonce` comes from a node that does not send it.",
     "nonce": "7",
     "amount": "5",
     "refused_heights": [-1, 1.5, "100", true],
@@ -148,6 +148,98 @@
           {"id": "r2", "type": "Transfer", "block_height": 3, "from": "sender", "to": "other", "amount": "5"},
           {"id": "r1", "type": "Transfer", "block_height": 2, "from": "sender", "to": "other", "amount": "5"},
           {"id": "r0", "type": "Transfer", "block_height": 1, "from": "sender", "to": "other", "amount": "5"}
+        ]
+      ]},
+      {"name": "numbers shown: paid", "quoted_at_height": 100, "account_nonce": "8", "expect": "included", "histories": [
+        [
+          {"id": "a", "type": "Transfer", "block_height": 101, "from": "sender", "to": "recipient", "amount": "5", "nonce": "7"}
+        ]
+      ]},
+      {"name": "numbers shown: another transfer used it", "quoted_at_height": 100, "account_nonce": "8", "expect": "replaced", "histories": [
+        [
+          {"id": "a", "type": "Transfer", "block_height": 101, "from": "sender", "to": "other", "amount": "5", "nonce": "7"}
+        ]
+      ]},
+      {"name": "numbers shown: an equal payment used the next one", "quoted_at_height": 100, "account_nonce": "9", "expect": "replaced", "histories": [
+        [
+          {"id": "b", "type": "Transfer", "block_height": 102, "from": "sender", "to": "recipient", "amount": "5", "nonce": "8"},
+          {"id": "a", "type": "Transfer", "block_height": 101, "from": "sender", "to": "other", "amount": "5", "nonce": "7"}
+        ]
+      ]},
+      {"name": "numbers shown: an equal payment used the next one, and ours is missing", "quoted_at_height": 100, "account_nonce": "9", "expect": "unclear", "histories": [
+        [
+          {"id": "b", "type": "Transfer", "block_height": 102, "from": "sender", "to": "recipient", "amount": "5", "nonce": "8"}
+        ]
+      ]},
+      {"name": "numbers shown: as many transfers as used numbers, but not ours", "quoted_at_height": 100, "account_nonce": "8", "expect": "unclear", "histories": [
+        [
+          {"id": "a", "type": "Transfer", "block_height": 101, "from": "sender", "to": "other", "amount": "5", "nonce": "6"}
+        ]
+      ]},
+      {"name": "numbers shown: used by a transfer from before the quote", "quoted_at_height": 100, "account_nonce": "8", "expect": "replaced", "histories": [
+        [
+          {"id": "a", "type": "Transfer", "block_height": 100, "from": "sender", "to": "other", "amount": "5", "nonce": "7"}
+        ]
+      ]},
+      {"name": "numbers shown, no height: ours among equal payments", "quoted_at_height": null, "account_nonce": "8", "expect": "included", "histories": [
+        [
+          {"id": "b", "type": "Transfer", "block_height": 50, "from": "sender", "to": "recipient", "amount": "5", "nonce": "7"},
+          {"id": "a", "type": "Transfer", "block_height": 40, "from": "sender", "to": "recipient", "amount": "5", "nonce": "3"}
+        ]
+      ]},
+      {"name": "numbers shown, no height: only an older equal payment", "quoted_at_height": null, "account_nonce": "8", "expect": "replaced", "histories": [
+        [
+          {"id": "b", "type": "Transfer", "block_height": 50, "from": "sender", "to": "other", "amount": "5", "nonce": "7"},
+          {"id": "a", "type": "Transfer", "block_height": 40, "from": "sender", "to": "recipient", "amount": "5", "nonce": "3"}
+        ]
+      ]},
+      {"name": "numbers shown: another account's number is not ours", "quoted_at_height": 100, "account_nonce": "8", "expect": "unclear", "histories": [
+        [
+          {"id": "a", "type": "Transfer", "block_height": 101, "from": "other", "to": "sender", "amount": "5", "nonce": "7"}
+        ]
+      ]},
+      {"name": "numbers shown: two transfers that disagree about ours", "quoted_at_height": 100, "account_nonce": "8", "expect": "unclear", "histories": [
+        [
+          {"id": "b", "type": "Transfer", "block_height": 101, "from": "sender", "to": "recipient", "amount": "5", "nonce": "7"},
+          {"id": "a", "type": "Transfer", "block_height": 101, "from": "sender", "to": "other", "amount": "5", "nonce": "7"}
+        ]
+      ]},
+      {"name": "numbers shown: not written as a node writes them", "quoted_at_height": 100, "account_nonce": "8", "expect": "unclear", "histories": [
+        [
+          {"id": "a", "type": "Transfer", "block_height": 101, "from": "sender", "to": "recipient", "amount": "5", "nonce": "07"}
+        ]
+      ]},
+      {"name": "two nodes: the first shows numbers, the next does not; counting would say replaced", "quoted_at_height": 100, "account_nonce": "8", "expect": "unclear", "histories": [
+        [
+          {"id": "a", "type": "Transfer", "block_height": 101, "from": "sender", "to": "other", "amount": "5", "nonce": "6"}
+        ],
+        [
+          {"id": "a", "type": "Transfer", "block_height": 101, "from": "sender", "to": "other", "amount": "5"}
+        ]
+      ]},
+      {"name": "two nodes: the first shows an equal payment with another number, the next hides it", "quoted_at_height": 100, "account_nonce": "9", "expect": "unclear", "histories": [
+        [
+          {"id": "b", "type": "Transfer", "block_height": 102, "from": "sender", "to": "recipient", "amount": "5", "nonce": "8"}
+        ],
+        [
+          {"id": "b", "type": "Transfer", "block_height": 102, "from": "sender", "to": "recipient", "amount": "5"}
+        ]
+      ]},
+      {"name": "two nodes: the first shows no numbers and is behind, the next shows ours", "quoted_at_height": 100, "account_nonce": "8", "expect": "included", "histories": [
+        [],
+        [
+          {"id": "a", "type": "Transfer", "block_height": 101, "from": "sender", "to": "recipient", "amount": "5", "nonce": "7"}
+        ]
+      ]},
+      {"name": "two nodes: the first shows numbers and is behind, an older one follows, then the first again", "quoted_at_height": 100, "account_nonce": "8", "expect": "replaced", "histories": [
+        [
+          {"id": "z", "type": "Transfer", "block_height": 99, "from": "sender", "to": "other", "amount": "5", "nonce": "6"}
+        ],
+        [
+          {"id": "a", "type": "Transfer", "block_height": 101, "from": "sender", "to": "other", "amount": "5"}
+        ],
+        [
+          {"id": "a", "type": "Transfer", "block_height": 101, "from": "sender", "to": "other", "amount": "5", "nonce": "7"}
         ]
       ]}
     ]

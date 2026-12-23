@@ -7,7 +7,6 @@ import unittest
 from contextlib import contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from itertools import product
 
 from mock_node import TOKENS, MockNode, captured, fixture
 
@@ -177,13 +176,12 @@ class CasesTest(unittest.TestCase):
     def test_replaced_only_when_the_history_accounts_for_every_used_number(self):
         address = {"sender": SENDER, "recipient": TO, "other": OTHER}
         settle = CASES["settle"]
-        # A node before TRANSACTION_ALREADY_PENDING sends rows without `nonce`.
-        for case, extra in product(settle["cases"], ({}, {"nonce": "7"})):
+        for case in settle["cases"]:
             account = captured("account")["body"]
             account["data"]["nonce"] = case["account_nonce"]
             histories = list(case["histories"])
 
-            def override(method, path, body, account=account, histories=histories, extra=extra):
+            def override(method, path, body, account=account, histories=histories):
                 if path == f"/addresses/{SENDER}":
                     return 200, account
                 if not path.startswith(f"/addresses/{SENDER}/transactions"):
@@ -193,15 +191,18 @@ class CasesTest(unittest.TestCase):
                     {
                         "tx_id": row["id"], "tx_type": row["type"], "block_height": row["block_height"],
                         "from": address.get(row["from"]), "to": address.get(row["to"]),
-                        "amount_base_units": row["amount"], **extra,
+                        "amount_base_units": row["amount"], **({"nonce": row["nonce"]} if "nonce" in row else {}),
                     }
                     for row in history
                 ]  # fmt: skip
                 return 200, {"ok": True, "data": {"address": SENDER, "transactions": rows}}
 
-            with self.subTest(case["name"], extra=extra), answering(override) as (node, server):
+            with self.subTest(case["name"]), answering(override) as (node, server):
                 signed = sign(int(settle["amount"]), int(settle["nonce"]), case["quoted_at_height"])
-                self.assertEqual(node.settle(signed, timeout=0.06, poll=0.01).state, case["expect"])
+                timeout = 0.5 if case["expect"] == "unclear" else 20  # only `unclear` waits until the end
+                self.assertEqual(node.settle(signed, timeout=timeout, poll=0.005).state, case["expect"])
+                reads = sum("/transactions" in request["path"] for request in server.requests)
+                self.assertGreaterEqual(reads, len(case["histories"]))
                 self.assertEqual({r["method"] for r in server.requests}, {"GET"})
 
     def test_a_transfer_saved_by_any_kit_is_written_the_same_way_and_settled_here(self):

@@ -61,6 +61,13 @@ class Settlement:
     candidates: tuple[t.AddressTransaction, ...] = ()
 
 
+@dataclass
+class _Shown:
+    """What the answers during one `settle` have shown."""
+
+    nonces: bool = False
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args: Any, **kwargs: Any) -> None:
         return None  # a redirect could carry the token or a transfer to another host
@@ -242,6 +249,7 @@ class WrfcoinNode:
         used = 0  # the highest account nonce seen; a later, older answer does not undo it
         refusal: Exception | None = None
         unclear: Settlement | None = None
+        shown = _Shown()
         while True:
             failure: Exception | None = None
             try:
@@ -251,7 +259,7 @@ class WrfcoinNode:
                     last = self._posted.get(signed.sender)
                     if last and last.nonce == signed.nonce:
                         del self._posted[signed.sender]
-                    result = self._who_used_the_nonce(signed, used)
+                    result = self._who_used_the_nonce(signed, used, shown)
                     # More reads can complete the history, but not supply a missing height.
                     if result.state != "unclear" or result.candidates:
                         return result
@@ -302,28 +310,53 @@ class WrfcoinNode:
                 raise NotIncludedYetError(f"{tx_id} is {seen} after {timeout} s; settle the signed transfer") from cause
             time.sleep(poll)
 
-    def _who_used_the_nonce(self, signed: SignedTransfer, used: int) -> Settlement:
+    def _who_used_the_nonce(self, signed: SignedTransfer, used: int, shown: _Shown) -> Settlement:
         """The account's nonce, now `used`, has passed the transfer's. Was it this transfer?
 
-        An older node's history rows do not say which nonce they used, so they are counted. The history may
-        also come from a moment before `used` was read, so a missing payment proves nothing by itself: the rows must account for every number used since the quote. Other
-        actions that use a number (a governance vote, for example) are not counted, which leaves `unclear`.
+        The row that shows the transfer's nonce answers that. `shown.nonces` remembers that some answer of this
+        `settle` had nonces. From then on only such a row counts, also when an older node answers next.
+
+        An older node's rows do not say which nonce they used, so they are counted. The history may come from a
+        moment before `used` was read, so a missing payment proves nothing by itself: the rows must account for
+        every number used since the quote. Other actions that use a number (a governance vote, for example) are
+        not counted, which leaves `unclear`.
         """
         after = signed.quoted_at_height
         sent: dict[str, t.AddressTransaction] = {}  # by id: a new block between two pages repeats a row
+        exact: dict[str, t.AddressTransaction] = {}
         offset = 0
         while True:
             page = self.address_transactions(signed.sender, offset=offset, limit=HISTORY_PAGE)
             if not isinstance(page.get("transactions"), list):
                 raise NodeApiError(200, "BAD_RESPONSE", "the node answered without transactions")
-            rows = [row for row in page["transactions"] if after is None or row["block_height"] > after]
-            sent.update((row["tx_id"], row) for row in rows if row["from"] == signed.sender)
-            if len(rows) < HISTORY_PAGE:
+            recent = 0
+            for row in page["transactions"]:
+                nonce = row.get("nonce")
+                if isinstance(nonce, str):  # an older node leaves it out
+                    shown.nonces = True
+                if row["from"] == signed.sender and nonce == str(signed.nonce):
+                    exact[row["tx_id"]] = row
+                if after is not None and row["block_height"] <= after:
+                    continue
+                recent += 1
+                if row["from"] == signed.sender:
+                    sent[row["tx_id"]] = row
+            if recent < HISTORY_PAGE:
                 break
             offset += HISTORY_PAGE
-        candidates = tuple(
-            row for row in sent.values() if row["to"] == signed.to and row["amount_base_units"] == str(signed.amount)
-        )
+
+        def equal(rows: dict[str, t.AddressTransaction]) -> list[t.AddressTransaction]:
+            amount = str(signed.amount)
+            return [row for row in rows.values() if row["to"] == signed.to and row["amount_base_units"] == amount]
+
+        if shown.nonces:
+            paid = equal(exact)
+            if paid and len(paid) == len(exact):
+                return Settlement("included", paid[0]["tx_id"], paid[0]["block_height"])
+            if exact and not paid:
+                return Settlement("replaced")
+            return Settlement("unclear")
+        candidates = equal(sent)
         # Without the height an older, equal payment cannot be told apart from this one.
         if after is not None and candidates:
             first = candidates[-1]
@@ -332,7 +365,7 @@ class WrfcoinNode:
         numbers = used if after is None else used - signed.nonce
         if not candidates and len(sent) == numbers:
             return Settlement("replaced")
-        return Settlement("unclear", candidates=candidates)
+        return Settlement("unclear", candidates=tuple(candidates))
 
     # --- transport ---
 

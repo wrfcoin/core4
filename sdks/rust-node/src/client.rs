@@ -378,6 +378,7 @@ impl WrfcoinNode {
         let mut used = 0; // the highest account nonce seen; a later, older answer does not undo it
         let mut refused = None;
         let mut unclear = false;
+        let mut nonces_shown = false;
         loop {
             let mut failure = None;
             match self.used_nonce(&signed.from) {
@@ -389,7 +390,7 @@ impl WrfcoinNode {
                 // Nothing is known now, so nothing is posted.
             } else if used > signed.nonce {
                 self.forget(signed);
-                match self.who_used_the_nonce(signed, used) {
+                match self.who_used_the_nonce(signed, used, &mut nonces_shown) {
                     // More reads can complete the history, but not supply a missing height.
                     Ok(Settlement::Unclear { candidates }) if candidates.is_empty() => {
                         unclear = true;
@@ -460,48 +461,72 @@ impl WrfcoinNode {
         integer(&self.account(address)?.nonce, "nonce")
     }
 
-    /// The account's nonce, now `used`, has passed the transfer's. Was it this transfer? An older
-    /// node's history rows do not say which nonce they used, so they are counted. The history may also
-    /// come from a moment before `used` was read, so a missing payment proves nothing by itself: the
-    /// rows must account for every number used since the quote. Other actions that use a number (a
+    /// The account's nonce, now `used`, has passed the transfer's. Was it this transfer?
+    ///
+    /// The row that shows the transfer's nonce answers that. `nonces_shown` remembers that some answer
+    /// of this `settle` had nonces. From then on only such a row counts, also when an older node
+    /// answers next.
+    ///
+    /// An older node's rows do not say which nonce they used, so they are counted. The history may come
+    /// from a moment before `used` was read, so a missing payment proves nothing by itself: the rows
+    /// must account for every number used since the quote. Other actions that use a number (a
     /// governance vote, for example) are not counted, which leaves the answer unclear.
-    fn who_used_the_nonce(&self, signed: &SignedTransfer, used: u64) -> Result<Settlement> {
+    fn who_used_the_nonce(
+        &self,
+        signed: &SignedTransfer,
+        used: u64,
+        nonces_shown: &mut bool,
+    ) -> Result<Settlement> {
         let after = signed.quoted_at_height;
-        let mut sent: Vec<api::AddressTransaction> = Vec::new();
+        let nonce = signed.nonce.to_string();
+        let (mut sent, mut exact) = (Vec::new(), Vec::new());
         let mut offset = 0;
         loop {
             let page = self.address_transactions(&signed.from, offset, HISTORY_PAGE)?;
-            let mut rows = 0;
+            let mut recent = 0;
             for row in page.transactions {
+                *nonces_shown |= row.nonce.is_some(); // an older node leaves it out
+                let ours = row.from.as_ref() == Some(&signed.from);
+                if ours && row.nonce.as_ref() == Some(&nonce) {
+                    add(&mut exact, &row);
+                }
                 if after.is_some_and(|after| row.block_height <= after) {
                     continue;
                 }
-                rows += 1;
-                // A new block between two pages repeats a row.
-                let known = sent.iter().any(|known| known.tx_id == row.tx_id);
-                if row.from.as_ref() == Some(&signed.from) && !known {
-                    sent.push(row);
+                recent += 1;
+                if ours {
+                    add(&mut sent, &row);
                 }
             }
-            if rows < HISTORY_PAGE {
+            if recent < HISTORY_PAGE {
                 break;
             }
             offset += HISTORY_PAGE;
+        }
+        let amount = signed.amount.to_string();
+        let equal = |row: &api::AddressTransaction| {
+            row.to.as_ref() == Some(&signed.to) && row.amount_base_units.as_ref() == Some(&amount)
+        };
+        let included = |row: &api::AddressTransaction| Settlement::Included {
+            tx_id: row.tx_id.clone(),
+            block_height: row.block_height,
+        };
+        if *nonces_shown {
+            let paid = exact.iter().filter(|row| equal(row)).count();
+            return Ok(match exact.first() {
+                Some(row) if paid == exact.len() => included(row),
+                Some(_) if paid == 0 => Settlement::Replaced,
+                _ => Settlement::Unclear { candidates: vec![] },
+            });
         }
         // Without the height, count from the account's first number. More rows than numbers is no
         // proof either.
         let numbers = used - after.map_or(0, |_| signed.nonce);
         let complete = sent.len() as u64 == numbers;
-        let amount = signed.amount.to_string();
-        sent.retain(|row| {
-            row.to.as_ref() == Some(&signed.to) && row.amount_base_units.as_ref() == Some(&amount)
-        });
+        sent.retain(equal);
         Ok(match sent.last() {
             // Without the height an older, equal payment cannot be told apart from this one.
-            Some(first) if after.is_some() => Settlement::Included {
-                tx_id: first.tx_id.clone(),
-                block_height: first.block_height,
-            },
+            Some(first) if after.is_some() => included(first),
             None if complete => Settlement::Replaced,
             _ => Settlement::Unclear { candidates: sent },
         })
@@ -589,6 +614,13 @@ fn read<T: DeserializeOwned>(body: Value) -> Result<T> {
 fn integer(text: &str, name: &str) -> Result<u64> {
     exact_integer(text)
         .ok_or_else(|| Error::Transport(format!("the node's {name} is not a whole number")))
+}
+
+/// A new block between two pages repeats a row.
+fn add(rows: &mut Vec<api::AddressTransaction>, row: &api::AddressTransaction) {
+    if !rows.iter().any(|known| known.tx_id == row.tx_id) {
+        rows.push(row.clone());
+    }
 }
 
 /// Asking again would get the same answer.

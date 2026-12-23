@@ -147,9 +147,7 @@ test("only the node's own refusal is a refusal; everything else is uncertain and
 test('settle: "replaced" only when the history accounts for every used number', async () => {
   const { nonce, amount, cases: settles } = cases.settle;
   const address = { sender: from, recipient: to, other: '0x' + 'e'.repeat(40) };
-  // A node before TRANSACTION_ALREADY_PENDING sends rows without `nonce`.
-  const runs = settles.flatMap((settle) => [settle, { ...settle, name: `${settle.name}, with nonce`, extra: { nonce: '7' } }]);
-  for (const { name, quoted_at_height, account_nonce, histories, expect, extra } of runs) {
+  for (const { name, quoted_at_height, account_nonce, histories, expect } of settles) {
     let reads = 0;
     const account = structuredClone(captured('account').body);
     account.data.nonce = account_nonce;
@@ -158,14 +156,16 @@ test('settle: "replaced" only when the history accounts for every used number', 
       if (!url.startsWith(`/addresses/${from}/transactions`)) return undefined;
       const rows = histories[Math.min(reads++, histories.length - 1)].map((row) => ({
         tx_id: row.id, tx_type: row.type, block_height: row.block_height, from: address[row.from] ?? null,
-        to: address[row.to] ?? null, amount_base_units: row.amount, ...extra,
+        to: address[row.to] ?? null, amount_base_units: row.amount, nonce: row.nonce,
       }));
       return { status: 200, body: { ok: true, data: { address: from, transactions: rows, window_start_height: 1 } } };
     };
     await answering(override, async (node, mock) => {
       const transfer = { network, from, to, amount: BigInt(amount), nonce: BigInt(nonce) };
       const signed = signTransfer(transfer, sender, 0n, quoted_at_height ?? undefined);
-      assert.equal((await node.settle(signed, { timeoutMs: 60, pollMs: 10 })).state, expect, name);
+      const timeoutMs = expect === 'unclear' ? 500 : 20_000; // only `unclear` waits until the end
+      assert.equal((await node.settle(signed, { timeoutMs, pollMs: 5 })).state, expect, name);
+      assert.ok(reads >= histories.length, `${name}: not every answer was read`);
       assert.ok(mock.requests.every((request) => request.method === 'GET'), name);
     });
   }
