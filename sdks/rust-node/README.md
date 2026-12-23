@@ -87,6 +87,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   is used, and never puts it in a block. `settle` checks the number first.
 - Point `base_url` at one node, not at a balancer. `settle` compares answers that must come from the same chain
   state; when they do not fit together it keeps reading until its time is up, then says `Unclear`.
+- `serde_json::to_string(&signed)` is the form to save. The TypeScript, Python and Rust kits write and read the
+  same one.
 - `submit` succeeding means "in this node's waiting list". A restarted node forgets that list. Only `settle` or
   `wait_for_inclusion` means "in a block".
 - One transfer at a time: `quote` refuses a second one from the same account until this client's last one is in
