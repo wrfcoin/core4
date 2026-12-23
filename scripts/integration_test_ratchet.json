@@ -1023,6 +1023,10 @@
     },
     {
       "package": "wrfcoin_cli",
+      "target": "storage_node_contract"
+    },
+    {
+      "package": "wrfcoin_cli",
       "target": "snapshot_fetch_3126"
     },
     {

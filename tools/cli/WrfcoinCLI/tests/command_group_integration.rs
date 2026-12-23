@@ -70,11 +70,10 @@ fn run_wrfcoin(args: &[&str], home: &PathBuf, api_url: Option<&str>) -> (bool, S
         .env("RUST_LOG", "error")
         .env_remove("WRFCOIN_API_URL");
 
-    // #3204: compute/storage/iot/aiml no longer inherit the node URL; point
+    // #3204: compute/iot/aiml no longer inherit the node URL; point
     // each family at the same mock server so one mockito instance serves all.
     for var in [
         "WRFCOIN_COMPUTE_API_URL",
-        "WRFCOIN_STORAGE_API_URL",
         "WRFCOIN_IOT_API_URL",
         "WRFCOIN_AIML_API_URL",
     ] {
@@ -281,7 +280,7 @@ fn unsupported_node_operator_subcommands_are_rejected_by_the_cli() {
 }
 
 /// Tests the 7 newly-wired command groups plus additional wallet coverage.
-/// API-backed groups (governance, storage, aiml, iot) use mockito mocks.
+/// API-backed groups (governance, aiml, iot) use mockito mocks.
 /// Local-only groups (data, dev, infra) run without mocks.
 #[tokio::test(flavor = "multi_thread")]
 async fn expanded_command_groups_are_green() {
@@ -298,15 +297,6 @@ async fn expanded_command_groups_are_green() {
         .with_status(200)
         .with_header("content-type", "application/json")
         .with_body(r#"{"success":true,"data":[]}"#)
-        .expect(1)
-        .create_async()
-        .await;
-    let _storage_status = server
-        // #3204: `storage status` reads backend's /storage/networks.
-        .mock("GET", "/api/storage/networks")
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(r#"{"success":true,"data":{"online":true,"totalCapacity":"1.8 PB"}}"#)
         .expect(1)
         .create_async()
         .await;
@@ -332,7 +322,6 @@ async fn expanded_command_groups_are_green() {
     // Commands that need API mocks → assert ok:true
     let api_commands: Vec<Vec<&str>> = vec![
         vec!["--json", "governance", "list-proposals"],
-        vec!["--json", "storage", "status"],
         vec!["--json", "aiml", "status"],
         vec!["--json", "iot", "status"],
     ];
@@ -367,7 +356,6 @@ async fn expanded_command_groups_are_green() {
     // Remaining local-only commands (no API needed) → assert ok:true.
     // infra/dev/data were retired as fabricated in core4#3246.
     let local_commands: Vec<Vec<&str>> = vec![
-        vec!["--json", "storage", "list"],
         vec!["--json", "aiml", "list"],
         vec!["--json", "iot", "list"],
     ];
