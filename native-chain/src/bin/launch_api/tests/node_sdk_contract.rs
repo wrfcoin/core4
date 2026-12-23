@@ -261,6 +261,14 @@ async fn node_sdk_contract_matches_the_committed_fixture() {
     }
     let (_, included) = get!("transaction included", "getTransactionStatus", format!("/transactions/{tx_id}/status"), "reader");
     assert_eq!(included["data"]["status"], "included", "{included}");
+    let (_, history) = get!("address transactions", "listAddressTransactions", format!("/addresses/{from}/transactions"), "reader");
+    let row = &history["data"]["transactions"][0];
+    assert_eq!((&row["tx_id"], &row["from"], &row["direction"]), (&json!(tx_id), &json!(from), &json!("sent")), "{history}");
+    // The reveal of block 2, whose sender field is the zero address: not a transfer, so no payer or amount.
+    let zero = format!("0x{}", "0".repeat(40));
+    let (_, history) = get!("address transactions, no transfer", "listAddressTransactions", format!("/addresses/{zero}/transactions"), "reader");
+    assert!(history["data"]["transactions"][0]["from"].is_null(), "{history}");
+    assert_eq!(get!("address transactions refused", "listAddressTransactions", "/addresses/nobody/transactions", "reader").0, 400);
 
     get!("health", "health", "/health", "public");
     get!("health for the operator", "health", "/health", "public+operator");

@@ -9,7 +9,6 @@ GET /accounts/{address}/send-allowlist reader
 GET /accounts/{address}/session-keys reader
 GET /accounts/{address}/tagged-key public
 GET /addresses/{address}/credits reader
-GET /addresses/{address}/transactions reader
 GET /blockchain public
 POST /blocks/mine operator
 GET /bridge/safety/audit-log reader

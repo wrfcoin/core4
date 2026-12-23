@@ -176,6 +176,29 @@ paths:
         '404':
           description: The chain has no account for this address
           content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
+  /addresses/{address}/transactions:
+    get:
+      tags: [Reader]
+      x-role: reader
+      x-kit: true
+      security: [{bearerAuth: []}]
+      operationId: listAddressTransactions
+      description: >-
+        Transactions of one address in the blocks this node keeps, newest first. A row does not carry the
+        account nonce it used. A new block shifts the offsets, so a row can appear on two pages; tx_id is unique.
+      parameters:
+        - {$ref: '#/components/parameters/Address'}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+        - {name: offset, in: query, required: false, schema: {type: integer, minimum: 0, default: 0}}
+        - {name: credit_limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 100}, description: Defaults to limit}
+        - {name: credit_after, in: query, required: false, schema: {type: string}, description: The credit_next_cursor of the last answer}
+      responses:
+        '200':
+          description: OK
+          content: {application/json: {schema: {$ref: '#/components/schemas/AddressTransactionsEnvelope'}}}
+        '400':
+          description: Not an address
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
   /transactions/submit:
     post:
       tags: [Contributor]
@@ -772,6 +795,47 @@ components:
       properties:
         ok: {type: boolean}
         data: {$ref: '#/components/schemas/Account'}
+        error: {type: object, nullable: true}
+        meta: {$ref: '#/components/schemas/Meta'}
+    AddressTransaction:
+      type: object
+      required: [event_id, tx_id, tx_type, sender, block_height, direction, from, to, counterparty, amount_base_units, kind, settlement]
+      properties:
+        event_id: {type: string}
+        tx_id: {type: string}
+        tx_type: {type: string}
+        sender: {type: string, description: Not the payer of a transfer; that is the from field.}
+        block_height: {type: integer, format: int64}
+        direction: {type: string, enum: [sent, received, self, unknown]}
+        from: {type: string, nullable: true, description: 'Null unless this is a transfer, like to, counterparty, amount_base_units and kind.'}
+        to: {type: string, nullable: true}
+        counterparty: {type: string, nullable: true}
+        amount_base_units: {type: string, nullable: true, pattern: '^[0-9]+$'}
+        kind: {type: string, nullable: true, enum: [transfer]}
+        settlement: {type: string, enum: [included]}
+    AddressTransactions:
+      type: object
+      required: [address, transactions, limit, offset, total_in_window, window_start_height, window_limited, credit_events, credit_records_examined, credit_scan_limit, credit_limit, credit_next_cursor, credit_order]
+      properties:
+        address: {type: string}
+        transactions: {type: array, items: {$ref: '#/components/schemas/AddressTransaction'}}
+        limit: {type: integer}
+        offset: {type: integer}
+        total_in_window: {type: integer}
+        window_start_height: {type: integer, format: int64, nullable: true, description: The oldest block this node still keeps for this list.}
+        window_limited: {type: boolean}
+        credit_events: {type: array, description: Paid rewards. Their fields are not described here., items: {type: object, additionalProperties: true}}
+        credit_records_examined: {type: integer}
+        credit_scan_limit: {type: integer}
+        credit_limit: {type: integer}
+        credit_next_cursor: {type: string, nullable: true}
+        credit_order: {type: string}
+    AddressTransactionsEnvelope:
+      type: object
+      required: [ok, data, error, meta]
+      properties:
+        ok: {type: boolean}
+        data: {$ref: '#/components/schemas/AddressTransactions'}
         error: {type: object, nullable: true}
         meta: {$ref: '#/components/schemas/Meta'}
     ContributionRewards:
