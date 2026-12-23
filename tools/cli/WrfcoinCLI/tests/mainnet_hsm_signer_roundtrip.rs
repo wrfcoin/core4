@@ -70,6 +70,8 @@ fn wrfcoin_bin() -> &'static str {
 fn test_cli(dir: &Path) -> Command {
     let mut cmd = Command::new(wrfcoin_bin());
     cmd.arg("--config").arg(dir.join("cli-config.json"));
+    // The chain identity these commands use comes from their flags and input files.
+    cmd.env_remove("WRFCOIN_CHAIN_ID").env_remove("WRFCOIN_NETWORK_ID");
     cmd
 }
 
@@ -190,13 +192,37 @@ fn mainnet_block_with_keys(registrar_hex: &str, admission_hex: &str) -> (Block, 
     (block, bytes, hex_str)
 }
 
-fn bootstrap_fresh_111_state(block: &Block, hash_bytes: [u8; 32], hash_hex: &str) -> State {
-    // SAFETY: isolated inside this dedicated integration test binary, single-threaded
-    // or matching identical 111/mainnet identity for every test in this file.
-    unsafe {
-        std::env::set_var("WRFCOIN_CHAIN_ID", "111");
-        std::env::set_var("WRFCOIN_NETWORK_ID", "mainnet");
+/// Run the named test again in a child process that declares `111`/`mainnet`,
+/// so this process and the tests beside it keep the environment they started
+/// with. Returns `true` in the child, where the caller runs its body, and
+/// `false` in the parent once the child has passed.
+fn run_as_chain_111(test_name: &str) -> bool {
+    const CHILD: &str = "WRFCOIN_TEST_CHAIN_111_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
     }
+    let output = Command::new(std::env::current_exe().expect("test binary path"))
+        .args([test_name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .env("WRFCOIN_CHAIN_ID", "111")
+        .env("WRFCOIN_NETWORK_ID", "mainnet")
+        .output()
+        .expect("run the test in a child process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // A name that matches nothing also exits with success.
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{test_name} failed in its child process:\n{stdout}\n{stderr}"
+    );
+    false
+}
+
+fn bootstrap_fresh_111_state(block: &Block, hash_bytes: [u8; 32], hash_hex: &str) -> State {
+    // The consensus verifier reads the chain identity from the environment, so
+    // the calling test must run in its own process: see `run_as_chain_111`.
+    assert_eq!(std::env::var("WRFCOIN_CHAIN_ID").as_deref(), Ok("111"));
+    assert_eq!(std::env::var("WRFCOIN_NETWORK_ID").as_deref(), Ok("mainnet"));
     let resolved = resolve_uncut_chain_protocol_with_schedule(
         Some(SigningProtocolVersion::V2),
         &ChainIdentity::new("111", "mainnet"),
@@ -221,6 +247,9 @@ fn bootstrap_fresh_111_state(block: &Block, hash_bytes: [u8; 32], hash_hex: &str
 #[cfg(not(feature = "hsm"))]
 #[test]
 fn cli_without_hsm_feature_returns_clear_error_and_enforces_mainnet_guards() {
+    if !run_as_chain_111("cli_without_hsm_feature_returns_clear_error_and_enforces_mainnet_guards") {
+        return;
+    }
     let dir = temp_dir("no-hsm-cli");
     let registrar_hex = mainnet_fixture::test_public(2);
     let admission_hex = mainnet_fixture::test_public(3);
@@ -394,6 +423,9 @@ fn cli_without_hsm_feature_returns_clear_error_and_enforces_mainnet_guards() {
 #[cfg(feature = "hsm")]
 #[test]
 fn softhsm2_mainnet_111_registrar_and_bond_admission_round_trip() {
+    if !run_as_chain_111("softhsm2_mainnet_111_registrar_and_bond_admission_round_trip") {
+        return;
+    }
     use wrfcoin_shared_protocol::crypto::signer::enumerate_public_keys;
 
     let module = std::env::var_os("WRFCOIN_HSM_TEST_MODULE")
@@ -536,7 +568,7 @@ fn softhsm2_mainnet_111_registrar_and_bond_admission_round_trip() {
         ],
     );
 
-    // SAFETY: dedicated integration test process; SOFTHSM2_CONF points at our temp dir.
+    // SAFETY: this test runs alone in its child process; SOFTHSM2_CONF points at our temp dir.
     unsafe {
         std::env::set_var("SOFTHSM2_CONF", &conf);
     }
