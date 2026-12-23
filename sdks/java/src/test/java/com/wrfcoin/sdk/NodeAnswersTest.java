@@ -14,6 +14,7 @@ import com.wrfcoin.sdk.api.ContributorApi;
 import com.wrfcoin.sdk.api.OperatorApi;
 import com.wrfcoin.sdk.api.PublicApi;
 import com.wrfcoin.sdk.api.ReaderApi;
+import com.wrfcoin.sdk.model.AddressTransaction;
 import com.wrfcoin.sdk.model.ContributionCommitRequest;
 import com.wrfcoin.sdk.model.ContributionRevealRequest;
 import com.wrfcoin.sdk.model.ContributionStatus;
@@ -280,6 +281,19 @@ class NodeAnswersTest {
             new ContributionCommitRequest().contributor("contributor").stationId("station").commitHash(HEX));
         assertEquals(TransactionAccepted.PropagationEnum.UNKNOWN_DEFAULT_OPEN_API, accepted.getPropagation());
         assertEquals(commit.get("id").asText(), accepted.getId());
+    }
+
+    /** A node from before the history rows carried a nonce. */
+    @Test
+    void anOlderNodesHistoryRowIsRead() throws Exception {
+        ObjectNode history = answer("address transactions").deepCopy();
+        ObjectNode row = (ObjectNode) history.path("data").path("transactions").get(0);
+        assertNotNull(row.remove("nonce"));
+        node.answer(200, history.toString());
+        AddressTransaction read = new ReaderApi(node.client(TOKEN))
+            .listAddressTransactions("0x" + HEX, null, null, null, null).getData().getTransactions().get(0);
+        assertNull(read.getNonce());
+        assertEquals(row.path("tx_id").asText(), read.getTxId());
     }
 
     @Test
