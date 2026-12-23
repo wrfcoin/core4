@@ -246,7 +246,7 @@ npm run onboarding:achievements
 
 - [Architecture Overview](../architecture-overview.md)
 - [Development Guidelines](../development/README.md)
-- [API Documentation](../api-reference.md)
+- [API Documentation](../api/README.md)
 - [Style Guide](../STYLE_GUIDE.md)
 
 **Video Tutorials:**

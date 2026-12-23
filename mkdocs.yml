@@ -195,7 +195,6 @@ nav:
   - Home: 
     - index.md
     - getting-started.md
-    - QUICK_REFERENCE.md
     
   - Architecture:
     - architecture/README.md
@@ -228,8 +227,7 @@ nav:
     - Webhook Setup: development/webhook_setup_guide.md
     
   - API Reference:
-    - api/API_DOCUMENTATION.md
-    - api/api-reference.md
+    - api/README.md
     - api-reference/api_reference_complete.md
     - Interactive Explorer: api-reference/interactive-api-explorer.md
     - Smart Contracts API: api/smart-contracts-api.md

@@ -295,7 +295,7 @@ curl http://api.wrfcoin.com/user/export \
 **Documentation:**
 
 - [Getting Started Guide](../../getting-started.md)
-- [API Documentation](../../api-reference.md)
+- [API Documentation](../../api/README.md)
 - [Architecture Overview](../../architecture-overview.md)
 
 **Community:**

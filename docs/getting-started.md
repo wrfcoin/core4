@@ -1,165 +1,70 @@
-# Getting Started with WRFCoin
+# Run a node from source
 
-How to run a local WRFCoin node and interact with it.
+For people who change the node's code. This starts an **empty** node on your computer: it is not connected to the
+test network and makes no blocks.
 
-## Prerequisites
+- To run a node on the test network, follow the
+  [join guide](https://github.com/wrfcoin/infra/blob/main/testnet/JOIN_TESTNET.md).
+- To write a program against the network, start with [Read a block and sign a transfer](first-transfer.md).
 
-- **Rust 1.70+** (install via [rustup](https://rustup.rs/))
-- **Docker & Docker Compose** (optional, for containerized setup)
-- An operator auth token (set via `WRFCOIN_OPERATOR_TOKEN`)
+You need git, curl, openssl and [Rust](https://rustup.rs/). The repository selects its own Rust version.
 
-## Option A: Run from source
+## Build
 
 ```bash
-# Clone the repository
 git clone https://github.com/wrfcoin/core4.git
 cd core4
+cargo build -p wrfcoin-native-chain --bin launch_api
+```
 
-# Build the workspace
-cargo build --workspace
+The first build needs about 2 GB of disk space, more with the Rust tools.
 
-# Start the node (API on port 8556 by default)
-# Use a generated local token value; do not commit a live operator token.
-WRFCOIN_OPERATOR_TOKEN="<generate_with_openssl_rand_hex_32>" \
-WRFCOIN_API_HOST=127.0.0.1 \
-WRFCOIN_API_PORT=8556 \
+## Start
+
+The node refuses to start without the name of a chain. It also refuses to write unencrypted data unless you allow it;
+allow that only for a test like this one.
+
+```bash
+export WRFCOIN_OPERATOR_TOKEN="$(openssl rand -hex 32)"
+export WRFCOIN_CHAIN_ID=local-dev WRFCOIN_NETWORK_ID=devnet
+export WRFCOIN_DATA_DIR=./data-dev ALLOW_UNENCRYPTED_STORAGE=true
 cargo run -p wrfcoin-native-chain --bin launch_api
 ```
 
-## Option B: Run with Docker Compose
+The token controls your node. Keep it to yourself. Stop the node with Ctrl+C.
+
+## Look at it
+
+In a second terminal. These need no token:
 
 ```bash
-cd core4
-docker compose up -d
+curl -s http://127.0.0.1:8556/health
+curl -s http://127.0.0.1:8556/network/info
+curl -s "http://127.0.0.1:8556/chain/blocks?limit=5"
 ```
 
-The API server listens on `localhost:8556` by default. P2P networking
-listens on port `9000` when enabled.
-
-## Verify the node is running
+The height is 0 and the list of blocks is empty. This one needs the token, so set `WRFCOIN_OPERATOR_TOKEN` to the same
+value there first:
 
 ```bash
-# Health check
-curl -s http://localhost:8556/health | jq .
-
-# Readiness probe (checks storage, NTP, peers)
-curl -s http://localhost:8556/readyz | jq .
-
-# Node version
-curl -s http://localhost:8556/version | jq .
+curl -s -H "Authorization: Bearer $WRFCOIN_OPERATOR_TOKEN" http://127.0.0.1:8556/version
 ```
 
-## Query chain state
+`POST /blocks/mine` is refused at this point. The first block fixes the chain's oracles for good, so the node makes it
+only after they are set in `WRFCOIN_GENESIS_ORACLE_SET`. This page does not cover making a chain of your own.
 
-```bash
-# Current chain info (height, block count, difficulty)
-curl -s http://localhost:8556/blockchain | jq .
+## Settings
 
-# List recent blocks
-curl -s http://localhost:8556/chain/blocks | jq .
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `WRFCOIN_CHAIN_ID`, `WRFCOIN_NETWORK_ID` | none | which chain this is; the node does not start without them |
+| `WRFCOIN_API_HOST` | `127.0.0.1` | address the API listens on |
+| `WRFCOIN_API_PORT` | `8556` | port of the API |
+| `WRFCOIN_DATA_DIR` | `./data` | where the chain is stored |
+| `WRFCOIN_OPERATOR_TOKEN` | none | opens every route of the node |
+| `WRFCOIN_P2P_ENABLED` | `false` | talk to other nodes; needs a build with `--features p2p` |
 
-# Get a specific block by height
-curl -s http://localhost:8556/chain/block/1 | jq .
+## Next
 
-# Mining statistics
-curl -s http://localhost:8556/mining/stats | jq .
-```
-
-## Check an address balance
-
-```bash
-# Replace <ADDRESS> with a 40-character hex address
-curl -s http://localhost:8556/addresses/<ADDRESS> | jq .
-```
-
-## Mine a block
-
-Mining requires the `Operator` auth role. Pass the operator token in the
-`Authorization` header:
-
-```bash
-curl -s -X POST http://localhost:8556/blocks/mine \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $WRFCOIN_OPERATOR_TOKEN" \
-  -d '{"miner_address": "<YOUR_MINER_ADDRESS>"}' | jq .
-```
-
-## Submit weather data
-
-Weather observations are submitted as signed transactions. The simplest
-path is through the weather collector (see `infra/` repo) or via the REST
-API:
-
-```bash
-curl -s -X POST http://localhost:8556/transactions/submit \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $WRFCOIN_OPERATOR_TOKEN" \
-  -d '{
-    "sender_address": "<STATION_ADDRESS>",
-    "tx_type": "DataCollection",
-    "data": "<BASE64_ENCODED_OBSERVATION>"
-  }' | jq .
-```
-
-## Enable P2P networking
-
-Set the following environment variables before starting the node:
-
-```bash
-WRFCOIN_P2P_ENABLED=true
-WRFCOIN_P2P_PORT=9000
-WRFCOIN_P2P_BOOTSTRAP=/ip4/<PEER_IP>/tcp/9000/p2p/<PEER_ID>
-```
-
-If running behind NAT or Docker, also set:
-
-```bash
-WRFCOIN_P2P_EXTERNAL_ADDR=/ip4/<YOUR_PUBLIC_IP>/tcp/9000
-```
-
-## WebSocket events
-
-Connect to `ws://localhost:8556/ws` to receive real-time events. After
-connecting, subscribe to channels:
-
-```json
-{"action": "subscribe", "channel": "blocks"}
-```
-
-Available channels: `blocks`, `governance`, `wallet:<address>`,
-`rewards:<address>`.
-
-## Key environment variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `WRFCOIN_API_HOST` | `127.0.0.1` | API bind address |
-| `WRFCOIN_API_PORT` | `8556` | API port |
-| `WRFCOIN_DATA_DIR` | `./data` | Blockchain data directory |
-| `WRFCOIN_OPERATOR_TOKEN` | (none) | Auth token for operator endpoints |
-| `WRFCOIN_P2P_ENABLED` | `false` | Enable P2P networking |
-| `WRFCOIN_P2P_PORT` | `9000` | P2P listen port |
-| `WRFCOIN_P2P_BOOTSTRAP` | (none) | Comma-separated bootstrap peer multiaddrs |
-| `WRFCOIN_NETWORK_ID` | `unknown` | Network identifier |
-| `WRFCOIN_CHAIN_ID` | `777` | Chain identifier |
-
-## Project layout
-
-| Directory | Description |
-|-----------|-------------|
-| `native-chain/` | Blockchain runtime and API server |
-| `shared-protocol/` | Shared types, crypto, consensus logic |
-| `consensus-engines/` | PoW, PoS, PoP, DPoS implementations |
-| `p2p/` | libp2p-based P2P networking |
-| `privacy/` | Ring signatures, stealth addresses |
-| `tools/cli/` | Command-line tools |
-| `docs/` | Documentation |
-
-## Next steps
-
-- Browse the [API routes](../native-chain/src/bin/launch_api/routes/mod.rs)
-  for the full list of endpoints.
-- See the [infra repo](https://github.com/wrfcoin/infra) for Docker,
-  Kubernetes, and deployment scripts.
-- See the [smart-contracts repo](https://github.com/wrfcoin/smart-contracts)
-  for Solidity contracts (AMM, governance, carbon credits, NFTs).
+- [The node's API](api/README.md), and [every route in the code](../native-chain/src/bin/launch_api/routes/mod.rs)
+- [How to contribute](../CONTRIBUTING.md)
