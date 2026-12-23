@@ -181,7 +181,6 @@ docker-compose up -d
 
 - **[Release Notes](https://github.com/wrfcoin/wrfcoin/releases)** - Latest platform updates
 - **[Developer Blog](https://blog.wrfcoin.org)** - Technical insights and updates
-- **[Twitter](https://twitter.com/wrfcoin)** - Platform announcements
 
 ---
 

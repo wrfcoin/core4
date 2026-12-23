@@ -1395,7 +1395,6 @@ app.get('/health', async (req, res) => {
 - **Developer Newsletter**: Subscribe for SDK updates and new features
 - **Release Notes**: Follow GitHub releases for changelog
 - **Blog**: [blog.wrfcoin.org](https://blog.wrfcoin.org) for technical articles
-- **Twitter**: [@wrfcoin_dev](https://twitter.com/wrfcoin_dev) for announcements
 
 ### Contributing
 

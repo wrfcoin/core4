@@ -596,7 +596,6 @@ Possible Causes:
 **Educational Resources:**
 
 - Beginner's Guide: https://learn.wrfcoin.network
-- Video Tutorials: https://youtube.com/wrfcoin
 - Webinar Series: https://webinars.wrfcoin.network
 
 ### Reporting Issues
