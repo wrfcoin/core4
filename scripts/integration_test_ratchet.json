@@ -1027,6 +1027,10 @@
     },
     {
       "package": "wrfcoin_cli",
+      "target": "defi_quote_contract"
+    },
+    {
+      "package": "wrfcoin_cli",
       "target": "snapshot_fetch_3126"
     },
     {
