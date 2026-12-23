@@ -1,5 +1,7 @@
 # Weather Station Integration Guide
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 Complete guide to integrating IoT weather stations with the WRFCoin network for automated data
 collection and blockchain rewards.
 
@@ -124,18 +126,7 @@ module.exports = supportedPlatforms;
 
 ### WRFCoin IoT SDK Installation
 
-```bash
-# Install WRFCoin IoT SDK
-npm install -g @wrfcoin/iot-station
-# or
-pip install wrfcoin-iot-station
-
-# For Raspberry Pi
-curl -sSL https://get.wrfcoin.network/iot-setup.sh | bash
-
-# Verify installation
-wrfcoin-station --version
-```
+Developer kits are not published yet.
 
 ### Environment Configuration
 
@@ -177,9 +168,6 @@ backup_count = 5
 ### Hardware Detection and Calibration
 
 ```javascript
-// setup/hardware-detection.js
-const { IoTDeviceManager, SensorCalibrator } = require('@wrfcoin/iot-station');
-
 class WeatherStationSetup {
   constructor() {
     this.deviceManager = new IoTDeviceManager();
@@ -314,7 +302,6 @@ module.exports = WeatherStationSetup;
 
 ```javascript
 // registration/station-registration.js
-const { WrfcoinClient } = require('@wrfcoin/sdk');
 const crypto = require('crypto');
 
 class StationRegistration {

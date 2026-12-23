@@ -22,33 +22,14 @@ configuration, and your first API call.
 
 ## Installation
 
-### Maven
-
-Add the dependency to your `pom.xml`:
-
-```xml
-<dependency>
-    <groupId>com.wrfcoin</groupId>
-    <artifactId>wrfcoin-sdk</artifactId>
-    <version>1.0.0</version>
-</dependency>
-```
-
-### Gradle
-
-Add the dependency to your `build.gradle`:
-
-```groovy
-implementation 'com.wrfcoin:wrfcoin-sdk:1.0.0'
-```
+Developer kits are not published yet. Build the JAR yourself:
 
 ### Manual Installation
 
-Download the JAR from [releases](https://github.com/wrfcoin/java-sdk/releases) and add to your
-classpath:
+Build the JAR with `mvn clean package` and add it to your classpath:
 
 ```bash
-# Download and install
+# Install the JAR you built
 mvn install:install-file \
   -Dfile=wrfcoin-sdk-1.0.0.jar \
   -DgroupId=com.wrfcoin \
@@ -349,11 +330,6 @@ try {
 
 ```xml
 <dependencies>
-    <dependency>
-        <groupId>com.wrfcoin</groupId>
-        <artifactId>wrfcoin-sdk</artifactId>
-        <version>1.0.0</version>
-    </dependency>
     <dependency>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter</artifactId>

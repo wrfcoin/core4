@@ -1,5 +1,7 @@
 # Smart Contracts API Documentation
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 **Implements Task 5.1 from Feature Completion Roadmap**
 
 ## Overview
@@ -393,24 +395,7 @@ All error responses follow this format:
 
 ## SDKs and Client Libraries
 
-### JavaScript/TypeScript
-
-```bash
-npm install @wrfcoin/smart-contracts-sdk
-```
-
-### Python
-
-```bash
-pip install wrfcoin-contracts
-```
-
-### Rust
-
-```toml
-[dependencies]
-wrfcoin-contracts = "0.1.0"
-```
+Developer kits are not published yet.
 
 ## Webhooks
 
@@ -431,8 +416,6 @@ POST /webhooks/subscribe
 ### Complete Weather Oracle Deployment
 
 ```javascript
-const WrfcoinContracts = require('@wrfcoin/smart-contracts-sdk');
-
 const client = new WrfcoinContracts({
   apiKey: 'your-api-key',
   network: 'mainnet',

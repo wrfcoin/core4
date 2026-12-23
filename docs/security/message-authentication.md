@@ -1064,7 +1064,6 @@ class MessageOriginVerifier {
 
 - **Email**: security@wrfcoin.com
 - **PGP Key**: Available on website
-- **Bug Bounty**: https://wrfcoin.com/security/bounty
 - **Response Time**: 24-48 hours
 
 ### References

@@ -1,5 +1,7 @@
 # Carbon Tracker App Example - iOS SDK
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 This example demonstrates building a comprehensive carbon footprint tracking application using the
 WRFCoin iOS SDK with SwiftUI, Combine, and modern iOS development patterns.
 
@@ -65,7 +67,6 @@ dependencies: [
 
 ```swift
 import SwiftUI
-import WRFCoinSDK
 import HealthKit
 import CoreLocation
 
@@ -145,7 +146,6 @@ class AppState: ObservableObject {
 
 ```swift
 import Foundation
-import WRFCoinSDK
 
 struct CarbonActivity: Identifiable, Codable {
     let id = UUID()
@@ -309,7 +309,6 @@ struct CarbonFootprint: Codable {
 import Foundation
 import SwiftUI
 import Combine
-import WRFCoinSDK
 
 @MainActor
 class CarbonTrackingViewModel: ObservableObject {
@@ -509,7 +508,6 @@ struct CarbonDataExport: Codable {
 ```swift
 import SwiftUI
 import Charts
-import WRFCoinSDK
 
 struct DashboardView: View {
     @StateObject private var viewModel = CarbonTrackingViewModel()

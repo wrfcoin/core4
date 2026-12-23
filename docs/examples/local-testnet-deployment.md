@@ -1,5 +1,8 @@
 # Local Testnet Deployment Guide
 
+> **The images and the starter repository this page describes are not published.** To run a local chain today, see
+> `scripts/demo-prove-the-loop.sh`.
+
 Deploy a complete Wrfcoin testnet locally for development and testing.
 
 ## Overview
@@ -23,17 +26,13 @@ The local testnet includes:
 - Linux/macOS/WSL2
 
 # Install dependencies
-npm install -g @wrfcoin/testnet-cli
-cargo install wrfcoin-cli
+cargo install --git https://github.com/wrfcoin/core4 wrfcoin_cli
 ```
 
 ## Quick Start
 
 ```bash
-# Clone testnet configuration
-git clone https://github.com/wrfcoin/local-testnet.git
-cd local-testnet
-
+# In your testnet configuration folder
 # Initialize testnet
 ./scripts/init-testnet.sh
 
@@ -108,7 +107,7 @@ version: '3.8'
 services:
   # Validator Nodes
   validator-1:
-    image: wrfcoin/node:latest
+    image: localhost/wrfcoin-node:latest # build it yourself
     container_name: validator-1
     ports:
       - '9001:9000' # P2P
@@ -125,7 +124,7 @@ services:
     command: ['wrfcoin-node', '--config', '/config/validator-1.toml']
 
   validator-2:
-    image: wrfcoin/node:latest
+    image: localhost/wrfcoin-node:latest # build it yourself
     container_name: validator-2
     ports:
       - '9002:9000'
@@ -142,7 +141,7 @@ services:
     command: ['wrfcoin-node', '--config', '/config/validator-2.toml']
 
   validator-3:
-    image: wrfcoin/node:latest
+    image: localhost/wrfcoin-node:latest # build it yourself
     container_name: validator-3
     ports:
       - '9003:9000'
@@ -159,7 +158,7 @@ services:
     command: ['wrfcoin-node', '--config', '/config/validator-3.toml']
 
   validator-4:
-    image: wrfcoin/node:latest
+    image: localhost/wrfcoin-node:latest # build it yourself
     container_name: validator-4
     ports:
       - '9004:9000'
@@ -177,7 +176,7 @@ services:
 
   # Data Contributor Nodes
   data-contributor-1:
-    image: wrfcoin/node:latest
+    image: localhost/wrfcoin-node:latest # build it yourself
     container_name: data-contributor-1
     ports:
       - '9005:9000'
@@ -193,7 +192,7 @@ services:
     command: ['wrfcoin-node', '--config', '/config/data-contributor-1.toml']
 
   data-contributor-2:
-    image: wrfcoin/node:latest
+    image: localhost/wrfcoin-node:latest # build it yourself
     container_name: data-contributor-2
     ports:
       - '9006:9000'
@@ -210,7 +209,7 @@ services:
 
   # Storage Host Node
   storage-host-1:
-    image: wrfcoin/node:latest
+    image: localhost/wrfcoin-node:latest # build it yourself
     container_name: storage-host-1
     ports:
       - '9007:9000'
@@ -229,7 +228,7 @@ services:
 
   # Bridge Operator Node
   bridge-operator-1:
-    image: wrfcoin/node:latest
+    image: localhost/wrfcoin-node:latest # build it yourself
     container_name: bridge-operator-1
     ports:
       - '9008:9000'
@@ -260,7 +259,7 @@ services:
 
   # API Gateway
   api-gateway:
-    image: wrfcoin/api-gateway:latest
+    image: localhost/wrfcoin-api-gateway:latest # build it yourself
     container_name: api-gateway
     ports:
       - '3000:3000'
@@ -276,7 +275,7 @@ services:
 
   # Block Explorer
   explorer:
-    image: wrfcoin/explorer:latest
+    image: localhost/wrfcoin-explorer:latest # build it yourself
     container_name: block-explorer
     ports:
       - '3001:3000'

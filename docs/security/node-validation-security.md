@@ -513,7 +513,6 @@ logger.info('Node validation completed', {
 
 - Email: security@wrfcoin.com
 - PGP Key: [Available on website]
-- Bug Bounty: https://wrfcoin.com/security/bounty
 
 ### References
 

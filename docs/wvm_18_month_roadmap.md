@@ -1,5 +1,9 @@
 # Wrfcoin Virtual Machine (WVM) - 18-Month Implementation Roadmap
 
+> **Design only (2025), not built.** Chain 888 runs no smart contracts: it has no EVM, no WASM runtime
+> and no contract deployment. The `evm/` crate is a stub that stores a hash of its input and runs no
+> bytecode. Nothing described here is live or audited. See [FEATURE_FLAGS.md](FEATURE_FLAGS.md).
+
 ## 🎯 **Strategic Objective: $100B Market Capitalization**
 
 Transform Wrfcoin into essential infrastructure for the $100T climate economy through the world's
@@ -7,9 +11,9 @@ first climate-optimized virtual machine.
 
 ---
 
-## **Phase 1: Foundation & Testnet (Months 1-6) ✅ COMPLETED**
+## **Phase 1: Foundation & Testnet (Months 1-6), not built**
 
-### ✅ **WVM Core Development - DONE**
+### **WVM Core Development (planned)**
 
 - **EVM Engine**: Full Ethereum compatibility for $200B+ ecosystem access
 - **Climate Opcodes**: Custom instructions for weather data and predictions
@@ -17,7 +21,7 @@ first climate-optimized virtual machine.
 - **Gas Model**: Dynamic pricing based on climate data quality
 - **Memory Management**: Production-ready performance optimization
 
-### ✅ **Testnet Deployment - IN PROGRESS**
+### **Testnet Deployment (planned)**
 
 - **Network Setup**: 3 specialized climate validators
 - **Contract Deployment**: Weather oracle, risk assessment, prediction markets
@@ -99,25 +103,25 @@ first climate-optimized virtual machine.
 
 ## **Implementation Timeline**
 
-### **Months 1-2 ✅ COMPLETED**
+### **Months 1-2 (planned)**
 
-- [x] WVM core architecture design
-- [x] EVM compatibility layer
-- [x] Climate-specific opcodes
-- [x] WASM runtime integration
-- [x] Basic gas metering
+- [ ] WVM core architecture design
+- [ ] EVM compatibility layer
+- [ ] Climate-specific opcodes
+- [ ] WASM runtime integration
+- [ ] Basic gas metering
 
-### **Months 3-4 ✅ COMPLETED**
+### **Months 3-4 (planned)**
 
-- [x] Memory management optimization
-- [x] Advanced gas model
-- [x] Integration testing framework
-- [x] Enterprise security features
-- [x] Documentation and SDK
+- [ ] Memory management optimization
+- [ ] Advanced gas model
+- [ ] Integration testing framework
+- [ ] Enterprise security features
+- [ ] Documentation and SDK
 
-### **Months 5-6 🔄 IN PROGRESS**
+### **Months 5-6 (planned)**
 
-- [x] Testnet deployment
+- [ ] Testnet deployment
 - [ ] Enterprise demo contracts
 - [ ] Institutional partnerships
 - [ ] Performance benchmarking

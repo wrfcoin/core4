@@ -1,5 +1,7 @@
 # Wrfcoin SDK Complete Reference
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 **Date Created:** May 19, 2025  
 **Last Edited:** May 26, 2025
 
@@ -12,15 +14,11 @@ comprehensive IoT sensor network integrations.
 
 ### Installation
 
-```bash
-npm install @wrfcoin/sdk
-```
+Developer kits are not published yet.
 
 ### Basic Setup
 
 ```typescript
-import { WrfcoinClient, NetworkConfig } from '@wrfcoin/sdk';
-
 const config: NetworkConfig = {
   network: 'mainnet', // 'testnet' | 'mainnet' | 'devnet'
   apiKey: 'your-api-key',
@@ -200,15 +198,11 @@ const proposal = await client.governance.createProposal({
 
 ### Installation
 
-```bash
-pip install wrfcoin-sdk
-```
+Developer kits are not published yet.
 
 ### Basic Usage
 
 ```python
-from wrfcoin import WrfcoinClient
-
 # Initialize client
 client = WrfcoinClient(
     network='mainnet',
@@ -240,7 +234,6 @@ print(f"Transaction hash: {tx_hash}")
 ```python
 import pandas as pd
 import numpy as np
-from wrfcoin import WrfcoinClient
 
 client = WrfcoinClient(network='mainnet', api_key='your-key')
 
@@ -279,15 +272,12 @@ analysis_nft = client.nft.create_computational(
 
 ```toml
 [dependencies]
-wrfcoin-sdk = "0.5.2"
 tokio = { version = "1.0", features = ["full"] }
 ```
 
 ### Basic Usage
 
 ```rust
-use wrfcoin_sdk::{WrfcoinClient, Config, Result};
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = Config {
@@ -320,7 +310,6 @@ async fn main() -> Result<()> {
 ### High-Performance Operations
 
 ```rust
-use wrfcoin_sdk::{WrfcoinClient, BatchOperation, WeatherQuery};
 use std::collections::HashMap;
 
 async fn batch_weather_processing(client: &WrfcoinClient) -> Result<()> {
@@ -371,9 +360,7 @@ async fn validator_operations(client: &WrfcoinClient) -> Result<()> {
 
 ### Installation
 
-```bash
-go get github.com/wrfcoin/go-sdk
-```
+Developer kits are not published yet.
 
 ### Basic Usage
 
@@ -385,8 +372,6 @@ import (
     "fmt"
     "log"
 
-    "github.com/wrfcoin/go-sdk/client"
-    "github.com/wrfcoin/go-sdk/types"
 )
 
 func main() {
@@ -439,8 +424,6 @@ func main() {
 ### JavaScript/TypeScript
 
 ```typescript
-import { WrfcoinError, ErrorCode } from '@wrfcoin/sdk';
-
 try {
   const balance = await client.account.getBalance('invalid-address');
 } catch (error) {
@@ -465,8 +448,6 @@ try {
 ### Python
 
 ```python
-from wrfcoin import WrfcoinClient, WrfcoinError, ErrorCode
-
 try:
     balance = client.account.get_balance('invalid-address')
 except WrfcoinError as e:
@@ -483,8 +464,6 @@ except WrfcoinError as e:
 ### Rust
 
 ```rust
-use wrfcoin_sdk::{WrfcoinError, ErrorCode};
-
 match client.account().get_balance("invalid-address").await {
     Ok(balance) => println!("Balance: {}", balance),
     Err(WrfcoinError::InvalidAddress) => eprintln!("Invalid address format"),

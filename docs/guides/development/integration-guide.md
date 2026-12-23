@@ -1,5 +1,7 @@
 # Wrfcoin Integration Guide
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 This guide provides information on how to integrate with the Wrfcoin blockchain platform and its
 various services.
 
@@ -170,9 +172,6 @@ Example weather data processing contract:
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.0;
 
-import "@wrfcoin/contracts/interfaces/IWeatherData.sol";
-import "@wrfcoin/contracts/interfaces/IOracle.sol";
-
 contract TemperatureAlert {
     IWeatherData public weatherData;
     IOracle public oracle;
@@ -209,8 +208,6 @@ contract TemperatureAlert {
 Contracts can be deployed using the Wrfcoin Web UI or programmatically via the SDK:
 
 ```javascript
-const { WrfcoinSDK } = require('@wrfcoin/sdk');
-
 async function deployContract() {
   const sdk = new WrfcoinSDK({
     network: 'testnet',
@@ -242,14 +239,9 @@ Wrfcoin provides SDKs for different languages:
 
 ### JavaScript SDK Example
 
-```bash
-# Install the SDK
-npm install @wrfcoin/sdk
-```
+Developer kits are not published yet.
 
 ```javascript
-const { WrfcoinSDK } = require('@wrfcoin/sdk');
-
 // Initialize SDK
 const sdk = new WrfcoinSDK({
   network: 'mainnet', // or 'testnet'
@@ -289,14 +281,9 @@ async function submitWeatherData(stationId, data) {
 
 ### Python SDK Example
 
-```bash
-# Install the SDK
-pip install wrfcoin-sdk
-```
+Developer kits are not published yet.
 
 ```python
-from wrfcoin_sdk import WrfcoinSDK
-
 # Initialize SDK
 sdk = WrfcoinSDK(
     network='mainnet',  # or 'testnet'
@@ -332,8 +319,6 @@ Wrfcoin supports two authentication methods:
 ### Creating a Wallet
 
 ```javascript
-const { WrfcoinSDK } = require('@wrfcoin/sdk');
-
 const sdk = new WrfcoinSDK({ network: 'testnet' });
 
 // Create new wallet
@@ -433,8 +418,6 @@ console.log('Data submitted in transaction:', result.txid);
 1. **Initialize SDK and fetch data**:
 
 ```javascript
-const { WrfcoinSDK } = require('@wrfcoin/sdk');
-
 const sdk = new WrfcoinSDK({
   network: 'mainnet',
   apiKey: 'your-api-key',
@@ -497,8 +480,6 @@ function setupRealtimeUpdates() {
 1. **Set up station credentials**:
 
 ```javascript
-const { WrfcoinSDK } = require('@wrfcoin/sdk');
-
 const sdk = new WrfcoinSDK({
   network: 'mainnet',
   apiKey: 'your-api-key',

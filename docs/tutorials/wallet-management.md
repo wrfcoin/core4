@@ -9,12 +9,7 @@ interacting with the blockchain.
 
 #### Step 1: Download and Install
 
-```bash
-# Download Wrfcoin Core
-wget https://releases.wrfcoin.network/latest/wrfcoin-wallet.tar.gz
-tar -xzf wrfcoin-wallet.tar.gz
-sudo ./install.sh
-```
+The standalone wallet is not available. Use the wallet at [wrfcoin.com](https://wrfcoin.com).
 
 #### Step 2: Create New Wallet
 

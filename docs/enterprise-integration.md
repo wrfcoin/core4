@@ -73,7 +73,7 @@ graph TD
 version: '3.8'
 services:
   wrfcoin-enterprise:
-    image: wrfcoin/enterprise:latest
+    image: localhost/wrfcoin-enterprise:latest # build it yourself; no image is published
     deploy:
       replicas: 3
       resources:
@@ -564,7 +564,7 @@ spec:
     spec:
       containers:
         - name: wrfcoin-api
-          image: wrfcoin/enterprise:latest
+          image: localhost/wrfcoin-enterprise:latest # build it yourself; no image is published
           ports:
             - containerPort: 8080
           env:

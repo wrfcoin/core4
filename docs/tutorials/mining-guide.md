@@ -25,14 +25,11 @@ Before you begin mining, ensure you have:
 
 #### Step 1: Install Wrfcoin Core
 
-```bash
-# Download the latest Wrfcoin Core
-wget https://releases.wrfcoin.network/latest/wrfcoin-core.tar.gz
+There is no packaged download. To run a node on Linux or macOS, use the join script. It builds the node from source:
 
-# Extract and install
-tar -xzf wrfcoin-core.tar.gz
-cd wrfcoin-core
-./install.sh
+```bash
+git clone https://github.com/wrfcoin/infra.git wrfcoin/infra
+bash wrfcoin/infra/testnet/join.sh
 ```
 
 #### Step 2: Configure Your Mining Node
@@ -252,19 +249,19 @@ Combine different mining types:
 version: '3.8'
 services:
   weather-miner:
-    image: wrfcoin/weather-miner:latest
+    image: localhost/wrfcoin-weather-miner:latest # build it yourself; no image is published
     environment:
       - STATION_ID=WS001
       - LOCATION=40.7128,-74.0060,10
 
   compute-miner:
-    image: wrfcoin/compute-miner:latest
+    image: localhost/wrfcoin-compute-miner:latest # build it yourself; no image is published
     environment:
       - MAX_TASKS=8
       - SUPPORTED_LANGS=js,py,wasm
 
   validator:
-    image: wrfcoin/validator:latest
+    image: localhost/wrfcoin-validator:latest # build it yourself; no image is published
     environment:
       - VALIDATOR_KEY=/keys/validator.json
 ```

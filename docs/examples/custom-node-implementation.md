@@ -19,8 +19,7 @@ The Wrfcoin platform supports multiple node types, each optimized for specific f
 
 ```bash
 # Install required dependencies
-npm install @wrfcoin/validator-sdk
-cargo install wrfcoin-cli
+cargo install --git https://github.com/wrfcoin/core4 wrfcoin_cli
 
 # Set up environment
 export WRFCOIN_NETWORK=testnet

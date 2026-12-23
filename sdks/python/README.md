@@ -1,5 +1,7 @@
 # Wrfcoin Python SDK
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 A comprehensive Python SDK for interacting with the Wrfcoin blockchain ecosystem. Provides
 convenient access to weather data validation, computational NFTs, carbon credits, and governance.
 
@@ -15,15 +17,7 @@ convenient access to weather data validation, computational NFTs, carbon credits
 
 ## Installation
 
-```bash
-pip install wrfcoin
-```
-
-For development with optional dependencies:
-
-```bash
-pip install wrfcoin[dev,validation,cli]
-```
+Developer kits are not published yet.
 
 ## Quick Start
 
@@ -31,7 +25,6 @@ pip install wrfcoin[dev,validation,cli]
 
 ```python
 import asyncio
-from wrfcoin import WrfcoinSDK
 
 async def main():
     # Create SDK instance for mainnet
@@ -53,8 +46,6 @@ asyncio.run(main())
 ### Configuration
 
 ```python
-from wrfcoin import WrfcoinSDK, SDKConfig
-
 # Custom configuration
 config = SDKConfig(
     endpoint="https://api.wrfcoin.io/graphql",
@@ -246,14 +237,6 @@ unsubscribe_balance()
 ## Error Handling
 
 ```python
-from wrfcoin import (
-    WrfcoinError,
-    NetworkError,
-    AuthenticationError,
-    ValidationError,
-    InsufficientFundsError
-)
-
 try:
     result = await sdk.wallet.send_transaction(tx_data)
 except InsufficientFundsError as e:

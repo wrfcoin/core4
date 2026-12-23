@@ -1,5 +1,7 @@
 # Getting Started with WRFCoin: Environment Setup
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 Welcome to WRFCoin! This tutorial will guide you through setting up your development environment to
 start building on the WRFCoin platform - the world's first climate-focused blockchain.
 
@@ -52,9 +54,6 @@ cd my-wrfcoin-app
 # Initialize npm project
 npm init -y
 
-# Install WRFCoin JavaScript SDK
-npm install @wrfcoin/sdk
-
 # Install additional dependencies for examples
 npm install dotenv axios
 ```
@@ -92,7 +91,6 @@ Create `examples/basic-setup.js`:
 ```javascript
 // examples/basic-setup.js
 require('dotenv').config();
-const { WrfcoinClient } = require('@wrfcoin/sdk');
 
 async function testSetup() {
   console.log('🌍 Welcome to WRFCoin!');
@@ -149,7 +147,6 @@ Create `examples/wallet-example.js`:
 ```javascript
 // examples/wallet-example.js
 require('dotenv').config();
-const { WrfcoinClient } = require('@wrfcoin/sdk');
 
 async function walletExample() {
   console.log('🔐 WRFCoin Wallet Example\n');
@@ -204,7 +201,7 @@ python -m venv wrfcoin-env
 source wrfcoin-env/bin/activate  # On Windows: wrfcoin-env\Scripts\activate
 
 # Install WRFCoin Python SDK
-pip install wrfcoin-sdk requests python-dotenv
+pip install requests python-dotenv
 ```
 
 ### Python Example
@@ -216,7 +213,6 @@ Create `setup_test.py`:
 import os
 import asyncio
 from dotenv import load_dotenv
-from wrfcoin_sdk import WrfcoinClient
 
 load_dotenv()
 

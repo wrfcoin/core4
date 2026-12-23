@@ -91,47 +91,9 @@ or malformed identity data is refused.
 
 ## Quick Start
 
-### One-Command Installation
-
 ```bash
-npx wrfcoin-core install
-```
-
-This single command sets up a complete, sovereign Wrfcoin node with:
-
-- Docker containerization for all services
-- IPFS distributed storage integration
-- Hardware security module support
-- Geographic redundancy capabilities
-- Real-time monitoring and health checks
-
-### Installation Options
-
-#### Basic Installation (Testnet)
-
-```bash
-npx wrfcoin-core install
-```
-
-#### Production Installation (Mainnet)
-
-```bash
-npx wrfcoin-core install --mainnet --hardware-security
-```
-
-#### Geographic Distribution Setup
-
-```bash
-npx wrfcoin-core install --geographic-redundancy --hardware-security
-```
-
-#### Custom Installation
-
-```bash
-npx wrfcoin-core install \
-  --network mainnet \
-  --hardware-security \
-  --geographic-redundancy
+cargo install --path tools/cli/WrfcoinCLI # from a core4 checkout
+wrfcoin --help
 ```
 
 ## Command Reference

@@ -1,5 +1,7 @@
 # Wrfcoin Developer Tutorials
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 This guide provides practical examples and step-by-step instructions for common development tasks
 when working with the Wrfcoin platform. These tutorials are designed to help developers quickly
 integrate with the Wrfcoin ecosystem.
@@ -102,7 +104,7 @@ npm init -y
 Install necessary dependencies:
 
 ```bash
-npm install @wrfcoin/sdk axios winston
+npm install axios winston
 ```
 
 ### Step 2: Create Data Collection Script
@@ -111,7 +113,6 @@ Create a file `src/collector.js`:
 
 ```javascript
 const axios = require('axios');
-const { WeatherDataFormatter } = require('@wrfcoin/sdk');
 
 // Replace with your actual weather data source API
 const WEATHER_API_URL = 'https://api.weathersource.com/v1/current';
@@ -146,7 +147,6 @@ module.exports = { collectWeatherData };
 Create a file `src/index.js`:
 
 ```javascript
-const { WrfcoinNode, WeatherDataValidator } = require('@wrfcoin/sdk');
 const { collectWeatherData } = require('./collector');
 const winston = require('winston');
 
@@ -239,7 +239,7 @@ blockchain networks.
 ### Step 1: Install Required Dependencies
 
 ```bash
-npm install @wrfcoin/sdk @wrfcoin/cross-chain ethers @axelar-network/axelar-gmp-sdk-solidity
+npm install ethers @axelar-network/axelar-gmp-sdk-solidity
 ```
 
 ### Step 2: Create Cross-Chain Bridge Configuration
@@ -276,7 +276,6 @@ const {
   AxelarQueryAPI,
   AxelarGateway,
 } = require('@axelar-network/axelarjs-sdk');
-const { WrfcoinBridge } = require('@wrfcoin/cross-chain');
 const config = require('./bridge-config');
 
 class CrossChainBridge {
@@ -412,8 +411,6 @@ This tutorial explains how to create custom validation logic for weather data.
 Create a file `custom-validator.js`:
 
 ```javascript
-const { BaseValidator } = require('@wrfcoin/sdk');
-
 class CustomWeatherValidator extends BaseValidator {
   constructor(options = {}) {
     super();
@@ -650,7 +647,7 @@ This tutorial demonstrates how to integrate IoT weather devices with the Wrfcoin
 ### Step 1: Install Required Dependencies
 
 ```bash
-npm install @wrfcoin/sdk @wrfcoin/iot serialport mqtt
+npm install serialport mqtt
 ```
 
 ### Step 2: Create Device Communication Module
@@ -659,7 +656,6 @@ Create a file `device-connector.js`:
 
 ```javascript
 const SerialPort = require('serialport');
-const { WrfcoinIoT } = require('@wrfcoin/iot');
 const mqtt = require('mqtt');
 
 class DeviceConnector {
@@ -947,7 +943,7 @@ This tutorial explains how to create computational NFTs on the Wrfcoin network.
 ### Step 1: Install Dependencies
 
 ```bash
-npm install @wrfcoin/sdk ethers
+npm install ethers
 ```
 
 ### Step 2: Create Computational NFT Creator
@@ -956,7 +952,6 @@ Create a file `computational-nft.js`:
 
 ```javascript
 const { ethers } = require('ethers');
-const { WrfcoinSDK, ComputationalNFT } = require('@wrfcoin/sdk');
 
 class ComputationalNFTCreator {
   constructor(options) {
@@ -1304,7 +1299,7 @@ data.
 ### Step 1: Install Required Dependencies
 
 ```bash
-npm install @wrfcoin/sdk @wrfcoin/oracle ethers
+npm install ethers
 ```
 
 ### Step 2: Create Oracle Interaction Module
@@ -1313,8 +1308,6 @@ Create a file `climate-oracle.js`:
 
 ```javascript
 const { ethers } = require('ethers');
-const { WrfcoinSDK } = require('@wrfcoin/sdk');
-const { OracleClient } = require('@wrfcoin/oracle');
 
 class ClimateOracleInteraction {
   constructor(options = {}) {
@@ -1670,7 +1663,7 @@ This tutorial covers the basics of integrating Wrfcoin wallets into your applica
 ### Step 1: Install Dependencies
 
 ```bash
-npm install @wrfcoin/sdk ethers bip39
+npm install ethers bip39
 ```
 
 ### Step 2: Create Wallet Integration Module
@@ -1679,7 +1672,6 @@ Create a file `wallet-integration.js`:
 
 ```javascript
 const { ethers } = require('ethers');
-const { WrfcoinSDK, WrfcoinWallet } = require('@wrfcoin/sdk');
 const bip39 = require('bip39');
 
 class WalletIntegration {
@@ -2001,7 +1993,7 @@ This tutorial demonstrates how to integrate with Wrfcoin's governance features.
 ### Step 1: Install Dependencies
 
 ```bash
-npm install @wrfcoin/sdk @wrfcoin/governance ethers
+npm install ethers
 ```
 
 ### Step 2: Create Governance Integration Module
@@ -2010,8 +2002,6 @@ Create a file `governance-integration.js`:
 
 ```javascript
 const { ethers } = require('ethers');
-const { WrfcoinSDK } = require('@wrfcoin/sdk');
-const { GovernanceClient } = require('@wrfcoin/governance');
 
 class GovernanceIntegration {
   constructor(options = {}) {
@@ -2352,7 +2342,7 @@ This tutorial covers the handling and processing of weather station data formats
 ### Step 1: Install Dependencies
 
 ```bash
-npm install @wrfcoin/sdk @wrfcoin/weather-data csv-parser fs axios
+npm install csv-parser fs axios
 ```
 
 ### Step 2: Create Weather Data Handler
@@ -2363,7 +2353,6 @@ Create a file `weather-data-handler.js`:
 const fs = require('fs');
 const csvParser = require('csv-parser');
 const axios = require('axios');
-const { WeatherDataProcessor, WeatherDataValidator } = require('@wrfcoin/weather-data');
 
 class WeatherDataHandler {
   constructor(options = {}) {

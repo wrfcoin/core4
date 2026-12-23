@@ -122,66 +122,19 @@ Hardware requirements vary by node type:
 
 ## Installation
 
-### Package Installation
+### Packages and Containers
 
-#### Linux (Ubuntu/Debian)
+No node package or container image is published.
 
-```bash
-# Add Wrfcoin repository
-curl -sSL https://dist.wrfcoin.network/setup.sh | sudo bash
-
-# Install Wrfcoin node
-sudo apt update
-sudo apt install wrfcoin-node
-
-# Install additional packages for specific node types
-# For validator:
-sudo apt install wrfcoin-validator-tools
-
-# For weather data node:
-sudo apt install wrfcoin-weather-tools
-
-# For computational node:
-sudo apt install wrfcoin-compute-tools
-```
-
-#### macOS
+To run a node on Linux or macOS, use the join script. It builds the node from source:
 
 ```bash
-# Using Homebrew
-brew tap wrfcoin/wrfcoin
-brew install wrfcoin-node
+git clone https://github.com/wrfcoin/infra.git wrfcoin/infra
+bash wrfcoin/infra/testnet/join.sh
 ```
 
-#### Windows
-
-Download the installer from [https://wrfcoin.network/downloads](https://wrfcoin.network/downloads)
-and follow the installation wizard.
-
-### Docker Installation
-
-For containerized deployments:
-
-```bash
-# Pull the latest image
-docker pull wrfcoin/node:latest
-
-# Run a full node
-docker run -d \
-  --name wrfcoin-node \
-  -p 8545:8545 -p 8546:8546 -p 30303:30303 \
-  -v wrfcoin-data:/data \
-  wrfcoin/node:latest
-
-# For validator node
-docker run -d \
-  --name wrfcoin-validator \
-  -p 8545:8545 -p 8546:8546 -p 30303:30303 \
-  -v wrfcoin-validator-data:/data \
-  -e NODE_TYPE=validator \
-  -e VALIDATOR_KEY=/data/validator_key \
-  wrfcoin/node:validator
-```
+On Windows, download the installer from [wrfcoin.com/downloads](https://wrfcoin.com/downloads). See the
+[Windows node guide](../../operator/windows-node.md).
 
 ### Building from Source
 
@@ -189,8 +142,8 @@ For advanced users who want to build from source:
 
 ```bash
 # Clone the repository
-git clone https://github.com/wrfcoin/wrfcoin.git
-cd wrfcoin
+git clone https://github.com/wrfcoin/core4.git
+cd core4
 
 # Build the node software
 cargo build --release
@@ -441,9 +394,6 @@ listen_address = "127.0.0.1"
 Configure alerts for critical conditions:
 
 ```bash
-# Install alert client
-sudo apt install wrfcoin-alerts
-
 # Configure alerts (email example)
 cat > /etc/wrfcoin/alerts.conf << EOF
 [alerts]
@@ -839,15 +789,9 @@ wrfcoin-cli set-resource-limits --cpu 4 --memory 8G
 3. **Manual Updates**:
 
    ```bash
-   # Update (package managers)
-   sudo apt update
-   sudo apt upgrade wrfcoin-node
-
-   # Update (Docker)
-   docker pull wrfcoin/node:latest
-   docker stop wrfcoin-node
-   docker rm wrfcoin-node
-   docker run -d --name wrfcoin-node -v wrfcoin-data:/data wrfcoin/node:latest
+   # In your checkout
+   git pull
+   cargo build --release
    ```
 
 ### Backup Procedures

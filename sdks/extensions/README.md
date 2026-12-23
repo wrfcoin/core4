@@ -1,5 +1,7 @@
 # WRFCoin SDK Extensions
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today.
+
 This directory contains custom functionality that extends the auto-generated SDKs.
 
 ## JavaScript Extensions
@@ -9,8 +11,6 @@ This directory contains custom functionality that extends the auto-generated SDK
 Advanced weather data quality validation and processing:
 
 ```typescript
-import { WeatherService } from '@wrfcoin/sdk-extensions';
-
 const weatherService = new WeatherService(graphqlClient);
 
 // Validate weather data quality
@@ -26,8 +26,6 @@ const rewards = weatherService.calculatePotentialRewards(95, 10);
 IoT device management and integration:
 
 ```typescript
-import { IoTDeviceManager, WeatherStationClient } from '@wrfcoin/sdk-extensions';
-
 const deviceManager = new IoTDeviceManager({ sdk });
 const station = new WeatherStationClient({
   sdk,
@@ -61,12 +59,6 @@ npm run build
 Extensions are designed to work alongside the auto-generated SDKs:
 
 ```typescript
-// Use generated SDK for basic API calls
-import { WeatherDataApi, Configuration } from '@wrfcoin/sdk-typescript';
-
-// Use extensions for advanced features
-import { WeatherService } from '@wrfcoin/sdk-extensions';
-
 const config = new Configuration({ apiKey: 'your-key' });
 const weatherApi = new WeatherDataApi(config);
 const weatherService = new WeatherService(graphqlClient);

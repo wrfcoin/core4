@@ -66,23 +66,10 @@ cargo build --release
 sudo cp target/release/wrfcoin-node /usr/local/bin/
 ```
 
-### Docker Installation
+### Packages and Containers
 
-For a containerized deployment:
-
-```bash
-# Pull the official Docker image
-docker pull wrfcoin/node:latest
-
-# Create a configuration directory
-mkdir -p ~/.wrfcoin/config
-
-# Run the container
-docker run -d --name wrfcoin-node \
-  -v ~/.wrfcoin:/data \
-  -p 9944:9944 -p 9933:9933 \
-  wrfcoin/node:latest
-```
+No node package or container image is published. Build the node from this repository, or on Windows follow
+[the Windows node guide](../operator/windows-node.md).
 
 ## Configuration
 
