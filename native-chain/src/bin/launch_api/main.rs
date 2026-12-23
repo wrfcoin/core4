@@ -11843,6 +11843,31 @@ mod tests {
         assert_eq!(state.mempool.read().await.get_all_transactions().len(), 3);
     }
 
+    /// Once the replay window has passed, a transfer that still waits gets its
+    /// own code: it is not refused, and neither is another one with its nonce.
+    #[actix_web::test]
+    async fn a_transfer_that_still_waits_is_reported_as_pending() {
+        let _env = hold_signing_domain_3337();
+        let state = test_state(None);
+        let app = test::init_service(test_app(state.clone())).await;
+        let (sk, pk) = keypair(0x3337_08);
+        let body = signed_transfer_3337(&sk, &pk, 0);
+        assert_eq!(submit_3337!(&app, &body).0, 202);
+
+        for _ in 0..2 {
+            state.permissionless_replay_seen.write().await.clear();
+            elapse_legacy_rate_window_3337(&state).await;
+            let again = submit_3337!(&app, &body);
+            assert_eq!((again.0, &again.1["error"]["code"]), (409, &json!("TRANSACTION_ALREADY_PENDING")), "{again:?}");
+            assert_eq!(
+                again.1["error"]["message"],
+                "Failed to add transaction: Launch protocol replay detected",
+                "kits match this text"
+            );
+        }
+        assert_eq!(state.mempool.read().await.get_all_transactions().len(), 1);
+    }
+
     /// #3337: a valid transfer the mempool refuses (400 TRANSACTION_REJECTED)
     /// keeps its from+nonce too. Before the fix the retry was 409.
     #[actix_web::test]
@@ -14967,6 +14992,7 @@ mod tests {
             let mut tx = test_mempool_tx(7300 + tag);
             tx.tx_type = TransactionType::Transfer;
             tx.sender_address = Address::new([0x76; 20]); // legacy field is NOT authoritative
+            tx.nonce = u64::MAX - u64::from(tag);
             tx.data = Some(
                 json!({ "from": from.to_string(), "to": to.to_string(),
                 "amount": u64::MAX, "transparent_opt_out": true })
@@ -14988,11 +15014,12 @@ mod tests {
         let body: serde_json::Value = test::read_body_json(resp).await;
         let txs = body["data"]["transactions"].as_array().unwrap();
         assert_eq!(txs.len(), 3);
-        for (tx, direction, counterparty) in [
-            (&txs[0], "self", owner),
-            (&txs[1], "sent", peer),
-            (&txs[2], "received", peer),
+        for (tx, direction, counterparty, tag) in [
+            (&txs[0], "self", owner, 3),
+            (&txs[1], "sent", peer, 2),
+            (&txs[2], "received", peer, 1),
         ] {
+            assert_eq!(tx["nonce"], (u64::MAX - tag).to_string());
             assert_eq!(tx["direction"], direction);
             assert_eq!(tx["counterparty"], counterparty.to_string());
             assert_eq!(tx["amount_base_units"], u64::MAX.to_string());

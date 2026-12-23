@@ -74,11 +74,12 @@ to:
   once.
 - `409 REPLAY_REJECTED` does not mean "it arrived". The node only knows that it has seen this sender and
   nonce in the last 10 minutes, perhaps in another transfer. Wait 10 minutes, then read the nonce again.
-- `400 TRANSACTION_REJECTED` is a refusal, except when its message says "replay detected" or "already in
-  mempool": then this node still holds a transfer with that nonce, and it can still be paid.
+- `409 TRANSACTION_ALREADY_PENDING` means that this node still holds a transfer with that nonce, yours or
+  another, and it can still be paid. An older node says `400 TRANSACTION_REJECTED` with the words "replay
+  detected" or "already in mempool" instead. Every other `TRANSACTION_REJECTED` is a refusal.
 - Once the account's nonce has passed the transfer's, do not send it again. Another transfer may have
   used that nonce, so look at the account's history with `listAddressTransactions` before you pay again. It shows
-  the transfers in the blocks this node keeps, not the nonce each one used.
+  the transfers in the blocks this node keeps, each with the nonce it used.
 - Accepted means "in this node's waiting list", not "in a block". A restarted node forgets that list.
 
 ## Change it

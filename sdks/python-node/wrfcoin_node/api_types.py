@@ -29,6 +29,7 @@ AddressTransaction = TypedDict(
         "to": "str | None",
         "counterparty": "str | None",
         "amount_base_units": "str | None",
+        "nonce": "str | None",
         "kind": "Literal['transfer'] | None",
         "settlement": "Literal['included']",
     },

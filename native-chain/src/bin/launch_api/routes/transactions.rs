@@ -186,6 +186,15 @@ pub struct ContributionStatusQuery {
 // Handlers
 // ---------------------------------------------------------------------------
 
+/// Whether the mempool refused a transfer because it already holds one from the
+/// same account with the same nonce. That one can still reach a block, so this
+/// is no refusal of the payment. Developer kits also match these two texts.
+fn already_pending(refusal: &str) -> bool {
+    ["Launch protocol replay detected", "Transaction already in mempool"]
+        .iter()
+        .any(|text| refusal.ends_with(text))
+}
+
 pub async fn submit_transaction_compat(
     req: HttpRequest,
     state: web::Data<AppState>,
@@ -731,6 +740,14 @@ pub async fn submit_transaction_compat(
         Ok(accepted) => accepted,
         Err(err) => {
             release_permissionless_replay_key(&state, &replay_key, reserved_at).await;
+            if already_pending(&err) {
+                return envelope_error(
+                    &req,
+                    StatusCode::CONFLICT,
+                    "TRANSACTION_ALREADY_PENDING",
+                    err,
+                );
+            }
             return envelope_error(
                 &req,
                 StatusCode::BAD_REQUEST,

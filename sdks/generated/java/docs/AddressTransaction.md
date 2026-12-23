@@ -13,10 +13,11 @@
 |**sender** | **String** | Not the payer of a transfer; that is the from field. |  |
 |**blockHeight** | **Long** |  |  |
 |**direction** | [**DirectionEnum**](#DirectionEnum) |  |  |
-|**from** | **String** | Null unless this is a transfer, like to, counterparty, amount_base_units and kind. |  |
+|**from** | **String** | Null unless this is a transfer, like to, counterparty, amount_base_units, nonce and kind. |  |
 |**to** | **String** |  |  |
 |**counterparty** | **String** |  |  |
 |**amountBaseUnits** | **String** |  |  |
+|**nonce** | **String** | The number of the paying account that this transfer used. |  |
 |**kind** | [**KindEnum**](#KindEnum) |  |  |
 |**settlement** | [**SettlementEnum**](#SettlementEnum) |  |  |
 

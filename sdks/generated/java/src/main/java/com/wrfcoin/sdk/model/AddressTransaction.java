@@ -40,6 +40,7 @@ import java.util.StringJoiner;
   AddressTransaction.JSON_PROPERTY_TO,
   AddressTransaction.JSON_PROPERTY_COUNTERPARTY,
   AddressTransaction.JSON_PROPERTY_AMOUNT_BASE_UNITS,
+  AddressTransaction.JSON_PROPERTY_NONCE,
   AddressTransaction.JSON_PROPERTY_KIND,
   AddressTransaction.JSON_PROPERTY_SETTLEMENT
 })
@@ -125,6 +126,10 @@ public class AddressTransaction {
   public static final String JSON_PROPERTY_AMOUNT_BASE_UNITS = "amount_base_units";
   @javax.annotation.Nullable
   private String amountBaseUnits;
+
+  public static final String JSON_PROPERTY_NONCE = "nonce";
+  @javax.annotation.Nullable
+  private String nonce;
 
   /**
    * Gets or Sets kind
@@ -364,7 +369,7 @@ public class AddressTransaction {
   }
 
   /**
-   * Null unless this is a transfer, like to, counterparty, amount_base_units and kind.
+   * Null unless this is a transfer, like to, counterparty, amount_base_units, nonce and kind.
    * @return from
    */
   @javax.annotation.Nullable
@@ -457,6 +462,31 @@ public class AddressTransaction {
     this.amountBaseUnits = amountBaseUnits;
   }
 
+  public AddressTransaction nonce(@javax.annotation.Nullable String nonce) {
+    
+    this.nonce = nonce;
+    return this;
+  }
+
+  /**
+   * The number of the paying account that this transfer used.
+   * @return nonce
+   */
+  @javax.annotation.Nullable
+  @JsonProperty(JSON_PROPERTY_NONCE)
+  @JsonInclude(value = JsonInclude.Include.ALWAYS)
+
+  public String getNonce() {
+    return nonce;
+  }
+
+
+  @JsonProperty(JSON_PROPERTY_NONCE)
+  @JsonInclude(value = JsonInclude.Include.ALWAYS)
+  public void setNonce(@javax.annotation.Nullable String nonce) {
+    this.nonce = nonce;
+  }
+
   public AddressTransaction kind(@javax.annotation.Nullable KindEnum kind) {
     
     this.kind = kind;
@@ -526,13 +556,14 @@ public class AddressTransaction {
         Objects.equals(this.to, addressTransaction.to) &&
         Objects.equals(this.counterparty, addressTransaction.counterparty) &&
         Objects.equals(this.amountBaseUnits, addressTransaction.amountBaseUnits) &&
+        Objects.equals(this.nonce, addressTransaction.nonce) &&
         Objects.equals(this.kind, addressTransaction.kind) &&
         Objects.equals(this.settlement, addressTransaction.settlement);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(eventId, txId, txType, sender, blockHeight, direction, from, to, counterparty, amountBaseUnits, kind, settlement);
+    return Objects.hash(eventId, txId, txType, sender, blockHeight, direction, from, to, counterparty, amountBaseUnits, nonce, kind, settlement);
   }
 
   @Override
@@ -549,6 +580,7 @@ public class AddressTransaction {
     sb.append("    to: ").append(toIndentedString(to)).append("\n");
     sb.append("    counterparty: ").append(toIndentedString(counterparty)).append("\n");
     sb.append("    amountBaseUnits: ").append(toIndentedString(amountBaseUnits)).append("\n");
+    sb.append("    nonce: ").append(toIndentedString(nonce)).append("\n");
     sb.append("    kind: ").append(toIndentedString(kind)).append("\n");
     sb.append("    settlement: ").append(toIndentedString(settlement)).append("\n");
     sb.append("}");
@@ -692,6 +724,16 @@ public class AddressTransaction {
     if (getAmountBaseUnits() != null) {
       try {
         joiner.add(String.format("%samount_base_units%s=%s", prefix, suffix, URLEncoder.encode(String.valueOf(getAmountBaseUnits()), "UTF-8").replaceAll("\\+", "%20")));
+      } catch (UnsupportedEncodingException e) {
+        // Should never happen, UTF-8 is always supported
+        throw new RuntimeException(e);
+      }
+    }
+
+    // add `nonce` to the URL query string
+    if (getNonce() != null) {
+      try {
+        joiner.add(String.format("%snonce%s=%s", prefix, suffix, URLEncoder.encode(String.valueOf(getNonce()), "UTF-8").replaceAll("\\+", "%20")));
       } catch (UnsupportedEncodingException e) {
         // Should never happen, UTF-8 is always supported
         throw new RuntimeException(e);

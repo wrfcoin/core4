@@ -19,11 +19,13 @@ export interface AddressTransaction {
   readonly sender: string;
   readonly block_height: number;
   readonly direction: 'sent' | 'received' | 'self' | 'unknown';
-  /** Null unless this is a transfer, like to, counterparty, amount_base_units and kind. */
+  /** Null unless this is a transfer, like to, counterparty, amount_base_units, nonce and kind. */
   readonly from: string | null;
   readonly to: string | null;
   readonly counterparty: string | null;
   readonly amount_base_units: string | null;
+  /** The number of the paying account that this transfer used. */
+  readonly nonce: string | null;
   readonly kind: 'transfer' | null;
   readonly settlement: 'included';
 }

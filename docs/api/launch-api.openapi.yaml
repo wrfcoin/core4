@@ -183,8 +183,8 @@ paths:
       security: [{bearerAuth: []}]
       operationId: listAddressTransactions
       description: >-
-        Transactions of one address in the blocks this node keeps, newest first. A row does not carry the
-        account nonce it used. A new block shifts the offsets, so a row can appear on two pages; tx_id is unique.
+        Transactions of one address in the blocks this node keeps, newest first. A transfer's
+        row carries the account nonce it used. A new block shifts the offsets, so a row can appear on two pages; tx_id is unique.
       parameters:
         - {$ref: '#/components/parameters/Address'}
         - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
@@ -226,7 +226,10 @@ paths:
         '401': {description: No bearer token}
         '403': {description: Token unknown or below Contributor}
         '409':
-          description: REPLAY_REJECTED. This node saw the same sender and nonce recently. It does not say whether that transfer reached a block.
+          description: >-
+            No refusal of the payment. REPLAY_REJECTED: this node saw the same sender and nonce in the last 10 minutes; it does
+            not say whether that transfer reached a block. TRANSACTION_ALREADY_PENDING: a transfer with this sender and nonce
+            still waits in this node's mempool. In both cases it may be this transfer or another one.
           content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
         '422': {description: Missing or malformed nonce}
         '429': {description: Rate limited}
@@ -795,7 +798,7 @@ components:
         meta: {$ref: '#/components/schemas/Meta'}
     AddressTransaction:
       type: object
-      required: [event_id, tx_id, tx_type, sender, block_height, direction, from, to, counterparty, amount_base_units, kind, settlement]
+      required: [event_id, tx_id, tx_type, sender, block_height, direction, from, to, counterparty, amount_base_units, nonce, kind, settlement]
       properties:
         event_id: {type: string}
         tx_id: {type: string}
@@ -803,10 +806,11 @@ components:
         sender: {type: string, description: Not the payer of a transfer; that is the from field.}
         block_height: {type: integer, format: int64}
         direction: {type: string, enum: [sent, received, self, unknown]}
-        from: {type: string, nullable: true, description: 'Null unless this is a transfer, like to, counterparty, amount_base_units and kind.'}
+        from: {type: string, nullable: true, description: 'Null unless this is a transfer, like to, counterparty, amount_base_units, nonce and kind.'}
         to: {type: string, nullable: true}
         counterparty: {type: string, nullable: true}
         amount_base_units: {type: string, nullable: true, pattern: '^[0-9]+$'}
+        nonce: {type: string, nullable: true, pattern: '^[0-9]+$', description: The number of the paying account that this transfer used.}
         kind: {type: string, nullable: true, enum: [transfer]}
         settlement: {type: string, enum: [included]}
     AddressTransactions:

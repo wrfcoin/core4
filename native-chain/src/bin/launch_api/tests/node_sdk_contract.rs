@@ -254,6 +254,10 @@ async fn node_sdk_contract_matches_the_committed_fixture() {
     assert_eq!(status, 202, "the published vector must be admitted: {body}");
     let (status, again) = capture!("transfer seen before", "submitTransaction", Method::POST, "/transactions/submit", "contributor", Some(transfer.clone()));
     assert_eq!((status, &again["error"]["code"]), (409, &json!("REPLAY_REJECTED")), "{again}");
+    // The replay window passes while the transfer still waits.
+    state.permissionless_replay_seen.write().await.clear();
+    let (status, again) = capture!("transfer still waiting", "submitTransaction", Method::POST, "/transactions/submit", "contributor", Some(transfer.clone()));
+    assert_eq!((status, &again["error"]["code"]), (409, &json!("TRANSACTION_ALREADY_PENDING")), "{again}");
     let tx_id = body["data"]["tx_id"].as_str().unwrap().to_string();
     get!("transaction pending", "getTransactionStatus", format!("/transactions/{tx_id}/status"), "reader");
     {
@@ -270,6 +274,7 @@ async fn node_sdk_contract_matches_the_committed_fixture() {
     let (_, history) = get!("address transactions", "listAddressTransactions", format!("/addresses/{from}/transactions"), "reader");
     let row = &history["data"]["transactions"][0];
     assert_eq!((&row["tx_id"], &row["from"], &row["direction"]), (&json!(tx_id), &json!(from), &json!("sent")), "{history}");
+    assert_eq!(row["nonce"], json!(nonce.to_string()), "{history}");
     // The reveal of block 2, whose sender field is the zero address: not a transfer, so no payer or amount.
     let zero = format!("0x{}", "0".repeat(40));
     let (_, history) = get!("address transactions, no transfer", "listAddressTransactions", format!("/addresses/{zero}/transactions"), "reader");
