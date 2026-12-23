@@ -7,11 +7,14 @@ WRFCoin ecosystem.
 
 ### Beginner Tutorials
 
-- **[Getting Started Guide](../developer-getting-started.md)** ⭐ _Start here_
+- **[Read a block and sign a transfer](../first-transfer.md)** ⭐ _Start here_
 
-  - API key setup and first API call
-  - Basic SDK installation and configuration
-  - Understanding rate limits and authentication
+  - Read the newest block of the test network
+  - Build a developer kit from source
+  - Sign a transfer on your own computer, without sending it
+
+- **[Send a test transfer](../send-test-transfer.md)**
+  - Needs your own synced node, a token for it and test WRF
 
 - **[Weather Data Integration](./weather-integration-tutorial.md)**
   - Register a weather station
@@ -297,4 +300,4 @@ Help us improve these tutorials:
 ---
 
 **Ready to start building?** Begin with our
-[Getting Started Guide](../developer-getting-started.md)!
+[Read a block and sign a transfer](../first-transfer.md)!

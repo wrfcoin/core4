@@ -322,7 +322,7 @@
       "why": "#3217: intentionally unfiltered because the guard audits every tracked package manifest and public Markdown file for restored React/Vue packaging or availability claims.",
       "must_trigger": [
         "sdks/extensions/react/package.json",
-        "docs/developer-getting-started.md",
+        "docs/first-transfer.md",
         "sdks/extensions/check-retired-components.mjs",
         "package.json",
         "README.md",
