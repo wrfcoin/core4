@@ -195,6 +195,34 @@ class CasesTest(unittest.TestCase):
                 self.assertEqual(node.settle(signed, timeout=0.06, poll=0.01).state, case["expect"])
                 self.assertEqual({r["method"] for r in server.requests}, {"GET"})
 
+    def test_a_transfer_saved_by_any_kit_is_written_the_same_way_and_settled_here(self):
+        for case in fixture("node-kit-saved-transfers.json")["cases"]:
+            nonce, fee = int(case["nonce"]), case["fee"] and int(case["fee"])
+            transfer = Transfer(NETWORK, SENDER, TO, int(case["amount"]), nonce)
+            signed = sign_transfer(transfer, ACCOUNT, fee, case["quoted_at_height"])
+            self.assertEqual(signed.to_json(), case["saved_by"]["python"])
+            self.assertEqual(set(case["saved_by"]), {"python", "rust", "typescript"})
+            for kit, text in case["saved_by"].items():
+                posts = []
+
+                def override(method, path, body, posts=posts, nonce=nonce, amount=case["amount"]):
+                    if method == "POST":
+                        posts.append(body)  # the mock then checks the signature and accepts it
+                    if path == f"/addresses/{SENDER}":
+                        account = captured("account")["body"]
+                        account["data"]["nonce"] = str(nonce + len(posts))
+                        return 200, account
+                    if "/transactions?" in path:
+                        history = captured("address transactions")["body"]
+                        history["data"]["transactions"][0].update(block_height=101, to=TO, amount_base_units=amount)
+                        return 200, history
+                    return None
+
+                with self.subTest(case["name"], saved_by=kit), answering(override) as (node, _):
+                    result = node.settle(SignedTransfer.from_json(text), timeout=5, poll=0.001)
+                    self.assertEqual(result.state, case["settles_as"])
+                    self.assertEqual(posts, [json.loads(case["post"])])
+
     def test_a_height_that_is_no_height_is_refused(self):
         for height in CASES["settle"]["refused_heights"]:
             info = {**captured("network info")["body"], "chain_height": height}

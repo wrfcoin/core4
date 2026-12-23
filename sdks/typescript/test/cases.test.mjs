@@ -169,6 +169,38 @@ test('settle: "replaced" only when the history accounts for every used number', 
   }
 });
 
+test('a transfer saved by any kit is written the same way and settled here', async () => {
+  for (const { name, amount, nonce, fee, quoted_at_height, post, settles_as, saved_by } of fixture('node-kit-saved-transfers.json').cases) {
+    const transfer = { network, from, to, amount: BigInt(amount), nonce: BigInt(nonce) };
+    const signed = signTransfer(transfer, sender, fee === null ? undefined : BigInt(fee), quoted_at_height ?? undefined);
+    assert.equal(JSON.stringify(signed), saved_by.typescript, name);
+    assert.deepEqual(Object.keys(saved_by).sort(), ['python', 'rust', 'typescript']);
+    for (const [kit, text] of Object.entries(saved_by)) {
+      const posts = [];
+      const answer = (url, init) => {
+        const path = new URL(url).pathname;
+        if (init.method === 'POST') {
+          posts.push(init.body); // the text: a parsed amount would not be exact here
+          return captured('transfer').body;
+        }
+        if (path === '/network/info') return captured('network info').body;
+        if (path === `/addresses/${from}`) {
+          const { body } = captured('account');
+          body.data.nonce = String(BigInt(nonce) + BigInt(posts.length));
+          return body;
+        }
+        const { body } = captured('address transactions');
+        Object.assign(body.data.transactions[0], { block_height: 101, to, amount_base_units: amount });
+        return body;
+      };
+      const node = new WrfcoinNode({ network, token: 'mock', fetch: async (url, init) => Response.json(answer(url, init)) });
+      const result = await node.settle(JSON.parse(text), { timeoutMs: 5000, pollMs: 1 });
+      assert.equal(result.state, settles_as, `${name}, saved by ${kit}`);
+      assert.deepEqual(posts, [post], `${name}, saved by ${kit}`);
+    }
+  }
+});
+
 test('a height that is no height is refused, from the node and in a saved transfer', async () => {
   for (const height of cases.settle.refused_heights) {
     const info = { ...captured('network info').body, chain_height: height };

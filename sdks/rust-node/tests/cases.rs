@@ -316,6 +316,62 @@ fn replaced_only_when_the_history_accounts_for_every_used_number() {
 }
 
 #[test]
+fn a_transfer_saved_by_any_kit_is_written_the_same_way_and_settled_here() {
+    let whole = |value: &Value| value.as_str().map(|text| text.parse::<u64>().unwrap());
+    for case in list(&fixture("node-kit-saved-transfers.json")["cases"]) {
+        let (amount, nonce) = (
+            whole(&case["amount"]).unwrap(),
+            whole(&case["nonce"]).unwrap(),
+        );
+        let mut signed = sign(amount, nonce, case["quoted_at_height"].as_u64()).unwrap();
+        signed.fee = whole(&case["fee"]);
+        let saved_by = case["saved_by"].as_object().unwrap();
+        assert_eq!(
+            serde_json::to_string(&signed).unwrap(),
+            saved_by["rust"].as_str().unwrap()
+        );
+        assert_eq!(saved_by.len(), 3);
+        for (kit, text) in saved_by {
+            let (posts, text_amount) = (AtomicUsize::new(0), case["amount"].clone());
+            let mock = MockNode::with(move |request| {
+                if request.method == "POST" {
+                    posts.fetch_add(1, Ordering::SeqCst); // the mock checks the signature
+                    return None;
+                }
+                if request.path == format!("/addresses/{}", address("from")) {
+                    let mut body = captured("account")["body"].clone();
+                    let used = nonce + posts.load(Ordering::SeqCst) as u64;
+                    body["data"]["nonce"] = json!(used.to_string());
+                    return Some(Reply::Json(200, body));
+                }
+                request.path.contains("/transactions?").then(|| {
+                    let mut body = captured("address transactions")["body"].clone();
+                    let row = &mut body["data"]["transactions"][0];
+                    row["block_height"] = json!(101);
+                    row["to"] = json!(address("to"));
+                    row["amount_base_units"] = text_amount.clone();
+                    Reply::Json(200, body)
+                })
+            });
+            let saved: SignedTransfer = serde_json::from_str(text.as_str().unwrap()).unwrap();
+            let (timeout, poll) = (Duration::from_secs(5), Duration::from_millis(1));
+            let result = client(&mock, CONTRIBUTOR).settle(&saved, timeout, poll);
+            let state = match result.unwrap() {
+                Settlement::Included { .. } => "included",
+                Settlement::Replaced => "replaced",
+                Settlement::Unclear { .. } => "unclear",
+            };
+            assert_eq!(state, case["settles_as"], "saved by {kit}");
+            let requests = mock.requests();
+            let posts: Vec<_> = requests.iter().filter(|r| r.method == "POST").collect();
+            let expected: Value = serde_json::from_str(case["post"].as_str().unwrap()).unwrap();
+            assert_eq!(posts.len(), 1, "saved by {kit}");
+            assert_eq!(posts[0].body, expected, "saved by {kit}");
+        }
+    }
+}
+
+#[test]
 fn a_height_that_is_no_height_is_refused() {
     for height in list(&cases("settle")["refused_heights"]) {
         let mut info = captured("network info")["body"].clone();

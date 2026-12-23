@@ -1,0 +1,33 @@
+{
+  "about": "What each developer kit writes when it saves a signed transfer. Every kit must write its own text exactly, and settle the texts of the others: post the body in `post` while the number is unused, then answer `settles_as` once an equal transfer is in block 101. The signer is the published test key of transparent-transfer-auth-vector-777.json; chain 777 only.",
+  "cases": [
+    {
+      "name": "with a fee and the height of the quote",
+      "amount": "9007199254740993",
+      "nonce": "7",
+      "fee": "5000",
+      "quoted_at_height": 100,
+      "post": "{\"from\":\"0x3f995ceb27e8177077dbed8b1e4f696af74da492\",\"to\":\"0x2222222222222222222222222222222222222222\",\"nonce\":\"7\",\"transparent_opt_out\":true,\"auth_pubkey\":\"e96b1c6b8769fdb0b34fbecfdf85c33b053cecad9517e1ab88cba614335775c1\",\"auth_signature\":\"eedb5285a05ab31861c0e07b6da660950222278b36189ed68aa7c876e86e1262676a0932a7b63e360305e19d40ed544718242661f49753239efa08a535571a0a\",\"amount\":9007199254740993,\"fee\":5000}",
+      "settles_as": "included",
+      "saved_by": {
+        "typescript": "{\"from\":\"0x3f995ceb27e8177077dbed8b1e4f696af74da492\",\"to\":\"0x2222222222222222222222222222222222222222\",\"amount\":\"9007199254740993\",\"nonce\":\"7\",\"transparent_opt_out\":true,\"auth_pubkey\":\"e96b1c6b8769fdb0b34fbecfdf85c33b053cecad9517e1ab88cba614335775c1\",\"auth_signature\":\"eedb5285a05ab31861c0e07b6da660950222278b36189ed68aa7c876e86e1262676a0932a7b63e360305e19d40ed544718242661f49753239efa08a535571a0a\",\"fee\":\"5000\",\"quoted_at_height\":100}",
+        "python": "{\"from\": \"0x3f995ceb27e8177077dbed8b1e4f696af74da492\", \"to\": \"0x2222222222222222222222222222222222222222\", \"amount\": \"9007199254740993\", \"nonce\": \"7\", \"transparent_opt_out\": true, \"auth_pubkey\": \"e96b1c6b8769fdb0b34fbecfdf85c33b053cecad9517e1ab88cba614335775c1\", \"auth_signature\": \"eedb5285a05ab31861c0e07b6da660950222278b36189ed68aa7c876e86e1262676a0932a7b63e360305e19d40ed544718242661f49753239efa08a535571a0a\", \"fee\": \"5000\", \"quoted_at_height\": 100}",
+        "rust": "{\"from\":\"0x3f995ceb27e8177077dbed8b1e4f696af74da492\",\"to\":\"0x2222222222222222222222222222222222222222\",\"amount\":\"9007199254740993\",\"nonce\":\"7\",\"transparent_opt_out\":true,\"auth_pubkey\":\"e96b1c6b8769fdb0b34fbecfdf85c33b053cecad9517e1ab88cba614335775c1\",\"auth_signature\":\"eedb5285a05ab31861c0e07b6da660950222278b36189ed68aa7c876e86e1262676a0932a7b63e360305e19d40ed544718242661f49753239efa08a535571a0a\",\"fee\":\"5000\",\"quoted_at_height\":100}"
+      }
+    },
+    {
+      "name": "signed offline, without fee or height",
+      "amount": "1",
+      "nonce": "18446744073709551614",
+      "fee": null,
+      "quoted_at_height": null,
+      "post": "{\"from\":\"0x3f995ceb27e8177077dbed8b1e4f696af74da492\",\"to\":\"0x2222222222222222222222222222222222222222\",\"nonce\":\"18446744073709551614\",\"transparent_opt_out\":true,\"auth_pubkey\":\"e96b1c6b8769fdb0b34fbecfdf85c33b053cecad9517e1ab88cba614335775c1\",\"auth_signature\":\"619cd743afc200dca4b5037371ebe03ed90c7f89b34ccd4d80583c62057c7d20dad8d4ba89b9951557d8880e3206a7829b8fbdc8dc52468ed9ac60e5c2a1a10c\",\"amount\":1}",
+      "settles_as": "unclear",
+      "saved_by": {
+        "typescript": "{\"from\":\"0x3f995ceb27e8177077dbed8b1e4f696af74da492\",\"to\":\"0x2222222222222222222222222222222222222222\",\"amount\":\"1\",\"nonce\":\"18446744073709551614\",\"transparent_opt_out\":true,\"auth_pubkey\":\"e96b1c6b8769fdb0b34fbecfdf85c33b053cecad9517e1ab88cba614335775c1\",\"auth_signature\":\"619cd743afc200dca4b5037371ebe03ed90c7f89b34ccd4d80583c62057c7d20dad8d4ba89b9951557d8880e3206a7829b8fbdc8dc52468ed9ac60e5c2a1a10c\"}",
+        "python": "{\"from\": \"0x3f995ceb27e8177077dbed8b1e4f696af74da492\", \"to\": \"0x2222222222222222222222222222222222222222\", \"amount\": \"1\", \"nonce\": \"18446744073709551614\", \"transparent_opt_out\": true, \"auth_pubkey\": \"e96b1c6b8769fdb0b34fbecfdf85c33b053cecad9517e1ab88cba614335775c1\", \"auth_signature\": \"619cd743afc200dca4b5037371ebe03ed90c7f89b34ccd4d80583c62057c7d20dad8d4ba89b9951557d8880e3206a7829b8fbdc8dc52468ed9ac60e5c2a1a10c\"}",
+        "rust": "{\"from\":\"0x3f995ceb27e8177077dbed8b1e4f696af74da492\",\"to\":\"0x2222222222222222222222222222222222222222\",\"amount\":\"1\",\"nonce\":\"18446744073709551614\",\"transparent_opt_out\":true,\"auth_pubkey\":\"e96b1c6b8769fdb0b34fbecfdf85c33b053cecad9517e1ab88cba614335775c1\",\"auth_signature\":\"619cd743afc200dca4b5037371ebe03ed90c7f89b34ccd4d80583c62057c7d20dad8d4ba89b9951557d8880e3206a7829b8fbdc8dc52468ed9ac60e5c2a1a10c\"}"
+      }
+    }
+  ]
+}
