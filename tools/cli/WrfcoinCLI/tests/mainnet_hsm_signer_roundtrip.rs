@@ -1399,3 +1399,145 @@ fn softhsm2_governance_signing_refuses_the_wrong_token_key_or_input() {
         assert!(!out.exists());
     }
 }
+
+/// `station recover-file` on chain 111: signed by the token that holds the
+/// governance key named in block one, or not at all.
+#[cfg(feature = "hsm")]
+#[test]
+fn softhsm2_station_recovery_signs_with_the_governance_token_only() {
+    use wrfcoin_shared_protocol::blockchain::station_owner::StationOwnerRecoveryFilingPayload;
+    use wrfcoin_shared_protocol::crypto::chain_binding::GENESIS_GOVERNANCE_KEYS_KEY;
+
+    let dir = temp_dir("recovery-softhsm2");
+    let governance = key(0x61);
+    let public = PublicKey::from_private_key(&governance).to_hex();
+    let token = GovernanceToken::provision(&dir.0, &governance);
+    let pin = token.env("GOVERNANCE_TEST_PIN", GovernanceToken::PIN);
+    let block_one = |name: &str, governance_key: &str| {
+        let mut block = mainnet_fixture::genesis();
+        block.metadata.insert(GENESIS_GOVERNANCE_KEYS_KEY.into(), governance_key.to_string());
+        let id = ChainIdentity::new("111", "mainnet");
+        let hash = block.calculate_hash_for(SigningProtocolVersion::V2, Some(&id)).to_hex();
+        let path = dir.0.join(name);
+        fs::write(&path, serde_json::to_vec_pretty(&block).unwrap()).unwrap();
+        (path.to_str().unwrap().to_string(), hash)
+    };
+    let (block1, hash) = block_one("block1.json", &public);
+    // A chain whose governance key is another one.
+    let other_public = PublicKey::from_private_key(&key(0x62)).to_hex();
+    let (other_block1, other_hash) = block_one("other-block1.json", &other_public);
+
+    let (owner, claimant) = (key(0x11), key(0x12));
+    let from = PublicKey::from_private_key(&owner).to_address();
+    let claimant_key = dir.0.join("claimant.key");
+    write_secret_file(&claimant_key, claimant.to_hex().as_bytes());
+    let governance_file = dir.0.join("governance.key");
+    write_secret_file(&governance_file, governance.to_hex().as_bytes());
+    // The claimant signs on their own machine and sends back two public values.
+    let accept = |chain: &str, network: &str| {
+        let out = test_cli(&dir.0)
+            .args([
+                "--output", "json", "station", "recover-accept", "--station-id", "ws-recovery",
+                "--from-owner-address", &from, "--new-owner-key", claimant_key.to_str().unwrap(),
+                "--nonce", "3", "--chain-id", chain, "--network-id", network,
+            ])
+            .output()
+            .expect("run wrfcoin");
+        let answer: Value = serde_json::from_slice(&out.stdout).expect("JSON envelope");
+        let field = |name: &str| answer["data"][name].as_str().unwrap().to_string();
+        (field("to_pubkey"), field("to_owner_signature"))
+    };
+    let base = |chain: &str, network: &str| -> Vec<String> {
+        let (to_pubkey, signature) = accept(chain, network);
+        [
+            "station", "recover-file", "--station-id", "ws-recovery", "--from-owner-address", &from,
+            "--to-pubkey", &to_pubkey, "--to-owner-signature", &signature, "--nonce", "3", "--chain-id",
+            chain, "--network-id", network, "--submitted-at", "1800000000",
+        ]
+        .map(str::to_string)
+        .to_vec()
+    };
+    let good = token.options(GovernanceToken::LABEL, GovernanceToken::KEY);
+    let with = |options: &[&str], more: &[&str]| -> Vec<String> {
+        [options, &["--pin-env", "GOVERNANCE_TEST_PIN"], more].concat().iter().map(|s| s.to_string()).collect()
+    };
+    let run = |args: &[String], extra: &[String], out: &Path, env: &[(&str, &str)]| {
+        let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+        let result = run_wrfcoin(args, &extra, out, env);
+        assert!(!result.1.contains(GovernanceToken::PIN), "PIN in the output");
+        result
+    };
+
+    let mainnet = base("111", "mainnet");
+    let pins = ["--mainnet-block-one", &block1, "--genesis-hash", &hash, "--allowlist", &public];
+    let out = dir.0.join("filing.json");
+    let (ok, text) = run(&mainnet, &with(&good, &pins), &out, &pin);
+    assert!(ok, "{text}");
+    let artifact: Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+    assert_eq!((&artifact["chain_id"], &artifact["network_id"]), (&json!("111"), &json!("mainnet")));
+    let tx: Transaction = serde_json::from_value(artifact["transactions"][0].clone()).unwrap();
+    let filing: StationOwnerRecoveryFilingPayload = serde_json::from_str(tx.data.as_deref().unwrap()).unwrap();
+    let list = [public.clone()];
+    filing.verify_stateless_with_governance_keys("111", "mainnet", &list).unwrap();
+    assert!(filing.verify_stateless_with_governance_keys("888", "testnet", &list).is_err());
+
+    // Off chain 111 a key file and the token write the same artifact.
+    let testnet = base("888", "testnet");
+    let (by_file, by_token) = (dir.0.join("file.json"), dir.0.join("token.json"));
+    let file_options =
+        ["--governance-key", governance_file.to_str().unwrap(), "--allowlist", &public].map(str::to_string);
+    let (ok, text) = run(&testnet, &file_options, &by_file, &[]);
+    assert!(ok, "{text}");
+    let (ok, text) = run(&testnet, &with(&good, &["--allowlist", &public]), &by_token, &pin);
+    assert!(ok, "{text}");
+    assert_eq!(fs::read_to_string(&by_file).unwrap(), fs::read_to_string(&by_token).unwrap());
+
+    // Everything else is refused and writes nothing.
+    let refused = dir.0.join("refused.json");
+    let refuse = |case: &str, extra: &[String], env: &[(&str, &str)], want: &str| {
+        let (ok, text) = run(&mainnet, extra, &refused, env);
+        assert!(!ok && text.contains(want), "{case}: {text}");
+        assert!(!refused.exists(), "{case}: nothing may be written");
+    };
+    let mut key_file = file_options.to_vec();
+    key_file.extend(["--mainnet-block-one", &block1, "--genesis-hash", &hash].map(str::to_string));
+    refuse("key file", &key_file, &[], "--governance-key is refused on mainnet");
+    refuse("no block one", &with(&good, &["--allowlist", &public]), &pin, "verified block-one file");
+    refuse(
+        "no hash",
+        &with(&good, &["--mainnet-block-one", &block1, "--allowlist", &public]),
+        &pin,
+        "--genesis-hash is required",
+    );
+    refuse(
+        "another chain's hash",
+        &with(&good, &["--mainnet-block-one", &block1, "--genesis-hash", &other_hash, "--allowlist", &public]),
+        &pin,
+        "does not match",
+    );
+    refuse("no list", &with(&good, &pins[..4]), &pin, "on chain 111 pass --allowlist");
+    refuse(
+        "the list misses the block-one key",
+        &with(&good, &["--mainnet-block-one", &block1, "--genesis-hash", &hash, "--allowlist", &other_public]),
+        &pin,
+        "does not name the governance key in block one",
+    );
+    refuse(
+        "a token key block one does not name",
+        &with(&good, &["--mainnet-block-one", &other_block1, "--genesis-hash", &other_hash, "--allowlist", &format!("{public},{other_public}")]),
+        &pin,
+        "is not the governance key in block one",
+    );
+    let other_key = token.options(GovernanceToken::LABEL, GovernanceToken::OTHER_KEY);
+    refuse("another key on the token", &with(&other_key, &pins), &pin, "is not the governance key in block one");
+    refuse("no PIN", &with(&good, &pins), &pin[..1], "GOVERNANCE_TEST_PIN is not set");
+    let wrong_pin = token.env("GOVERNANCE_TEST_PIN", "864209753180");
+    refuse("wrong PIN", &with(&good, &pins), &wrong_pin, "PIN LOGIN FAILED");
+
+    // The claimant's key file has no place on a chain 111 machine.
+    let position = mainnet.iter().position(|arg| arg == "--to-pubkey").unwrap();
+    let mut owner_file = mainnet.clone();
+    owner_file.splice(position..position + 4, ["--new-owner-key", claimant_key.to_str().unwrap()].map(str::to_string));
+    let (ok, text) = run(&owner_file, &with(&good, &pins), &refused, &pin);
+    assert!(!ok && text.contains("never their key file on mainnet") && !refused.exists(), "{text}");
+}

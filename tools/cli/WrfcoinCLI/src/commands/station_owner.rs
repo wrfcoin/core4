@@ -24,7 +24,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand};
@@ -41,9 +41,11 @@ use wrfcoin_shared_protocol::blockchain::station_owner::{
 use wrfcoin_shared_protocol::blockchain::transaction::{
     StationOwnerActionKind, SubmitterClass, Transaction,
 };
+use wrfcoin_shared_protocol::crypto::mainnet;
 use wrfcoin_shared_protocol::crypto::signature::{PrivateKey, PublicKey};
 
-use super::governance_keys::governance_keys;
+use super::governance_keys::{governance_keys, is_governance_key};
+use super::hsm_args::Pkcs11SignerArgs;
 use super::station::{atomic_artifact_write, read_key};
 use super::station_owner_exchange::{
     RecoveryBody, decode_recovery_accept, encode_recovery_accept, encode_recovery_request,
@@ -162,8 +164,21 @@ pub enum StationOwnerCommands {
         /// The owner registered NOW (pinned into the signed preimage, as written).
         #[clap(long)]
         from_owner_address: String,
+        /// Governance private key file. Refused on chain 111, where a PKCS#11
+        /// token must hold the governance key named in block one.
+        #[clap(long, required_unless_present = "pkcs11_module",
+            conflicts_with_all = ["pkcs11_module", "token_label", "key_label", "pubkey_label", "pin_env"])]
+        governance_key: Option<PathBuf>,
+        #[clap(flatten)]
+        hsm: Pkcs11SignerArgs,
+        /// Public full block-one JSON of chain 111, verified against
+        /// `--genesis-hash`. Optional when top-level `--mainnet-block-one` +
+        /// `--mainnet-block-hash` were supplied.
         #[clap(long)]
-        governance_key: PathBuf,
+        mainnet_block_one: Option<PathBuf>,
+        /// The chain's block-1 hash (64 lowercase hex).
+        #[clap(long)]
+        genesis_hash: Option<String>,
         /// Governance public keys (hex, comma-separated) the self-check accepts.
         /// Required on chain 111; elsewhere it defaults to
         /// WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS.
@@ -377,6 +392,46 @@ fn build_set_submitter(a: &ActionArgs, submitter: Option<(String, SubmitterClass
     Ok(out)
 }
 
+/// Chain 111 rules for `recover-file`, checked before any key is read: a
+/// PKCS#11 token instead of a governance key file, the claimant's signature
+/// instead of their key file, and the governance key named in the verified
+/// block one, which the operator's list must contain. `None` elsewhere.
+fn recovery_pin(
+    chain: &ChainArgs,
+    governance_file: bool,
+    owner_file: bool,
+    hsm: &Pkcs11SignerArgs,
+    block_one: Option<&Path>,
+    genesis_hash: Option<&str>,
+    governance: &[String],
+) -> Result<Option<String>> {
+    mainnet::validate_identity(&chain.chain_id, &chain.network_id).map_err(anyhow::Error::msg)?;
+    if !mainnet::matches(&chain.chain_id, &chain.network_id) {
+        return Ok(None);
+    }
+    if governance_file {
+        return Err(anyhow!(
+            "a software --governance-key is refused on mainnet; use a PKCS#11 HSM signer \
+             (--pkcs11-module, --token-label, --key-label)"
+        ));
+    }
+    if owner_file {
+        return Err(anyhow!(
+            "provide the new owner's signature (--accept-text, or --to-pubkey with \
+             --to-owner-signature), never their key file on mainnet"
+        ));
+    }
+    hsm.validate_complete()?;
+    let pinned = super::mainnet_keys::resolve_governance_key(block_one, genesis_hash)?;
+    if !is_governance_key(governance, &pinned) {
+        return Err(anyhow!(
+            "--allowlist does not name the governance key in block one ({pinned}); nothing signed \
+             or written"
+        ));
+    }
+    Ok(Some(pinned))
+}
+
 pub async fn handle_station_owner_command(action: &StationOwnerCommands) -> Result<Value> {
     use StationOwnerCommands as C;
     match action {
@@ -479,6 +534,9 @@ pub async fn handle_station_owner_command(action: &StationOwnerCommands) -> Resu
             station_id,
             from_owner_address,
             governance_key,
+            hsm,
+            mainnet_block_one,
+            genesis_hash,
             allowlist,
             new_owner_key,
             accept_text,
@@ -490,7 +548,15 @@ pub async fn handle_station_owner_command(action: &StationOwnerCommands) -> Resu
             out,
         } => {
             let governance = governance_keys(allowlist.as_deref(), &chain.chain_id)?;
-            let gov = read_key(governance_key)?;
+            let pinned = recovery_pin(
+                chain,
+                governance_key.is_some(),
+                new_owner_key.is_some(),
+                hsm,
+                mainnet_block_one.as_deref(),
+                genesis_hash.as_deref(),
+                &governance,
+            )?;
             // The claimant's phone reply: check it is about THIS recovery, then
             // take the claimant's identity and signature from it.
             let from_phone = match accept_text {
@@ -545,7 +611,29 @@ pub async fn handle_station_owner_command(action: &StationOwnerCommands) -> Resu
                 to_pk_hex,
                 *nonce,
             );
-            payload.sign_as_governance_with_domain(&chain.chain_id, &chain.network_id, &gov);
+            // The governance key is read, or the token opened, only now.
+            match governance_key {
+                Some(path) => payload.sign_as_governance_with_domain(
+                    &chain.chain_id,
+                    &chain.network_id,
+                    &read_key(path)?,
+                ),
+                None => {
+                    let signer = hsm.build_signer()?;
+                    let token_key = signer.public_key().to_hex();
+                    if let Some(pinned) = pinned.as_deref().filter(|pinned| *pinned != token_key) {
+                        return Err(anyhow!(
+                            "token public key {token_key} is not the governance key in block one \
+                             ({pinned}); nothing signed or written"
+                        ));
+                    }
+                    payload.sign_as_governance_with_signer(
+                        &chain.chain_id,
+                        &chain.network_id,
+                        signer.as_ref(),
+                    )?;
+                },
+            }
             match (new_owner_key, from_phone.as_ref(), to_owner_signature) {
                 (Some(path), _, _) => {
                     let k = read_key(path)?;

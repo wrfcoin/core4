@@ -242,5 +242,5 @@ jobs:
       # these run. The floor is the target's full count with `hsm`.
       - name: cargo test -p wrfcoin_cli --features hsm --test mainnet_hsm_signer_roundtrip (CLI signing)
         run: |
-          python3 scripts/cargo_test_nonvacuous.py --min-executed 5 -- \
+          python3 scripts/cargo_test_nonvacuous.py --min-executed 6 -- \
             test --locked -p wrfcoin_cli --features hsm --test mainnet_hsm_signer_roundtrip

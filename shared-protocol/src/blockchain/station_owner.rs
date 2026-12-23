@@ -409,6 +409,23 @@ impl StationOwnerRecoveryFilingPayload {
         self.auth_pubkey = Some(PublicKey::from_private_key(governance_key).to_hex());
     }
 
+    /// [`Self::sign_as_governance_with_domain`] with any
+    /// [`BlockSigner`](crate::crypto::signer::BlockSigner) (for example a
+    /// PKCS#11 token), over the same message.
+    pub fn sign_as_governance_with_signer(
+        &mut self,
+        chain_id: &str,
+        network_id: &str,
+        signer: &dyn crate::crypto::signer::BlockSigner,
+    ) -> anyhow::Result<()> {
+        let message =
+            self.message_with_domain(STATION_OWNER_RECOVERY_FILE_DOMAIN, chain_id, network_id);
+        let signature = signer.sign(&message)?;
+        self.auth_signature = Some(signature.to_hex());
+        self.auth_pubkey = Some(signer.public_key().to_hex());
+        Ok(())
+    }
+
     pub fn accept_with_domain(
         &mut self,
         chain_id: &str,

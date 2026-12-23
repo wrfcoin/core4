@@ -82,8 +82,17 @@ fn station_recovery_accepts_its_own_filing_when_the_list_is_named() {
     let list = public(GOVERNANCE);
     let (ok, text, written) = recover(&dir.0, "888", "testnet", Some(&list), None);
     assert!(ok && written, "the exported list counts away from chain 111: {text}");
+    let (ok, text, written) = recover(&dir.0, "888", "testnet", None, Some(&list));
+    assert!(ok && written, "so does the named one: {text}");
+}
+
+/// The signing itself is tested with a token in `mainnet_hsm_signer_roundtrip`.
+#[test]
+fn station_recovery_on_chain_111_takes_no_key_file() {
+    let dir = dir("recovery-key-file");
+    let list = public(GOVERNANCE);
     let (ok, text, written) = recover(&dir.0, "111", "mainnet", None, Some(&list));
-    assert!(ok && written, "the named list counts on chain 111: {text}");
+    assert!(!ok && !written && text.contains("--governance-key is refused on mainnet"), "{text}");
 }
 
 #[test]
@@ -96,7 +105,7 @@ fn station_recovery_refuses_without_a_usable_list() {
         ("888", "testnet", None, None, "no governance allowlist"),
         ("888", "testnet", Some(list.as_str()), Some(""), "no governance allowlist"),
         ("888", "testnet", Some("61"), None, "not a public key"),
-        ("111", "mainnet", None, Some(other.as_str()), "NotGovernance"),
+        ("888", "testnet", Some(list.as_str()), Some(other.as_str()), "NotGovernance"),
     ] {
         let (ok, text, written) = recover(&dir.0, chain, network, variable, named);
         assert!(!ok && !written && text.contains(expected), "{chain} {variable:?} {named:?}: {text}");
