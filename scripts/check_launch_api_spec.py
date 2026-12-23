@@ -2,7 +2,7 @@
 """Check docs/api/launch-api.openapi.yaml against the node source.
 
 Routes, roles and the transfer request fields are read from the Rust source. Response
-schemas of `x-kit` operations are checked against answers a Rust test captured from the
+schemas of `x-kit` and `x-checked` operations are checked against answers a Rust test captured from the
 real handlers (`contract-fixtures/launch-api-responses.json`).
 """
 
@@ -97,28 +97,34 @@ def schema_errors(document: dict, schema: dict, value: object, path: str) -> lis
         for key, item in value.items():
             if key in properties:
                 errors += schema_errors(document, properties[key], item, f"{path}.{key}")
+            elif isinstance(schema.get("additionalProperties"), dict):
+                errors += schema_errors(document, schema["additionalProperties"], item, f"{path}.{key}")
             elif not schema.get("additionalProperties"):
                 errors.append(f"{path}.{key}: sent by the node, missing from the spec")
     return errors
 
 
 def check_responses(spec_path: str | Path, fixture_path: str | Path) -> list[str]:
-    """Every x-kit operation has a captured success, and every capture fits its schema."""
+    """Every x-kit or x-checked operation has a captured success, and every capture fits its schema.
+
+    `public+operator` is a public operation called with an operator token, for the
+    operations that then send more fields.
+    """
     document = yaml.safe_load(Path(spec_path).read_text(encoding="utf-8"))
     by_id = {
         operation["operationId"]: (method, operation)
         for (method, _), operation in load_spec_operations(spec_path).items()
-        if operation.get("x-kit")
+        if operation.get("x-kit") or operation.get("x-checked")
     }
     errors: list[str] = []
     succeeded = set()
     for captured in json.loads(Path(fixture_path).read_text(encoding="utf-8"))["responses"]:
         name = captured["name"]
         if captured["operation_id"] not in by_id:
-            errors.append(f"captured response without an x-kit operation: {name}")
+            errors.append(f"captured response without an x-kit or x-checked operation: {name}")
             continue
         method, operation = by_id[captured["operation_id"]]
-        if captured["method"] != method or captured["role"] != operation.get("x-role"):
+        if captured["method"] != method or captured["role"].removesuffix("+operator") != operation.get("x-role"):
             errors.append(f"{name}: method or role differs from the spec")
         response = operation["responses"].get(str(captured["status"]), {})
         schema = response.get("content", {}).get("application/json", {}).get("schema")
@@ -128,8 +134,19 @@ def check_responses(spec_path: str | Path, fixture_path: str | Path) -> list[str
         errors += schema_errors(document, schema, captured["body"], name)
         if captured["status"] < 300:
             succeeded.add(captured["operation_id"])
-    errors += [f"x-kit operation without a captured success: {i}" for i in sorted(set(by_id) - succeeded)]
+    errors += [f"checked operation without a captured success: {i}" for i in sorted(set(by_id) - succeeded)]
     return errors
+
+
+def empty_keys(node: object, path: str = "$") -> list[str]:
+    """Keys without a value. `{description: one, two}` is YAML for a second key named `two`."""
+    if isinstance(node, dict):
+        return [f"{path}.{key}: no value; quote a text that contains a comma" for key in node if node[key] is None] + [
+            error for key, item in node.items() for error in empty_keys(item, f"{path}.{key}")
+        ]
+    if isinstance(node, list):
+        return [error for index, item in enumerate(node) for error in empty_keys(item, f"{path}[{index}]")]
+    return []
 
 
 def check_transfer_request(spec_path: str | Path, handler_path: str | Path) -> list[str]:
@@ -235,6 +252,7 @@ def main() -> int:
         Path(args.uncovered).write_text(header + "\n".join(lines) + "\n", encoding="utf-8")
     errors = (
         check(args.spec, args.routes)
+        + empty_keys(yaml.safe_load(Path(args.spec).read_text(encoding="utf-8")))
         + check_uncovered(args.spec, args.routes, args.uncovered)
         + check_transfer_request(args.spec, args.transfer_handler)
         + check_responses(args.spec, args.responses)

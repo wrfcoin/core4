@@ -11,12 +11,14 @@ info:
     - every operation here is a registered route, and every other registered
       route is listed in `docs/api/launch-api.uncovered.txt`;
     - `x-role` is the role the handler enforces, and `security` agrees with it;
-    - for operations marked `x-kit: true` (the ones the developer kits use),
-      answers captured from the real handlers
+    - for operations marked `x-kit: true` (the ones the developer kits use) or
+      `x-checked: true`, answers captured from the real handlers
       (`contract-fixtures/launch-api-responses.json`) match the schemas here.
 
     Response schemas of the other operations are descriptive, not checked.
-    Amounts are base units as decimal strings; 1 WRF = 100000000 base units.
+    Amounts in answers are base units as decimal strings; 1 WRF = 100000000 base
+    units. Heights, epochs and counts are JSON integers (64-bit), except in
+    /node/bonds, where heights and epochs are decimal strings too.
 servers:
   - url: http://localhost:8556
     description: Local launch_api node
@@ -30,25 +32,42 @@ paths:
     get:
       tags: [Public]
       x-role: public
+      x-checked: true
       operationId: health
+      description: >-
+        Anyone gets status only. The other fields are sent to a caller on the node's own machine or with an operator token. Not wrapped in the ok/data envelope.
       responses:
-        '200': {description: Process health}
+        '200':
+          description: OK
+          content: {application/json: {schema: {$ref: '#/components/schemas/Health'}}}
   /readyz:
     get:
       tags: [Public]
       x-role: public
+      x-checked: true
       operationId: readiness
+      description: >-
+        Anyone gets status only. uptime_seconds and checks are sent to a caller on the node's own machine or with an operator token. Not wrapped in the ok/data envelope.
       responses:
-        '200': {description: Node is ready}
-        '503': {description: Node is not ready}
+        '200':
+          description: Node is ready
+          content: {application/json: {schema: {$ref: '#/components/schemas/Readiness'}}}
+        '503':
+          description: Node is not ready; the body has the same fields
+          content: {application/json: {schema: {$ref: '#/components/schemas/Readiness'}}}
   /version:
     get:
       tags: [Operator]
       x-role: operator
       security: [{bearerAuth: []}]
+      x-checked: true
       operationId: version
+      description: >-
+        Not wrapped in the ok/data envelope.
       responses:
-        '200': {description: Build version}
+        '200':
+          description: OK
+          content: {application/json: {schema: {$ref: '#/components/schemas/NodeVersion'}}}
   /network/info:
     get:
       tags: [Public]
@@ -66,35 +85,48 @@ paths:
       tags: [Reader]
       x-role: reader
       security: [{bearerAuth: []}]
+      x-checked: true
       operationId: listNetworkProducers
       description: >-
         Authorized producer set that signs the next block (producer_id, hex public_key,
         payout_address from State.producer_set_history), with per-key last_produced_height
         and blocks_in_window over the newest in-memory blocks.
+        Not wrapped in the ok/data envelope.
       parameters:
         - {name: window, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 2048, default: 256}, description: Recent blocks to scan for activity (clamped)}
       responses:
-        '200': {description: Producer set at the tip with bounded recent activity}
+        '200':
+          description: Producer set at the tip with bounded recent activity
+          content: {application/json: {schema: {$ref: '#/components/schemas/NetworkProducers'}}}
         '401': {description: Missing bearer token}
-        '500': {description: Producer set history invalid}
+        '500':
+          description: Producer set history invalid
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
   /node/bonds:
     get:
       tags: [Reader]
       x-role: reader
       security: [{bearerAuth: []}]
+      x-checked: true
       operationId: listNodeBonds
       description: >-
         Registered node bonds in deployment-id order (keyset pagination). Returns 404 while
-        the Node feature is not scheduled on this process.
+        the Node feature is not scheduled on this process. Not wrapped in the ok/data envelope.
       parameters:
         - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 200, default: 50}, description: Page size (clamped)}
         - {name: after, in: query, required: false, schema: {type: string, pattern: '^[0-9a-fA-F]{64}$'}, description: next_after from the previous page}
       responses:
-        '200': {description: One page of registered bonds plus next_after cursor}
-        '400': {description: Malformed after cursor}
+        '200':
+          description: One page of registered bonds plus next_after cursor
+          content: {application/json: {schema: {$ref: '#/components/schemas/NodeBondList'}}}
+        '400':
+          description: Malformed after cursor
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
         '401': {description: Missing bearer token}
-        '404': {description: Node feature not scheduled}
-        '503': {description: Node bond state unavailable}
+        '404': {description: Node feature not scheduled; empty body}
+        '503':
+          description: Node bond state unavailable
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
   /chain/blocks:
     get:
       tags: [Public]
@@ -171,6 +203,9 @@ paths:
           content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
         '401': {description: No bearer token}
         '403': {description: Token unknown or below Contributor}
+        '409':
+          description: REPLAY_REJECTED. This node saw the same sender and nonce recently. It does not say whether that transfer reached a block.
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
         '422': {description: Missing or malformed nonce}
         '429': {description: Rate limited}
   /transactions/station/registrations:
@@ -178,14 +213,27 @@ paths:
       tags: [Operator]
       x-role: operator
       security: [{bearerAuth: []}]
+      x-checked: true
       operationId: submitStationRegistrations
+      description: >-
+        All or nothing: one refused transaction refuses the whole batch. 201 means admitted to this node's mempool, not yet in a block. Not wrapped in the ok/data envelope.
       requestBody:
         required: true
         content:
           application/json:
             schema: {$ref: '#/components/schemas/StationRegistrationSubmitRequest'}
       responses:
-        '201': {description: Registrations admitted to the mempool}
+        '201':
+          description: Registrations admitted to the mempool
+          content: {application/json: {schema: {$ref: '#/components/schemas/StationRegistrationsAccepted'}}}
+        '400':
+          description: Refused by the mempool
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
+        '401': {description: Missing bearer token}
+        '403': {description: Token unknown or below Operator}
+        '422':
+          description: Refused; error.message says why
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
   /transactions/station/registrations/{station_id}:
     get:
       tags: [Reader]
@@ -209,27 +257,55 @@ paths:
       tags: [Contributor]
       x-role: contributor
       security: [{bearerAuth: []}]
+      x-checked: true
       operationId: submitContributionCommit
+      description: >-
+        201 means admitted to this node's mempool, not yet in a block. Not wrapped in the ok/data envelope.
       requestBody:
         required: true
         content:
           application/json:
             schema: {$ref: '#/components/schemas/ContributionCommitRequest'}
       responses:
-        '201': {description: Commit admitted}
+        '201':
+          description: Commit admitted
+          content: {application/json: {schema: {$ref: '#/components/schemas/TransactionAccepted'}}}
+        '400':
+          description: Refused by the mempool
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
+        '401': {description: Missing bearer token}
+        '403': {description: 'Token unknown or below Contributor, or too many stations for this identity'}
+        '422':
+          description: A field is malformed
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
+        '429': {description: Rate limited; see the Retry-After header}
+        '503': {description: Station limit table full; see the Retry-After header}
   /transactions/contribution/reveal:
     post:
       tags: [Contributor]
       x-role: contributor
       security: [{bearerAuth: []}]
+      x-checked: true
       operationId: submitContributionReveal
+      description: >-
+        201 means admitted to this node's mempool, not yet in a block. Not wrapped in the ok/data envelope.
       requestBody:
         required: true
         content:
           application/json:
             schema: {$ref: '#/components/schemas/ContributionRevealRequest'}
       responses:
-        '201': {description: Reveal admitted}
+        '201':
+          description: Reveal admitted
+          content: {application/json: {schema: {$ref: '#/components/schemas/TransactionAccepted'}}}
+        '400':
+          description: Refused by the mempool
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
+        '401': {description: Missing bearer token}
+        '403': {description: Token unknown or below Contributor}
+        '422':
+          description: A field is malformed or the payload does not match commit_hash
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}
   /transactions/commit/{commit_id}/status:
     get:
       tags: [Public]
@@ -480,6 +556,119 @@ components:
             message: {type: string}
             correlation_id: {type: string}
         meta: {$ref: '#/components/schemas/Meta'}
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status: {type: string, enum: [ok]}
+        service: {type: string, description: Operator or local caller only}
+        version: {type: string, description: Operator or local caller only}
+        uptime_seconds: {type: integer, format: int64, description: Operator or local caller only}
+    Readiness:
+      type: object
+      required: [status]
+      properties:
+        status: {type: string, enum: [ready, not_ready]}
+        uptime_seconds: {type: integer, format: int64, description: Operator or local caller only}
+        checks:
+          type: object
+          description: Operator or local caller only. Which checks are present depends on the build and its settings.
+          additionalProperties: {$ref: '#/components/schemas/ReadinessCheck'}
+    ReadinessCheck:
+      type: object
+      description: One check by name. Each check adds its own fields to the ones listed here.
+      required: [status]
+      properties:
+        status: {type: string}
+        readiness_gate: {type: boolean}
+        hint: {type: string, nullable: true}
+      additionalProperties: true
+    NodeVersion:
+      type: object
+      required: [version, service, network]
+      properties:
+        version: {type: string}
+        service: {type: string}
+        network: {type: string, description: 'The configured network id, or unknown'}
+    NetworkProducers:
+      type: object
+      required: [tip_height, authorizes_height, set_epoch, set_effective_height, producer_set_hash, producers, activity_window]
+      properties:
+        tip_height: {type: integer, format: int64}
+        authorizes_height: {type: integer, format: int64, description: The next height; this set signs its block}
+        set_epoch: {type: integer, format: int64, nullable: true, description: Null when the chain has no producer-set history}
+        set_effective_height: {type: integer, format: int64, nullable: true, description: Null when the chain has no producer-set history}
+        producer_set_hash: {type: string, nullable: true, description: Null when the chain has no producer-set history}
+        producers: {type: array, items: {$ref: '#/components/schemas/NetworkProducer'}}
+        activity_window: {$ref: '#/components/schemas/ProducerActivityWindow'}
+    NetworkProducer:
+      type: object
+      required: [producer_id, public_key, payout_address, last_produced_height, blocks_in_window]
+      properties:
+        producer_id: {type: string}
+        public_key: {type: string, pattern: '^[0-9a-f]{64}$'}
+        payout_address: {type: string}
+        last_produced_height: {type: integer, format: int64, nullable: true, description: Null when this key signed no block in the scanned window}
+        blocks_in_window: {type: integer, format: int64}
+    ProducerActivityWindow:
+      type: object
+      required: [requested, from_height, to_height, blocks_scanned]
+      properties:
+        requested: {type: integer, format: int64, description: The window after clamping}
+        from_height: {type: integer, format: int64, nullable: true, description: Null when no block was scanned}
+        to_height: {type: integer, format: int64, nullable: true, description: Null when no block was scanned}
+        blocks_scanned: {type: integer, format: int64}
+    NodeBondList:
+      type: object
+      required: [height, activation_height, epoch, total, limit, returned, next_after, bonds]
+      properties:
+        height: {type: string, pattern: '^[0-9]+$'}
+        activation_height: {type: string, pattern: '^[0-9]+$'}
+        epoch: {type: string, pattern: '^[0-9]+$', nullable: true, description: Null before the activation height}
+        total: {type: integer, format: int64, description: 'All registered bonds, not only this page'}
+        limit: {type: integer, format: int64, description: The page size after clamping}
+        returned: {type: integer, format: int64}
+        next_after: {type: string, pattern: '^[0-9a-f]{64}$', nullable: true, description: Null on the last page}
+        bonds: {type: array, items: {$ref: '#/components/schemas/NodeBond'}}
+    NodeBond:
+      type: object
+      required: [deployment_id, status, principal_base_units, escrow_balance_base_units, jailed, registered_epoch, last_change_epoch, exit_effective_height, payout_account, owner_account, service_alias, update_pending]
+      properties:
+        deployment_id: {type: string, pattern: '^[0-9a-f]{64}$'}
+        status: {type: string, enum: [REGISTERED, EXITING]}
+        principal_base_units: {type: string, pattern: '^[0-9]+$'}
+        escrow_balance_base_units: {type: string, pattern: '^[0-9]+$', nullable: true, description: Null when the chain has no such account}
+        jailed: {type: boolean, nullable: true, description: Null while the chain does not track node fraud}
+        registered_epoch: {type: string, pattern: '^[0-9]+$'}
+        last_change_epoch: {type: string, pattern: '^[0-9]+$'}
+        exit_effective_height: {type: string, pattern: '^[0-9]+$', nullable: true, description: Null unless the bond is exiting}
+        payout_account: {type: string}
+        owner_account: {type: string}
+        service_alias: {type: string}
+        update_pending: {type: boolean}
+    StationRegistrationsAccepted:
+      type: object
+      required: [accepted, transaction_ids, stations]
+      properties:
+        accepted: {type: integer, format: int64}
+        transaction_ids: {type: array, items: {type: string}}
+        stations: {type: array, items: {$ref: '#/components/schemas/AdmittedStation'}}
+    AdmittedStation:
+      type: object
+      required: [station_id, owner_address, provenance_class]
+      properties:
+        station_id: {type: string}
+        owner_address: {type: string}
+        provenance_class: {type: string}
+    TransactionAccepted:
+      type: object
+      required: [id, tx_type, local_acceptance, propagation]
+      properties:
+        id: {type: string}
+        tx_type: {type: string}
+        local_acceptance: {type: string, enum: [accepted]}
+        propagation: {type: string, enum: [queued, failed, disabled], description: Whether the node passed it on to its peers}
+        propagation_error: {type: string, enum: [serialize, full, closed], description: Only sent when propagation failed}
     NetworkInfo:
       type: object
       required: [network_id, chain_id, genesis_hash, chain_height, sync_status, peer_count, local_peer_id, node_version, node_build, disclaimer_url, transfer_fee]
@@ -610,15 +799,24 @@ components:
         state_root_hex: {type: string}
     Observation:
       type: object
-      required: [commit_id, station_id, height, observed_at, values, provenance_class, attestation]
+      required: [commit_id, station_id, height, observed_at, values, display_values, phone_filler, provenance_class, attestation]
       properties:
         commit_id: {type: string}
         station_id: {type: string}
         height: {type: integer, format: int64}
         observed_at: {type: integer, format: int64}
         values: {$ref: '#/components/schemas/ObservationValues'}
+        display_values: {$ref: '#/components/schemas/ObservationDisplayValues'}
+        phone_filler: {type: boolean, description: True when a phone sent zeros for everything it cannot measure. values.temperature_c is then null.}
         provenance_class: {type: string, nullable: true}
         attestation: {type: object, nullable: true, additionalProperties: true}
+    ObservationDisplayValues:
+      type: object
+      description: For display only; forecasts are not scored on these.
+      required: [humidity_percent, dewpoint_c]
+      properties:
+        humidity_percent: {type: number, nullable: true, description: Above 0 and at most 100 when it comes from the station's own field name}
+        dewpoint_c: {type: number, nullable: true, description: As the station recorded it; not checked}
     ObservationValues:
       type: object
       required: [temperature_c, humidity_percent, pressure_hpa, wind_speed_ms, precipitation_mm, dewpoint_c]
