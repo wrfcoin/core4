@@ -217,8 +217,8 @@ npm run coverage:check
 # Load testing
 npm run test:load
 
-# Performance benchmarks
-npm run test:performance
+# API benchmarks
+npm run perf:benchmark
 ```
 
 ## Writing Tests
