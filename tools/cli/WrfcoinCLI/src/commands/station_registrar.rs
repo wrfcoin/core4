@@ -35,7 +35,9 @@ use wrfcoin_shared_protocol::crypto::chain_binding::ConsensusFeature;
 use wrfcoin_shared_protocol::crypto::mainnet;
 use wrfcoin_shared_protocol::crypto::signature::PublicKey;
 use wrfcoin_shared_protocol::crypto::signer::BlockSigner;
-use wrfcoin_shared_protocol::governance::schedule_extension::is_canonical_genesis_hash;
+use wrfcoin_shared_protocol::governance::schedule_extension::{
+    is_canonical_genesis_hash, station_registrar_keys,
+};
 
 use super::governance_keys::{governance_keys, is_governance_key};
 use super::hsm_args::Pkcs11SignerArgs;
@@ -82,6 +84,52 @@ pub(crate) struct RegistrarSignArgs<'a> {
     pub out: Option<&'a PathBuf>,
     /// `station_registrar_web_v1`: a website row, checked by the website rule.
     pub web: bool,
+}
+
+/// The registrar keys of one chain instance: from the verified block one on
+/// chain 111, from this build's pins elsewhere. Refuses when a governance key
+/// is one of them.
+pub(crate) fn registrar_keys(
+    chain_id: &str,
+    network_id: &str,
+    genesis_hash: &str,
+    mainnet_block_one: Option<&Path>,
+    allowlist: Option<&str>,
+) -> Result<Value> {
+    mainnet::validate_identity(chain_id, network_id).map_err(anyhow::Error::msg)?;
+    let genesis = genesis_hash.trim();
+    if !is_canonical_genesis_hash(genesis) {
+        return Err(anyhow!(
+            "--genesis-hash must be the chain's block-1 hash, 64 lowercase hex"
+        ));
+    }
+    let governance = governance_keys(allowlist, chain_id)?;
+    let keys = if mainnet::matches(chain_id, network_id) {
+        let pinned = super::mainnet_keys::resolve_governance_key(mainnet_block_one, Some(genesis))?;
+        if !is_governance_key(&governance, &pinned) {
+            return Err(anyhow!("--allowlist does not name the governance key in block one"));
+        }
+        vec![super::mainnet_keys::resolve_registrar_key(mainnet_block_one, genesis)?]
+    } else {
+        station_registrar_keys(genesis)
+    };
+    if keys.is_empty() {
+        return Err(anyhow!(
+            "this build pins no station registrar key for chain instance {genesis}"
+        ));
+    }
+    if let Some(key) = keys.iter().find(|key| is_governance_key(&governance, key)) {
+        return Err(anyhow!(
+            "station registrar key {key} is on the governance allowlist; a registrar key must \
+             never be a governance key"
+        ));
+    }
+    Ok(json!({
+        "chain_id": chain_id,
+        "network_id": network_id,
+        "registrar_keys": keys,
+        "governance_keys": governance,
+    }))
 }
 
 pub(crate) fn registrar_sign(args: RegistrarSignArgs<'_>) -> Result<Value> {
@@ -670,6 +718,45 @@ mod tests {
             assert!(refused.contains("this key is a governance key"), "{chain}: {refused}");
             assert!(!out.exists(), "{chain}");
         }
+    }
+
+    #[test]
+    fn registrar_keys_refuses_a_registrar_key_on_the_governance_list() {
+        use wrfcoin_shared_protocol::crypto::chain_binding::GENESIS_GOVERNANCE_KEYS_KEY;
+        let _domain = pin();
+        let testnet = |list: Option<&str>| registrar_keys(CHAIN, NETWORK, &genesis(), None, list);
+        let shown = testnet(Some(GOVERNANCE)).unwrap();
+        assert_eq!(shown["registrar_keys"], json!([pk_hex(REGISTRAR), pk_hex(SPARE)]));
+        assert_eq!(shown["governance_keys"], json!([GOVERNANCE]));
+        for (list, expected) in [
+            (pk_hex(REGISTRAR), "is on the governance allowlist"),
+            (format!("{GOVERNANCE},{}", pk_hex(SPARE).to_ascii_uppercase()), "is on the governance allowlist"),
+            (String::new(), "no governance allowlist"),
+            ("42".to_string(), "not a public key"),
+        ] {
+            let refused = testnet(Some(&list)).unwrap_err().to_string();
+            assert!(refused.contains(expected), "{list}: {refused}");
+        }
+        let unpinned = registrar_keys(CHAIN, NETWORK, &unpinned_genesis(), None, Some(GOVERNANCE));
+        assert!(unpinned.unwrap_err().to_string().contains("pins no station registrar key"));
+
+        let d = dir("mainnet-keys");
+        let (block1, hash, registrar_key) = write_mainnet_block_one(&d);
+        let on_111 = |file: Option<&Path>, list: Option<&str>| registrar_keys("111", "mainnet", &hash, file, list);
+        let block: Value = serde_json::from_slice(&fs::read(&block1).unwrap()).unwrap();
+        let governance = block["metadata"][GENESIS_GOVERNANCE_KEYS_KEY].as_str().unwrap();
+        assert_eq!(on_111(Some(&block1), Some(governance)).unwrap()["registrar_keys"], json!([registrar_key]));
+        let both = format!("{governance},{registrar_key}");
+        for (file, list, expected) in [
+            (Some(block1.as_path()), Some(both.as_str()), "is on the governance allowlist"),
+            (Some(block1.as_path()), Some(GOVERNANCE), "does not name the governance key in block one"),
+            (Some(block1.as_path()), None, "on chain 111 pass --allowlist"),
+            (None, Some(GOVERNANCE), "verified block-one file"),
+        ] {
+            let refused = on_111(file, list).unwrap_err().to_string();
+            assert!(refused.contains(expected), "{refused}");
+        }
+        assert!(registrar_keys("111", "testnet", &genesis(), None, Some(GOVERNANCE)).is_err());
     }
 
     #[test]

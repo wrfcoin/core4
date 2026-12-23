@@ -180,6 +180,30 @@ pub enum StationCommands {
         out: PathBuf,
     },
 
+    /// Print the station registrar public keys of one chain, and refuse if one
+    /// of them is also a governance key. Reads no private key. The registrar
+    /// service runs this before it accepts anything.
+    RegistrarKeys {
+        #[clap(long)]
+        chain_id: String,
+
+        #[clap(long, default_value = "testnet")]
+        network_id: String,
+
+        /// The chain's block-1 hash (64 lowercase hex).
+        #[clap(long)]
+        genesis_hash: String,
+
+        /// Public full block-one JSON; required for chain 111.
+        #[clap(long)]
+        mainnet_block_one: Option<PathBuf>,
+
+        /// Governance public keys (hex, comma-separated). Required on chain 111;
+        /// elsewhere it defaults to WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS.
+        #[clap(long)]
+        allowlist: Option<String>,
+    },
+
     /// `station_registrar_key`: check or sign ONE new phone-station
     /// registration as an authorized registrar key. Refuses anything the
     /// chain's registrar rule would not apply. `--check` reads no key and
@@ -882,6 +906,19 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
             }
         },
 
+        StationCommands::RegistrarKeys {
+            chain_id,
+            network_id,
+            genesis_hash,
+            mainnet_block_one,
+            allowlist,
+        } => super::station_registrar::registrar_keys(
+            chain_id,
+            network_id,
+            genesis_hash,
+            mainnet_block_one.as_deref(),
+            allowlist.as_deref(),
+        ),
         StationCommands::RegistrarSign {
             row_file,
             chain_id,
