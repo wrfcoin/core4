@@ -560,7 +560,6 @@ docker-compose exec -T postgres psql -U postgres -d wrfcoin < database-security.
 ### Contact Information
 
 - **Critical Issues**: [Emergency Support](mailto:support@wrfcoin.com)
-- **Community Help**: [Discord #database](https://discord.gg/wrfcoin-database)
 - **Bug Reports**:
   [GitHub Issues](https://github.com/wrfcoin/platform/issues/new?template=database_issue.md)
 

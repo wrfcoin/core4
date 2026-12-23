@@ -110,14 +110,13 @@ started:
 ## Quick Start Guide
 
 1. [Read our Contribution Guidelines](./CONTRIBUTING.md)
-2. [Join our Discord #documentation-help channel](https://discord.gg/wrfcoin-docs)
-3. [Check out good first issues](https://github.com/wrfcoin/wrfcoin/labels/good%20first%20issue)
-4. [Set up your development environment](./DEVELOPMENT.md)
+2. [Check out good first issues](https://github.com/wrfcoin/wrfcoin/labels/good%20first%20issue)
+3. [Set up your development environment](./DEVELOPMENT.md)
 
 ## Your First Contribution
 
 - Start with a "good first issue" to get familiar with our process
-- Don't hesitate to ask questions in Discord or GitHub comments
+- Don't hesitate to ask questions in GitHub comments
 - Our team is here to support you every step of the way
 
 ## Resources
@@ -136,7 +135,6 @@ Ready to make your first contribution? Check out our
 ```yaml
 New Contributor Setup:
   - [ ] GitHub account created and configured
-  - [ ] Discord server joined (#documentation-help)
   - [ ] Contribution guidelines read and understood
   - [ ] Style guide reviewed
   - [ ] Development environment set up (if needed)
@@ -772,7 +770,6 @@ Contributor_Journey:
     requirements:
       - Complete onboarding
       - Make first contribution
-      - Join community Discord
     benefits:
       - Mentorship assignment
       - Access to contributor resources
@@ -904,7 +901,6 @@ class ContributorAlumni {
     **Alumni Benefits:**
     - Quarterly catch-up calls with the core team
     - Early access to major platform updates
-    - Alumni-only Discord channel
     - Opportunity to mentor new contributors
     - Special alumni badge and recognition
     - Potential consulting opportunities

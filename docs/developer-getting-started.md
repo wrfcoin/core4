@@ -1381,7 +1381,6 @@ app.get('/health', async (req, res) => {
 ### Community & Support
 
 - **GitHub Repository**: [github.com/wrfcoin/sdk](https://github.com/wrfcoin/sdk)
-- **Discord Community**: [discord.gg/wrfcoin](https://discord.gg/wrfcoin)
 - **Developer Forum**: [forum.wrfcoin.org](https://forum.wrfcoin.org)
 - **Stack Overflow**: Tag questions with `wrfcoin`
 
@@ -1389,15 +1388,13 @@ app.get('/health', async (req, res) => {
 
 1. **Check the Documentation**: Start with the comprehensive API docs
 2. **Search Existing Issues**: Check GitHub issues for similar problems
-3. **Join Discord**: Get real-time help from the community
-4. **Contact Support**: Email developers@wrfcoin.org for technical issues
+3. **Contact Support**: Email developers@wrfcoin.org for technical issues
 
 ### Stay Updated
 
 - **Developer Newsletter**: Subscribe for SDK updates and new features
 - **Release Notes**: Follow GitHub releases for changelog
 - **Blog**: [blog.wrfcoin.org](https://blog.wrfcoin.org) for technical articles
-- **Twitter**: [@wrfcoin_dev](https://twitter.com/wrfcoin_dev) for announcements
 
 ### Contributing
 

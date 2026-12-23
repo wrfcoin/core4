@@ -924,6 +924,5 @@ const address = CarbonCreditSDK.getAddressFromPrivateKey(privateKey);
 - **Documentation**: https://docs.wrfcoin.org
 - **SDK Repository**: https://github.com/wrfcoin/carbon-credit-sdk
 - **Support**: support@wrfcoin.org
-- **Discord**: https://discord.gg/wrfcoin
 
 For additional examples and advanced usage, see the SDK repository and documentation website.

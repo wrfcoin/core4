@@ -563,6 +563,5 @@ explore the exciting world of climate-focused blockchain applications!
 
 **Need Help?** Join our community:
 
-- 💬 [Discord](https://discord.gg/wrfcoin)
 - 📖 [Documentation](https://docs.wrfcoin.com)
 - 🐛 [GitHub Issues](https://github.com/wrfcoin/core/issues)

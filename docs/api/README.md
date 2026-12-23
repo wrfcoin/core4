@@ -235,7 +235,6 @@ those frameworks can call the JavaScript/TypeScript SDK directly.
 ### Getting Help
 
 - **[GitHub Issues](https://github.com/wrfcoin/api/issues)** - Report bugs or request features
-- **[Developer Discord](https://discord.gg/wrfcoin-dev)** - Community chat and support
 - **[Stack Overflow](https://stackoverflow.com/questions/tagged/wrfcoin)** - Technical Q&A
 - **[Enterprise Support](mailto:api-support@wrfcoin.org)** - Priority enterprise support
 

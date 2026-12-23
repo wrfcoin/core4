@@ -623,7 +623,6 @@ val weather = WRFCoinSDK.getInstance().weatherService.getCurrentWeather(lat, lng
 - **GitHub Issues**:
   [https://github.com/wrfcoin/android-sdk/issues](https://github.com/wrfcoin/android-sdk/issues)
 - **Stack Overflow**: Tag your questions with `wrfcoin-android`
-- **Discord**: [WRFCoin Developer Community](https://discord.gg/wrfcoin)
 - **Email**: android-sdk@wrfcoin.com
 
 ## License

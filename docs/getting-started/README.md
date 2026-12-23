@@ -157,7 +157,6 @@ docker-compose up -d
 
 - **[Documentation Feedback](../feedback/)** - Improve this documentation
 - **[GitHub Issues](https://github.com/wrfcoin/wrfcoin/issues)** - Report bugs or request features
-- **[Developer Discord](https://discord.gg/wrfcoin)** - Join the developer community
 - **[Enterprise Support](mailto:enterprise@wrfcoin.org)** - Contact our enterprise team
 
 ### Contributing
@@ -182,7 +181,6 @@ docker-compose up -d
 
 - **[Release Notes](https://github.com/wrfcoin/wrfcoin/releases)** - Latest platform updates
 - **[Developer Blog](https://blog.wrfcoin.org)** - Technical insights and updates
-- **[Twitter](https://twitter.com/wrfcoin)** - Platform announcements
 
 ---
 

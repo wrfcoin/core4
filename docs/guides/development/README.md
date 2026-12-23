@@ -436,5 +436,5 @@ If you see errors related to field names:
 
 ---
 
-For additional help or to report bugs, please join our [Discord channel](https://discord.gg/wrfcoin)
-or create an issue on our [GitHub repository](https://github.com/wrfcoin/wrfcoin-core).
+For additional help or to report bugs, please
+[open an issue](https://github.com/wrfcoin/testnet-support/issues).

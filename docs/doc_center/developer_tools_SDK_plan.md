@@ -125,10 +125,6 @@ Each SDK should provide:
   - Featured developer projects
   - Open contributor roles
 
-- 💬 **Discord Developer Hub** with role-based channels:
-
-  - \#sdk-python, #sdk-js, #forecasting-ai, #validator-tools
-
 ---
 
 ## 🔹 7. Security, Testing, and Versioning

@@ -190,10 +190,6 @@ extra:
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/wrfcoin/platform
-    - icon: fontawesome/brands/twitter
-      link: https://twitter.com/wrfcoin
-    - icon: fontawesome/brands/discord
-      link: https://discord.gg/wrfcoin
 
 # Navigation structure
 nav:

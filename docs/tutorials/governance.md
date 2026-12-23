@@ -573,9 +573,6 @@ wrfcoin-gov support create-ticket \
   --issue "Cannot submit proposal" \
   --category governance
 
-# Join governance help channel
-wrfcoin-gov help --channel discord
-
 # Access governance documentation
 wrfcoin-gov docs --topic voting
 ```

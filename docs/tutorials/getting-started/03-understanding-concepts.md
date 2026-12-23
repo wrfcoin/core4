@@ -911,7 +911,6 @@ meaningful climate applications on WRFCoin.
 
 **Need Support?**
 
-- 💬 [Discord Community](https://discord.gg/wrfcoin)
 - 📖 [Documentation Hub](https://docs.wrfcoin.com)
 - 🎓 [Developer Academy](https://academy.wrfcoin.com)
 - 🐛 [GitHub Issues](https://github.com/wrfcoin/core/issues)

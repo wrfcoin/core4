@@ -73,26 +73,10 @@ Discover the diverse range of [Projects](https://ecosystem.wrfcoin.org) being bu
 - Cross-chain integrations
 - Educational initiatives
 
-## Community Channels
+## Getting in Touch
 
-Connect with other community members through our various channels:
-
-- Discord: [Join the Wrfcoin Discord](https://discord.gg/wrfcoin)
-- Telegram: [Wrfcoin Official Telegram](https://t.me/wrfcoinofficial)
-- Twitter: [@WrfcoinNetwork](https://twitter.com/WrfcoinNetwork)
-- GitHub: [Wrfcoin Organization](https://github.com/wrfcoin)
-- YouTube: [Wrfcoin Channel](https://youtube.com/c/wrfcoin)
-
-## Regional Communities
-
-Wrfcoin has active communities around the world:
-
-- North America: [Discord Channel](https://discord.gg/wrfcoin-na)
-- Europe: [Discord Channel](https://discord.gg/wrfcoin-eu)
-- Asia: [Discord Channel](https://discord.gg/wrfcoin-asia)
-- Africa: [Discord Channel](https://discord.gg/wrfcoin-africa)
-- South America: [Discord Channel](https://discord.gg/wrfcoin-sa)
-- Oceania: [Discord Channel](https://discord.gg/wrfcoin-oceania)
+- Questions and problems: [testnet support](https://github.com/wrfcoin/testnet-support/issues)
+- Code: [Wrfcoin Organization](https://github.com/wrfcoin)
 
 ## Weather Station Network
 

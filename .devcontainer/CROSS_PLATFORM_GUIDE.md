@@ -529,9 +529,8 @@ docker logs wrfcoin-devcontainer --tail 50 2>/dev/null || echo "Container not ru
 ### Support Channels
 
 1. **GitHub Issues**: Report bugs and feature requests
-2. **Slack/Discord**: Real-time community support
-3. **Documentation**: Check latest docs for updates
-4. **Stack Overflow**: Use tags `wrfcoin`, `devcontainer`, `docker`
+2. **Documentation**: Check latest docs for updates
+3. **Stack Overflow**: Use tags `wrfcoin`, `devcontainer`, `docker`
 
 ### Useful Commands
 

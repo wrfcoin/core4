@@ -214,7 +214,7 @@ graph TD
 
 ### **Join the Community**
 
-- Participate in WRFCoin Discord/Forums
+- Ask questions in the [support issues](https://github.com/wrfcoin/testnet-support/issues)
 - Share your projects and get feedback
 - Contribute to open source examples
 
@@ -246,7 +246,6 @@ After completing your chosen path, consider:
 ## 📞 Need Help?
 
 - **Documentation**: [https://docs.wrfcoin.network](https://docs.wrfcoin.network)
-- **Discord**: [https://discord.gg/wrfcoin](https://discord.gg/wrfcoin)
 - **GitHub**: [https://github.com/wrfcoin](https://github.com/wrfcoin)
 - **Forum**: [https://forum.wrfcoin.network](https://forum.wrfcoin.network)
 

@@ -268,7 +268,6 @@ jobs:
 
 ### Community Resources
 
-- **Discord**: #documentation-help
 - **Office Hours**: Weekly documentation Q&A sessions
 - **Mentorship**: Senior developer guidance on commenting standards
 
@@ -350,7 +349,6 @@ npm run docs:quality:report
 **Need Help?**
 
 - Read the [Style Guide](../STYLE_GUIDE.md) for general documentation standards
-- Join [#documentation-help](https://discord.gg/wrfcoin-docs) on Discord
 - Check the [FAQ](../troubleshooting/faq/development.md) for common questions
 
 **Last Updated**: January 2025  

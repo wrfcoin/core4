@@ -790,6 +790,5 @@ SELECT pg_reload_conf();
 
 ---
 
-For additional help with deployment issues, please join our
-[Discord channel](https://discord.gg/wrfcoin) or create an issue on our
-[GitHub repository](https://github.com/wrfcoin/wrfcoin-core).
+For additional help with deployment issues, please
+[open an issue](https://github.com/wrfcoin/testnet-support/issues).
