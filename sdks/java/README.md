@@ -33,19 +33,17 @@ project:
 
 ```java
 import com.wrfcoin.sdk.ApiClient;
+import com.wrfcoin.sdk.NodeClient;
 import com.wrfcoin.sdk.api.PublicApi;
 import com.wrfcoin.sdk.api.ReaderApi;
-import org.apache.hc.client5.http.impl.classic.HttpClients;
 
-// A node never redirects, so do not take an answer from anywhere else.
-ApiClient client = new ApiClient(HttpClients.custom().disableRedirectHandling().build())
-    .setBasePath("http://localhost:8556");
+// The token comes from the operator of the node; null is enough for PublicApi.
+ApiClient client = NodeClient.create("http://localhost:8556", token);
 
 // No token needed.
 long height = new PublicApi(client).networkInfo().getChainHeight();
 
-// Needs a reader token from the operator of the node.
-client.setBearerToken(token);
+// Needs a reader token.
 String balance = new ReaderApi(client).getAddress(address).getData().getBalance();
 ```
 
@@ -56,6 +54,10 @@ String balance = new ReaderApi(client).getAddress(address).getData().getBalance(
 | `ContributorApi` | contributor |
 | `OperatorApi`    | operator    |
 
+- **Use `NodeClient.create`**, not `new ApiClient()`. It follows no redirect, so an answer always comes
+  from the node you named; a plain `ApiClient` can take another server's page for the node's answer to a
+  transfer. It also refuses to send a token over plain http to another machine (use https or an SSH
+  tunnel) and a user name or password in the address.
 - **Amounts** in answers are text, in base units: `"100000000"` is 1 WRF. Use
   `java.math.BigInteger`, not `double`.
 - **Transfers** must be signed before you send them. This client does not sign. The description of
@@ -79,9 +81,11 @@ to:
   once.
 - `409 REPLAY_REJECTED` does not mean "it arrived". The node only knows that it has seen this sender and
   nonce in the last 10 minutes, perhaps in another transfer. Wait 10 minutes, then read the nonce again.
+- `400 TRANSACTION_REJECTED` is a refusal, except when its message says "replay detected" or "already in
+  mempool": then this node still holds a transfer with that nonce, and it can still be paid.
 - Once the account's nonce has passed the transfer's, do not send it again. Another transfer may have
-  used that nonce, so look at the account's history (`GET /addresses/{address}/transactions`, which this
-  client does not cover) before you pay again.
+  used that nonce, so look at the account's history with `listAddressTransactions` before you pay again. It shows
+  the transfers in the blocks this node keeps, not the nonce each one used.
 - Accepted means "in this node's waiting list", not "in a block". A restarted node forgets that list.
 
 ## Change it
@@ -89,6 +93,6 @@ to:
 - `sdks/generated/java` is written by the generator. Do not edit it. Change the API description or
   `generator.yaml`, then run `./sdks/java/regenerate.sh` (it needs Docker). CI fails if the two
   differ.
-- Everything in `sdks/java` is written by hand: the build file, the settings and the tests.
+- Everything in `sdks/java` is written by hand: `NodeClient`, the build file, the settings and the tests.
 - The tests replay answers captured from the real node code, so a client that loses a field or
   rounds a number fails.
