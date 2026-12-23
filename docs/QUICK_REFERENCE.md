@@ -97,8 +97,8 @@ node main_api_server.js
 cd blockchain-core
 cargo run start --api --mine
 
-# 4. Database changes
-npm run db:push
+# 4. Database changes (in wrfcoin/backend)
+npm run db:migrate
 ```
 
 ## Common Tasks
@@ -144,11 +144,8 @@ netstat -tulpn | grep LISTEN
 ### Database Issues
 
 ```bash
-# Reset database
-npm run db:reset
-
-# Check database status
-node scripts/wrf-db-tool.js status
+# Apply the schema, in a checkout of wrfcoin/backend
+npm run db:migrate
 ```
 
 ### Performance Issues

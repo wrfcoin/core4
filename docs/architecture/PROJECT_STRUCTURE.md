@@ -250,7 +250,7 @@ All services run concurrently through Replit workflows with the following port a
 5. **Database Management**
 
    - Schema definitions in `backend/shared/schema*.ts`
-   - Migrations via Drizzle: `npm run db:push`
+   - Migrations via Drizzle, in wrfcoin/backend: `npm run db:migrate`
    - Never manually write SQL migrations
 
 6. **Testing & Quality Assurance**

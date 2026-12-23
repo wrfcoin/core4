@@ -48,8 +48,8 @@ npm install
 # Create a .env file with your PostgreSQL connection details
 echo "DATABASE_URL=postgres://username:password@localhost:5432/wrfcoin" > .env
 
-# Push the database schema
-npm run db:push
+# Create the database schema, in a checkout of wrfcoin/backend
+npm run db:migrate
 ```
 
 4. **Start the development environment:**
@@ -402,7 +402,7 @@ If you encounter database connection errors:
 
 1. Verify your PostgreSQL service is running
 2. Check your `.env` file for correct credentials
-3. Ensure your database schema is up to date with `npm run db:push`
+3. Ensure your database schema is up to date: run `npm run db:migrate` in wrfcoin/backend
 
 #### WebSocket Connection Problems
 

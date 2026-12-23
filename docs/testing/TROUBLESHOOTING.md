@@ -298,8 +298,6 @@ module.exports = {
 2. **Run coverage explicitly:**
 
 ```bash
-npm run test:coverage
-# Or
 npx jest --coverage
 ```
 

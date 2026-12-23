@@ -273,8 +273,7 @@ CMD ["npm", "run", "dev"]
     "dev:frontend": "docker-compose up frontend",
     "dev:blockchain": "docker-compose up postgres redis blockchain-core",
     "test:integration": "docker-compose -f docker-compose.test.yml up --abort-on-container-exit",
-    "migrate": "docker-compose exec backend npm run db:migrate",
-    "seed": "docker-compose exec backend npm run db:seed"
+    "migrate": "docker-compose exec backend npm run db:migrate"
   }
 }
 ```

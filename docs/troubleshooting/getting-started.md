@@ -158,8 +158,8 @@ Cannot connect to PostgreSQL server
 
    # Restart fresh
    docker-compose up -d
+   # Then, in a checkout of wrfcoin/backend
    npm run db:migrate
-   npm run db:seed
    ```
 
 **Verification:**

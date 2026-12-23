@@ -95,14 +95,10 @@ Timeout during migration
    psql $DATABASE_URL -c "SELECT * FROM drizzle.__drizzle_migrations ORDER BY id;"
    ```
 
-2. **Reset Migration State**:
+2. **Run the Migrations Again**:
 
    ```bash
-   # Rollback last migration
-   npm run db:migration:down
-
-   # Reset all migrations (CAUTION)
-   npm run db:reset
+   # In a checkout of wrfcoin/backend
    npm run db:migrate
    ```
 
@@ -123,8 +119,8 @@ Timeout during migration
 **Verification:**
 
 ```bash
+# In a checkout of wrfcoin/backend
 npm run db:migrate
-npm run db:seed
 ```
 
 ### Issue: Database Performance Problems

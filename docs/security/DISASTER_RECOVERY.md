@@ -196,7 +196,7 @@ git pull origin main
 docker-compose -f docker-compose.yml \
                -f docker-compose.production.yml up -d
 
-# Step 3: Run database migrations
+# Step 3: Run database migrations, in the wrfcoin/backend checkout
 npm run db:migrate
 
 # Step 4: Verify service health
