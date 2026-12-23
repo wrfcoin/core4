@@ -49,6 +49,8 @@ export function exactInteger(text: unknown): bigint | null {
   return value <= U64_MAX ? value : null;
 }
 
+export const isHeight = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+
 /** Throws unless `amount` can be sent: 1 to 2^64-1 base units. */
 export function assertAmount(amount: bigint): void {
   if (amount <= 0n) throw new RangeError('amount must be positive');
@@ -66,6 +68,9 @@ export function transferBody(signed: SignedTransfer): string {
     return `,"${name}":${value}`;
   };
   if (exactInteger(signed.nonce) === null) throw new TypeError('nonce must be a whole number, as text');
+  if (signed.quoted_at_height !== undefined && !isHeight(signed.quoted_at_height)) {
+    throw new TypeError('quoted_at_height must be a block height');
+  }
   const text = JSON.stringify({
     from: signed.from,
     to: signed.to,

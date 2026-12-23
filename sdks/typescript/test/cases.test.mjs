@@ -71,6 +71,7 @@ test('addresses: https or this computer with a token, never a login in the addre
 
 test('a node on this computer is not asked through a proxy', () => {
   const saved = { ...process.env };
+  const flags = [...process.execArgv];
   try {
     Object.assign(process.env, { NODE_USE_ENV_PROXY: '1', HTTP_PROXY: 'http://proxy.example:3128', NO_PROXY: '' });
     assert.throws(() => new WrfcoinNode({ network }), /proxy/);
@@ -80,8 +81,14 @@ test('a node on this computer is not asked through a proxy', () => {
     delete process.env.NODE_USE_ENV_PROXY;
     process.env.NO_PROXY = '';
     new WrfcoinNode({ network });
+    process.env.NODE_OPTIONS = '--use-env-proxy';
+    assert.throws(() => new WrfcoinNode({ network }), /proxy/);
+    delete process.env.NODE_OPTIONS;
+    process.execArgv.push('--use-env-proxy');
+    assert.throws(() => new WrfcoinNode({ network }), /proxy/);
   } finally {
-    for (const key of ['NODE_USE_ENV_PROXY', 'HTTP_PROXY', 'NO_PROXY']) {
+    process.execArgv.splice(0, Infinity, ...flags);
+    for (const key of ['NODE_USE_ENV_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'NODE_OPTIONS']) {
       if (saved[key] === undefined) delete process.env[key];
       else process.env[key] = saved[key];
     }
@@ -134,6 +141,45 @@ test("only the node's own refusal is a refusal; everything else is uncertain and
         assert.equal(mock.requests.length, 1, label);
       });
     }
+  }
+});
+
+test('settle: "replaced" only when the history accounts for every used number', async () => {
+  const { nonce, amount, cases: settles } = cases.settle;
+  const address = { sender: from, recipient: to, other: '0x' + 'e'.repeat(40) };
+  for (const { name, quoted_at_height, account_nonce, histories, expect } of settles) {
+    let reads = 0;
+    const account = structuredClone(captured('account').body);
+    account.data.nonce = account_nonce;
+    const override = ({ url }) => {
+      if (url === `/addresses/${from}`) return { status: 200, body: account };
+      if (!url.startsWith(`/addresses/${from}/transactions`)) return undefined;
+      const rows = histories[Math.min(reads++, histories.length - 1)].map((row) => ({
+        tx_id: row.id, tx_type: row.type, block_height: row.block_height, from: address[row.from] ?? null,
+        to: address[row.to] ?? null, amount_base_units: row.amount,
+      }));
+      return { status: 200, body: { ok: true, data: { address: from, transactions: rows, window_start_height: 1 } } };
+    };
+    await answering(override, async (node, mock) => {
+      const transfer = { network, from, to, amount: BigInt(amount), nonce: BigInt(nonce) };
+      const signed = signTransfer(transfer, sender, 0n, quoted_at_height ?? undefined);
+      assert.equal((await node.settle(signed, { timeoutMs: 60, pollMs: 10 })).state, expect, name);
+      assert.ok(mock.requests.every((request) => request.method === 'GET'), name);
+    });
+  }
+});
+
+test('a height that is no height is refused, from the node and in a saved transfer', async () => {
+  for (const height of cases.settle.refused_heights) {
+    const info = { ...captured('network info').body, chain_height: height };
+    const override = ({ url }) => (url === '/network/info' ? { status: 200, body: info } : undefined);
+    await answering(override, (node) =>
+      assert.rejects(node.quote(from, to, 1n), (e) => e.code === 'BAD_RESPONSE', JSON.stringify(height)));
+    await answering(undefined, async (node, mock) => {
+      const saved = { ...sign(), quoted_at_height: height };
+      await assert.rejects(node.settle(saved, { timeoutMs: 0 }), TypeError, JSON.stringify(height));
+      assert.equal(mock.requests.length, 0);
+    });
   }
 });
 

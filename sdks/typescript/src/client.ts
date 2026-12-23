@@ -28,6 +28,7 @@ import {
   assertAddress,
   assertAmount,
   exactInteger,
+  isHeight,
   signTransfer,
   transferBody,
   type SignedTransfer,
@@ -74,7 +75,7 @@ export interface AddressTransactions {
 export type Settlement =
   /** Paid: a transfer with this sender, recipient and amount is in a block made after the quote. */
   | { readonly state: 'included'; readonly txId: string; readonly blockHeight: number }
-  /** Not paid, and it never can be: another transfer from this account used its number. */
+  /** Not paid, and it never can be: every number used since the quote is shown to belong to another transfer. */
   | { readonly state: 'replaced' }
   /** Its number is used, but this node cannot show by which transfer. Look at the account before paying again. */
   | { readonly state: 'unclear'; readonly candidates: readonly AddressTransaction[] };
@@ -188,8 +189,12 @@ export class WrfcoinNode {
     assertAddress(from, 'from');
     assertAddress(to, 'to');
     assertAmount(amount);
-    const info = await this.#checkedInfo();
+    const before = await this.#checkedInfo();
     const state = await this.account(from);
+    // The height again, after the nonce: then every transfer above it used this nonce or a later one, and
+    // `settle` can count them.
+    const info = await this.#checkedInfo();
+    const quotedAtHeight = Math.max(before.chain_height, info.chain_height);
     const nonce = nodeInteger(state.nonce, 'nonce');
     const spendable = nodeInteger(state.spendable_balance, 'spendable_balance');
     const fee = nodeInteger(info.transfer_fee?.base_units, 'transfer_fee');
@@ -198,7 +203,7 @@ export class WrfcoinNode {
     if (amount + fee > spendable) {
       throw new RangeError(`Not enough spendable balance: ${spendable}, needed ${amount + fee}`);
     }
-    return Object.freeze({ network: this.network, from, to, amount, nonce, fee, quotedAtHeight: info.chain_height });
+    return Object.freeze({ network: this.network, from, to, amount, nonce, fee, quotedAtHeight });
   }
 
   /** Sign a quote on this machine. */
@@ -253,7 +258,9 @@ export class WrfcoinNode {
    *
    * While the account's nonce has not passed the transfer's, the transfer is in no block, and posting the same
    * one again cannot pay twice: the chain takes each nonce once. Once the nonce has passed, it is never posted
-   * again; the account's history shows whether this transfer or another used the number.
+   * again; the account's history shows whether this transfer or another used the number. While the history does
+   * not account for every used number (it may be a block behind), it is read again, and at the end the answer is
+   * `unclear`.
    *
    * Single failed reads do not stop it. After `timeoutMs` it throws `NotSettledYetError`, which is not proof of
    * failure: call it again later with the same signed transfer.
@@ -268,17 +275,21 @@ export class WrfcoinNode {
     let postAgainAt = 0;
     let refusal: unknown;
     let failure: unknown;
+    let used = 0n; // the highest account nonce seen; a later, older answer does not undo it
+    let unclear: Settlement | undefined;
     for (;;) {
       failure = undefined;
       try {
         await this.#checkedInfo();
         const current = nodeInteger((await this.account(signed.from)).nonce, 'nonce');
-        if (current > nonce) {
-          const result = await this.#whoUsedTheNonce(signed);
+        if (current > used) used = current;
+        if (used > nonce) {
           if (this.#posted.get(signed.from)?.nonce === signed.nonce) this.#posted.delete(signed.from);
-          return result;
-        }
-        if (Date.now() >= postAgainAt) {
+          const result = await this.#whoUsedTheNonce(signed, used);
+          // More reads can complete the history, but not supply a missing height.
+          if (result.state !== 'unclear' || result.candidates.length > 0) return result;
+          unclear = result;
+        } else if (Date.now() >= postAgainAt) {
           postAgainAt = Date.now() + REPLAY_WINDOW_MS + 30_000;
           try {
             await this.submit(signed);
@@ -296,8 +307,9 @@ export class WrfcoinNode {
       const stop = [failure, refusal].find(isTokenRefused);
       if (stop) throw stop;
       if (Date.now() + pollMs > deadline) {
+        if (unclear) return unclear;
         throw new NotSettledYetError(
-          `The transfer is not in a block after ${timeoutMs} ms. It can still be paid; settle it again later.`,
+          `No final answer after ${timeoutMs} ms. The transfer can still be paid; settle it again later.`,
           signed,
           { cause: failure ?? refusal },
         );
@@ -333,30 +345,33 @@ export class WrfcoinNode {
     }
   }
 
-  /** The account's nonce has passed the transfer's. Was it this transfer? The history rows carry no nonce. */
-  async #whoUsedTheNonce(signed: SignedTransfer): Promise<Settlement> {
+  /**
+   * The account's nonce, now `used`, has passed the transfer's. Was it this transfer? The history rows carry no
+   * nonce, and may come from a moment before `used` was read. So a missing payment proves nothing by itself:
+   * the rows must account for every number used since the quote. Other actions that use a number (a governance
+   * vote, for example) are not counted, which leaves the answer `unclear`.
+   */
+  async #whoUsedTheNonce(signed: SignedTransfer, used: bigint): Promise<Settlement> {
     const after = signed.quoted_at_height;
-    const candidates: AddressTransaction[] = [];
-    let start: number | null = null;
+    const sent = new Map<string, AddressTransaction>(); // by id: a new block between two pages repeats a row
     for (let offset = 0; ; offset += HISTORY_PAGE) {
       const page = await this.addressTransactions(signed.from, { offset, limit: HISTORY_PAGE });
       if (!Array.isArray(page.transactions)) {
         throw new NodeApiError(200, 'BAD_RESPONSE', 'the node answered without transactions');
       }
-      start = page.window_start_height ?? null;
       const rows = page.transactions.filter((row) => after === undefined || row.block_height > after);
-      candidates.push(
-        ...rows.filter(
-          (row) => row.from === signed.from && row.to === signed.to && row.amount_base_units === signed.amount,
-        ),
-      );
+      for (const row of rows) if (row.from === signed.from) sent.set(row.tx_id, row);
       if (rows.length < HISTORY_PAGE) break;
     }
+    const candidates = [...sent.values()].filter(
+      (row) => row.to === signed.to && row.amount_base_units === signed.amount,
+    );
     const first = candidates.at(-1);
     // Without the height an older, equal payment cannot be told apart from this one.
     if (after !== undefined && first) return { state: 'included', txId: first.tx_id, blockHeight: first.block_height };
-    // "Not there" is only an answer if the node still has every block since the quote.
-    if (!first && start !== null && start <= (after ?? 0) + 1) return { state: 'replaced' };
+    // Without the height, count from the account's first number. More rows than numbers is no proof either.
+    const numbers = after === undefined ? used : used - BigInt(signed.nonce);
+    if (!first && BigInt(sent.size) === numbers) return { state: 'replaced' };
     return { state: 'unclear', candidates };
   }
 
@@ -366,6 +381,7 @@ export class WrfcoinNode {
   async #checkedInfo(): Promise<NetworkInfo> {
     const info = await this.networkInfo();
     this.#assertNetwork(info);
+    if (!isHeight(info.chain_height)) throw new NodeApiError(200, 'BAD_RESPONSE', 'the node sent no usable chain_height');
     if (info.sync_status === 'syncing') {
       throw new NodeSyncingError(
         `The node is still catching up (height ${info.chain_height}); its balances are old. Try again when it is synced.`,
@@ -445,12 +461,15 @@ function isTokenRefused(error: unknown): boolean {
 }
 
 /**
- * Node can be told to send `fetch` through the proxy named in the environment (`NODE_USE_ENV_PROXY`). For a node
- * on this computer that would hand the token to the proxy.
+ * Node can be told to send `fetch` through the proxy named in the environment (`NODE_USE_ENV_PROXY` or
+ * `--use-env-proxy`). For a node on this computer that would hand the token to the proxy.
  */
 function assertNoProxy(host: string): void {
-  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
-  if (env?.NODE_USE_ENV_PROXY !== '1' || !(env.http_proxy || env.HTTP_PROXY)) return;
+  const { env, execArgv = [] } =
+    (globalThis as { process?: { env?: Record<string, string | undefined>; execArgv?: string[] } }).process ?? {};
+  if (!env || !(env.http_proxy || env.HTTP_PROXY)) return;
+  const flags = [...execArgv, ...(env.NODE_OPTIONS ?? '').split(/\s+/)];
+  if (env.NODE_USE_ENV_PROXY !== '1' && !flags.includes('--use-env-proxy')) return;
   const direct = (env.no_proxy ?? env.NO_PROXY ?? '').split(/[\s,]+/);
   if (direct.includes('*') || direct.includes(host) || direct.includes(host.replace(/^\[|\]$/g, ''))) return;
   throw new Error(`Requests to ${host} would go through your proxy; add it to NO_PROXY`);

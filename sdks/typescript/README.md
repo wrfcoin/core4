@@ -21,8 +21,8 @@ then need no token. For the rest, set tokens on your node and pass one here:
 
 A token opens your node, not your money: a transfer moves only with the sender's signature. The kit sends it
 over plain http only to this computer; for another machine use https or an SSH tunnel. Keep user names and
-passwords out of `baseUrl`; the kit refuses them. If you run Node with `NODE_USE_ENV_PROXY=1`, put your node's
-host in `NO_PROXY`: otherwise your proxy would see the token, so the kit refuses to start.
+passwords out of `baseUrl`; the kit refuses them. If you run Node with `NODE_USE_ENV_PROXY=1` or `--use-env-proxy`,
+put your node's host in `NO_PROXY`: otherwise your proxy would see the token, so the kit refuses to start.
 
 ## Read
 
@@ -73,8 +73,8 @@ const result = await node.settle(signed);
 | `settle` says | Meaning |
 |---|---|
 | `included` | Paid. A transfer with this sender, recipient and amount is in a block made after the quote. |
-| `replaced` | Not paid, and it never will be: another transfer from this account used its number. |
-| `unclear` | Its number is used, but this node cannot show by which transfer. Look at the account before you pay again. |
+| `replaced` | Not paid, and it never will be: the account's history shows other transfers for every number used since the quote. |
+| `unclear` | Its number is used, but the node's history does not show by what: it is behind or shortened, or another kind of action used it. Look at the account before you pay again. |
 | throws `NotSettledYetError` | Not in a block yet. It can still be paid: call `settle` with the same `signed` again. |
 
 - **Never sign a new transfer because an answer was lost.** Both could be paid. Call `settle` with the one you
@@ -84,6 +84,8 @@ const result = await node.settle(signed);
   the last 10 minutes, perhaps in another transfer. `submit` reports it as uncertain.
 - Accepted does not mean "will be paid" either: after 10 minutes the node also accepts a transfer whose number
   is used, and never puts it in a block. `settle` checks the number first.
+- Point `baseUrl` at one node, not at a balancer. `settle` compares answers that must come from the same chain
+  state; when they do not fit together it keeps reading until its time is up, then says `unclear`.
 - `submit` succeeding means "in this node's waiting list". A restarted node forgets that list. Only `settle` or
   `waitForInclusion` means "in a block".
 - One transfer at a time: `quote` refuses a second one from the same account until this client's last one is in
@@ -91,8 +93,8 @@ const result = await node.settle(signed);
 - `quote` refuses a node on another chain or genesis, so a testnet program cannot sign for another network, and
   a node that is still catching up, because its balances are old.
 - The phrase opens the same account as the WRFCoin web and phone wallets. It is never sent anywhere.
-- To sign on an offline machine, use `signTransfer` with the nonce, fee and chain height you read elsewhere.
-  Without the height, `settle` can only answer `replaced` or `unclear`.
+- To sign on an offline machine, use `signTransfer` with the nonce, fee and chain height you read elsewhere:
+  the nonce first, then the height. Without the height, `settle` can only answer `replaced` or `unclear`.
 - Accounts protected by a security key, or upgraded to a post-quantum key, cannot send with this kit yet; the
   node answers `SECURITY_KEY_REQUIRED` or `TAGGED_KEY_REQUIRED`. Passkey accounts have no recovery phrase and
   cannot be opened here.
