@@ -396,7 +396,7 @@ async fn node_sdk_contract_matches_the_committed_fixture() {
         errors
     }
     let committed: serde_json::Value =
-        std::fs::read_to_string(FIXTURE).map(|text| serde_json::from_str(&text).unwrap()).unwrap_or_default();
+        std::fs::read_to_string(FIXTURE).map(|text| serde_json::from_str(&text).unwrap()).unwrap_or_default(); // key-file-exempt: committed sample API responses, no key material
     let empty = Vec::new();
     let want = committed["responses"].as_array().unwrap_or(&empty);
     // determinism-ok: test-only regeneration switch, never a consensus input.
