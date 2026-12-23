@@ -70,7 +70,7 @@ type Query = Record<string, string | number | undefined>;
 const REPLAY_WINDOW_MS = 10 * 60_000;
 /** After a refusal (a rate limit, say) the node has forgotten the transfer; it may be posted again soon. */
 const REFUSED_PAUSE_MS = 60_000;
-/** The waiting list's words for a transfer it already holds; the node gives them no code of their own. */
+/** A node that has no code of its own for a transfer it already holds says it in these words, with a 400. */
 const ALREADY_HELD = /replay detected|already in mempool/i;
 const HISTORY_PAGE = 100;
 
@@ -225,7 +225,8 @@ export class WrfcoinNode {
       return data as unknown as TransferAccepted;
     }
     const error = apiError(response, answer);
-    if (error.code === 'REPLAY_REJECTED' || (error.code === 'TRANSACTION_REJECTED' && ALREADY_HELD.test(error.message))) {
+    // Every 409 is about a transfer the node knows: this one or another with its number.
+    if (error.status === 409 || (error.code === 'TRANSACTION_REJECTED' && ALREADY_HELD.test(error.message))) {
       throw uncertain('The node has already seen a transfer with this sender and nonce: this one or another.', error);
     }
     // Only the node's own words are a refusal. A proxy's 4xx, or a 500, says nothing about the transfer.

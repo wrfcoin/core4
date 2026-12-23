@@ -37,6 +37,8 @@
       { "status": 503, "body": { "ok": false, "data": null, "error": { "code": "FEATURE_NOT_ACTIVE", "message": "m" } } }
     ],
     "uncertain": [
+      {"status": 409, "body": {"ok": false, "data": null, "error": {"code": "TRANSACTION_ALREADY_PENDING", "message": "m"}}},
+      {"status": 409, "body": {"ok": false, "data": null, "error": {"code": "A_CODE_THIS_KIT_DOES_NOT_KNOW", "message": "m"}}},
       { "status": 409, "body": { "ok": false, "data": null, "error": { "code": "REPLAY_REJECTED", "message": "m" } } },
       { "status": 400, "body": { "ok": false, "data": null, "error": { "code": "TRANSACTION_REJECTED", "message": "Failed to add transaction: Launch protocol replay detected" } } },
       { "status": 400, "body": { "ok": false, "data": null, "error": { "code": "TRANSACTION_REJECTED", "message": "Failed to add transaction: Transaction already in mempool" } } },

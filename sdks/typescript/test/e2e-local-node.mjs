@@ -224,7 +224,7 @@ try {
     await sleep(615_000);
     await assert.rejects(node.submit(lost), (e) => {
       console.log('the same transfer again after 10 minutes, first copy still waiting:', e.cause?.message);
-      return e instanceof SubmitUncertainError && e.cause.status === 400;
+      return e instanceof SubmitUncertainError && [400, 409].includes(e.cause.status);
     });
     assert.equal((await settles(lost, 7n)).state, 'included');
     console.log('sent again after 10 minutes: settled as included, paid once');
