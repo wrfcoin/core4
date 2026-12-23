@@ -244,8 +244,13 @@
             {
               "attestation": null,
               "commit_id": "06dcecb4ce3444f96686fd769a33636e5b0ac4a20b2e6c1d00c83c6337cd95c9",
+              "display_values": {
+                "dewpoint_c": null,
+                "humidity_percent": null
+              },
               "height": 2,
               "observed_at": 1762646400,
+              "phone_filler": false,
               "provenance_class": null,
               "station_id": "PWS-EXAMPLE-AMBIENT-01",
               "values": {
@@ -622,6 +627,27 @@
     },
     {
       "body": {
+        "data": null,
+        "error": {
+          "code": "REPLAY_REJECTED",
+          "message": "Replay rejected: nonce has already been observed for this signer."
+        },
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3cb50bd3a4bd8",
+          "timestamp": "2026-12-23T05:37:03Z"
+        },
+        "ok": false
+      },
+      "method": "POST",
+      "name": "transfer seen before",
+      "operation_id": "submitTransaction",
+      "role": "contributor",
+      "status": 409,
+      "uri": "/transactions/submit"
+    },
+    {
+      "body": {
         "data": {
           "status": "pending",
           "tx_id": "d8cb1e7d4dc9d97b7f30da4d90d87423f39fb74871ca7017fb2435d8fc2e6fbe",
@@ -667,6 +693,438 @@
       "role": "reader",
       "status": 200,
       "uri": "/transactions/d8cb1e7d4dc9d97b7f30da4d90d87423f39fb74871ca7017fb2435d8fc2e6fbe/status"
+    },
+    {
+      "body": {
+        "status": "ok"
+      },
+      "method": "GET",
+      "name": "health",
+      "operation_id": "health",
+      "role": "public",
+      "status": 200,
+      "uri": "/health"
+    },
+    {
+      "body": {
+        "service": "wrfcoin-native-launch-api",
+        "status": "ok",
+        "uptime_seconds": 0,
+        "version": "0.12.0"
+      },
+      "method": "GET",
+      "name": "health for the operator",
+      "operation_id": "health",
+      "role": "public+operator",
+      "status": 200,
+      "uri": "/health"
+    },
+    {
+      "body": {
+        "network": "testnet",
+        "service": "wrfcoin-native-chain",
+        "version": "0.12.0"
+      },
+      "method": "GET",
+      "name": "version",
+      "operation_id": "version",
+      "role": "operator",
+      "status": 200,
+      "uri": "/version"
+    },
+    {
+      "body": {
+        "status": "ready"
+      },
+      "method": "GET",
+      "name": "readiness",
+      "operation_id": "readiness",
+      "role": "public",
+      "status": 200,
+      "uri": "/readyz"
+    },
+    {
+      "body": {
+        "checks": {
+          "block_production": {
+            "block_age_seconds": 0,
+            "height": 3,
+            "status": "ok"
+          },
+          "next_block_producer_authority": {
+            "authorized_set": [],
+            "message": "next-block producer authority was not checked",
+            "next_height": 0,
+            "node_key": null,
+            "readiness_gate": false,
+            "status": "not_checked"
+          },
+          "p2p_startup": {
+            "detail": null,
+            "identity": "none",
+            "profile": "disabled",
+            "proof_class": "RUNTIME",
+            "readiness_gate": false,
+            "required": false,
+            "status": "disabled"
+          },
+          "state_divergence": {
+            "readiness_gate": true,
+            "status": "ok"
+          },
+          "storage": {
+            "height": 3,
+            "status": "ok"
+          },
+          "wan_failover": {
+            "metered": false,
+            "readiness_gate": false,
+            "status": "ok",
+            "wan_state": "PrimaryOnline"
+          }
+        },
+        "status": "ready",
+        "uptime_seconds": 0
+      },
+      "method": "GET",
+      "name": "readiness for the operator",
+      "operation_id": "readiness",
+      "role": "public+operator",
+      "status": 200,
+      "uri": "/readyz"
+    },
+    {
+      "body": {
+        "status": "not_ready"
+      },
+      "method": "GET",
+      "name": "not ready",
+      "operation_id": "readiness",
+      "role": "public",
+      "status": 503,
+      "uri": "/readyz"
+    },
+    {
+      "body": {
+        "checks": {
+          "block_production": {
+            "block_age_seconds": 0,
+            "height": 3,
+            "status": "ok"
+          },
+          "next_block_producer_authority": {
+            "authorized_set": [],
+            "message": "next-block producer authority was not checked",
+            "next_height": 0,
+            "node_key": null,
+            "readiness_gate": false,
+            "status": "not_checked"
+          },
+          "p2p_startup": {
+            "detail": null,
+            "identity": "none",
+            "profile": "disabled",
+            "proof_class": "RUNTIME",
+            "readiness_gate": false,
+            "required": false,
+            "status": "disabled"
+          },
+          "state_divergence": {
+            "readiness_gate": true,
+            "status": "diverged"
+          },
+          "storage": {
+            "height": 3,
+            "status": "ok"
+          },
+          "wan_failover": {
+            "metered": false,
+            "readiness_gate": false,
+            "status": "ok",
+            "wan_state": "PrimaryOnline"
+          }
+        },
+        "status": "not_ready",
+        "uptime_seconds": 0
+      },
+      "method": "GET",
+      "name": "not ready for the operator",
+      "operation_id": "readiness",
+      "role": "public+operator",
+      "status": 503,
+      "uri": "/readyz"
+    },
+    {
+      "body": {
+        "data": null,
+        "error": {
+          "code": "TRANSACTION_REJECTED",
+          "message": "Failed to add transaction: commit sender authorization failed"
+        },
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3cb50bd417444",
+          "timestamp": "2026-12-23T05:37:03Z"
+        },
+        "ok": false
+      },
+      "method": "POST",
+      "name": "commit refused",
+      "operation_id": "submitContributionCommit",
+      "role": "contributor",
+      "status": 400,
+      "uri": "/transactions/contribution/commit"
+    },
+    {
+      "body": {
+        "id": "d1b89847c38d3abecfa32a390762643ca8da89aefaebb9d88405c45df64a1a85",
+        "local_acceptance": "accepted",
+        "propagation": "disabled",
+        "tx_type": "ContributionCommit"
+      },
+      "method": "POST",
+      "name": "commit",
+      "operation_id": "submitContributionCommit",
+      "role": "contributor",
+      "status": 201,
+      "uri": "/transactions/contribution/commit"
+    },
+    {
+      "body": {
+        "data": null,
+        "error": {
+          "code": "UNPROCESSABLE_ENTITY",
+          "message": "Reveal payload does not match commit_hash"
+        },
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3cb50bd43388f",
+          "timestamp": "2026-12-23T05:37:03Z"
+        },
+        "ok": false
+      },
+      "method": "POST",
+      "name": "reveal refused",
+      "operation_id": "submitContributionReveal",
+      "role": "contributor",
+      "status": 422,
+      "uri": "/transactions/contribution/reveal"
+    },
+    {
+      "body": {
+        "id": "60151b88d14fdd3d73d39b897c5ee13188f42bf7a3e159b4f50d3809d9f0d7a4",
+        "local_acceptance": "accepted",
+        "propagation": "disabled",
+        "tx_type": "ContributionReveal"
+      },
+      "method": "POST",
+      "name": "reveal",
+      "operation_id": "submitContributionReveal",
+      "role": "contributor",
+      "status": 201,
+      "uri": "/transactions/contribution/reveal"
+    },
+    {
+      "body": {
+        "data": null,
+        "error": {
+          "code": "UNPROCESSABLE_ENTITY",
+          "message": "transactions must not be empty"
+        },
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3cb50bd46090d",
+          "timestamp": "2026-12-23T05:37:03Z"
+        },
+        "ok": false
+      },
+      "method": "POST",
+      "name": "registrations refused",
+      "operation_id": "submitStationRegistrations",
+      "role": "operator",
+      "status": 422,
+      "uri": "/transactions/station/registrations"
+    },
+    {
+      "body": {
+        "accepted": 1,
+        "stations": [
+          {
+            "owner_address": "wrfc2d2a86c4e59dff1707fb5eb50aa1d96c4091218",
+            "provenance_class": "real",
+            "station_id": "PWS-EXAMPLE-AMBIENT-02"
+          }
+        ],
+        "transaction_ids": [
+          "cdd6182e1c4c22bcf5f071e9611c1408806950ee7339f9e03479e0a9a5beb068"
+        ]
+      },
+      "method": "POST",
+      "name": "registrations",
+      "operation_id": "submitStationRegistrations",
+      "role": "operator",
+      "status": 201,
+      "uri": "/transactions/station/registrations"
+    },
+    {
+      "body": {
+        "activity_window": {
+          "blocks_scanned": 3,
+          "from_height": 1,
+          "requested": 256,
+          "to_height": 3
+        },
+        "authorizes_height": 4,
+        "producer_set_hash": null,
+        "producers": [],
+        "set_effective_height": null,
+        "set_epoch": null,
+        "tip_height": 3
+      },
+      "method": "GET",
+      "name": "producers without history",
+      "operation_id": "listNetworkProducers",
+      "role": "reader",
+      "status": 200,
+      "uri": "/network/producers"
+    },
+    {
+      "body": {
+        "activity_window": {
+          "blocks_scanned": 4,
+          "from_height": 1,
+          "requested": 256,
+          "to_height": 4
+        },
+        "authorizes_height": 5,
+        "producer_set_hash": "8d84b150877476a9095512d09f6f80ff8212563a7c840b0e4958f65ddf382e85",
+        "producers": [
+          {
+            "blocks_in_window": 1,
+            "last_produced_height": 4,
+            "payout_address": "0x08bca893f3919d536b0296c109b62d867c7e7a46",
+            "producer_id": "alpha",
+            "public_key": "fa4834147f6e690c3693eff61336046403cd8ae2a14f31b3c407358569239565"
+          },
+          {
+            "blocks_in_window": 0,
+            "last_produced_height": null,
+            "payout_address": "0x52e3346c88476bcd62a9efa9c1e4b2f1abf9bdaa",
+            "producer_id": "bravo",
+            "public_key": "197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61"
+          }
+        ],
+        "set_effective_height": 0,
+        "set_epoch": 0,
+        "tip_height": 4
+      },
+      "method": "GET",
+      "name": "producers",
+      "operation_id": "listNetworkProducers",
+      "role": "reader",
+      "status": 200,
+      "uri": "/network/producers"
+    },
+    {
+      "body": {
+        "activation_height": "3",
+        "bonds": [
+          {
+            "deployment_id": "0101010101010101010101010101010101010101010101010101010101010101",
+            "escrow_balance_base_units": "25000000000",
+            "exit_effective_height": null,
+            "jailed": false,
+            "last_change_epoch": "0",
+            "owner_account": "0x86bdb3203daa54a1445c4e810745bce16cfab6cd",
+            "payout_account": "0x86bdb3203daa54a1445c4e810745bce16cfab6cd",
+            "principal_base_units": "25000000000",
+            "registered_epoch": "0",
+            "service_alias": "node-1",
+            "status": "REGISTERED",
+            "update_pending": false
+          },
+          {
+            "deployment_id": "0202020202020202020202020202020202020202020202020202020202020202",
+            "escrow_balance_base_units": "25000000000",
+            "exit_effective_height": "1028",
+            "jailed": false,
+            "last_change_epoch": "0",
+            "owner_account": "0xf0edf7bee5579054a39ef03ba222ca88a7156ce3",
+            "payout_account": "0xf0edf7bee5579054a39ef03ba222ca88a7156ce3",
+            "principal_base_units": "25000000000",
+            "registered_epoch": "0",
+            "service_alias": "node-2",
+            "status": "EXITING",
+            "update_pending": false
+          }
+        ],
+        "epoch": "1",
+        "height": "1027",
+        "limit": 50,
+        "next_after": null,
+        "returned": 2,
+        "total": 2
+      },
+      "method": "GET",
+      "name": "node bonds",
+      "operation_id": "listNodeBonds",
+      "role": "reader",
+      "status": 200,
+      "uri": "/node/bonds"
+    },
+    {
+      "body": {
+        "activation_height": "3",
+        "bonds": [
+          {
+            "deployment_id": "0101010101010101010101010101010101010101010101010101010101010101",
+            "escrow_balance_base_units": "25000000000",
+            "exit_effective_height": null,
+            "jailed": false,
+            "last_change_epoch": "0",
+            "owner_account": "0x86bdb3203daa54a1445c4e810745bce16cfab6cd",
+            "payout_account": "0x86bdb3203daa54a1445c4e810745bce16cfab6cd",
+            "principal_base_units": "25000000000",
+            "registered_epoch": "0",
+            "service_alias": "node-1",
+            "status": "REGISTERED",
+            "update_pending": false
+          }
+        ],
+        "epoch": "1",
+        "height": "1027",
+        "limit": 1,
+        "next_after": "0101010101010101010101010101010101010101010101010101010101010101",
+        "returned": 1,
+        "total": 2
+      },
+      "method": "GET",
+      "name": "node bonds, first page",
+      "operation_id": "listNodeBonds",
+      "role": "reader",
+      "status": 200,
+      "uri": "/node/bonds?limit=1"
+    },
+    {
+      "body": {
+        "data": null,
+        "error": {
+          "code": "NODE_BOND_ID",
+          "message": "invalid deployment identifier"
+        },
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3cb50beed8325",
+          "timestamp": "2026-12-23T05:37:03Z"
+        },
+        "ok": false
+      },
+      "method": "GET",
+      "name": "node bonds refused",
+      "operation_id": "listNodeBonds",
+      "role": "reader",
+      "status": 400,
+      "uri": "/node/bonds?after=zz"
     }
   ],
   "schema": "wrfcoin.launch-api-responses/1"

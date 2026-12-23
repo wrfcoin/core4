@@ -12,6 +12,7 @@ from check_launch_api_spec import (
     check_responses,
     check_transfer_request,
     check_uncovered,
+    empty_keys,
 )
 from launch_api_routes import handler_role, parse_routes
 
@@ -114,6 +115,13 @@ class LaunchApiSpecCheckTest(unittest.TestCase):
     def test_captured_node_answers_match_the_spec(self):
         self.assertEqual(check_responses(SPEC, RESPONSES), [])
 
+    def test_an_unquoted_comma_in_a_description_is_red(self):
+        self.assertEqual(empty_keys(yaml.safe_load(SPEC.read_text())), [])
+        self.assertEqual(
+            empty_keys(yaml.safe_load("a: [{type: string, description: one, two}]")),
+            ["$.a[0].two: no value; quote a text that contains a comma"],
+        )
+
     def test_a_changed_node_answer_is_red(self):
         def edit(name, apply):
             return lambda by_name, _: apply(by_name[name]["body"])
@@ -136,8 +144,17 @@ class LaunchApiSpecCheckTest(unittest.TestCase):
                 "transaction pending", lambda b: b["data"].update(status="lost")
             ),
             "transfer: no schema for status 201": lambda by_name, _: by_name["transfer"].update(status=201),
-            "x-kit operation without a captured success: getBlock": lambda by_name, items: items.remove(
+            "checked operation without a captured success: getBlock": lambda by_name, items: items.remove(
                 by_name["block"]
+            ),
+            "checked operation without a captured success: version": lambda by_name, items: items.remove(
+                by_name["version"]
+            ),
+            "readiness for the operator.checks.storage.status: required by the spec, not sent": edit(
+                "readiness for the operator", lambda b: b["checks"]["storage"].pop("status")
+            ),
+            "node bonds.bonds[0].principal_base_units: the node sends int, the spec says string": edit(
+                "node bonds", lambda b: b["bonds"][0].update(principal_base_units=25)
             ),
             "account: method or role differs from the spec": lambda by_name, _: by_name["account"].update(role="public"),
         }

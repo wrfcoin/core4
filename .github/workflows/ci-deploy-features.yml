@@ -385,13 +385,15 @@ jobs:
       # The developer kits rely on the shapes in contract-fixtures/launch-api-responses.json.
       # This asks the real handlers again, so a changed answer fails here and not in a kit
       # user's program. Exact count: a filter that matches nothing also exits 0.
+      # No --nocapture: the fixture test runs in a child process, whose own result line would
+      # be counted as a third.
       - name: launch_api answers match the developer kits' contract (--features p2p)
         run: |
           set -o pipefail
           test_log="$(mktemp)"
           trap 'rm -f "$test_log"' EXIT
           cargo test --locked -p wrfcoin-native-chain --bin launch_api --features p2p \
-            node_sdk_contract -- --nocapture 2>&1 | tee "$test_log"
+            node_sdk_contract 2>&1 | tee "$test_log"
           test "$(grep -Ec '^test tests::node_sdk_contract::.* \.\.\. ok$' "$test_log")" -eq 2
 
       # #3095: the upgrade-notice peer fetch is an OPT-IN cargo feature

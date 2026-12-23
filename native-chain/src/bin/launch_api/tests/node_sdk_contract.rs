@@ -68,7 +68,7 @@ fn node_sdk_contract_shape_comparison_sees_every_kind_of_drift() {
     assert_eq!(drift(json!({"a": 2, "b": {"c": "y"}, "d": []})), 1, "item missing");
 }
 
-/// The operations the kits use, answered by the real router. The transfer is
+/// The operations the kits use, and the other checked ones, answered by the real router. The transfer is
 /// the published vector, so the bytes a kit must sign are bytes a node admits.
 #[actix_web::test]
 async fn node_sdk_contract_matches_the_committed_fixture() {
@@ -188,6 +188,9 @@ async fn node_sdk_contract_matches_the_committed_fixture() {
                 "public" => (None, None),
                 "reader" => (Some(TEST_READER_TOKEN), Some((None, StatusCode::UNAUTHORIZED))),
                 "contributor" => (Some(TEST_CONTRIBUTOR_TOKEN), Some((Some(TEST_READER_TOKEN), StatusCode::FORBIDDEN))),
+                "operator" => (Some(TEST_OPERATOR_TOKEN), Some((Some(TEST_CONTRIBUTOR_TOKEN), StatusCode::FORBIDDEN))),
+                // A public operation that tells an operator more.
+                "public+operator" => (Some(TEST_OPERATOR_TOKEN), None),
                 other => panic!("unknown role {other}"),
             };
             if let Some((weaker, refused)) = weaker {
@@ -243,6 +246,8 @@ async fn node_sdk_contract_matches_the_committed_fixture() {
     assert_eq!((status, &body["error"]["code"]), (400, &json!("AUTHORIZATION_INVALID")), "{body}");
     let (status, body) = capture!("transfer", "submitTransaction", Method::POST, "/transactions/submit", "contributor", Some(transfer.clone()));
     assert_eq!(status, 202, "the published vector must be admitted: {body}");
+    let (status, again) = capture!("transfer seen before", "submitTransaction", Method::POST, "/transactions/submit", "contributor", Some(transfer.clone()));
+    assert_eq!((status, &again["error"]["code"]), (409, &json!("REPLAY_REJECTED")), "{again}");
     let tx_id = body["data"]["tx_id"].as_str().unwrap().to_string();
     get!("transaction pending", "getTransactionStatus", format!("/transactions/{tx_id}/status"), "reader");
     {
@@ -256,6 +261,127 @@ async fn node_sdk_contract_matches_the_committed_fixture() {
     }
     let (_, included) = get!("transaction included", "getTransactionStatus", format!("/transactions/{tx_id}/status"), "reader");
     assert_eq!(included["data"]["status"], "included", "{included}");
+
+    get!("health", "health", "/health", "public");
+    get!("health for the operator", "health", "/health", "public+operator");
+    get!("version", "version", "/version", "operator");
+    assert_eq!(get!("readiness", "readiness", "/readyz", "public").0, 200);
+    get!("readiness for the operator", "readiness", "/readyz", "public+operator");
+    state.state_diverged.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(get!("not ready", "readiness", "/readyz", "public").0, 503);
+    assert_eq!(get!("not ready for the operator", "readiness", "/readyz", "public+operator").0, 503);
+    state.state_diverged.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // An observation: the commit, then a reveal of a commit the chain knows.
+    let (signer, _) = keypair(0xC0FF);
+    let observed_at = chrono::Utc::now().timestamp();
+    let payload = json!({"temperature_c": 20.5});
+    let commit = Transaction::compute_commit_id(&payload, "n", STATION, observed_at, "contribution");
+    let (auth_pubkey, auth_signature) = sign_commit_auth(STATION, &commit, &signer);
+    let commit_request = json!({
+        "contributor": "contributor-fixture", "station_id": STATION, "commit_hash": commit,
+        "auth_pubkey": auth_pubkey, "auth_signature": auth_signature,
+    });
+    let mut unsigned = commit_request.clone();
+    unsigned["auth_signature"] = json!("00".repeat(64));
+    let uri = "/transactions/contribution/commit";
+    assert_eq!(capture!("commit refused", "submitContributionCommit", Method::POST, uri, "contributor", Some(unsigned.clone())).0, 400);
+    let (status, body) = capture!("commit", "submitContributionCommit", Method::POST, uri, "contributor", Some(commit_request.clone()));
+    assert_eq!(status, 201, "{body}");
+    state.blockchain.write().await.state.pending_commits.insert(
+        commit.clone(),
+        wrfcoin_shared_protocol::contributions::commit_reveal::CommitRecord {
+            commit_id: commit.clone(),
+            station_id: STATION.to_string(),
+            contribution_type: "contribution".to_string(),
+            provenance_class: Default::default(),
+            committed_at: 1,
+            commit_expires_at: u64::MAX,
+            reveal_expires_at: u64::MAX,
+        },
+    );
+    let reveal_request = json!({
+        "contributor": "contributor-fixture", "station_id": STATION, "payload": payload, "nonce": "n",
+        "commit_hash": commit, "timestamp": observed_at,
+    });
+    let mut altered = reveal_request.clone();
+    altered["payload"] = json!({"temperature_c": 20.6});
+    let uri = "/transactions/contribution/reveal";
+    assert_eq!(capture!("reveal refused", "submitContributionReveal", Method::POST, uri, "contributor", Some(altered.clone())).0, 422);
+    let (status, body) = capture!("reveal", "submitContributionReveal", Method::POST, uri, "contributor", Some(reveal_request.clone()));
+    assert_eq!(status, 201, "{body}");
+
+    // SAFETY: this body runs alone in its own process (`isolated_chain_domain`).
+    let governance = PrivateKey::from_bytes(&[0x60; 32]).unwrap();
+    unsafe {
+        std::env::set_var(
+            wrfcoin_native_chain::crypto::domain_signing::ORACLE_GOVERNANCE_PUBKEYS_ENV,
+            PublicKey::from_private_key(&governance).to_hex(),
+        );
+    }
+    let owner = PrivateKey::from_bytes(&[0xA1; 32]).unwrap();
+    let mut registration = wrfcoin_shared_protocol::blockchain::transaction::StationRegistrationPayload::new(
+        "PWS-EXAMPLE-AMBIENT-02",
+        PublicKey::from_private_key(&owner).to_address(),
+        46.8,
+        -92.1,
+        "example-station",
+        wrfcoin_shared_protocol::station_registry::DataQualityTier::Unverified,
+        ContributionProvenanceClass::Real,
+    );
+    registration.sign_ownership_with_domain("777", "testnet", &owner);
+    let registration =
+        Transaction::new_station_registration_with_domain("777", "testnet", registration, &governance);
+    let batch = json!({"chain_id": "777", "network_id": "testnet", "transactions": [registration]});
+    let mut empty_batch = batch.clone();
+    empty_batch["transactions"] = json!([]);
+    let uri = "/transactions/station/registrations";
+    assert_eq!(capture!("registrations refused", "submitStationRegistrations", Method::POST, uri, "operator", Some(empty_batch.clone())).0, 422);
+    let (status, body) = capture!("registrations", "submitStationRegistrations", Method::POST, uri, "operator", Some(batch.clone()));
+    assert_eq!(status, 201, "{body}");
+
+    // Producers: no history yet, then one that signed a block and one that did not.
+    get!("producers without history", "listNetworkProducers", "/network/producers", "reader");
+    {
+        use wrfcoin_shared_protocol::consensus::producer_set::{ProducerMember, ProducerSetChange};
+        let member = |id: &str, seed: u8| {
+            let public = PublicKey::from_private_key(&PrivateKey::from_bytes(&[seed; 32]).unwrap());
+            ProducerMember {
+                producer_id: id.to_string(),
+                payout_address: Address::from_public_key(&public).to_string(),
+                public_key: public.as_bytes().try_into().unwrap(),
+            }
+        };
+        let (alpha, bravo) = (member("alpha", 41), member("bravo", 42));
+        let mut chain = state.blockchain.write().await;
+        chain.state.producer_set_history = vec![ProducerSetChange::new(0, 0, vec![alpha.clone(), bravo])];
+        let mut block = Block::new(1, chain.tip, vec![], 1, 4);
+        block.producer_pubkey = alpha.public_key;
+        block.set_hash(block.calculate_hash());
+        chain.add_block(block).unwrap();
+    }
+    let (_, producers) = get!("producers", "listNetworkProducers", "/network/producers", "reader");
+    assert_eq!(producers["producers"][0]["last_produced_height"], 4, "{producers}");
+    assert!(producers["producers"][1]["last_produced_height"].is_null(), "{producers}");
+
+    // Last: this replaces the chain state and puts the Node feature in force.
+    assert_eq!(
+        test::call_service(&app, super::producers_bonds_list::reader_get("/node/bonds").to_request()).await.status(),
+        StatusCode::NOT_FOUND,
+    );
+    {
+        use super::producers_bonds_list::fixture;
+        let mut chain = state.blockchain.write().await;
+        chain.state = fixture::state();
+        chain.height = fixture::H;
+        let registry = chain.state.node_bond_registry.as_mut().unwrap();
+        registry.registrations.get_mut(&[2; 32]).unwrap().exit_effective_height = Some(fixture::H + 1);
+    }
+    let (_, bonds) = get!("node bonds", "listNodeBonds", "/node/bonds", "reader");
+    assert_eq!(bonds["bonds"][1]["status"], "EXITING", "{bonds}");
+    let (_, first_page) = get!("node bonds, first page", "listNodeBonds", "/node/bonds?limit=1", "reader");
+    assert!(first_page["next_after"].is_string(), "{first_page}");
+    assert_eq!(get!("node bonds refused", "listNodeBonds", "/node/bonds?after=zz", "reader").0, 400);
 
     /// Everything about `got` that a kit could notice and `want` does not say.
     fn differences(want: &serde_json::Value, got: &serde_json::Value) -> Vec<String> {
