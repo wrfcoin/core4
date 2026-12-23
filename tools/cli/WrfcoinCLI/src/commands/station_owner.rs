@@ -620,10 +620,10 @@ pub async fn handle_station_owner_command(action: &StationOwnerCommands) -> Resu
                 ),
                 None => {
                     let signer = hsm.build_signer()?;
-                    let token_key = signer.public_key().to_hex();
-                    if let Some(pinned) = pinned.as_deref().filter(|pinned| *pinned != token_key) {
+                    let signer_pubkey = signer.public_key().to_hex();
+                    if let Some(pinned) = pinned.as_deref().filter(|pinned| *pinned != signer_pubkey) {
                         return Err(anyhow!(
-                            "token public key {token_key} is not the governance key in block one \
+                            "token public key {signer_pubkey} is not the governance key in block one \
                              ({pinned}); nothing signed or written"
                         ));
                     }
