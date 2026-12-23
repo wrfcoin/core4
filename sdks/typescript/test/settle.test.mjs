@@ -220,6 +220,48 @@ test('blocks the node no longer has: unclear, not "not paid"', async () => {
   assert.deepEqual(await clock(node.settle(transfer)), { state: 'unclear', candidates: [] });
 });
 
+test('history one block behind the nonce: read again, not called "replaced"', async () => {
+  const transfer = await signed();
+  await lostAnswer(transfer);
+  model.mine();
+  const rows = model.rows;
+  model.rows = [];
+  const result = await clock(node.settle(transfer), { 2: () => { model.rows = rows; } });
+  assert.deepEqual(result, { state: 'included', txId: 'tx-1', blockHeight: 101 });
+
+  model.rows = [];
+  assert.deepEqual(await clock(node.settle(transfer)), { state: 'unclear', candidates: [] });
+  onlyPosted(transfer, 1);
+});
+
+test('a number once seen as used is not posted again when an older answer follows', async () => {
+  const transfer = await signed();
+  await lostAnswer(transfer);
+  model.mine();
+  const rows = model.rows;
+  model.rows = [];
+  const result = await clock(node.settle(transfer), {
+    1: () => { model.nonce = 7n; }, 12: () => { model.nonce = 8n; model.rows = rows; },
+  });
+  assert.equal(result.state, 'included');
+  onlyPosted(transfer, 1);
+});
+
+test('a block between the two reads of a quote does not hide a missing payment', async () => {
+  model.other();
+  model.fault = (_, path) => {
+    // The other transfer is mined after the first read of the quote, whichever that is.
+    if (/^\/(network|addresses)/.test(path) && ++reads === 2) model.mine();
+  };
+  let reads = 0;
+  const transfer = await signed();
+  model.fault = () => undefined;
+  await lostAnswer(transfer);
+  model.mine();
+  model.rows = model.rows.filter((row) => row.to !== bob);
+  assert.equal((await clock(node.settle(transfer))).state, 'unclear');
+});
+
 test('the history is read to the end', async () => {
   const transfer = await signed();
   await lostAnswer(transfer);
