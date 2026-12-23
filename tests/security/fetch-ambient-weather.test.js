@@ -155,7 +155,7 @@ test('Duluth replay fixture keeps provenance-friendly identifiers redacted', () 
 const ALTIMETER_VECTORS = path.join(
     __dirname, '..', '..', 'shared-protocol', 'fixtures', 'altimeter_setting_vectors.json',
 );
-const JON_RAW = { baromrelin: 29.566, baromabsin: 29.566, dateutc: 1790224800000 };
+const SITE_RAW = { baromrelin: 29.566, baromabsin: 29.566, dateutc: 1790224800000 };
 
 test('#3285 the JS altimeter helper matches the Rust golden vectors', () => {
     const doc = JSON.parse(fs.readFileSync(ALTIMETER_VECTORS, 'utf8'));
@@ -169,12 +169,12 @@ test('#3285 the JS altimeter helper matches the Rust golden vectors', () => {
 });
 
 test('#3285 a registered elevation adds pressure_sea_level_hpa and keeps pressure_hpa raw', () => {
-    const reading = normalizeReading(JON_RAW, { elevation_m: 227.7, elevation_source: 'registry' });
+    const reading = normalizeReading(SITE_RAW, { elevation_m: 227.7, elevation_source: 'registry' });
     expect(reading.pressure_hpa).toBe(1001.2);
     expect(reading.pressure_sea_level_hpa).toBe(1028.29);
     expect(reading.pressure_kind).toBe('station');
 
-    const override = normalizeReading(JON_RAW, { elevation_m: 227.7, elevation_source: 'operator_override' });
+    const override = normalizeReading(SITE_RAW, { elevation_m: 227.7, elevation_source: 'operator_override' });
     expect(override.pressure_sea_level_hpa).toBe(1028.29);
 });
 
@@ -186,7 +186,7 @@ test('#3285 without a registered elevation the key is absent, not null', () => {
         { elevation_m: 240, elevation_source: 'roster' },
         { elevation_m: null, elevation_source: 'registry' },
     ]) {
-        const reading = normalizeReading(JON_RAW, meta);
+        const reading = normalizeReading(SITE_RAW, meta);
         expect(Object.prototype.hasOwnProperty.call(reading, 'pressure_sea_level_hpa')).toBe(false);
         expect(Object.prototype.hasOwnProperty.call(reading, 'pressure_kind')).toBe(false);
         expect(reading.pressure_hpa).toBe(1001.2);
@@ -194,7 +194,7 @@ test('#3285 without a registered elevation the key is absent, not null', () => {
 });
 
 test('#3285 an owner-offset relative pressure is submitted as the sea-level value', () => {
-    // Steven: relative 1020.7 vs absolute 992.4 (the Ambient app carries the offset).
+    // Owner-set offset: relative 1020.7 vs absolute 992.4 (the Ambient app carries the offset).
     const raw = { baromrelin: 30.141, baromabsin: 29.306, dateutc: 1790224800000 };
     const pressure = derivePressureNormalization(raw, {});
     expect(pressure.seaLevelPressureMethod).toBe('ambient_relative_pressure');

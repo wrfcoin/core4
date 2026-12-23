@@ -2510,7 +2510,7 @@ mod tests {
     #[test]
     fn regression_2026_09_24_halt_backlog_accepted_post_activation_3270() {
         assert_eq!(halt_ctx().gap_seconds(), 108_722, "30h12m02s of block time");
-        // Every JON delta the node skipped at h21108 (105600..=108900) passes.
+        // Every delta the node skipped at h21108 (105600..=108900) passes.
         for delta in [BACKLOG_DELTA, 107_000, 108_900] {
             let result = validate_3270(delta, H21101, H21108, Some(halt_ctx()));
             assert!(result.valid, "delta {delta}: {:?}", result.errors);

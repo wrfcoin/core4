@@ -148,7 +148,7 @@ class WeatherDataSecurity {
 
     // Initialize station-specific key pairs
     const stationIds = [
-      'bryan-acurite-iris-2025',
+      'example-acurite-station',
       'weather-station-001',
       'weather-station-002',
     ];
