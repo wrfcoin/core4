@@ -258,7 +258,9 @@ fn a_complete_answer_must_still_say_accepted_and_name_the_transaction() {
 fn replaced_only_when_the_history_accounts_for_every_used_number() {
     let settle = cases("settle");
     let number = |key: &str| settle[key].as_str().unwrap().parse().unwrap();
-    for case in list(&settle["cases"]) {
+    // A node before TRANSACTION_ALREADY_PENDING sends rows without `nonce`.
+    let runs = list(&settle["cases"]).iter();
+    for (case, with_nonce) in runs.flat_map(|case| [(case, false), (case, true)]) {
         let (reads, case_) = (AtomicUsize::new(0), case.clone());
         let place = |name: &Value| match name.as_str() {
             Some("sender") => json!(address("from")),
@@ -290,6 +292,10 @@ fn replaced_only_when_the_history_accounts_for_every_used_number() {
                 full["from"] = place(&row["from"]);
                 full["to"] = place(&row["to"]);
                 full["amount_base_units"] = row["amount"].clone();
+                full.as_object_mut().unwrap().remove("nonce");
+                if with_nonce {
+                    full["nonce"] = json!("7");
+                }
                 full
             };
             let rows = histories[read]

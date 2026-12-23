@@ -82,6 +82,9 @@ const result = await node.settle(signed);
   each number once, so it can pay only once.
 - `REPLAY_REJECTED` does not mean "it arrived". The node only knows that it has seen this sender and number in
   the last 10 minutes, perhaps in another transfer. `submit` reports it as uncertain.
+- `TRANSACTION_ALREADY_PENDING` means that this node still holds a transfer with this sender and number, yours or
+  another, and it can still be paid. An older node says `TRANSACTION_REJECTED` with the words "replay detected" or
+  "already in mempool" instead. `submit` reports both as uncertain.
 - Accepted does not mean "will be paid" either: after 10 minutes the node also accepts a transfer whose number
   is used, and never puts it in a block. `settle` checks the number first.
 - Point `baseUrl` at one node, not at a balancer. `settle` compares answers that must come from the same chain
