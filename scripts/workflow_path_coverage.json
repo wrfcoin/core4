@@ -254,6 +254,21 @@
         "scripts/count_test_executables.py"
       ]
     },
+    ".github/workflows/java-node-client.yml": {
+      "why": "Generates, builds and tests the Java node client from the API description and the captured node answers.",
+      "must_trigger": [
+        "sdks/java/pom.xml",
+        "sdks/java/src/test/java/com/wrfcoin/sdk/NodeAnswersTest.java",
+        "sdks/generated/java/src/main/java/com/wrfcoin/sdk/ApiClient.java",
+        "docs/api/launch-api.openapi.yaml",
+        "contract-fixtures/launch-api-responses.json",
+        ".github/workflows/java-node-client.yml"
+      ],
+      "must_not_trigger": [
+        "sdks/generated/rust/src/lib.rs",
+        "shared-protocol/src/lib.rs"
+      ]
+    },
     ".github/workflows/kani.yml": {
       "why": "Bounded proofs of the economic arithmetic in consensus-engines.",
       "must_trigger": [
