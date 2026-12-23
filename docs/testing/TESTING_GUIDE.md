@@ -272,7 +272,7 @@ npm run test:wallet-operations     # Wallet functionality
 npm run test:nft-marketplace       # NFT marketplace
 
 # Performance & Load Tests
-npm run test:performance           # Performance tests
+npm run perf:benchmark             # API benchmarks
 npm run test:load                  # Load testing
 npm run test:accessibility        # Accessibility tests
 

@@ -282,9 +282,6 @@ npm run test:parallel -- --verbose
 # Coverage analysis
 npm run coverage:report
 
-# Performance debugging
-npm run test:performance -- --debug
-
 # Quality gate analysis
 npm run ci:quality-gate -- --verbose
 ```
