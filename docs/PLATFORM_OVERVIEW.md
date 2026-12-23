@@ -197,8 +197,8 @@ WRFCoin has five distinct user roles, all served by the same protocol.
   bridges are planned. None of them run on testnet 888 today.
 - **Governance participants** — DAO proposals and quadratic voting are fully on-chain. The
   governance service (port 8000) handles proposal lifecycle; the frontend handles voting UX.
-- **Enterprises and developers** — climate APIs, GraphQL endpoints, multi-language SDKs (TS,
-  Python, Rust, Java, Go, C#, Android, iOS), and the WRFCoin CLI. See
+- **Enterprises and developers** — climate APIs, GraphQL endpoints, the WRFCoin CLI, and
+  [developer kits](https://github.com/wrfcoin/core4/blob/main/sdks/README.md) that you build from source. See
   [`backend/README.md`](https://github.com/wrfcoin/backend) lines 93–101 for the weather pipeline endpoints.
 
 ---

@@ -1,4 +1,8 @@
-> **NOT the testnet API.** This client is generated from the backend developer-portal OpenAPI spec, not from the routes the testnet node (`launch_api`) serves, and is not published or kept in sync with the node. Do not assume its operations exist on the testnet. The hand-derived contract for the node is `docs/api/launch-api.openapi.yaml` (core4#3245); inventory and status: `docs/api/generated-code-inventory.md` (core4#2995).
+> **NOT the testnet API, except Java.** Every client under `generated/` but `java` is generated from
+> the backend developer-portal OpenAPI spec, not from the routes the testnet node (`launch_api`)
+> serves, and is not published or kept in sync with the node. Do not assume its operations exist on
+> the testnet. The hand-derived contract for the node is `docs/api/launch-api.openapi.yaml`
+> (core4#3245); inventory and status: `docs/api/generated-code-inventory.md` (core4#2995).
 
 # WRFCoin SDKs
 
@@ -7,6 +11,12 @@ the checked node spec and it is tested against the node's own answers and signin
 everything below describe the older trees.
 
 This directory contains all Software Development Kits (SDKs) for the WRFCoin blockchain platform.
+
+## Java: made for the testnet node
+
+[`java/`](java/README.md) is a client for the API that the testnet node serves. It is generated from
+`docs/api/launch-api.openapi.yaml` into `generated/java/`, and tested against answers captured from
+the node code.
 
 ## Structure
 

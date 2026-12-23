@@ -236,7 +236,6 @@ nav:
     - SDK Complete Reference: sdk_reference_complete.md
     
   - SDK Documentation:
-    - sdk/README.md
     - JavaScript/TypeScript: generated/index.html
     - Python: sdk/python-sdk-guide.md
     - Go: sdk/go-sdk-guide.md
@@ -244,7 +243,7 @@ nav:
     - iOS: sdk/ios/README.md
     - Cross-Platform: sdk/cross-platform/README.md
     - Best Practices: sdk/best-practices/README.md
-    - SDK Portal: sdk/portal/index.html
+    - Developer Kits: sdk/portal/index.html
     
   - Smart Contracts:
     - smart-contracts.md
