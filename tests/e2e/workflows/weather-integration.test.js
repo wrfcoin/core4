@@ -44,7 +44,7 @@ test.describe('Weather Integration Workflow', () => {
       longitude: '-74.0060',
       apiKey: 'ambient-api-key-12345',
       applicationKey: 'ambient-app-key-67890',
-      macAddress: '00:0E:C6:23:45:67',
+      macAddress: '02:00:00:00:00:01',
     };
 
     await helpers.fillForm({
