@@ -4,8 +4,6 @@ require('@nomicfoundation/hardhat-network-helpers');
 require('@nomicfoundation/hardhat-ignition-ethers');
 require('@nomiclabs/hardhat-solhint');
 require('hardhat-slither');
-// Note: hardhat-docgen removed due to Vue 2 EOL vulnerabilities (GHSA-5j4c-8p2g-v4jx, GHSA-g3ch-rx76-35fx)
-// Use solidity-docgen instead for contract documentation
 require('@nomicfoundation/hardhat-verify');
 
 // Custom task to compile templates

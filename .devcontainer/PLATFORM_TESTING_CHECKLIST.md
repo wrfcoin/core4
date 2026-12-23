@@ -207,9 +207,6 @@ run_test "Frontend Build" "docker exec wrfcoin-devcontainer bash -c 'cd frontend
 # Test 18: Backend Build
 run_test "Backend Build" "docker exec wrfcoin-devcontainer bash -c 'cd backend && npm run build'"
 
-# Test 19: Documentation Build
-run_test "Documentation Build" "docker exec wrfcoin-devcontainer npm run docs:generate"
-
 # Test 20: Port Accessibility
 run_test "Port Accessibility" "timeout 10 bash -c 'until nc -z localhost 5432; do sleep 1; done'"
 

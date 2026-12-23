@@ -334,7 +334,7 @@ git checkout -b hotfix/security-critical
 
 # 2. Make minimal fix
 # 3. Test thoroughly
-npm run security:comprehensive
+npm run security
 
 # 4. Create emergency PR
 # 5. Request security team review

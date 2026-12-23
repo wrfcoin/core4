@@ -453,10 +453,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Run style checker
-        run: |
-          npm install
-          npm run docs:style-check
+      - name: Install dependencies
+        run: npm install
 
       - name: Check links
         run: npm run docs:check-links

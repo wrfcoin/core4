@@ -126,9 +126,6 @@ cd test/e2e && npm install
 
 # Install Playwright browsers
 npx playwright install
-
-# Set up test environment
-npm run setup:test
 ```
 
 ### Run All Tests
@@ -276,8 +273,7 @@ npm run perf:benchmark             # API benchmarks
 npm run test:load                  # Load testing
 npm run test:accessibility        # Accessibility tests
 
-# Coverage & Reporting
-npm run test:coverage              # Generate coverage report
+# Reporting
 npm run test:report               # Show test reports
 ```
 
@@ -483,9 +479,6 @@ npm run test:e2e -- --trace on
 ```bash
 # Detailed test output
 npm run test:unit -- --verbose --detectOpenHandles
-
-# Coverage report details
-npm run test:coverage -- --verbose
 ```
 
 ## CI/CD Integration
@@ -646,7 +639,6 @@ npm run test:all              # All tests
 npm run test:unit             # Unit tests only
 npm run test:smart-contracts  # Smart contract tests
 npm run test:e2e             # End-to-end tests
-npm run test:coverage        # Coverage report
 ```
 
 ### File Locations

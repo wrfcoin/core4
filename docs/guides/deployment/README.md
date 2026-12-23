@@ -104,8 +104,8 @@ FRONTEND_HOST=0.0.0.0
 # Create database
 createdb wrfcoin
 
-# Push schema
-npm run db:push
+# Create the schema, in a checkout of wrfcoin/backend
+npm run db:migrate
 ```
 
 5. **Start the development environment**:
@@ -201,10 +201,10 @@ FRONTEND_PORT=5000
 FRONTEND_HOST=0.0.0.0
 ```
 
-5. **Set up database schema**:
+5. **Set up database schema**, in a checkout of wrfcoin/backend:
 
 ```bash
-npm run db:push
+npm run db:migrate
 ```
 
 6. **Build the application**:
@@ -557,8 +557,8 @@ max_connections = 100                 # Adjust as needed
 4. **Set up the database schema**:
 
 ```bash
-cd wrfcoin-core
-npm run db:push
+cd backend   # a checkout of wrfcoin/backend
+npm run db:migrate
 ```
 
 5. **Create database indexes**:

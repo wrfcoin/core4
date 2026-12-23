@@ -184,9 +184,6 @@ npm run docs:coverage
 
 # Validate comment accuracy
 npm run validate:comments
-
-# Update auto-generated documentation
-npm run docs:generate
 ```
 
 ### Review Process

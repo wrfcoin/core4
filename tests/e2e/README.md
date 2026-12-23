@@ -119,14 +119,16 @@ npm run test:e2e:debug
 ```bash
 # Test specific workflows
 npm run test:e2e:wallet           # Wallet operations
-npm run test:e2e:defi             # DeFi functionality
-npm run test:e2e:nft              # NFT marketplace
-npm run test:e2e:governance       # Governance workflows
-npm run test:e2e:carbon           # Carbon credits
-npm run test:e2e:bridge           # Cross-chain bridge
-npm run test:e2e:weather          # Weather data integration
-npm run test:e2e:computational    # Computational jobs
-npm run test:e2e:onboarding       # User onboarding
+
+# The other workflows are single files; from tests/e2e:
+npx playwright test workflows/defi-operations.test.js
+npx playwright test workflows/nft-marketplace.test.js
+npx playwright test workflows/governance-workflow.test.js
+npx playwright test workflows/carbon-credits.test.js
+npx playwright test workflows/cross-chain-bridge.test.js
+npx playwright test workflows/weather-integration.test.js
+npx playwright test workflows/computational-jobs.test.js
+npx playwright test workflows/user-onboarding.test.js
 ```
 
 EOF < /dev/null

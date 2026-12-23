@@ -107,7 +107,7 @@ alias cargof='cargo fmt'
 # WRFCoin project shortcuts
 alias start-all='npm run start:all'
 alias test-all='npm run test:all'
-alias docs-serve='npm run docs:handbook:serve'
+alias docs-serve='npm run docs:handbook:watch'
 alias quality-check='npm run quality:check'
 
 # Git shortcuts
@@ -221,7 +221,7 @@ echo ""
 echo -e "${BLUE}📚 Quick Start:${NC}"
 echo "  • Run 'npm install' to install project dependencies"
 echo "  • Run 'npm run start:all' to start all services"
-echo "  • Run 'npm run docs:serve' to start documentation server"
+echo "  • Run 'npm run docs:handbook:watch' to start documentation server"
 echo "  • Run 'npm run test:all' to run all tests"
 echo ""
 echo -e "${BLUE}🔗 Useful URLs:${NC}"

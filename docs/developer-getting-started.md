@@ -33,13 +33,8 @@
 
 ### Database Commands
 
-| Command | Description |
-|---------|-------------|
-| `npm run db:status` | Show database connection and tables |
-| `npm run db:setup` | Push schema + seed all data (fresh start) |
-| `npm run db:push` | Push schema changes to database |
-| `npm run db:migrate` | Apply database migrations |
-| `npm run db:seed` | Seed all test/demo data |
+The database schema and its migrations are in the wrfcoin/backend repository. Run
+`npm run db:migrate` there.
 
 ### Docker Commands
 

@@ -175,7 +175,7 @@ cat > /tmp/dev-shortcuts.sh << 'EOF'
 alias wrf-start='npm run start:all'
 alias wrf-test='npm run test:all'
 alias wrf-build='npm run build'
-alias wrf-docs='npm run docs:serve'
+alias wrf-docs='npm run docs:handbook:watch'
 alias wrf-quality='npm run quality:check'
 alias wrf-clean='npm run clean && docker system prune -f'
 

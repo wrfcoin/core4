@@ -560,6 +560,6 @@ After successfully setting up your development environment:
 2. **Start development servers**: `npm run start:all`
 3. **Build the project**: `npm run build`
 4. **Check code quality**: `npm run quality:check`
-5. **Read the project documentation**: `npm run docs:serve`
+5. **Read the project documentation**: `npm run docs:handbook:watch`
 
 Happy coding! 🚀
