@@ -176,19 +176,53 @@ pub fn attest_observation(samples: &[ChainSample], block: &CommitBlock) -> Resul
 
 /// One station reading as the oracle job reads it: the chain sample plus the
 /// reveal's `contribution_type` exactly as the chain holds it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypedSample {
     #[serde(flatten)]
     pub sample: ChainSample,
     /// The reveal's contribution type (`"forecast"` for a forecast reveal).
     #[serde(default)]
     pub contribution_type: Option<String>,
+    /// The node's `phone_filler` for this reading: a phone's temperature, humidity, wind and rain
+    /// that were all 0, so not measured.
+    #[serde(default)]
+    pub phone_filler: Option<bool>,
+}
+
+/// Leave out what a phone station did not measure. Only a temperature can be filler, and only from a
+/// phone (`mob-` ids are reserved for phones): pressure and weather stations pass unchanged, and so
+/// does a phone's temperature that is not 0. Give it what [`weather_readings_only`] kept: a forecast
+/// reveal is not a reading and has no `phone_filler`. A phone's 0 C needs the node's verdict; without it the
+/// oracle job cannot tell filler from freezing weather, so it is refused rather than signed.
+pub fn without_phone_filler(
+    samples: Vec<TypedSample>,
+    station_id: &str,
+    variable: LateScoreVariable,
+) -> Result<Vec<ChainSample>> {
+    if variable != LateScoreVariable::TemperatureC
+        || !station_id.trim().to_ascii_lowercase().starts_with("mob-")
+    {
+        return Ok(samples.into_iter().map(|s| s.sample).collect());
+    }
+    if let Some(unknown) = samples.iter().find(|s| s.sample.value == 0 && s.phone_filler.is_none()) {
+        bail!(
+            "reading {} is 0 C from a phone station and has no phone_filler; copy it from the node's \
+             answer so a value the phone did not measure is left out",
+            unknown.sample.id
+        );
+    }
+    Ok(samples
+        .into_iter()
+        .filter(|s| s.sample.value != 0 || s.phone_filler != Some(true))
+        .map(|s| s.sample)
+        .collect())
 }
 
 /// What [`weather_readings_only`] kept and left out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SampleFilter {
-    pub kept: Vec<ChainSample>,
+    /// Still typed, so [`without_phone_filler`] can read the node's answer.
+    pub kept: Vec<TypedSample>,
     /// Commit ids of forecast-type reveals that were left out.
     pub dropped_forecast_type: Vec<String>,
     /// Kept samples that carried no contribution type (only with `allow_untyped`).
@@ -209,13 +243,13 @@ pub fn weather_readings_only(samples: Vec<TypedSample>, allow_untyped: bool) -> 
     let mut kept = Vec::with_capacity(samples.len());
     let mut dropped_forecast_type = Vec::new();
     let mut untyped = Vec::new();
-    for TypedSample { sample, contribution_type } in samples {
-        match contribution_type.as_deref().map(str::trim) {
-            Some(kind) if kind.eq_ignore_ascii_case("forecast") => dropped_forecast_type.push(sample.id),
-            Some(kind) if !kind.is_empty() => kept.push(sample),
+    for typed in samples {
+        match typed.contribution_type.as_deref().map(str::trim) {
+            Some(kind) if kind.eq_ignore_ascii_case("forecast") => dropped_forecast_type.push(typed.sample.id),
+            Some(kind) if !kind.is_empty() => kept.push(typed),
             _ => {
-                untyped.push(sample.id.clone());
-                kept.push(sample);
+                untyped.push(typed.sample.id.clone());
+                kept.push(typed);
             },
         }
     }
@@ -635,6 +669,35 @@ mod tests {
     }
 
     #[test]
+    fn phone_filler_is_never_a_truth_and_a_measuring_phone_is() {
+        const PHONE: &str = "mob-example0000000000000001";
+        let (samples, block) = full_day();
+        assert_eq!(block.variable, LateScoreVariable::TemperatureC);
+        let run = |value: Option<i64>, filler: Option<bool>, station: &str, variable| {
+            let given = samples.iter().map(|s| TypedSample {
+                sample: ChainSample { value: value.unwrap_or(s.value), ..s.clone() },
+                contribution_type: Some("contribution".into()),
+                phone_filler: filler,
+            });
+            without_phone_filler(given.collect(), station, variable)
+        };
+        let temperature = LateScoreVariable::TemperatureC;
+        let all = samples.len();
+        // All filler: nothing is left, so there is no truth and nothing is signed.
+        let left = run(Some(0), Some(true), PHONE, temperature).unwrap();
+        assert!(left.is_empty());
+        assert!(attest_observation(&[], &block).unwrap_err().to_string().contains("no quorum reading"));
+        // A real 0 C, a real other temperature, and one the node did not judge.
+        assert_eq!(run(Some(0), Some(false), PHONE, temperature).unwrap().len(), all);
+        assert_eq!(run(None, None, PHONE, temperature).unwrap().len(), all);
+        let error = run(Some(0), None, PHONE, temperature).unwrap_err().to_string();
+        assert!(error.contains("no phone_filler"), "{error}");
+        // Never for a weather station or for pressure.
+        assert_eq!(run(Some(0), Some(true), "st1", temperature).unwrap().len(), all);
+        assert_eq!(run(Some(0), Some(true), PHONE, LateScoreVariable::PressureHpa).unwrap().len(), all);
+    }
+
+    #[test]
     fn the_oracle_job_refuses_what_the_rule_leaves_unscored() {
         let (samples, block) = full_day();
         // Too few hourly samples.
@@ -695,7 +758,7 @@ mod tests {
     }
 
     fn typed(sample: &ChainSample, kind: Option<&str>) -> TypedSample {
-        TypedSample { sample: sample.clone(), contribution_type: kind.map(str::to_string) }
+        TypedSample { sample: sample.clone(), contribution_type: kind.map(str::to_string), phone_filler: None }
     }
 
     #[test]
@@ -726,9 +789,10 @@ mod tests {
 
         let filtered = weather_readings_only(input.clone(), false).unwrap();
         assert_eq!(filtered.dropped_forecast_type, vec!["f-window", "f-shout", "f-truth"]);
-        assert_eq!(filtered.kept, samples);
+        let kept: Vec<ChainSample> = filtered.kept.into_iter().map(|t| t.sample).collect();
+        assert_eq!(kept, samples);
         assert_eq!(filtered.untyped, 0);
-        let report = attest_observation(&filtered.kept, &block).unwrap();
+        let report = attest_observation(&kept, &block).unwrap();
         let cited: Vec<&str> = report
             .attestation
             .window_commit_ids

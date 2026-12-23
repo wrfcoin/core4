@@ -36,6 +36,94 @@ BIN = scorer_bin()
 ENABLED = {"FORECAST_SIGNER_ENABLED": "1"}
 
 
+class TruthIgnoresDisplayValues(unittest.TestCase):
+    """Humidity recovered for display is not scoring truth: the scorer's request must be byte-identical
+    whether or not the node and the public API send it. Scoring on it is a separate, dated decision."""
+
+    VALID = 1_790_000_000 // 3600 * 3600 + 1800
+    ISSUED = VALID - 6 * 3600
+
+    def request_for(self, source, with_display):
+        hours = [h * 3600 for h in range(self.ISSUED // 3600 - 24, self.VALID // 3600 + 1)]
+        reveal = {"problems": [], "record": {"commit_id": "c1", "forecaster": "f1", "station_id": "station"},
+                  "manifest": {"horizon_hours": 6},
+                  "data": {"station_id": "station", "issued_at": self.ISSUED, "valid_at": self.VALID,
+                           "values": {"temperature_c": 12.5, "pressure_hpa": 1012.0, "humidity_pct": 70.0}}}
+
+        def fake_get(url, bearer_env=None, timeout=60):
+            if source == "public":
+                return {"observations": [
+                    {"observedAt": t + 60, "temperatureC": 10.0 + i % 5, "pressureHpa": 1010.0 + i % 3, "humidityPct": None,
+                     **({"displayHumidityPct": 61.0, "displayDewpointC": 3.0} if with_display else {})}
+                    for i, t in enumerate(hours)]}
+            if url.endswith("/network/info"):
+                return {"chain_height": 10}
+            if "/chain/blocks" in url:
+                return {"data": {"blocks": []}}
+            return {"data": {"has_more": False, "next_after": 10, "next_offset": 0, "items": [
+                {"observed_at": t + 60, "values": {"temperature_c": 10.0 + i % 5, "pressure_hpa": 1010.0 + i % 3,
+                                                   "humidity_percent": None, "dewpoint_c": None},
+                 **({"display_values": {"humidity_percent": 61.0, "dewpoint_c": 3.0}} if with_display else {})}
+                for i, t in enumerate(hours)]}}
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()):
+            original, job.kit.http_get_json = job.kit.http_get_json, fake_get
+            try:
+                rows = (job.kit.fetch_public("http://example.invalid", "station") if source == "public"
+                        else job.kit.fetch_node("http://example.invalid", "station", 48, "READER", 0, 5))
+            finally:
+                job.kit.http_get_json = original
+            stored = {}
+            job.kit.merge_rows(stored, rows)
+            job.kit.save_store(job.kit.store_path(tmp, "station"), stored)
+            request, skipped = job.build_request([reveal], tmp, "rmse_sigma", 1)
+        self.assertEqual(skipped, {})
+        return json.dumps(request, sort_keys=True)
+
+    def test_both_sources_give_the_same_request_with_and_without_display_values(self):
+        for source in ("node", "public"):
+            before = self.request_for(source, with_display=False)
+            self.assertEqual(before, self.request_for(source, with_display=True), source)
+            self.assertEqual(sorted(json.loads(before)["forecasts"][0]["variables"]), ["pressure_hpa", "temperature_c"], source)
+
+
+class PhoneFiller(unittest.TestCase):
+    """A phone's temperature, humidity, wind and rain count unless all four are 0."""
+
+    PHONE, WEATHER = "mob-example0000000000000001", "PWS-EXAMPLE-01"
+    ZERO = {"temperature_c": 0.0, "humidity_percent": 0.0, "wind_speed_ms": 0.0, "precipitation_mm": 0.0, "pressure_hpa": 1012.0}
+    ALL = ["humidity_pct", "pressure_hpa", "temperature_c"]
+
+    def fetched(self, station, values=None, **extra):
+        def fake_get(url, bearer_env=None, timeout=60):
+            if url.endswith("/network/info"):
+                return {"chain_height": 10}
+            if "/chain/blocks" in url:
+                return {"data": {"blocks": []}}
+            return {"data": {"has_more": False, "items": [{"observed_at": 60, "values": {**self.ZERO, **(values or {})}, **extra}]}}
+        original, job.kit.http_get_json = job.kit.http_get_json, fake_get
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                return sorted(job.kit.fetch_node("http://example.invalid", station, 1, "READER", 0, 5)[0][1])
+        finally:
+            job.kit.http_get_json = original
+
+    def test_all_zero_from_a_phone_leaves_only_pressure(self):
+        self.assertEqual(self.fetched(self.PHONE), ["pressure_hpa"])
+        self.assertEqual(self.fetched(self.PHONE, phone_filler=True), ["pressure_hpa"])
+        today = {"humidity_percent": None, "wind_speed_ms": None, "precipitation_mm": None}
+        self.assertEqual(self.fetched(self.PHONE, today), ["pressure_hpa"])
+
+    def test_a_phone_that_measured_counts(self):
+        for values in ({"temperature_c": 12.3}, {"humidity_percent": 71.0}, {"wind_speed_ms": 0.4}, {"precipitation_mm": 0.2}):
+            self.assertEqual(self.fetched(self.PHONE, values), self.ALL, values)
+        self.assertEqual(self.fetched(self.PHONE, phone_filler=False), self.ALL)
+
+    def test_a_weather_station_is_never_affected(self):
+        self.assertEqual(self.fetched(self.WEATHER), self.ALL)
+        self.assertEqual(self.fetched(self.WEATHER, phone_filler=True), self.ALL)
+
+
 class Gates(unittest.TestCase):
     def test_switched_off_without_the_enable_flag(self):
         for env in ({}, {"FORECAST_SIGNER_ENABLED": "0", "SKILL_DEFINITION": "rmse_sigma"}, {"FORECAST_SIGNER_ENABLED": "true"}):
