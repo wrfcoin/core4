@@ -68,6 +68,8 @@ impl Fixture {
                 self.dir.join("config.json").to_str().unwrap(),
                 "station",
                 "build-registration",
+                // The rows carry an elevation, which is refused without this.
+                "--publish-exact-location-forever",
             ])
             .args(args)
             .args([
