@@ -914,6 +914,8 @@ public static class WrfcoinConsoleCtrl {
         int err = GenerateConsoleCtrlEvent(0, 0) ? 0 : Marshal.GetLastWin32Error();
         System.Threading.Thread.Sleep(500);
         FreeConsole();
+        // A process started later inherits "ignore Ctrl+C", so turn it back on.
+        SetConsoleCtrlHandler(IntPtr.Zero, false);
         return err;
     }
 }

@@ -357,13 +357,17 @@ $results['exit codes'] = @(foreach ($code in '-1073740791', '70', '0') {
 })
 $results['node log'] = [System.IO.File]::ReadAllText($log).Trim()
 # A process that sent Ctrl+C must still start children that obey Ctrl+C.
+# The hosted runner may start this process with Ctrl+C ignored, which children inherit: obey it first.
+Add-Type -Namespace WrfcoinTest -Name Console -MemberDefinition '[DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);'
+$null = [WrfcoinTest.Console]::SetConsoleCtrlHandler([IntPtr]::Zero, $false)
 Add-Type -TypeDefinition $ConsoleCtrl
 $results['ctrl c'] = @(foreach ($i in 1, 2) {
     $child = Start-Hidden 'ping.exe' '-n 60 127.0.0.1'
     Start-Sleep -Seconds 1
-    $null = [WrfcoinConsoleCtrl]::SendCtrlC([uint32]$child.Id)
-    $child.WaitForExit(5000)
-    if (-not $child.HasExited) { $child.Kill() }
+    $err = [WrfcoinConsoleCtrl]::SendCtrlC([uint32]$child.Id)
+    $stopped = $child.WaitForExit(5000)
+    if (-not $stopped) { $child.Kill() }
+    "stopped=$stopped error=$err"
 })
 [System.IO.File]::WriteAllText($OutFile, (ConvertTo-Json -InputObject $results -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
 """
@@ -425,7 +429,7 @@ class RealProcesses(unittest.TestCase):
         self.assertEqual(self.r["node log"], "ran")
 
     def test_a_node_started_after_a_ctrl_c_can_itself_be_stopped(self) -> None:
-        self.assertEqual(self.r["ctrl c"], [True, True])
+        self.assertEqual(self.r["ctrl c"], ["stopped=True error=0"] * 2)
 
 
 class Behaviour(unittest.TestCase):
