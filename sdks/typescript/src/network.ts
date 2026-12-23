@@ -10,5 +10,5 @@ export interface Network {
 export const TESTNET_888: Network = Object.freeze({
   chainId: '888',
   networkId: 'testnet',
-  genesisHash: '553a3758386d9631037d7469686acb4a121ced81dcf5cde256e2d05667c5f332',
+  genesisHash: '553a3758386d9631037d7469686acb4a121ced81dcf5cde256e2d05667c5f332', // pragma: allowlist secret -- public genesis hash
 });

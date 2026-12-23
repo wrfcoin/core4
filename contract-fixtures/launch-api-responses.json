@@ -696,6 +696,121 @@
     },
     {
       "body": {
+        "data": {
+          "address": "0x3f995ceb27e8177077dbed8b1e4f696af74da492",
+          "credit_events": [],
+          "credit_limit": 20,
+          "credit_next_cursor": null,
+          "credit_order": "commit_id_ascending",
+          "credit_records_examined": 1,
+          "credit_scan_limit": 21,
+          "limit": 20,
+          "offset": 0,
+          "total_in_window": 1,
+          "transactions": [
+            {
+              "amount_base_units": "150000000",
+              "block_height": 3,
+              "counterparty": "0x2222222222222222222222222222222222222222",
+              "direction": "sent",
+              "event_id": "transaction:ce80190de239f65c4801a40949e6f8a74521bdc7aaf6106d81fd493edbaa87e6",
+              "from": "0x3f995ceb27e8177077dbed8b1e4f696af74da492",
+              "kind": "transfer",
+              "sender": "0x3f995ceb27e8177077dbed8b1e4f696af74da492",
+              "settlement": "included",
+              "to": "0x2222222222222222222222222222222222222222",
+              "tx_id": "ce80190de239f65c4801a40949e6f8a74521bdc7aaf6106d81fd493edbaa87e6",
+              "tx_type": "Transfer"
+            }
+          ],
+          "window_limited": true,
+          "window_start_height": 1
+        },
+        "error": null,
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3d2782a40310e",
+          "timestamp": "2026-12-23T07:48:09Z"
+        },
+        "ok": true
+      },
+      "method": "GET",
+      "name": "address transactions",
+      "operation_id": "listAddressTransactions",
+      "role": "reader",
+      "status": 200,
+      "uri": "/addresses/0x3f995ceb27e8177077dbed8b1e4f696af74da492/transactions"
+    },
+    {
+      "body": {
+        "data": {
+          "address": "0x0000000000000000000000000000000000000000",
+          "credit_events": [],
+          "credit_limit": 20,
+          "credit_next_cursor": null,
+          "credit_order": "commit_id_ascending",
+          "credit_records_examined": 1,
+          "credit_scan_limit": 21,
+          "limit": 20,
+          "offset": 0,
+          "total_in_window": 1,
+          "transactions": [
+            {
+              "amount_base_units": null,
+              "block_height": 2,
+              "counterparty": null,
+              "direction": "unknown",
+              "event_id": "transaction:d42bc8ff30ec8c0a638a6159519b3c4d4fad2cda2fad4906abad34b1e0964c2b",
+              "from": null,
+              "kind": null,
+              "sender": "0x0000000000000000000000000000000000000000",
+              "settlement": "included",
+              "to": null,
+              "tx_id": "d42bc8ff30ec8c0a638a6159519b3c4d4fad2cda2fad4906abad34b1e0964c2b",
+              "tx_type": "ContributionReveal"
+            }
+          ],
+          "window_limited": true,
+          "window_start_height": 1
+        },
+        "error": null,
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3d2782a4180e1",
+          "timestamp": "2026-12-23T07:48:09Z"
+        },
+        "ok": true
+      },
+      "method": "GET",
+      "name": "address transactions, no transfer",
+      "operation_id": "listAddressTransactions",
+      "role": "reader",
+      "status": 200,
+      "uri": "/addresses/0x0000000000000000000000000000000000000000/transactions"
+    },
+    {
+      "body": {
+        "data": null,
+        "error": {
+          "code": "VALIDATION_ERROR",
+          "message": "address must be a valid hex address"
+        },
+        "meta": {
+          "api_version": "v1",
+          "request_id": "req_18f3d2782a424b87",
+          "timestamp": "2026-12-23T07:48:09Z"
+        },
+        "ok": false
+      },
+      "method": "GET",
+      "name": "address transactions refused",
+      "operation_id": "listAddressTransactions",
+      "role": "reader",
+      "status": 400,
+      "uri": "/addresses/nobody/transactions"
+    },
+    {
+      "body": {
         "status": "ok"
       },
       "method": "GET",

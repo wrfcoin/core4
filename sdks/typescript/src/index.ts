@@ -4,8 +4,6 @@ export type * from './api-types.js';
 export type { Account as AccountState } from './api-types.js';
 export {
   WrfcoinNode,
-  type AddressTransaction,
-  type AddressTransactions,
   type NodeOptions,
   type Quote,
   type Settlement,

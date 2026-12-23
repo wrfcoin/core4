@@ -1,6 +1,8 @@
 import type { Account } from './account.js';
 import type {
   Account as AccountState,
+  AddressTransaction,
+  AddressTransactions,
   Block,
   BlockList,
   ContributionStatus,
@@ -50,25 +52,6 @@ export interface Quote extends Transfer {
   /** Burned network fee in base units, charged on top of `amount`. */
   readonly fee: bigint;
   readonly quotedAtHeight: number;
-}
-
-/** One transfer to or from an address, newest first in `GET /addresses/{address}/transactions`. */
-export interface AddressTransaction {
-  readonly tx_id: string;
-  readonly tx_type: string;
-  readonly block_height: number;
-  readonly direction: string;
-  readonly from: string | null;
-  readonly to: string | null;
-  readonly amount_base_units: string | null;
-}
-
-export interface AddressTransactions {
-  readonly address: string;
-  readonly transactions: readonly AddressTransaction[];
-  readonly total_in_window: number;
-  /** The node keeps only its newest blocks in this list; this is the oldest of them. */
-  readonly window_start_height: number | null;
 }
 
 /** What became of a signed transfer. */

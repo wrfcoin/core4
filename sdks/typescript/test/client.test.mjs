@@ -41,6 +41,7 @@ test('reads accounts, stations and observations with a Reader token', () =>
     assert.deepEqual(await node.station(station.station_id), station);
     assert.deepEqual(await node.observations(station.station_id), captured('observations').body.data);
     assert.deepEqual(await node.commitStatuses(), captured('contribution statuses').body);
+    assert.deepEqual(await node.addressTransactions(from, { limit: 5 }), captured('address transactions').body.data);
   }, { token: TOKENS.reader }));
 
 test("a refusal carries the node's status and code", () =>

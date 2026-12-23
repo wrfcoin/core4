@@ -11,6 +11,41 @@ export interface Account {
   readonly contribution_rewards: ContributionRewards;
 }
 
+export interface AddressTransaction {
+  readonly event_id: string;
+  readonly tx_id: string;
+  readonly tx_type: string;
+  /** Not the payer of a transfer; that is the from field. */
+  readonly sender: string;
+  readonly block_height: number;
+  readonly direction: 'sent' | 'received' | 'self' | 'unknown';
+  /** Null unless this is a transfer, like to, counterparty, amount_base_units and kind. */
+  readonly from: string | null;
+  readonly to: string | null;
+  readonly counterparty: string | null;
+  readonly amount_base_units: string | null;
+  readonly kind: 'transfer' | null;
+  readonly settlement: 'included';
+}
+
+export interface AddressTransactions {
+  readonly address: string;
+  readonly transactions: ReadonlyArray<AddressTransaction>;
+  readonly limit: number;
+  readonly offset: number;
+  readonly total_in_window: number;
+  /** The oldest block this node still keeps for this list. */
+  readonly window_start_height: number | null;
+  readonly window_limited: boolean;
+  /** Paid rewards. Their fields are not described here. */
+  readonly credit_events: ReadonlyArray<Readonly<Record<string, unknown>>>;
+  readonly credit_records_examined: number;
+  readonly credit_scan_limit: number;
+  readonly credit_limit: number;
+  readonly credit_next_cursor: string | null;
+  readonly credit_order: string;
+}
+
 export interface Block {
   readonly height: number;
   readonly timestamp: string;
@@ -163,8 +198,18 @@ export interface Observation {
   readonly height: number;
   readonly observed_at: number;
   readonly values: ObservationValues;
+  readonly display_values: ObservationDisplayValues;
+  /** True when a phone sent zeros for everything it cannot measure. values.temperature_c is then null. */
+  readonly phone_filler: boolean;
   readonly provenance_class: string | null;
   readonly attestation: Readonly<Record<string, unknown>> | null;
+}
+
+export interface ObservationDisplayValues {
+  /** Above 0 and at most 100 when it comes from the station's own field name */
+  readonly humidity_percent: number | null;
+  /** As the station recorded it; not checked */
+  readonly dewpoint_c: number | null;
 }
 
 export interface ObservationList {
