@@ -213,6 +213,8 @@ def check(spec_path: str | Path, routes_path: str | Path) -> list[str]:
         role = handler_role(routes_path, handlers[key])
         if operation.get("x-role") != role:
             errors.append(f"x-role is {operation.get('x-role')}, the handler enforces {role}: {key[0]} {key[1]}")
+        if not (operation.get("x-kit") or operation.get("x-checked")):
+            errors.append(f"operation without x-kit or x-checked: {key[0]} {key[1]}")
         if bool(operation.get("security")) != (role != "public"):
             errors.append(f"security disagrees with role {role}: {key[0]} {key[1]}")
     errors.extend(

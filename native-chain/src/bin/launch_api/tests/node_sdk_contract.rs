@@ -68,6 +68,12 @@ fn node_sdk_contract_shape_comparison_sees_every_kind_of_drift() {
     assert_eq!(drift(json!({"a": 2, "b": {"c": "y"}, "d": []})), 1, "item missing");
 }
 
+async fn chain_with_oracle(state: &web::Data<AppState>) {
+    let oracle = PublicKey::from_private_key(&PrivateKey::from_bytes(&[0x71; 32]).unwrap()).to_hex();
+    let set = StateTransition::SetOracleConfig { oracle_set: vec![oracle], oracle_quorum: 1 };
+    state.blockchain.write().await.apply_state_transition(set).unwrap();
+}
+
 /// The operations the kits use, and the other checked ones, answered by the real router. The transfer is
 /// the published vector, so the bytes a kit must sign are bytes a node admits.
 #[actix_web::test]
@@ -269,6 +275,25 @@ async fn node_sdk_contract_matches_the_committed_fixture() {
     let (_, history) = get!("address transactions, no transfer", "listAddressTransactions", format!("/addresses/{zero}/transactions"), "reader");
     assert!(history["data"]["transactions"][0]["from"].is_null(), "{history}");
     assert_eq!(get!("address transactions refused", "listAddressTransactions", "/addresses/nobody/transactions", "reader").0, 400);
+
+    // Stake: nothing required, partly locked, and no account.
+    get!("stake, none required", "stakeStatus", format!("/transactions/stake/{from}"), "reader");
+    {
+        let staker = Address([0x33; 20]);
+        let mut chain = state.blockchain.write().await;
+        chain.state.create_account(staker, Balance::new(500));
+        let account = chain.state.get_account_mut(&staker).unwrap();
+        account.stake_required = Balance::new(400);
+        account.stake_locked = Balance::new(150);
+    }
+    let (_, stake) = get!("stake, partly locked", "stakeStatus", format!("/transactions/stake/0x{}", "3".repeat(40)), "reader");
+    assert_eq!((&stake["maturity_percent"], &stake["maturity_measured"]), (&json!(37.5), &json!(true)), "{stake}");
+    get!("stake, no account", "stakeStatus", format!("/transactions/stake/0x{}", "9".repeat(40)), "reader");
+
+    get!("oracle status, no oracles", "oracleStatus", "/transactions/oracle/status", "reader");
+    chain_with_oracle(&state).await;
+    let (_, oracles) = get!("oracle status", "oracleStatus", "/transactions/oracle/status", "reader");
+    assert_eq!(oracles["oracle_set"].as_array().unwrap().len(), 1, "{oracles}");
 
     get!("health", "health", "/health", "public");
     get!("health for the operator", "health", "/health", "public+operator");

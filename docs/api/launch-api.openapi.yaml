@@ -11,11 +11,10 @@ info:
     - every operation here is a registered route, and every other registered
       route is listed in `docs/api/launch-api.uncovered.txt`;
     - `x-role` is the role the handler enforces, and `security` agrees with it;
-    - for operations marked `x-kit: true` (the ones the developer kits use) or
-      `x-checked: true`, answers captured from the real handlers
+    - every operation is marked `x-kit: true` (the developer kits use it) or
+      `x-checked: true`, and answers captured from the real handlers
       (`contract-fixtures/launch-api-responses.json`) match the schemas here.
 
-    Response schemas of the other operations are descriptive, not checked.
     Amounts in answers are base units as decimal strings; 1 WRF = 100000000 base
     units. Heights, epochs and counts are JSON integers (64-bit), except in
     /node/bonds, where heights and epochs are decimal strings too.
@@ -368,7 +367,9 @@ paths:
       tags: [Reader]
       x-role: reader
       security: [{bearerAuth: []}]
+      x-checked: true
       operationId: oracleStatus
+      description: Not wrapped in the ok/data envelope.
       responses:
         '200':
           description: Current oracle quorum status
@@ -380,7 +381,9 @@ paths:
       tags: [Reader]
       x-role: reader
       security: [{bearerAuth: []}]
+      x-checked: true
       operationId: stakeStatus
+      description: Not wrapped in the ok/data envelope.
       parameters:
         - {$ref: '#/components/parameters/Address'}
       responses:
@@ -595,17 +598,10 @@ components:
         uptime_seconds: {type: integer, format: int64, description: Operator or local caller only}
         checks:
           type: object
-          description: Operator or local caller only. Which checks are present depends on the build and its settings.
-          additionalProperties: {$ref: '#/components/schemas/ReadinessCheck'}
-    ReadinessCheck:
-      type: object
-      description: One check by name. Each check adds its own fields to the ones listed here.
-      required: [status]
-      properties:
-        status: {type: string}
-        readiness_gate: {type: boolean}
-        hint: {type: string, nullable: true}
-      additionalProperties: true
+          description: >-
+            Operator or local caller only. One object per check, by name. Each has a status text and fields of its
+            own. Which checks are present depends on the build and its settings.
+          additionalProperties: {type: object, additionalProperties: true}
     NodeVersion:
       type: object
       required: [version, service, network]
@@ -1069,20 +1065,20 @@ components:
       required: [oracle_set, oracle_quorum, tracked_commit_count, commits_with_quorum, commits_pending_quorum]
       properties:
         oracle_set: {type: array, items: {type: string}}
-        oracle_quorum: {type: integer}
-        tracked_commit_count: {type: integer}
-        commits_with_quorum: {type: integer}
-        commits_pending_quorum: {type: integer}
+        oracle_quorum: {type: integer, format: int64}
+        tracked_commit_count: {type: integer, format: int64}
+        commits_with_quorum: {type: integer, format: int64}
+        commits_pending_quorum: {type: integer, format: int64}
     StakeStatus:
       type: object
       required: [address, stake_required, stake_locked, spendable_balance, earned_balance_total, contribution_rewards, maturity_percent, note]
       properties:
         address: {type: string}
-        stake_required: {type: string}
-        stake_locked: {type: string}
-        spendable_balance: {type: string}
-        earned_balance_total: {type: string}
-        contribution_rewards: {type: object}
+        stake_required: {type: string, pattern: '^[0-9]+$'}
+        stake_locked: {type: string, pattern: '^[0-9]+$'}
+        spendable_balance: {type: string, pattern: '^[0-9]+$'}
+        earned_balance_total: {type: string, pattern: '^[0-9]+$'}
+        contribution_rewards: {$ref: '#/components/schemas/ContributionRewards'}
         maturity_percent:
           type: number
           format: double

@@ -811,6 +811,122 @@
     },
     {
       "body": {
+        "account_initialized": true,
+        "address": "0x3f995ceb27e8177077dbed8b1e4f696af74da492",
+        "contribution_rewards": {
+          "real_decision_count": 0,
+          "real_paid": "0",
+          "real_pending": "0",
+          "synthetic_decision_count": 0,
+          "synthetic_paid": "0",
+          "unclassified_decision_count": 0,
+          "unclassified_paid": "0"
+        },
+        "earned_balance_total": "0",
+        "maturity_measured": false,
+        "maturity_percent": 100.0,
+        "note": "State-backed account snapshot",
+        "spendable_balance": "1000000000",
+        "stake_locked": "0",
+        "stake_required": "0"
+      },
+      "method": "GET",
+      "name": "stake, none required",
+      "operation_id": "stakeStatus",
+      "role": "reader",
+      "status": 200,
+      "uri": "/transactions/stake/0x3f995ceb27e8177077dbed8b1e4f696af74da492"
+    },
+    {
+      "body": {
+        "account_initialized": true,
+        "address": "0x3333333333333333333333333333333333333333",
+        "contribution_rewards": {
+          "real_decision_count": 0,
+          "real_paid": "0",
+          "real_pending": "0",
+          "synthetic_decision_count": 0,
+          "synthetic_paid": "0",
+          "unclassified_decision_count": 0,
+          "unclassified_paid": "0"
+        },
+        "earned_balance_total": "0",
+        "maturity_measured": true,
+        "maturity_percent": 37.5,
+        "note": "State-backed account snapshot",
+        "spendable_balance": "500",
+        "stake_locked": "150",
+        "stake_required": "400"
+      },
+      "method": "GET",
+      "name": "stake, partly locked",
+      "operation_id": "stakeStatus",
+      "role": "reader",
+      "status": 200,
+      "uri": "/transactions/stake/0x3333333333333333333333333333333333333333"
+    },
+    {
+      "body": {
+        "account_initialized": false,
+        "address": "0x9999999999999999999999999999999999999999",
+        "contribution_rewards": {
+          "real_decision_count": 0,
+          "real_paid": "0",
+          "real_pending": "0",
+          "synthetic_decision_count": 0,
+          "synthetic_paid": "0",
+          "unclassified_decision_count": 0,
+          "unclassified_paid": "0"
+        },
+        "earned_balance_total": "0",
+        "maturity_measured": false,
+        "maturity_percent": 100.0,
+        "note": "Account not initialized in state; returning default stake snapshot",
+        "spendable_balance": "0",
+        "stake_locked": "0",
+        "stake_required": "0"
+      },
+      "method": "GET",
+      "name": "stake, no account",
+      "operation_id": "stakeStatus",
+      "role": "reader",
+      "status": 200,
+      "uri": "/transactions/stake/0x9999999999999999999999999999999999999999"
+    },
+    {
+      "body": {
+        "commits_pending_quorum": 0,
+        "commits_with_quorum": 0,
+        "oracle_quorum": 2,
+        "oracle_set": [],
+        "tracked_commit_count": 0
+      },
+      "method": "GET",
+      "name": "oracle status, no oracles",
+      "operation_id": "oracleStatus",
+      "role": "reader",
+      "status": 200,
+      "uri": "/transactions/oracle/status"
+    },
+    {
+      "body": {
+        "commits_pending_quorum": 0,
+        "commits_with_quorum": 0,
+        "oracle_quorum": 1,
+        "oracle_set": [
+          "e2fe2a39b7326642827d6d82d497622cd6c297fe78270eaa436b01f086b6f3cb"
+        ],
+        "tracked_commit_count": 0
+      },
+      "method": "GET",
+      "name": "oracle status",
+      "operation_id": "oracleStatus",
+      "role": "reader",
+      "status": 200,
+      "uri": "/transactions/oracle/status"
+    },
+    {
+      "body": {
         "status": "ok"
       },
       "method": "GET",
