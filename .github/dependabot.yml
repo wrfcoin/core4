@@ -19,6 +19,24 @@ updates:
       - 'dependencies'
       - 'sdk'
       - 'security'
+    ignore:
+      # Until typescript-eslint and ts-jest support TypeScript 7.
+      - dependency-name: 'typescript'
+        versions: ['>=7']
+      # Until graphql-request supports graphql 17.
+      - dependency-name: 'graphql'
+        versions: ['>=17']
+
+  # MCP server: security updates only (a limit of 0 turns the weekly ones off)
+  - package-ecosystem: 'npm'
+    directory: '/tools/wrfcoin-mcp-server'
+    schedule:
+      interval: 'weekly'
+    open-pull-requests-limit: 0
+    ignore:
+      # Until @modelcontextprotocol/sdk accepts hono 5 and we run Node 22.12 or newer.
+      - dependency-name: 'hono'
+        versions: ['>=5']
 
   # NOTE: Docker dependabot entry removed — infra/ extracted to github.com/wrfcoin/infra
 
