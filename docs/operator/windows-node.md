@@ -10,15 +10,16 @@ and an internet connection. No administrator rights are needed.
 
 ## Install
 
-**Windows downloads paused pending release review.** Do not install or upgrade while this notice is in force. Keep your existing data and backups private.
+Install the preview offered on [wrfcoin.com/downloads](https://wrfcoin.com/downloads).
 
 1. Download `wrfcoin-node-<version>-windows-x86_64-setup.exe` and its `SHA256SUMS`
    into the same folder, from [wrfcoin.com/downloads](https://wrfcoin.com/downloads)
    or the [releases page](https://github.com/wrfcoin/core4/releases). Check the file
    before you run it: open PowerShell in that folder and paste
    [the download check](#check-the-download).
-2. Only proceed with a cleared release. Stop on any Windows protection warning and follow
-   [the safety guidance](#if-windows-warns-you).
+2. Run the installer. **It is not code-signed yet**, so Windows may say it protected
+   your PC. If the hash matched, click **More info**, then **Run anyway**. See
+   [If Windows warns you](#if-windows-warns-you).
 3. Click through the wizard. You can tick "Start the WRFCoin node when I sign in to
    Windows" (off by default). On the last page, leave "Start the WRFCoin node now"
    ticked.
@@ -48,9 +49,15 @@ its output with `SHA256SUMS` by eye.
 
 ### If Windows warns you
 
-A matching SHA-256 establishes file identity only. Stop if protection software
-flags the download or blocks checking the file. Leave quarantined items in place.
-Keep protection enabled. Do not add exclusions or restore the file.
+The installer is not code-signed yet, so Windows may say it protected your PC and
+Microsoft Defender may flag it. A matching SHA-256 proves this is the file we
+published, not that it is harmless.
+
+If Defender quarantines it, leave it there: **do not add an antivirus exclusion or
+turn Defender off**. Update Defender, download again and check the hash. If it is
+still flagged, wait for a newer build and
+[tell us](https://github.com/wrfcoin/testnet-support/issues/new/choose) on the
+public Testnet tracker. Leave out account details.
 
 Check [Windows Security protection history](https://support.microsoft.com/en-us/windows/security/windows-security/protection-history-in-the-windows-security-app).
 If a threat remains active, use the recommended protection actions and seek help
