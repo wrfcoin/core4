@@ -537,6 +537,23 @@ fn failed_reads_a_rate_limit_and_a_syncing_node_do_not_stop_it() {
 }
 
 #[test]
+fn a_wait_for_ever_is_allowed() {
+    let bench = bench();
+    let transfer = bench.signed();
+    let tx_id = bench.node.submit(&transfer).unwrap().tx_id;
+    bench.at(60, Model::mine);
+    let poll = Duration::from_secs(10);
+    let status = bench.node.wait_for_inclusion(&tx_id, Duration::MAX, poll);
+    assert_eq!(status.unwrap().block_height, Some(101));
+    let settled = bench.node.settle(&transfer, Duration::MAX, poll);
+    assert!(matches!(settled, Ok(Settlement::Included { .. })));
+    // A pause longer than the time left ends the wait.
+    bench.posts(|| refuse(400, "TRANSACTION_REJECTED"));
+    let late = bench.node.wait_for_inclusion("none", MINUTE, Duration::MAX);
+    assert!(matches!(late, Err(Error::NotIncludedYet(_))));
+}
+
+#[test]
 fn out_of_time_is_not_failure() {
     let bench = bench();
     let transfer = bench.signed();

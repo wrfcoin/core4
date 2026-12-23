@@ -89,7 +89,7 @@ class WrfcoinNode:
         if token and url.scheme == "http" and not local:
             raise ValueError("Refusing to send a token over plain http to another machine; use https or an SSH tunnel")
         self.network = network
-        self._base = base_url.rstrip("/")
+        self._base = url.geturl().rstrip("/")
         self._token = token
         self._timeout = timeout
         #: The last transfer of each account that this client posted and that was not refused.
