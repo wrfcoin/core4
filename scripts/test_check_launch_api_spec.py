@@ -99,7 +99,7 @@ class LaunchApiSpecCheckTest(unittest.TestCase):
             errors,
         )
         document["paths"]["/privacy/commitment/create"]["post"].update(
-            {"x-feature": "privacy", "x-role": "contributor", "security": [{"bearerAuth": []}]}
+            {"x-feature": "privacy", "x-checked": True, "x-role": "contributor", "security": [{"bearerAuth": []}]}
         )
         self.assertEqual(check(self._write_spec(document), ROUTES), [])
 
@@ -114,6 +114,11 @@ class LaunchApiSpecCheckTest(unittest.TestCase):
 
     def test_captured_node_answers_match_the_spec(self):
         self.assertEqual(check_responses(SPEC, RESPONSES), [])
+
+    def test_an_operation_without_a_mark_is_red(self):
+        document = yaml.safe_load(SPEC.read_text())
+        del document["paths"]["/version"]["get"]["x-checked"]
+        self.assertIn("operation without x-kit or x-checked: GET /version", check(self._write_spec(document), ROUTES))
 
     def test_an_unquoted_comma_in_a_description_is_red(self):
         self.assertEqual(empty_keys(yaml.safe_load(SPEC.read_text())), [])
@@ -150,8 +155,8 @@ class LaunchApiSpecCheckTest(unittest.TestCase):
             "checked operation without a captured success: version": lambda by_name, items: items.remove(
                 by_name["version"]
             ),
-            "readiness for the operator.checks.storage.status: required by the spec, not sent": edit(
-                "readiness for the operator", lambda b: b["checks"]["storage"].pop("status")
+            "readiness for the operator.checks.storage: the node sends str, the spec says object": edit(
+                "readiness for the operator", lambda b: b["checks"].update(storage="ok")
             ),
             "node bonds.bonds[0].principal_base_units: the node sends int, the spec says string": edit(
                 "node bonds", lambda b: b["bonds"][0].update(principal_base_units=25)
@@ -249,8 +254,8 @@ class LaunchApiSpecCheckTest(unittest.TestCase):
         ):
             if props.get(decimal_field, {}).get("type") != "string":
                 errors.append(f"{decimal_field} must remain type string")
-        if props.get("contribution_rewards", {}).get("type") != "object":
-            errors.append("contribution_rewards must remain type object")
+        if props.get("contribution_rewards") != {"$ref": "#/components/schemas/ContributionRewards"}:
+            errors.append("contribution_rewards must reference ContributionRewards")
         if props.get("maturity_percent", {}).get("type") != "number":
             errors.append("maturity_percent must remain type number")
         return errors
