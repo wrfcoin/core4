@@ -1,14 +1,13 @@
-# WRFCoin Enterprise Documentation Configuration
-# Unified documentation system integrating all team deliverables
+# Site menu and theme for the docs folder
 
-site_name: WRFCoin Platform Documentation
-site_description: Enterprise Climate Blockchain Platform - Complete Documentation
+site_name: WRFCoin Core documentation
+site_description: The node and protocol of the WRFCoin test network
 site_author: WRFCoin Development Team
 site_url: https://docs.wrfcoin.org
 
 # Repository information
-repo_name: wrfcoin/wrfcoin
-repo_url: https://github.com/wrfcoin/wrfcoin
+repo_name: wrfcoin/core4
+repo_url: https://github.com/wrfcoin/core4
 edit_uri: edit/main/docs/
 
 # Copyright
@@ -189,7 +188,7 @@ extra:
     provider: mike
   social:
     - icon: fontawesome/brands/github
-      link: https://github.com/wrfcoin/platform
+      link: https://github.com/wrfcoin/core4
 
 # Navigation structure
 nav:
