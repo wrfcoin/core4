@@ -4,6 +4,8 @@
   "private": true,
   "description": "Read a WRFCoin node and send transfers signed with your own key",
   "license": "Apache-2.0",
+  "repository": { "type": "git", "url": "git+https://github.com/wrfcoin/core4.git", "directory": "sdks/typescript" },
+  "bugs": "https://github.com/wrfcoin/testnet-support/issues",
   "type": "module",
   "engines": { "node": ">=20" },
   "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
