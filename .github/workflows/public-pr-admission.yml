@@ -159,6 +159,7 @@ jobs:
       - run: python3 scripts/test_public_admission_outcomes.py
       - run: python3 scripts/schedule_trigger_lint.py
       - run: python3 scripts/test_ratchet_covers_admission_inputs.py
+      - run: python3 scripts/test_fast_checks.py
 
   admission:
     name: public PR admission
