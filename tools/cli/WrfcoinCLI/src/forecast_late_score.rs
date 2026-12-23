@@ -176,7 +176,7 @@ pub fn attest_observation(samples: &[ChainSample], block: &CommitBlock) -> Resul
 
 /// One station reading as the oracle job reads it: the chain sample plus the
 /// reveal's `contribution_type` exactly as the chain holds it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypedSample {
     #[serde(flatten)]
     pub sample: ChainSample,
@@ -191,17 +191,18 @@ pub struct TypedSample {
 
 /// Leave out what a phone station did not measure. Only a temperature can be filler, and only from a
 /// phone (`mob-` ids are reserved for phones): pressure and weather stations pass unchanged, and so
-/// does a phone's temperature that is not 0. A phone's 0 C needs the node's verdict; without it the
+/// does a phone's temperature that is not 0. Give it what [`weather_readings_only`] kept: a forecast
+/// reveal is not a reading and has no `phone_filler`. A phone's 0 C needs the node's verdict; without it the
 /// oracle job cannot tell filler from freezing weather, so it is refused rather than signed.
 pub fn without_phone_filler(
     samples: Vec<TypedSample>,
     station_id: &str,
     variable: LateScoreVariable,
-) -> Result<Vec<TypedSample>> {
+) -> Result<Vec<ChainSample>> {
     if variable != LateScoreVariable::TemperatureC
         || !station_id.trim().to_ascii_lowercase().starts_with("mob-")
     {
-        return Ok(samples);
+        return Ok(samples.into_iter().map(|s| s.sample).collect());
     }
     if let Some(unknown) = samples.iter().find(|s| s.sample.value == 0 && s.phone_filler.is_none()) {
         bail!(
@@ -210,13 +211,18 @@ pub fn without_phone_filler(
             unknown.sample.id
         );
     }
-    Ok(samples.into_iter().filter(|s| s.sample.value != 0 || s.phone_filler != Some(true)).collect())
+    Ok(samples
+        .into_iter()
+        .filter(|s| s.sample.value != 0 || s.phone_filler != Some(true))
+        .map(|s| s.sample)
+        .collect())
 }
 
 /// What [`weather_readings_only`] kept and left out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SampleFilter {
-    pub kept: Vec<ChainSample>,
+    /// Still typed, so [`without_phone_filler`] can read the node's answer.
+    pub kept: Vec<TypedSample>,
     /// Commit ids of forecast-type reveals that were left out.
     pub dropped_forecast_type: Vec<String>,
     /// Kept samples that carried no contribution type (only with `allow_untyped`).
@@ -237,13 +243,13 @@ pub fn weather_readings_only(samples: Vec<TypedSample>, allow_untyped: bool) -> 
     let mut kept = Vec::with_capacity(samples.len());
     let mut dropped_forecast_type = Vec::new();
     let mut untyped = Vec::new();
-    for TypedSample { sample, contribution_type, .. } in samples {
-        match contribution_type.as_deref().map(str::trim) {
-            Some(kind) if kind.eq_ignore_ascii_case("forecast") => dropped_forecast_type.push(sample.id),
-            Some(kind) if !kind.is_empty() => kept.push(sample),
+    for typed in samples {
+        match typed.contribution_type.as_deref().map(str::trim) {
+            Some(kind) if kind.eq_ignore_ascii_case("forecast") => dropped_forecast_type.push(typed.sample.id),
+            Some(kind) if !kind.is_empty() => kept.push(typed),
             _ => {
-                untyped.push(sample.id.clone());
-                kept.push(sample);
+                untyped.push(typed.sample.id.clone());
+                kept.push(typed);
             },
         }
     }
@@ -783,9 +789,10 @@ mod tests {
 
         let filtered = weather_readings_only(input.clone(), false).unwrap();
         assert_eq!(filtered.dropped_forecast_type, vec!["f-window", "f-shout", "f-truth"]);
-        assert_eq!(filtered.kept, samples);
+        let kept: Vec<ChainSample> = filtered.kept.into_iter().map(|t| t.sample).collect();
+        assert_eq!(kept, samples);
         assert_eq!(filtered.untyped, 0);
-        let report = attest_observation(&filtered.kept, &block).unwrap();
+        let report = attest_observation(&kept, &block).unwrap();
         let cited: Vec<&str> = report
             .attestation
             .window_commit_ids
