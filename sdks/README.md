@@ -6,7 +6,8 @@
 
 # WRFCoin SDKs
 
-**Use [`typescript/`](typescript/README.md) or [`python-node/`](python-node/README.md).** These kits work against a testnet node: their types come from the checked
+**Use [`typescript/`](typescript/README.md), [`python-node/`](python-node/README.md) or
+[`rust-node/`](rust-node/README.md).** These kits work against a testnet node: their types come from the checked
 node spec and they are tested against the node's own answers and signing vectors. The banner above and everything
 below, except the Java section, describe the older trees.
 

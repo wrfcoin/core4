@@ -35,6 +35,8 @@ test('the wallet vector: the phrase opens the same account as the WRFCoin wallet
   const account = Account.fromRecoveryPhrase(`  ${wallet.mnemonic.toUpperCase()} `, wallet.passphrase);
   assert.equal(account.publicKey, wallet.ed25519_public_key_hex);
   assert.equal(account.address, wallet.address);
+  // The vector has no passphrase. This address was computed with Node's own crypto.
+  assert.equal(Account.fromRecoveryPhrase(wallet.mnemonic, 'TREZOR é').address, '0xf52ab505adb4f544ce717125ed6c9a84b5054a8a');
 });
 
 test('the published chain-777 vector: the kit builds the body the node test admits', () => {

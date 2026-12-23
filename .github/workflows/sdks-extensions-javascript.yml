@@ -36,6 +36,7 @@ on:
       - 'scripts/fixtures/cross-chain-release-surface/**'
       - 'sdks/typescript/**'
       - 'sdks/python-node/**'
+      - 'sdks/rust-node/**'
       - 'contract-fixtures/**'
       - 'packaging/windows/chain-888.conf'
       - 'scripts/generate_sdk_types.py'
@@ -66,6 +67,7 @@ on:
       - 'scripts/fixtures/cross-chain-release-surface/**'
       - 'sdks/typescript/**'
       - 'sdks/python-node/**'
+      - 'sdks/rust-node/**'
       - 'contract-fixtures/**'
       - 'packaging/windows/chain-888.conf'
       - 'scripts/generate_sdk_types.py'
@@ -181,3 +183,27 @@ jobs:
           # A discovery that finds nothing must not pass.
           grep -Eq '^Ran [1-9][0-9]+ tests' "$RUNNER_TEMP/kit.log"
           mypy --strict wrfcoin_node
+
+  # The same contract, tests and vectors for the Rust kit. It is outside the workspace, so no
+  # other job builds it.
+  rust-node-sdk:
+    name: Node SDK (Rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.98.0'
+          components: rustfmt, clippy
+
+      - name: Format, lint and test
+        working-directory: sdks/rust-node
+        run: |
+          set -o pipefail
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked 2>&1 | tee "$RUNNER_TEMP/kit.log"
+          # The unit tests, three suites and the README; a run that finds no tests must not pass.
+          test "$(grep -Ec '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/kit.log")" -eq 5
