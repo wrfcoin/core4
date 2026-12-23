@@ -4316,6 +4316,13 @@ impl ProofOfPublishing {
             &mut transactions,
         ));
 
+        // Producer selection (no block-validity change): leave out reveals whose
+        // commit id already has a stored reward decision.
+        skipped_mempool_tx_ids.extend(Self::drop_reveals_for_finalized_commit_ids(
+            &chain.state,
+            &mut transactions,
+        ));
+
         // General guard: anything a selection removal since the first prune
         // stranded (self-screen, the #2777 fence, #3565 deferral, registrar
         // selection, the node-service/reveal separation guard: a reveal whose
@@ -8476,6 +8483,34 @@ impl ProofOfPublishing {
         }
     }
 
+    /// Whether `tx` is a contribution/forecast reveal whose reward goes to an
+    /// account reserved for node settlement. `state` already includes this
+    /// block's launch batch, as it does in the reward step.
+    fn reveal_pays_node_protected_account(
+        state: &State,
+        block_height: u64,
+        tx: &Transaction,
+    ) -> bool {
+        if !matches!(
+            tx.tx_type,
+            TransactionType::ContributionReveal | TransactionType::ForecastReveal
+        ) {
+            return false;
+        }
+        let Some(payload) = tx.parse_reveal_payload() else {
+            return false;
+        };
+        let payee = match Self::reveal_recipient(state, block_height, tx, &payload) {
+            RevealRecipient::Payee(address) | RevealRecipient::Ineligible { legacy: address } => {
+                address
+            },
+            RevealRecipient::InactiveRefused | RevealRecipient::OwnerUnresolvable(_) => {
+                return false;
+            },
+        };
+        state.is_node_protected_account(&payee)
+    }
+
     /// Prune launch-state transactions that fail deterministic replay before block finalization.
     ///
     /// This keeps block production moving by removing the offending mempool entries instead of
@@ -8540,8 +8575,64 @@ impl ProofOfPublishing {
             }
         }
 
+        // Producer selection: leave out reveals whose reward goes to an account
+        // reserved for node settlement. Checked on the state after the whole
+        // batch, the same state the reward step reads.
+        retained.retain(|tx| {
+            if Self::reveal_pays_node_protected_account(&replay_state, block_height, tx) {
+                let tx_id = tx.id;
+                warn!(
+                    "Leaving out {:?} reveal{} at block {}: its reward goes to an \
+                     account reserved for node settlement",
+                    tx.tx_type,
+                    tx_id.map(|id| format!(" id={id}")).unwrap_or_default(),
+                    block_height,
+                );
+                if let Some(tx_id) = tx_id {
+                    skipped.push(tx_id);
+                }
+                false
+            } else {
+                true
+            }
+        });
+
         *transactions = retained;
         skipped
+    }
+
+    /// Producer selection only: remove every contribution/forecast reveal whose
+    /// commit id already has a stored reward decision, pending or finalized, and
+    /// return the ids to take off the pending list. Settlement reads the stored
+    /// decision, so the reveal is not needed again.
+    fn drop_reveals_for_finalized_commit_ids(
+        state: &State,
+        transactions: &mut Vec<Transaction>,
+    ) -> Vec<Hash> {
+        let mut evicted = Vec::new();
+        transactions.retain(|tx| {
+            if !matches!(
+                tx.tx_type,
+                TransactionType::ContributionReveal | TransactionType::ForecastReveal
+            ) {
+                return true;
+            }
+            let Some(payload) = tx.parse_reveal_payload() else {
+                return true;
+            };
+            if state
+                .contribution_reward_records
+                .contains_key(&payload.commit_id)
+            {
+                if let Some(id) = tx.id {
+                    evicted.push(id);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        evicted
     }
 
     /// Producer selection only: remove from the candidate every
@@ -17875,6 +17966,92 @@ mod tests {
             attestation_count, 1,
             "Attestation should consume the remaining priority slot in this constrained block"
         );
+    }
+
+    #[tokio::test]
+    async fn create_next_block_leaves_out_reveals_with_a_stored_reward_decision() {
+        let _g = MIN_WORK_FACTOR_ENV_GUARD
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for finalized in [false, true] {
+            let mut pop = ProofOfPublishing::new(1, 60, 0, 10);
+            pop.declare_no_genesis_oracles();
+            pop.set_clock(fixed_clock());
+            pop.set_submission_time_window(400_000);
+            let chain = Arc::new(RwLock::new(Blockchain::default()));
+            let mempool = Arc::new(RwLock::new(Mempool::new(&Config::default())));
+            let timestamp = fixed_test_now().timestamp() - 30;
+            let reveal_for = |station: &str, tag: &str| {
+                build_commit_and_reveal(
+                    TransactionType::ContributionReveal,
+                    station,
+                    "contribution",
+                    timestamp,
+                    serde_json::json!({ "temperature": 21.0, "humidity": 0.42 }),
+                    tag,
+                )
+            };
+            let (decided_commit, decided_reveal, decided_id) =
+                reveal_for("station-decided", "decided");
+            let (ordinary_commit, ordinary_reveal, _) = reveal_for("station-ordinary", "ordinary");
+            let decided_tx_id = decided_reveal.id.unwrap();
+            let ordinary_tx_id = ordinary_reveal.id.unwrap();
+            {
+                let mut chain = chain.write().await;
+                chain.state.contribution_reward_records.insert(
+                    decided_id.clone(),
+                    ContributionRewardRecord {
+                        address: Address([0xA1; 20]),
+                        amount: Balance::new(25),
+                        reason: format!("contribution:{decided_id}"),
+                        station_id: "station-decided".to_string(),
+                        provenance_class: ContributionProvenanceClass::Real,
+                    },
+                );
+                if finalized {
+                    chain
+                        .state
+                        .finalized_contribution_rewards
+                        .insert(decided_id);
+                }
+            }
+            {
+                let mut pool = mempool.write().await;
+                for tx in [
+                    decided_commit,
+                    decided_reveal,
+                    ordinary_commit,
+                    ordinary_reveal,
+                ] {
+                    pool.add_transaction(tx).unwrap();
+                }
+            }
+
+            set_min_work_factor_floor_override_for_tests(Some(0));
+            let result = pop
+                .create_next_block(chain, mempool.clone(), "wrf-miner")
+                .await;
+            set_min_work_factor_floor_override_for_tests(None);
+
+            let block = result.unwrap();
+            let in_block = |id| block.transactions.iter().any(|tx| tx.id == Some(id));
+            assert!(
+                !in_block(decided_tx_id),
+                "finalized={finalized}: left out of the block"
+            );
+            assert!(
+                mempool
+                    .read()
+                    .await
+                    .get_transaction(&decided_tx_id)
+                    .is_none(),
+                "finalized={finalized}: removed from the pending list"
+            );
+            assert!(
+                in_block(ordinary_tx_id),
+                "finalized={finalized}: ordinary reveal included"
+            );
+        }
     }
 
     #[tokio::test]

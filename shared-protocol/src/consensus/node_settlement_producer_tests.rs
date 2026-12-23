@@ -689,3 +689,51 @@ async fn a_batch_at_n_and_a_transfer_at_n_plus_one_both_apply() {
     assert_eq!(state.accounts[&owner].nonce, n + 2);
     assert_eq!(state.accounts[&payee].balance.0, payee_before + 1);
 }
+
+/// Selection keeps reveals that pay ordinary accounts and returns the ids of
+/// those that pay accounts reserved for node settlement.
+#[test]
+fn selection_separates_reveals_by_reward_account() {
+    const NAME: &str = "consensus::proof_of_publishing::node_settlement_producer_tests::selection_separates_reveals_by_reward_account";
+    if isolated(NAME) {
+        return;
+    }
+    let state = licensed_state();
+    let now = chrono::Utc::now().timestamp();
+    let mut transactions = Vec::new();
+    let mut reveal_ids = Vec::new();
+    for (tag, account) in [
+        ("ordinary", Address([0x5a; 20])),
+        (
+            "forfeiture",
+            crate::consensus::node_fraud::forfeiture_address(),
+        ),
+        (
+            "escrow",
+            crate::consensus::node_bond_registry::node_bond_escrow_address(&[1; 32]),
+        ),
+    ] {
+        let (commit, mut reveal, _) = super::tests::build_commit_and_reveal(
+            TransactionType::ContributionReveal,
+            &format!("station-{tag}"),
+            "contribution",
+            now,
+            serde_json::json!({ "quality": 0.9 }),
+            tag,
+        );
+        reveal.outputs[0].address = account.to_string();
+        reveal.set_id();
+        reveal_ids.push(reveal.id.unwrap());
+        transactions.extend([commit, reveal]);
+    }
+    let pop = ProofOfPublishing::new(1, 60, 0, 100);
+    let left_out =
+        pop.prune_invalid_launch_transactions(&state, f::H + 1, now, [4; 32], &mut transactions);
+    assert_eq!(left_out, reveal_ids[1..]);
+    assert_eq!(
+        transactions.len(),
+        4,
+        "three commits and the ordinary reveal stay"
+    );
+    assert!(transactions.iter().any(|tx| tx.id == Some(reveal_ids[0])));
+}
