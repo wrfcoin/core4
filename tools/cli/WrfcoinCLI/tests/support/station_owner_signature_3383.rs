@@ -433,11 +433,11 @@ fn realistic_phone_batch_artifact_size_calibration() {
     // widths. A different seed can move byte counts, so the recommendation has
     // headroom and never replaces the actual CLI byte ceiling.
     let cases = [
-        (1, 3091),
-        (21, 62631),
-        (22, 65609),
-        (30, 89384),
-        (63, 187556),
+        (1, 3108),
+        (21, 62599),
+        (22, 65573),
+        (30, 89404),
+        (63, 187604),
     ];
     let mut largest_accepted = 0;
     for (n, expected_bytes) in cases {

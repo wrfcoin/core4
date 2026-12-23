@@ -4194,7 +4194,7 @@ impl Transaction {
         );
         payload.payout_bond = payout_bond.map(str::to_string);
         payload.sign_with_domain(chain_id, network_id, governance_key);
-        Self::build_signed_oracle_registration(payload)
+        Self::build_signed_oracle_registration(chain_id, network_id, payload)
     }
 
     /// [`Self::new_oracle_registration_with_payout_bond_and_domain`] signed by
@@ -4223,12 +4223,20 @@ impl Transaction {
         );
         payload.payout_bond = payout_bond.map(str::to_string);
         payload.sign_with_signer(chain_id, network_id, signer)?;
-        Ok(Self::build_signed_oracle_registration(payload))
+        Ok(Self::build_signed_oracle_registration(
+            chain_id, network_id, payload,
+        ))
     }
 
     /// Wrap a signed registration payload in its transaction envelope.
-    fn build_signed_oracle_registration(payload: OracleRegistrationPayload) -> Self {
-        let fingerprint = hash_bytes(&payload.authorization_message());
+    fn build_signed_oracle_registration(
+        chain_id: &str,
+        network_id: &str,
+        payload: OracleRegistrationPayload,
+    ) -> Self {
+        let fingerprint = hash_bytes(&oracle_registration_authorization_message_with_domain(
+            chain_id, network_id, &payload,
+        ));
         let input = TransactionInput {
             txid: hash_bytes(format!("oracle_registration:{}", fingerprint.to_hex()).as_bytes()),
             vout: 0,
@@ -4270,8 +4278,14 @@ impl Transaction {
     /// ([`StationRegistrationPayload::sign_ownership_with_domain`]); the owner
     /// key is folded into the governance preimage, so signing order matters and
     /// governance must sign last. This function performs the governance signing.
-    fn build_signed_station_registration(payload: StationRegistrationPayload) -> Self {
-        let fingerprint = hash_bytes(&payload.authorization_message());
+    fn build_signed_station_registration(
+        chain_id: &str,
+        network_id: &str,
+        payload: StationRegistrationPayload,
+    ) -> Self {
+        let fingerprint = hash_bytes(&station_registration_authorization_message_with_domain(
+            chain_id, network_id, &payload,
+        ));
         let input = TransactionInput {
             txid: hash_bytes(format!("station_registration:{}", fingerprint.to_hex()).as_bytes()),
             vout: 0,
@@ -4307,7 +4321,7 @@ impl Transaction {
         governance_key: &PrivateKey,
     ) -> Self {
         payload.sign_with_domain(chain_id, network_id, governance_key);
-        Self::build_signed_station_registration(payload)
+        Self::build_signed_station_registration(chain_id, network_id, payload)
     }
 
     /// Build a `StationRegistration` transaction signed by any [`BlockSigner`]
@@ -4320,7 +4334,9 @@ impl Transaction {
         signer: &dyn crate::crypto::signer::BlockSigner,
     ) -> anyhow::Result<Self> {
         payload.sign_with_signer(chain_id, network_id, signer)?;
-        Ok(Self::build_signed_station_registration(payload))
+        Ok(Self::build_signed_station_registration(
+            chain_id, network_id, payload,
+        ))
     }
 
     /// Build a `FeatureScheduleExtension` transaction carrying `signed`
