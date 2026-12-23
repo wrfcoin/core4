@@ -18,7 +18,6 @@ For a batch, project the backend export into a JSON array of rows:
     "owner_signature": "<stored ownership signature hex>",
     "latitude": 46.5,
     "longitude": -92.5,
-    "elevation_meters": 242.5,
     "hardware_model": "phone",
     "provenance_class": "real",
     "data_quality_tier": "gold",
@@ -35,7 +34,7 @@ wrfcoin station build-registration --batch registrations.json \
 
 The command-wide domain applies to every row. Single-row flags cannot accompany
 `--batch`. Each row requires its own public key and signature; private keys are
-never accepted in batch JSON. `elevation_meters` is optional; defaults for omitted
+never accepted in batch JSON. Defaults for omitted
 `hardware_model`, `provenance_class`, and `data_quality_tier` match the single-row
 command (`reference-station`, `real`, `gold`). Unknown fields, duplicate station
 IDs, station IDs longer than 128 UTF-8 bytes, empty batches, and invalid
