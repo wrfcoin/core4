@@ -58,6 +58,14 @@ both input paths. The governance public key must be in the list given with
 the command refuses. The command performs no network calls.
 
 
+## Exact locations
+
+A position finer than 0.1 degree, or an `elevation_meters` value, is refused in both
+input paths, and one such row refuses the whole batch. Once registered, it stays
+public in the chain for good, even if the station is registered again later. If the
+owner agreed to that, add `--publish-exact-location-forever`; in a batch it applies
+to every row. Mainnet registrations refuse both with or without the flag.
+
 ## Phone-batch size calibration (777/testnet)
 
 The executable regression `realistic_phone_batch_artifact_size_calibration`
