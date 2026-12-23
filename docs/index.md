@@ -347,7 +347,7 @@ This documentation is maintained through our comprehensive development workflow:
 
 ## Support & Community
 
-- **Developer Portal**: [Interactive documentation and tools](sdk/portal/index.html)
+- **Developer kits**: [What you can build with today](sdk/portal/index.html)
 - **GitHub Repository**: [Source code and issue tracking](https://github.com/wrfcoin/platform)
 - **Technical Blog**: [Latest updates and deep dives](https://blog.wrfcoin.com)
 
@@ -356,7 +356,7 @@ This documentation is maintained through our comprehensive development workflow:
 1. **Start with [Getting Started](getting-started.md)** to set up your development environment
 2. **Explore [Architecture Overview](architecture-overview.md)** to understand the system design
 3. **Check out [API Reference](API_DOCUMENTATION.md)** for integration examples
-4. **Review [SDK Documentation](sdk/README.md)** for your preferred programming language
+4. **Review the [developer kits](sdk/portal/index.html)** that you can build from source
 5. **Ask for help** by [opening an issue](https://github.com/wrfcoin/testnet-support/issues)
 
 ---

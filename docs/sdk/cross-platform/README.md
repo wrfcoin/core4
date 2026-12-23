@@ -1,22 +1,25 @@
 # Cross-Platform Development with WRFCoin SDKs
 
+> **Developer kits are not published yet.** Code on this page that uses one cannot run today. For Java there is a client
+> for the node API that you can build from source: [`sdks/java`](https://github.com/wrfcoin/core4/tree/main/sdks/java).
+
 This guide demonstrates how to build applications that work across multiple platforms using
 WRFCoin's comprehensive SDK ecosystem. Learn how to share business logic, maintain consistent user
 experiences, and leverage platform-specific features.
 
 ## Platform Support Matrix
 
-| Feature            | Java | C#  | Android | iOS | Web API |
-| ------------------ | ---- | --- | ------- | --- | ------- |
-| Weather Data       | ✅   | ✅  | ✅      | ✅  | ✅      |
-| Carbon Trading     | ✅   | ✅  | ✅      | ✅  | ✅      |
-| DeFi Operations    | ✅   | ✅  | ✅      | ✅  | ✅      |
-| IoT Integration    | ✅   | ✅  | ✅      | ✅  | ✅      |
-| Real-time Updates  | ✅   | ✅  | ✅      | ✅  | ✅      |
-| Offline Support    | ⚠️   | ⚠️  | ✅      | ✅  | ❌      |
-| Biometric Auth     | ❌   | ❌  | ✅      | ✅  | ❌      |
-| Push Notifications | ❌   | ❌  | ✅      | ✅  | ❌      |
-| Background Sync    | ❌   | ❌  | ✅      | ✅  | ❌      |
+| Feature            | C#  | Android | iOS | Web API |
+| ------------------ | --- | ------- | --- | ------- |
+| Weather Data       | ✅  | ✅      | ✅  | ✅      |
+| Carbon Trading     | ✅  | ✅      | ✅  | ✅      |
+| DeFi Operations    | ✅  | ✅      | ✅  | ✅      |
+| IoT Integration    | ✅  | ✅      | ✅  | ✅      |
+| Real-time Updates  | ✅  | ✅      | ✅  | ✅      |
+| Offline Support    | ⚠️  | ✅      | ✅  | ❌      |
+| Biometric Auth     | ❌  | ✅      | ✅  | ❌      |
+| Push Notifications | ❌  | ✅      | ✅  | ❌      |
+| Background Sync    | ❌  | ✅      | ✅  | ❌      |
 
 - ✅ Full Support
 - ⚠️ Limited Support (cache only)
@@ -50,38 +53,6 @@ interface WRFCoinService {
   getLiquidityPools(): Promise<LiquidityPool[]>;
   addLiquidity(poolId: string, tokenA: number, tokenB: number): Promise<Transaction>;
   stakeTokens(amount: number, duration: StakingDuration): Promise<StakingResult>;
-}
-```
-
-#### Java Implementation
-
-```java
-public class WRFCoinServiceImpl implements WRFCoinService {
-    private final WRFCoinSDK sdk;
-
-    public WRFCoinServiceImpl(String apiKey) {
-        this.sdk = new WRFCoinSDK.Builder()
-            .apiKey(apiKey)
-            .environment(Environment.PRODUCTION)
-            .build();
-    }
-
-    @Override
-    public CompletableFuture<AuthResult> authenticate(String email, String password) {
-        return sdk.getAuthService().authenticate(email, password);
-    }
-
-    @Override
-    public CompletableFuture<WeatherData> getCurrentWeather(double lat, double lng) {
-        return sdk.getWeatherService().getCurrentWeather(lat, lng);
-    }
-
-    @Override
-    public CompletableFuture<List<CarbonCredit>> getAvailableCredits() {
-        return sdk.getCarbonService().getAvailableCredits();
-    }
-
-    // ... other implementations
 }
 ```
 
@@ -236,40 +207,6 @@ const path = require('path');
 
 const schema = JSON.parse(fs.readFileSync('models.json', 'utf8'));
 
-// Generate Java models
-function generateJavaModel(name, properties) {
-  const className = name;
-  let javaCode = `public class ${className} {\n`;
-
-  // Fields
-  for (const [fieldName, fieldType] of Object.entries(properties)) {
-    const javaType = mapToJavaType(fieldType);
-    javaCode += `    private ${javaType} ${fieldName};\n`;
-  }
-
-  javaCode += '\n';
-
-  // Constructor
-  javaCode += `    public ${className}() {}\n\n`;
-
-  // Getters and setters
-  for (const [fieldName, fieldType] of Object.entries(properties)) {
-    const javaType = mapToJavaType(fieldType);
-    const capitalizedField = fieldName.charAt(0).toUpperCase() + fieldName.slice(1);
-
-    javaCode += `    public ${javaType} get${capitalizedField}() {\n`;
-    javaCode += `        return ${fieldName};\n`;
-    javaCode += `    }\n\n`;
-
-    javaCode += `    public void set${capitalizedField}(${javaType} ${fieldName}) {\n`;
-    javaCode += `        this.${fieldName} = ${fieldName};\n`;
-    javaCode += `    }\n\n`;
-  }
-
-  javaCode += '}';
-  return javaCode;
-}
-
 // Generate C# models
 function generateCSharpModel(name, properties) {
   const className = name;
@@ -377,9 +314,6 @@ function mapToSwiftType(type) {
 
 // Generate all models
 for (const [modelName, properties] of Object.entries(schema)) {
-  // Java
-  fs.writeFileSync(`generated/java/${modelName}.java`, generateJavaModel(modelName, properties));
-
   // C#
   fs.writeFileSync(`generated/csharp/${modelName}.cs`, generateCSharpModel(modelName, properties));
 
@@ -427,41 +361,6 @@ export interface WeatherData {
 ```
 
 #### Platform-Specific Implementations
-
-**Java (Spring Boot Web App)**
-
-```java
-@RestController
-@RequestMapping("/api/weather")
-public class WeatherController {
-
-    @Autowired
-    private WeatherService weatherService;
-
-    @GetMapping("/current")
-    public ResponseEntity<WeatherData> getCurrentWeather(
-            @RequestParam double lat,
-            @RequestParam double lng) {
-
-        Location location = new Location(lat, lng);
-        WeatherData weather = weatherService.getCurrentWeather(location).join();
-
-        return ResponseEntity.ok(weather);
-    }
-
-    @GetMapping("/forecast")
-    public ResponseEntity<List<WeatherForecast>> getForecast(
-            @RequestParam double lat,
-            @RequestParam double lng,
-            @RequestParam(defaultValue = "7") int days) {
-
-        Location location = new Location(lat, lng);
-        List<WeatherForecast> forecast = weatherService.getForecast(location, days).join();
-
-        return ResponseEntity.ok(forecast);
-    }
-}
-```
 
 **C# (ASP.NET Core API)**
 
@@ -693,105 +592,6 @@ export interface CreditFilters {
 ```
 
 #### Multi-Platform Trading Interface
-
-**Java (Desktop Swing Application)**
-
-```java
-public class TradingPanel extends JPanel {
-    private final TradingService tradingService;
-    private final DefaultTableModel creditTableModel;
-    private final JTable creditTable;
-    private final JLabel marketStatsLabel;
-
-    public TradingPanel(TradingService tradingService) {
-        this.tradingService = tradingService;
-        this.creditTableModel = new DefaultTableModel(
-            new String[]{"Name", "Type", "Price", "CO₂", "Vintage", "Action"}, 0
-        );
-        this.creditTable = new JTable(creditTableModel);
-
-        initializeUI();
-        loadMarketData();
-    }
-
-    private void initializeUI() {
-        setLayout(new BorderLayout());
-
-        // Market stats panel
-        JPanel statsPanel = createMarketStatsPanel();
-        add(statsPanel, BorderLayout.NORTH);
-
-        // Credits table
-        JScrollPane tableScrollPane = new JScrollPane(creditTable);
-        add(tableScrollPane, BorderLayout.CENTER);
-
-        // Trading controls
-        JPanel controlsPanel = createTradingControlsPanel();
-        add(controlsPanel, BorderLayout.SOUTH);
-
-        // Configure table
-        creditTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
-        creditTable.getColumn("Action").setCellRenderer(new ButtonRenderer());
-        creditTable.getColumn("Action").setCellEditor(new ButtonEditor());
-    }
-
-    private void loadMarketData() {
-        SwingUtilities.invokeLater(() -> {
-            try {
-                MarketData marketData = tradingService.getMarketData().join();
-                updateMarketStats(marketData);
-
-                List<CarbonCredit> credits = tradingService.getAvailableCredits().join();
-                updateCreditsTable(credits);
-
-            } catch (Exception e) {
-                JOptionPane.showMessageDialog(this,
-                    "Failed to load market data: " + e.getMessage(),
-                    "Error", JOptionPane.ERROR_MESSAGE);
-            }
-        });
-    }
-
-    private void purchaseCredit(CarbonCredit credit) {
-        String quantityStr = JOptionPane.showInputDialog(
-            this,
-            "Enter quantity to purchase:",
-            "Purchase " + credit.getName(),
-            JOptionPane.QUESTION_MESSAGE
-        );
-
-        if (quantityStr != null && !quantityStr.trim().isEmpty()) {
-            try {
-                double quantity = Double.parseDouble(quantityStr);
-                BuyOrder order = new BuyOrder(credit.getId(), quantity, credit.getPrice());
-
-                tradingService.placeBuyOrder(order)
-                    .thenAccept(transaction -> {
-                        SwingUtilities.invokeLater(() -> {
-                            JOptionPane.showMessageDialog(this,
-                                "Purchase successful! Transaction ID: " + transaction.getId(),
-                                "Success", JOptionPane.INFORMATION_MESSAGE);
-                            loadMarketData(); // Refresh data
-                        });
-                    })
-                    .exceptionally(throwable -> {
-                        SwingUtilities.invokeLater(() -> {
-                            JOptionPane.showMessageDialog(this,
-                                "Purchase failed: " + throwable.getMessage(),
-                                "Error", JOptionPane.ERROR_MESSAGE);
-                        });
-                        return null;
-                    });
-
-            } catch (NumberFormatException e) {
-                JOptionPane.showMessageDialog(this,
-                    "Please enter a valid number",
-                    "Invalid Input", JOptionPane.WARNING_MESSAGE);
-            }
-        }
-    }
-}
-```
 
 **C# (WPF Desktop Application)**
 
@@ -1192,34 +992,6 @@ Create environment-specific configurations that work across all platforms:
 
 #### Platform-Specific Configuration Loaders
 
-**Java Configuration**
-
-```java
-@Configuration
-@ConfigurationProperties(prefix = "wrfcoin")
-public class WRFCoinConfig {
-    private String apiBaseUrl;
-    private String wsBaseUrl;
-    private String apiKey;
-    private boolean enableLogging;
-    private boolean enableOfflineSupport;
-    private long cacheSize;
-
-    // Getters and setters...
-
-    @Bean
-    public WRFCoinSDK wrfCoinSDK() {
-        return new WRFCoinSDK.Builder()
-            .apiBaseUrl(apiBaseUrl)
-            .wsBaseUrl(wsBaseUrl)
-            .apiKey(apiKey)
-            .enableLogging(enableLogging)
-            .cacheSize(cacheSize)
-            .build();
-    }
-}
-```
-
 **C# Configuration**
 
 ```csharp
@@ -1419,53 +1191,6 @@ export const weatherServiceTests: TestCase[] = [
 ```
 
 #### Platform-Specific Test Runners
-
-**Java (JUnit)**
-
-```java
-@RunWith(Parameterized.class)
-public class WeatherServiceCrossPlatformTest {
-
-    @Parameterized.Parameters(name = "{0}")
-    public static Collection<Object[]> testCases() {
-        return TestCaseLoader.loadWeatherServiceTests();
-    }
-
-    private final TestCase testCase;
-    private WeatherService weatherService;
-
-    public WeatherServiceCrossPlatformTest(TestCase testCase) {
-        this.testCase = testCase;
-    }
-
-    @Before
-    public void setUp() throws Exception {
-        weatherService = new WRFCoinSDK.Builder()
-            .apiKey("test-api-key")
-            .environment(Environment.SANDBOX)
-            .build()
-            .getWeatherService();
-
-        testCase.setup();
-    }
-
-    @Test
-    public void executeTestCase() throws Exception {
-        TestResult result = testCase.execute();
-
-        assertTrue(testCase.getName() + " failed: " + result.getError(), result.isPassed());
-
-        // Log performance metrics
-        System.out.println(String.format("%s completed in %d ms",
-            testCase.getName(), result.getDuration()));
-    }
-
-    @After
-    public void tearDown() throws Exception {
-        testCase.teardown();
-    }
-}
-```
 
 **C# (xUnit)**
 
