@@ -1,0 +1,51 @@
+name: Java node client
+
+# Builds and tests sdks/java: the client generated from docs/api/launch-api.openapi.yaml,
+# replayed against the answers captured from the real node handlers. Also regenerates the
+# client and fails if the committed code differs.
+
+on:
+  pull_request:
+    paths:
+      - 'sdks/java/**'
+      - 'sdks/generated/java/**'
+      - 'docs/api/launch-api.openapi.yaml'
+      - 'contract-fixtures/launch-api-responses.json'
+      - '.github/workflows/java-node-client.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'sdks/java/**'
+      - 'sdks/generated/java/**'
+      - 'docs/api/launch-api.openapi.yaml'
+      - 'contract-fixtures/launch-api-responses.json'
+      - '.github/workflows/java-node-client.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  java-node-client:
+    name: Java node client (generate, build, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: The committed client is what the generator writes
+        run: |
+          ./sdks/java/regenerate.sh
+          git add --intent-to-add sdks/generated/java
+          git diff --exit-code -- sdks/generated/java
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: sdks/java/pom.xml
+      - name: Build and test
+        run: mvn -B -f sdks/java/pom.xml verify
