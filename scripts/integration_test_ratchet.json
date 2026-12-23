@@ -1015,6 +1015,10 @@
     },
     {
       "package": "wrfcoin_cli",
+      "target": "governance_key_list"
+    },
+    {
+      "package": "wrfcoin_cli",
       "target": "mainnet_hsm_signer_roundtrip"
     },
     {

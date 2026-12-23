@@ -43,6 +43,7 @@ use wrfcoin_shared_protocol::blockchain::transaction::{
 };
 use wrfcoin_shared_protocol::crypto::signature::{PrivateKey, PublicKey};
 
+use super::governance_keys::governance_keys;
 use super::station::{atomic_artifact_write, read_key};
 use super::station_owner_exchange::{
     RecoveryBody, decode_recovery_accept, encode_recovery_accept, encode_recovery_request,
@@ -153,8 +154,8 @@ pub enum StationOwnerCommands {
     /// only the owner key signs this station's readings.
     ClearSubmitter(ActionArgs),
     /// GOVERNANCE / OPERATOR ONLY: file a time-locked owner-key recovery. Signed
-    /// by an allowlisted oracle-governance key (its public hex must be in
-    /// `WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS`) plus the new owner's acceptance.
+    /// by an allowlisted oracle-governance key (see --allowlist) plus the new
+    /// owner's acceptance.
     RecoverFile {
         #[clap(long)]
         station_id: String,
@@ -163,6 +164,11 @@ pub enum StationOwnerCommands {
         from_owner_address: String,
         #[clap(long)]
         governance_key: PathBuf,
+        /// Governance public keys (hex, comma-separated) the self-check accepts.
+        /// Required on chain 111; elsewhere it defaults to
+        /// WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS.
+        #[clap(long)]
+        allowlist: Option<String>,
         /// New owner's private key file: signs the acceptance here. Conflicts
         /// with --to-pubkey / --to-owner-signature.
         #[clap(long, conflicts_with_all = ["to_pubkey", "to_owner_signature", "accept_text"],
@@ -473,6 +479,7 @@ pub async fn handle_station_owner_command(action: &StationOwnerCommands) -> Resu
             station_id,
             from_owner_address,
             governance_key,
+            allowlist,
             new_owner_key,
             accept_text,
             to_pubkey,
@@ -482,6 +489,7 @@ pub async fn handle_station_owner_command(action: &StationOwnerCommands) -> Resu
             submitted_at,
             out,
         } => {
+            let governance = governance_keys(allowlist.as_deref(), &chain.chain_id)?;
             let gov = read_key(governance_key)?;
             // The claimant's phone reply: check it is about THIS recovery, then
             // take the claimant's identity and signature from it.
@@ -548,12 +556,13 @@ pub async fn handle_station_owner_command(action: &StationOwnerCommands) -> Resu
                 (None, None, None) => unreachable!("clap requires one of the three"),
             }
             payload
-                .verify_stateless_with_domain(&chain.chain_id, &chain.network_id)
+                .verify_stateless_with_governance_keys(&chain.chain_id, &chain.network_id, &governance)
                 .map_err(|e| {
                     anyhow!(
                         "self-verification failed: {e:?}. A NotGovernance / \
                          MissingOrBadGovernanceSignature here usually means the governance \
-                         key's PUBLIC hex is not in WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS; \
+                         key's PUBLIC hex is not in the allowlist (--allowlist or \
+                         WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS); \
                          MissingOrBadAcceptance means the acceptance signature does not match \
                          these exact fields"
                     )

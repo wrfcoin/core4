@@ -427,6 +427,29 @@ impl StationOwnerRecoveryFilingPayload {
         chain_id: &str,
         network_id: &str,
     ) -> Result<(), StationOwnerRecoveryRefusal> {
+        self.verify_stateless_for(chain_id, network_id, &is_authorized_oracle_governance)
+    }
+
+    /// Offline (CLI) form of [`Self::verify_stateless_with_domain`] against the
+    /// governance keys the caller names, lowercase hex, instead of the ones this
+    /// process resolves. An empty list authorizes nobody. No node calls it.
+    pub fn verify_stateless_with_governance_keys(
+        &self,
+        chain_id: &str,
+        network_id: &str,
+        governance_keys: &[String],
+    ) -> Result<(), StationOwnerRecoveryRefusal> {
+        self.verify_stateless_for(chain_id, network_id, &|key| {
+            governance_keys.contains(&key.trim().to_ascii_lowercase())
+        })
+    }
+
+    fn verify_stateless_for(
+        &self,
+        chain_id: &str,
+        network_id: &str,
+        authorized: &dyn Fn(&str) -> bool,
+    ) -> Result<(), StationOwnerRecoveryRefusal> {
         use StationOwnerRecoveryRefusal as R;
         if self.tx_kind != Self::TX_KIND
             || self.station_id.is_empty()
@@ -440,7 +463,7 @@ impl StationOwnerRecoveryFilingPayload {
         let Some(auth_pubkey) = self.auth_pubkey.as_deref() else {
             return Err(R::NotGovernance);
         };
-        if !is_authorized_oracle_governance(auth_pubkey) {
+        if !authorized(auth_pubkey) {
             return Err(R::NotGovernance);
         }
         let filing =
