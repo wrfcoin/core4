@@ -711,12 +711,14 @@ impl P2pConfig {
             return Ok(());
         }
 
-        for (name, addr) in [
+        // The first one is reported.
+        if let Some((name, addr)) = [
             InterfaceBinding::offending("public_rpc", self.interfaces.public_rpc),
             InterfaceBinding::offending("admin", self.interfaces.admin),
         ]
         .into_iter()
         .flatten()
+        .next()
         {
             return Err(P2pError::Config(format!(
                 "node role is `validator` but the {name} interface is bound to {addr}, which \
