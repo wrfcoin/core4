@@ -13,7 +13,7 @@ Set-StrictMode -Version 3.0
 . (Join-Path $PSScriptRoot 'smoke_guard.ps1')
 
 # The published file, and nothing else, before it runs.
-$expected = '1957c0622a273be5794aca702c2a1e20eacc3686b9d3c541b60a820835b919c2'
+$expected = '1957c0622a273be5794aca702c2a1e20eacc3686b9d3c541b60a820835b919c2'  # pragma: allowlist secret -- the published SHA-256 of a public release file
 $actual = (Get-FileHash -LiteralPath $Preview12 -Algorithm SHA256).Hash.ToLower()
 if ($actual -cne $expected) { throw "Preview 12 setup has SHA-256 $actual, expected $expected" }
 
