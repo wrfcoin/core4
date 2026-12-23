@@ -68,18 +68,18 @@ unknown fields remain rejected. No production identifier or key is a fixture.
 
 | Rows | Pretty artifact bytes including final newline | Result |
 | --- | --- | --- |
-| 1 | 3,091 | Fits |
-| 21 | 62,631 | Fits |
-| 22 | 65,609 | Refused |
-| 30 | 89,384 | Refused |
-| 63 | 187,556 | Refused |
+| 1 | 3,108 | Fits |
+| 21 | 62,599 | Fits |
+| 22 | 65,573 | Refused |
+| 30 | 89,404 | Refused |
+| 63 | 187,604 | Refused |
 
 For this pinned fixture the maximum is **21 rows**, with roughly **2,976 bytes
 per row** in a multi-row batch. `CALIBRATED_MOBILE_STATION_BATCH_ROWS = 21` is the
 operational recommendation. It is not a protocol row cap or a substitute for
 `MAX_STATION_ARTIFACT_BYTES = 65,536`: transaction hashes serialize as decimal
 byte arrays, so different keys change the exact size, as can other domains and
-hardware labels. The 21-row fixture has 2,905 bytes of headroom. The previously
+hardware labels. The 21-row fixture has 2,937 bytes of headroom. The previously
 suggested 30 rows do not fit this real output shape. Split N invitees into
 `ceil(N / 21)` batches, then retain the exact byte check on each actual build.
 

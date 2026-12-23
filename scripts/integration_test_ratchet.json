@@ -902,6 +902,10 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "registration_id_explicit_domain"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "remote_ceremony_kit_3096"
     },
     {
