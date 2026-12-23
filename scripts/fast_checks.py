@@ -119,6 +119,7 @@ NOT_RUN = {
     "scripts/compare_state_roots.py": "compares the results of several CI machines",
     "scripts/check_crate_execution_floor.py": "reads the log of a Rust test run",
     "scripts/run-phase3c-security-api.sh": "starts a Rust build or test",
+    "scripts/check_first_transfer.py": "builds the developer kits and runs their first programs, Rust among them",
     "tools/cli/WrfcoinCLI/scripts/launch_api_contract_smoke.sh": "needs a built node",
     "tests/security/test-quality-events-restart-consistency.sh": "starts a node",
     "sdks/java/regenerate.sh": "needs Docker",
