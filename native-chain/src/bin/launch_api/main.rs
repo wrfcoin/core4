@@ -6570,7 +6570,7 @@ mod tests {
                 .insert_header(("Authorization", format!("Bearer {token}"))) // secret-leak-ok: fixed test tokens, never deployed credentials.
                 .to_request();
             test::call_service(&app, request).await;
-            assert_eq!(std::fs::read_to_string(&wanted).expect("read"), expected);
+            assert_eq!(std::fs::read_to_string(&wanted).expect("read"), expected); // key-file-exempt: test reads the run/stop word it wrote, never a key
         }
         // An unwritable record never keeps the node from stopping.
         let shutdown = web::Data::new(NodeShutdown::recording_to(Some(dir.path().join("no/such"))));
