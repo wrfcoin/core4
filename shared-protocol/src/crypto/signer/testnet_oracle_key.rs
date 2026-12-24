@@ -307,6 +307,30 @@ mod tests {
         crate::crypto::domain_signing::NETWORK_ID_ENV,
     ];
 
+    /// Run the named test of this module again in a process of its own, and
+    /// return `true` in the parent. These tests change the chain and network id,
+    /// which every signature in the process covers: in a shared process, a test
+    /// that signs and then checks could see two different ids.
+    fn ran_in_own_process(test: &str) -> bool {
+        const CHILD: &str = "WRFCOIN_SIGNER_ENV_TEST_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(test) {
+            return false;
+        }
+        let module = module_path!().split_once("::").expect("module path has the crate name").1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+            .env(CHILD, test)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{test} failed in its own process:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
     fn save_env() -> Vec<(&'static str, Option<std::ffi::OsString>)> {
         ENV_VARS.iter().map(|v| (*v, std::env::var_os(v))).collect()
     }
@@ -328,6 +352,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn attester_from_env_logs_the_testnet_key_banner() {
+        if ran_in_own_process("attester_from_env_logs_the_testnet_key_banner") {
+            return;
+        }
         let _guard = super::super::test_env_lock();
         let installed = log::set_logger(&CAPTURE).is_ok();
         log::set_max_level(log::LevelFilter::Trace);
@@ -372,6 +399,9 @@ mod tests {
     /// Ceremony signing refuses the testnet key file instead of using it.
     #[test]
     fn ceremony_loader_refuses_the_testnet_key_file() {
+        if ran_in_own_process("ceremony_loader_refuses_the_testnet_key_file") {
+            return;
+        }
         let _guard = super::super::test_env_lock();
         let saved = save_env();
         // SAFETY: serialised by `test_env_lock`; restored below.
@@ -399,6 +429,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn load_oracle_signer_uses_the_testnet_key_file_only_on_testnet() {
+        if ran_in_own_process("load_oracle_signer_uses_the_testnet_key_file_only_on_testnet") {
+            return;
+        }
         let _guard = super::super::test_env_lock();
         let dir =
             std::env::temp_dir().join(format!("wrfcoin-testnet-oracle-env-{}", std::process::id()));
