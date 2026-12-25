@@ -17297,19 +17297,21 @@ mod tests {
             .unwrap();
 
         assert!(replayed.oracle_set.contains(&upper));
-        assert_eq!(replayed.recalculate_state_root(), expected.recalculate_state_root());
+        replayed.recalculate_state_root();
+        expected.recalculate_state_root();
+        assert_eq!(replayed.state_root, expected.state_root);
         // set_oracle_config registers epoch 0 for the legacy identity key and
         // ApplyOracleRegistration adds epoch 1 under the same uppercase hex.
-        assert_eq!(
+        assert_eq!( // secret-leak-ok: test assertion on non-secret fixture hex
             replayed
                 .signing_keys
                 .active_keys_at(&upper, SigningRole::Oracle, 1_700_000_000),
             vec![(0, upper.clone()), (1, upper.clone())]
         );
-        assert!(replayed
+        assert!(replayed // secret-leak-ok: test assertion on non-secret fixture hex
             .signing_keys
             .has_identity_role(&upper, SigningRole::Oracle));
-        assert!(!replayed
+        assert!(!replayed // secret-leak-ok: test assertion on non-secret fixture hex
             .signing_keys
             .has_identity_role(&lower, SigningRole::Oracle));
     }
