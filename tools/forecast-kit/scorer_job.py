@@ -405,19 +405,26 @@ def run(args, env=os.environ) -> int:
             if not isinstance(raw_decision.get("selected"), bool):
                 raise Refusal(EXIT_INPUT, f"scorer returned non-boolean decision.selected for {cid}")
             decision = raw_decision
+        metrics_json = None
+        score_json = None
         if "score" in item:
             if not isinstance(item["score"], dict):
                 raise Refusal(EXIT_INPUT, f"scorer returned non-object score for {cid}")
             _validate_metrics(item["score"].get("metrics"), cid)
+            try:
+                metrics_json = json.dumps(item["score"]["metrics"], indent=2, allow_nan=False)
+                score_json = json.dumps(item["score"], indent=2, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise Refusal(EXIT_INPUT, f"scorer returned non-JSON or non-finite score for {cid}: {exc}") from exc
         if decision["selected"] and "score" not in item:
             raise Refusal(EXIT_INPUT, f"scorer selected {cid} without score metrics")
-        validated.append((cid, item, decision))
+        validated.append((cid, item, decision, metrics_json, score_json))
 
     os.makedirs(args.out, exist_ok=True)
     summary = {"skill_definition": definition, "anti_gaming": anti_gaming["enabled"], "dry_run": args.dry_run, "cap_per_cell_lead": args.cap_per_cell_lead,
                "skipped": skipped, "forecasts": []}
     signed = 0
-    for cid, item, decision in validated:
+    for cid, item, decision, metrics_json, score_json in validated:
         entry = {"commit_id": cid, "decision": decision.get("reason")}
         if "score" in item:
             entry["skill_score"] = item["score"]["metrics"]["skill_score"]
@@ -426,9 +433,9 @@ def run(args, env=os.environ) -> int:
             os.makedirs(out_dir, exist_ok=True)
             metrics_path = os.path.join(out_dir, "metrics.json")
             with open(metrics_path, "w") as fh:
-                json.dump(item["score"]["metrics"], fh, indent=2, allow_nan=False)
+                fh.write(metrics_json)
             with open(os.path.join(out_dir, "score.json"), "w") as fh:
-                json.dump(item["score"], fh, indent=2, allow_nan=False)
+                fh.write(score_json)
             cmd = sign_command(args, by_id[cid], metrics_path, os.path.join(out_dir, "receipt.json"))
             entry["sign_command"] = " ".join(shlex.quote(c) for c in cmd)
             if not args.dry_run:
