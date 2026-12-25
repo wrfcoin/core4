@@ -272,3 +272,40 @@ fn relay_gate_opens_at_the_first_eligible_height() {
     transfer.tx_type = wrfcoin_shared_protocol::blockchain::transaction::TransactionType::Transfer;
     assert!(!feature_gated_kind_inactive(&transfer, H - 1), "ungated kinds are untouched");
 }
+
+#[test]
+fn verify_stateless_rejects_malformed_member_sets_before_apply() {
+    let _g = install();
+    let (id, keys) = governance_context().unwrap();
+
+    // Empty member set.
+    let empty = signed(ProducerSetChange::new(1, lead(H), vec![]), &governance(), H);
+    assert!(matches!(verify_stateless(&empty, H, &id, &keys), Err(ProducerSetTxError::Invalid(_))));
+
+    // Blank/whitespace-padded producer_id.
+    for bad_id in ["", "   ", " house-a "] {
+        let p = signed(ProducerSetChange::new(1, lead(H), vec![member(1, bad_id)]), &governance(), H);
+        assert!(
+            matches!(verify_stateless(&p, H, &id, &keys), Err(ProducerSetTxError::Invalid(_))),
+            "bad producer_id {bad_id:?} must fail verify_stateless"
+        );
+    }
+
+    // Duplicate producer_id.
+    let dup_id = signed(
+        ProducerSetChange::new(1, lead(H), vec![member(1, "same"), member(2, "same")]),
+        &governance(),
+        H,
+    );
+    assert!(matches!(verify_stateless(&dup_id, H, &id, &keys), Err(ProducerSetTxError::Invalid(_))));
+
+    // Duplicate public_key.
+    let mut dup_key_member = member(2, "house-b");
+    dup_key_member.public_key = member(1, "house-a").public_key;
+    let dup_key = signed(
+        ProducerSetChange::new(1, lead(H), vec![member(1, "house-a"), dup_key_member]),
+        &governance(),
+        H,
+    );
+    assert!(matches!(verify_stateless(&dup_key, H, &id, &keys), Err(ProducerSetTxError::Invalid(_))));
+}

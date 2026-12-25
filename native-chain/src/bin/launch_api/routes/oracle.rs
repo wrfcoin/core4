@@ -257,9 +257,11 @@ pub async fn register_oracle_operator(
     if let Err(resp) = validate_participant_id(&req, &request.oracle_id, "oracle_id") {
         return resp;
     }
-    if let Err(resp) = parse_oracle_public_key(&req, &request.oracle_id).map(|_| ()) {
-        return resp;
+    let oracle_pk = match parse_oracle_public_key(&req, &request.oracle_id) {
+        Ok(pk) => pk,
+        Err(resp) => return resp,
     };
+    let identity = oracle_pk.to_hex();
     if PublicKey::from_hex(request.public_key.trim()).is_err() {
         return envelope_error(
             &req,
@@ -283,9 +285,9 @@ pub async fn register_oracle_operator(
         .state
         .oracle_set
         .iter()
-        .cloned()
+        .map(|id| PublicKey::from_hex(id).map(|pk| pk.to_hex()).unwrap_or_else(|_| id.clone()))
         .collect::<Vec<_>>();
-    oracle_set.push(request.oracle_id.trim().to_string());
+    oracle_set.push(identity.clone());
     oracle_set.sort();
     oracle_set.dedup();
 
@@ -328,7 +330,6 @@ pub async fn register_oracle_operator(
         );
     }
 
-    let identity = request.oracle_id.trim().to_string();
     let public_key = request.public_key.trim().to_string();
     let config_transition = StateTransition::SetOracleConfig {
         oracle_set: oracle_set.clone(),
@@ -511,13 +512,46 @@ pub async fn update_oracle_config(
             .collect::<Vec<String>>()
     });
 
-    let mut normalized_set = requested_set
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>();
+    if requested_set.len() > MAX_ORACLE_SET_SIZE {
+        return envelope_error(
+            &req,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "UNPROCESSABLE_ENTITY",
+            format!("oracle_set cannot exceed {MAX_ORACLE_SET_SIZE} entries"),
+        );
+    }
+
+    let mut normalized_set = Vec::new();
+    let mut seen_keys = std::collections::BTreeSet::new();
+    for raw_oracle_id in requested_set {
+        let oracle_id = raw_oracle_id.trim();
+        if oracle_id.is_empty() {
+            return envelope_error(
+                &req,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "UNPROCESSABLE_ENTITY",
+                "oracle_set must not contain empty entries",
+            );
+        }
+        if let Err(resp) = validate_participant_id(&req, oracle_id, "oracle_set entry") {
+            return resp;
+        }
+        let pk = match parse_oracle_public_key(&req, oracle_id) {
+            Ok(pk) => pk,
+            Err(resp) => return resp,
+        };
+        let canonical = pk.to_hex();
+        if !seen_keys.insert(canonical.clone()) {
+            return envelope_error(
+                &req,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "UNPROCESSABLE_ENTITY",
+                "oracle_set must not contain duplicate oracle public keys",
+            );
+        }
+        normalized_set.push(canonical);
+    }
     normalized_set.sort();
-    normalized_set.dedup();
 
     if normalized_set.len() > MAX_ORACLE_SET_SIZE {
         return envelope_error(
@@ -534,14 +568,6 @@ pub async fn update_oracle_config(
             "UNPROCESSABLE_ENTITY",
             "oracle_set must include at least one oracle id",
         );
-    }
-    for oracle_id in &normalized_set {
-        if let Err(resp) = validate_participant_id(&req, oracle_id, "oracle_set entry") {
-            return resp;
-        }
-        if let Err(resp) = parse_oracle_public_key(&req, oracle_id) {
-            return resp;
-        }
     }
 
     let oracle_quorum = request.oracle_quorum.unwrap_or(current_state.oracle_quorum);

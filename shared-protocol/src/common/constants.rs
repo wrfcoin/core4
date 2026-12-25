@@ -131,6 +131,9 @@ pub const BASE_REVEAL_WINDOW_BLOCKS: u64 = 1_440;
 /// remains under this value.
 pub const MAX_COMMIT_REVEAL_WALL_CLOCK_SECONDS: u64 = 14_400;
 pub const DEFAULT_ORACLE_QUORUM: usize = 2;
+/// Upper bound on authorized oracle committee entries enforced at both the
+/// consensus/state layer and the HTTP ingress layer.
+pub const MAX_ORACLE_SET_SIZE: usize = 256;
 
 /// Compute the BFT-safe oracle quorum for a given oracle set size (#811).
 ///

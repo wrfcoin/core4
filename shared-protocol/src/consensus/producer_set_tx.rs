@@ -41,7 +41,10 @@ use std::collections::BTreeSet;
 
 use crate::blockchain::state::State;
 use crate::blockchain::transaction::{Transaction, TransactionType};
-use crate::consensus::producer_set::{ProducerSetChange, ProducerSetChangeEnvelope, validate_candidate_change};
+use crate::consensus::producer_set::{
+    ProducerSetChange, ProducerSetChangeEnvelope, validate_candidate_change,
+    validate_producer_set_history,
+};
 use crate::crypto::chain_binding::{ChainIdentity, ConsensusFeature, SigningProtocolVersion, feature_active};
 
 /// The signing frame a producer-set envelope is verified under: always the
@@ -185,6 +188,8 @@ pub fn verify_stateless(
     if change.members.len() > MAX_PRODUCER_SET_MEMBERS {
         return Err(ProducerSetTxError::TooManyMembers);
     }
+    validate_producer_set_history(std::slice::from_ref(change))
+        .map_err(|e| ProducerSetTxError::Invalid(format!("{e:?}")))?;
     let key = payload
         .envelope
         .verify(identity, PRODUCER_SET_SIGNING_VERSION)
