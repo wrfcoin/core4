@@ -131,7 +131,7 @@ impl GossipWatchdog {
             return WatchdogAction::None;
         }
         let mut outstanding = FxHashSet::default();
-        let mut targets = Vec::with_capacity(proven_peers.len());
+        let mut targets = Vec::new();
         for &peer in proven_peers {
             if outstanding.insert(peer) {
                 targets.push(peer);
