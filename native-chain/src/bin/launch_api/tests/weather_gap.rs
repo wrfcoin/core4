@@ -100,6 +100,7 @@ impl Trial {
     }
 
     pub(super) async fn verify(&mut self, follower: &Blockchain, store: Storage) -> Storage {
+        let _vote_guard = crate::bft_runtime::BFT_VOTE_COUNTER_GUARD.lock().await;
         let h = follower.height;
         let hash: [u8; 32] = follower.tip.into();
         let mut fork_copy = follower.clone();

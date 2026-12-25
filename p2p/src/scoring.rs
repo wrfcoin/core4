@@ -491,6 +491,12 @@ impl Subnet {
                 Subnet::V4([o[0], o[1], o[2]])
             },
             IpAddr::V6(a) => {
+                // Canonicalize IPv4-mapped IPv6 (::ffff:a.b.c.d) to its IPv4 /24
+                // so unrelated dual-stack peers do not collapse into [0; 8] and
+                // share suspicion with native IPv4 peers from the same /24.
+                if let Some(v4) = a.to_ipv4_mapped() {
+                    return Subnet::of_v4(v4);
+                }
                 let s = a.octets();
                 let mut p = [0u8; 8];
                 p.copy_from_slice(&s[..8]);
@@ -521,7 +527,7 @@ impl<K: std::hash::Hash + Eq + Clone> BoundedMap<K> {
     }
 
     fn touch(&mut self, key: K, now_ticks: u64) -> &mut DecayingScore {
-        self.tick += 1;
+        self.tick = self.tick.saturating_add(1);
         let seq = self.tick;
         if !self.entries.contains_key(&key) && self.entries.len() >= self.cap {
             if let Some(victim) = self
@@ -624,7 +630,7 @@ impl PersistentScore {
     /// gets the same LRU treatment as the score map rather than a second unbounded map.
     pub fn note_address(&mut self, peer: libp2p::PeerId, ip: IpAddr, now: u64) {
         self.by_peer.touch(peer, now);
-        if self.addrs.len() >= MAX_TRACKED_PEERS {
+        if !self.addrs.contains_key(&peer) && self.addrs.len() >= MAX_TRACKED_PEERS {
             if let Some(k) = self.addrs.keys().next().copied() {
                 self.addrs.remove(&k);
             }
@@ -775,6 +781,38 @@ mod persistent_score_tests {
         }
         let elsewhere = IpAddr::V4(Ipv4Addr::new(10, 2, 2, 7));
         assert_eq!(s.effective(&peer(), elsewhere, 0), 0.0);
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_maps_to_its_ipv4_subnet_without_global_collision() {
+        let mapped_a: IpAddr = "::ffff:203.0.113.10".parse().unwrap();
+        let native_a: IpAddr = "203.0.113.20".parse().unwrap();
+        let mapped_b: IpAddr = "::ffff:198.51.100.10".parse().unwrap();
+
+        assert_eq!(Subnet::of(mapped_a), Subnet::of(native_a));
+        assert_ne!(Subnet::of(mapped_a), Subnet::of(mapped_b));
+
+        let mut s = PersistentScore::new(HALF_LIFE, BAN);
+        s.record_offence(peer(), mapped_a, 4.0, 0);
+        assert!(s.effective(&peer(), native_a, 0) > 0.0);
+        assert_eq!(s.effective(&peer(), mapped_b, 0), 0.0);
+    }
+
+    #[test]
+    fn note_address_does_not_evict_when_updating_existing_peer_at_capacity() {
+        let mut s = PersistentScore::new(HALF_LIFE, BAN);
+        let first = peer();
+        s.note_address(first, ip(1), 0);
+        for i in 1..MAX_TRACKED_PEERS {
+            s.note_address(peer(), ip((i % 250) as u8), i as u64);
+        }
+        assert_eq!(s.addrs.len(), MAX_TRACKED_PEERS);
+
+        // Updating an already-tracked peer must overwrite in place without
+        // evicting an unrelated peer's address attribution.
+        s.note_address(first, ip(2), 99_999);
+        assert_eq!(s.addrs.len(), MAX_TRACKED_PEERS);
+        assert_eq!(s.addrs.get(&first), Some(&ip(2)));
     }
 }
 
