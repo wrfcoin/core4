@@ -707,7 +707,11 @@ pub async fn submit_transaction_compat(
     // the mempool refuses the transfer. A rate-limited or refused transfer
     // never entered the mempool and stays retryable at the same nonce, and a
     // 429 costs no storage write.
-    let replay_key = format!("legacy:{from}:{nonce_u64}");
+    let from_canonical = from
+        .parse::<Address>()
+        .map(|addr| addr.to_hex())
+        .unwrap_or_else(|_| from.to_ascii_lowercase());
+    let replay_key = format!("legacy:{from_canonical}:{nonce_u64}");
     if let Err(resp) = refuse_seen_permissionless_replay_key(&req, &state, &replay_key).await {
         return resp;
     }
@@ -875,13 +879,19 @@ pub async fn submit_permissionless_transaction(
     // submission that is throttled, malformed or refused never entered the
     // mempool and stays retryable at the same nonce, and a throttled retry
     // loop writes no storage.
-    let replay_key = hash_bytes(format!("{}|{}", body.signer_public_key, body.nonce).as_bytes())
+    // The replay key and rate-limit bucket use the canonical trimmed signer
+    // key and trimmed nonce (matching `build_permissionless_signing_message`)
+    // so whitespace variants of the same signed request cannot bypass replay
+    // protection or throttling.
+    let signer_canonical = signer_key.to_hex();
+    let nonce_canonical = body.nonce.trim();
+    let replay_key = hash_bytes(format!("{}|{}", signer_canonical, nonce_canonical).as_bytes())
         .to_string();
     if let Err(resp) = refuse_seen_permissionless_replay_key(&req, &state, &replay_key).await {
         return resp;
     }
 
-    let signer_fingerprint = hash_bytes(body.signer_public_key.as_bytes()).to_string();
+    let signer_fingerprint = hash_bytes(signer_canonical.as_bytes()).to_string();
     if let Err(resp) =
         enforce_permissionless_submit_rate_limit(&req, &state, &signer_fingerprint).await
     {
@@ -947,10 +957,10 @@ pub async fn submit_permissionless_transaction(
         "from": from,
         "to": to,
         "amount": amount,
-        "nonce": body.nonce,
+        "nonce": nonce_canonical,
         "timestamp": body.timestamp,
         "tx_type": "data_analysis",
-        "signer_public_key": body.signer_public_key,
+        "signer_public_key": signer_canonical,
         "admission_policy": "behavior-risk-signature-v1"
     });
 
@@ -1325,7 +1335,7 @@ pub async fn submit_forecast_commit(
     let forecaster = submitter.forecaster.clone();
     // A relayed authorization may be resent by anyone who has seen it; refuse
     // a commit id this node already holds before spending any budget on it.
-    if submitter.relayed && forecast_commit_already_known(&state, &request.commit_hash).await {
+    if submitter.relayed && forecast_commit_already_known(&state, request.commit_hash.trim()).await {
         return envelope_error(&req, StatusCode::CONFLICT, "FORECAST_COMMIT_DUPLICATE",
             "this commit_hash is already pending or on chain");
     }
@@ -1419,7 +1429,7 @@ pub async fn submit_forecast_reveal(
             return envelope_error(&req, StatusCode::UNPROCESSABLE_ENTITY, "UNPROCESSABLE_ENTITY",
                 "Reveal payload does not match commit_hash");
         }
-        if forecast_reveal_already_known(&state, &request.commit_hash).await {
+        if forecast_reveal_already_known(&state, request.commit_hash.trim()).await {
             return envelope_error(&req, StatusCode::CONFLICT, "FORECAST_REVEAL_DUPLICATE",
                 "this commit_hash is already revealed");
         }
