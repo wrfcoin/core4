@@ -339,13 +339,79 @@ struct PeerInboundRateState {
 /// unboundedly under ephemeral `PeerId` churn.
 const MAX_TRACKED_INBOUND_RATE_PEERS: usize = 8_192;
 
-/// Drop expired per-peer inbound rate windows.
-fn prune_expired_inbound_rate_windows(
-    peer_windows: &mut FxHashMap<PeerId, PeerInboundRateState>,
-    now: Instant,
-    window: Duration,
-) {
-    peer_windows.retain(|_, state| now.duration_since(state.window_started) < window);
+/// Bounded per-peer inbound rate-window map with amortized capacity pruning so
+/// repeated misses from unseen peers at capacity do not rescan all live entries
+/// on every message.
+#[derive(Default)]
+struct InboundRateWindows {
+    entries: FxHashMap<PeerId, PeerInboundRateState>,
+    last_prune_at: Option<Instant>,
+    last_prune_window: Option<Duration>,
+    next_possible_expiry: Option<Instant>,
+    #[cfg(test)]
+    prune_sweeps: u64,
+}
+
+impl InboundRateWindows {
+    fn should_prune(&self, now: Instant, window: Duration) -> bool {
+        match (
+            self.last_prune_at,
+            self.last_prune_window,
+            self.next_possible_expiry,
+        ) {
+            (Some(last), Some(last_win), Some(next_exp))
+                if last_win == window && now >= last && now < next_exp =>
+            {
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// Drop expired per-peer inbound rate windows and record the earliest
+    /// timestamp at which any surviving entry can expire.
+    fn prune_expired(&mut self, now: Instant, window: Duration) {
+        #[cfg(test)]
+        {
+            self.prune_sweeps += 1;
+        }
+        let mut earliest_expiry: Option<Instant> = None;
+        self.entries.retain(|_, state| {
+            if now.duration_since(state.window_started) >= window {
+                return false;
+            }
+            if let Some(exp) = state.window_started.checked_add(window) {
+                earliest_expiry = Some(match earliest_expiry {
+                    Some(cur) => cur.min(exp),
+                    None => exp,
+                });
+            }
+            true
+        });
+        self.last_prune_at = Some(now);
+        self.last_prune_window = Some(window);
+        self.next_possible_expiry = earliest_expiry;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, peer_id: &PeerId) -> bool {
+        self.entries.contains_key(peer_id)
+    }
+
+    #[cfg(test)]
+    fn get(&self, peer_id: &PeerId) -> Option<&PeerInboundRateState> {
+        self.entries.get(peer_id)
+    }
 }
 
 /// Which ceiling an inbound message breached (#2115).
@@ -1542,8 +1608,7 @@ async fn event_loop(
     let mut bandwidth_log_tick = tokio::time::interval(std::time::Duration::from_secs(60));
     bandwidth_log_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut peer_inbound_bytes: FxHashMap<PeerId, u64> = FxHashMap::default();
-    let mut peer_inbound_rate_windows: FxHashMap<PeerId, PeerInboundRateState> =
-        FxHashMap::default();
+    let mut peer_inbound_rate_windows = InboundRateWindows::default();
     let mut weather_peer_scores: FxHashMap<PeerId, SyncPeerScore> = FxHashMap::default();
     // #2118 OBSERVE-ONLY. Runs alongside the PeerId-keyed map above and never bans: it
     // records what a churn-resistant policy WOULD do, so the subnet weight and half-life
@@ -2036,11 +2101,7 @@ async fn event_loop(
                 // the bound hold without depending on a disconnect event.
                 let now = Instant::now();
                 verify_budget.evict_expired(now);
-                prune_expired_inbound_rate_windows(
-                    &mut peer_inbound_rate_windows,
-                    now,
-                    inbound_rate_limit.window,
-                );
+                peer_inbound_rate_windows.prune_expired(now, inbound_rate_limit.window);
             }
 
             _ = handshake_redelivery_tick.tick() => {
@@ -2513,7 +2574,7 @@ async fn event_loop(
 #[cfg(test)]
 mod tests {
     use super::{
-        AdvertisedChainStatus, Blockchain, ConnectionId, FxHashSet, P2pEvent, PeerInboundRateState,
+        AdvertisedChainStatus, Blockchain, ConnectionId, FxHashSet, P2pEvent,
         PeerManager, SyncManager, SyncPeerScore, TopicManager, WeatherDataAdmission,
         WrfcoinBehaviourEvent, WrfcoinMessage, emit_sync_result, request_response,
         should_refresh_sync_connection,
@@ -2655,7 +2716,7 @@ mod tests {
         inbound: FxHashMap<request_response::InboundRequestId, request_response::ResponseChannel<BlockResponse>>,
         swarm: libp2p::Swarm<crate::behaviour::WrfcoinBehaviour>,
         peer_inbound_bytes: FxHashMap<PeerId, u64>,
-        rate_windows: FxHashMap<PeerId, PeerInboundRateState>,
+        rate_windows: super::InboundRateWindows,
         weather_peer_scores: FxHashMap<PeerId, SyncPeerScore>,
         weather_admission: WeatherDataAdmission,
         /// #2117: the pre-authentication budgets, so a test can exhaust them
@@ -2696,7 +2757,7 @@ mod tests {
                 inbound: FxHashMap::default(),
                 swarm: crate::behaviour::test_swarm().expect("test swarm"),
                 peer_inbound_bytes: FxHashMap::default(),
-                rate_windows: FxHashMap::default(),
+                rate_windows: super::InboundRateWindows::default(),
                 weather_peer_scores: FxHashMap::default(),
                 weather_admission: WeatherDataAdmission::default(),
                 verify_budget: crate::preauth_budget::VerifyBudget::new(
@@ -4345,7 +4406,7 @@ mod tests {
     #[test]
     fn a_variant_flood_is_refused_once_its_own_ceiling_is_reached() {
         use crate::message::{limit_for, MessageKind};
-        let mut windows = FxHashMap::default();
+        let mut windows = super::InboundRateWindows::default();
         let peer = PeerId::random();
         let now = Instant::now();
         // Byte ceiling deliberately enormous, so only the variant rate can bite.
@@ -4378,7 +4439,7 @@ mod tests {
         // Flooding one variant must not consume another's allowance, or one
         // chatty message type would silence the rest.
         use crate::message::{limit_for, MessageKind};
-        let mut windows = FxHashMap::default();
+        let mut windows = super::InboundRateWindows::default();
         let peer = PeerId::random();
         let now = Instant::now();
         let limit = InboundRateLimit {
@@ -4402,7 +4463,7 @@ mod tests {
     #[test]
     fn one_peers_variant_flood_does_not_consume_anothers_allowance() {
         use crate::message::{limit_for, MessageKind};
-        let mut windows = FxHashMap::default();
+        let mut windows = super::InboundRateWindows::default();
         let attacker = PeerId::random();
         let honest = PeerId::random();
         let now = Instant::now();
@@ -4426,7 +4487,7 @@ mod tests {
     #[test]
     fn variant_counts_reset_with_the_window() {
         use crate::message::{limit_for, MessageKind};
-        let mut windows = FxHashMap::default();
+        let mut windows = super::InboundRateWindows::default();
         let peer = PeerId::random();
         let now = Instant::now();
         let limit = InboundRateLimit {
@@ -4460,7 +4521,7 @@ mod tests {
         // or a peer could exhaust a variant's allowance purely by being
         // rejected on bytes.
         use crate::message::MessageKind;
-        let mut windows = FxHashMap::default();
+        let mut windows = super::InboundRateWindows::default();
         let peer = PeerId::random();
         let now = Instant::now();
         let limit = InboundRateLimit {
@@ -4484,7 +4545,7 @@ mod tests {
     fn an_unidentifiable_variant_still_gets_the_byte_ceiling() {
         // `kind_from_wire` returns None for truncated or unknown discriminants.
         // None must mean "no variant ceiling", never "no ceiling".
-        let mut windows = FxHashMap::default();
+        let mut windows = super::InboundRateWindows::default();
         let peer = PeerId::random();
         let now = Instant::now();
         let limit = InboundRateLimit {
@@ -4504,7 +4565,7 @@ mod tests {
         // When a peer breaches both, the reason must name what it was flooding.
         // A byte total does not tell an operator which message type to look at.
         use crate::message::{limit_for, MessageKind};
-        let mut windows = FxHashMap::default();
+        let mut windows = super::InboundRateWindows::default();
         let peer = PeerId::random();
         let now = Instant::now();
         let limit = InboundRateLimit {
@@ -4530,7 +4591,7 @@ mod tests {
     #[test]
     fn a_disabled_rate_limit_disables_the_variant_ceiling_too() {
         use crate::message::MessageKind;
-        let mut windows = FxHashMap::default();
+        let mut windows = super::InboundRateWindows::default();
         let peer = PeerId::random();
         let now = Instant::now();
         let limit = InboundRateLimit {
@@ -4554,7 +4615,7 @@ mod tests {
     #[test]
     fn inbound_rate_limit_rejects_before_peer_exceeds_window_budget() {
         let peer = PeerId::random();
-        let mut windows = FxHashMap::default();
+        let mut windows = super::InboundRateWindows::default();
         let now = Instant::now();
         let limit = InboundRateLimit {
             max_bytes: 100,
@@ -4580,7 +4641,7 @@ mod tests {
 
     #[test]
     fn inbound_rate_windows_stay_capped_and_prune_expired_entries() {
-        let mut windows = FxHashMap::default();
+        let mut windows = super::InboundRateWindows::default();
         let now = Instant::now();
         let limit = InboundRateLimit {
             max_bytes: 100,
@@ -4593,7 +4654,9 @@ mod tests {
         }
         assert_eq!(windows.len(), super::MAX_TRACKED_INBOUND_RATE_PEERS);
 
-        // Unseen peer fails closed with TableFull without evicting `first`.
+        // Repeated unseen-peer misses at the same timestamp (or before the
+        // earliest expiry) must trigger only one prune sweep and fail closed
+        // without evicting `first`.
         let newcomer = PeerId::random();
         let err = record_peer_inbound_rate(&mut windows, newcomer, None, 1, now, limit)
             .expect_err("full live table must fail closed");
@@ -4603,7 +4666,23 @@ mod tests {
                 max: super::MAX_TRACKED_INBOUND_RATE_PEERS,
             }
         );
+        assert!(matches!(
+            record_peer_inbound_rate(&mut windows, PeerId::random(), None, 1, now, limit),
+            Err(super::InboundRateBreach::TableFull { .. })
+        ));
+        assert!(matches!(
+            record_peer_inbound_rate(
+                &mut windows,
+                PeerId::random(),
+                None,
+                1,
+                now + Duration::from_secs(1),
+                limit,
+            ),
+            Err(super::InboundRateBreach::TableFull { .. })
+        ));
         assert_eq!(windows.len(), super::MAX_TRACKED_INBOUND_RATE_PEERS);
+        assert_eq!(windows.prune_sweeps, 1);
         assert!(windows.contains_key(&first));
         // Existing peer's exhausted budget is still enforced.
         assert!(matches!(
@@ -4613,15 +4692,15 @@ mod tests {
 
         // After the window expires, pruning frees room for the newcomer.
         let later = now + Duration::from_secs(10);
-        super::prune_expired_inbound_rate_windows(&mut windows, later, limit.window);
-        assert!(windows.is_empty());
         assert!(record_peer_inbound_rate(&mut windows, newcomer, None, 1, later, limit).is_ok());
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows.prune_sweeps, 2);
     }
 
     #[test]
     fn inbound_rate_limit_resets_after_window() {
         let peer = PeerId::random();
-        let mut windows = FxHashMap::default();
+        let mut windows = super::InboundRateWindows::default();
         let now = Instant::now();
         let limit = InboundRateLimit {
             max_bytes: 100,
@@ -4644,7 +4723,7 @@ mod tests {
     #[test]
     fn inbound_rate_limit_zero_bytes_disables_enforcement() {
         let peer = PeerId::random();
-        let mut windows = FxHashMap::default();
+        let mut windows = super::InboundRateWindows::default();
         let limit = InboundRateLimit {
             max_bytes: 0,
             window: Duration::from_secs(10),
@@ -5176,7 +5255,7 @@ fn refresh_mesh_peer_metrics(
 }
 
 fn record_peer_inbound_rate(
-    peer_windows: &mut FxHashMap<PeerId, PeerInboundRateState>,
+    peer_windows: &mut InboundRateWindows,
     peer_id: PeerId,
     kind: Option<crate::message::MessageKind>,
     msg_bytes: u64,
@@ -5192,18 +5271,20 @@ fn record_peer_inbound_rate(
         return Ok(());
     }
 
-    if !peer_windows.contains_key(&peer_id) {
-        if peer_windows.len() >= MAX_TRACKED_INBOUND_RATE_PEERS {
-            prune_expired_inbound_rate_windows(peer_windows, now, limit.window);
+    if !peer_windows.entries.contains_key(&peer_id) {
+        if peer_windows.entries.len() >= MAX_TRACKED_INBOUND_RATE_PEERS
+            && peer_windows.should_prune(now, limit.window)
+        {
+            peer_windows.prune_expired(now, limit.window);
         }
-        if peer_windows.len() >= MAX_TRACKED_INBOUND_RATE_PEERS {
+        if peer_windows.entries.len() >= MAX_TRACKED_INBOUND_RATE_PEERS {
             return Err(InboundRateBreach::TableFull {
                 max: MAX_TRACKED_INBOUND_RATE_PEERS,
             });
         }
     }
 
-    let state = peer_windows.entry(peer_id).or_insert(PeerInboundRateState {
+    let state = peer_windows.entries.entry(peer_id).or_insert(PeerInboundRateState {
         window_started: now,
         bytes: 0,
         per_kind: [0; crate::message::MessageKind::COUNT],
@@ -5451,7 +5532,7 @@ async fn handle_behaviour_event(
     >,
     swarm: &mut Swarm<crate::behaviour::WrfcoinBehaviour>,
     peer_inbound_bytes: &mut FxHashMap<PeerId, u64>,
-    peer_inbound_rate_windows: &mut FxHashMap<PeerId, PeerInboundRateState>,
+    peer_inbound_rate_windows: &mut InboundRateWindows,
     inbound_rate_limit: InboundRateLimit,
     // No longer written: a bad weather signature is not held against the
     // peer that delivered it. Kept so the handler's callers do not change.
@@ -5499,8 +5580,11 @@ async fn handle_behaviour_event(
             let label = topic_label(tm.topic_name(&message.topic));
             metrics.record_inbound_topic(label, msg_bytes);
             *peer_inbound_bytes.entry(propagation_source).or_default() += msg_bytes;
-            // Check per-peer rate limit BEFORE the shared global preauth budget
-            // (both are O(1) lookups over a fixed 4-byte discriminant). A single
+            // Check per-peer rate limit BEFORE the shared global preauth budget.
+            // Both are O(1) on the steady-state path: a fixed 4-byte discriminant
+            // lookup, and capacity pruning in `InboundRateWindows` is amortized
+            // via `next_possible_expiry` so repeated misses at capacity do not
+            // rescan the table before consulting `preauth_budget`. A single
             // flooder exceeding its own ceiling is rejected and penalized
             // immediately without draining the shared aggregate budget reserved
             // for honest peers.

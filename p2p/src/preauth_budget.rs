@@ -402,6 +402,10 @@ pub const MAX_VERIFY_BUDGET_PEERS: usize = 8_192;
 pub struct VerifyBudget {
     limits: PreAuthLimits,
     windows: FxHashMap<PeerId, Window>,
+    last_prune_at: Option<Instant>,
+    next_possible_expiry: Option<Instant>,
+    #[cfg(test)]
+    prune_sweeps: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -415,6 +419,17 @@ impl VerifyBudget {
         Self {
             limits,
             windows: FxHashMap::default(),
+            last_prune_at: None,
+            next_possible_expiry: None,
+            #[cfg(test)]
+            prune_sweeps: 0,
+        }
+    }
+
+    fn should_prune(&self, now: Instant) -> bool {
+        match (self.last_prune_at, self.next_possible_expiry) {
+            (Some(last), Some(next_exp)) if now >= last && now < next_exp => false,
+            _ => true,
         }
     }
 
@@ -429,7 +444,7 @@ impl VerifyBudget {
         }
 
         if !self.windows.contains_key(&peer) {
-            if self.windows.len() >= MAX_VERIFY_BUDGET_PEERS {
+            if self.windows.len() >= MAX_VERIFY_BUDGET_PEERS && self.should_prune(now) {
                 self.evict_expired(now);
             }
             if self.windows.len() >= MAX_VERIFY_BUDGET_PEERS {
@@ -468,9 +483,26 @@ impl VerifyBudget {
     /// about. `release_peer` on disconnect is not sufficient on its own: a peer
     /// that is never cleanly disconnected would otherwise persist forever.
     pub fn evict_expired(&mut self, now: Instant) {
+        #[cfg(test)]
+        {
+            self.prune_sweeps += 1;
+        }
         let window = self.limits.verify_window;
-        self.windows
-            .retain(|_, w| now.duration_since(w.started) < window);
+        let mut earliest_expiry: Option<Instant> = None;
+        self.windows.retain(|_, w| {
+            if now.duration_since(w.started) >= window {
+                return false;
+            }
+            if let Some(exp) = w.started.checked_add(window) {
+                earliest_expiry = Some(match earliest_expiry {
+                    Some(cur) => cur.min(exp),
+                    None => exp,
+                });
+            }
+            true
+        });
+        self.last_prune_at = Some(now);
+        self.next_possible_expiry = earliest_expiry;
     }
 
     /// Peers with a live window.
@@ -876,13 +908,23 @@ mod tests {
         }
         assert_eq!(budget.tracked_peers(), MAX_VERIFY_BUDGET_PEERS);
 
-        // New unseen peer fails closed while all live windows remain intact.
+        // Repeated unseen-peer misses at the same time (or before the earliest
+        // expiry) must trigger only one sweep while live windows stay intact.
         let newcomer = PeerId::random();
         assert_eq!(
             budget.try_claim(newcomer, start),
             Err(BudgetRefusal::VerifyRateExceeded)
         );
+        assert_eq!(
+            budget.try_claim(PeerId::random(), start),
+            Err(BudgetRefusal::VerifyRateExceeded)
+        );
+        assert_eq!(
+            budget.try_claim(PeerId::random(), start + Duration::from_secs(1)),
+            Err(BudgetRefusal::VerifyRateExceeded)
+        );
         assert_eq!(budget.tracked_peers(), MAX_VERIFY_BUDGET_PEERS);
+        assert_eq!(budget.prune_sweeps, 1);
 
         // An already-tracked peer keeps its own remaining allowance.
         let tracked = *budget.windows.keys().next().unwrap();
@@ -892,6 +934,7 @@ mod tests {
         let later = start + Duration::from_secs(10);
         assert_eq!(budget.try_claim(newcomer, later), Ok(()));
         assert_eq!(budget.tracked_peers(), 1);
+        assert_eq!(budget.prune_sweeps, 2);
     }
 
     #[test]
