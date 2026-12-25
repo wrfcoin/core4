@@ -8881,7 +8881,11 @@ impl State {
                     "oracle_set must not contain duplicate oracle public keys".to_string(),
                 ));
             }
-            normalized.insert(pk.to_hex());
+            // Preserve historical spelling so replaying a pre-fix registration
+            // whose oracle_set and identity were both uppercase yields the
+            // exact same state_root and signing-key lookup; duplicate decoded
+            // keys across casings are still rejected by `seen_keys` above.
+            normalized.insert(trimmed.to_string());
         }
         Ok(normalized)
     }
@@ -17258,6 +17262,56 @@ mod tests {
         assert!(err.to_string().contains("not in the registered oracle_set"), "got: {err}");
         assert_eq!(state.oracle_set, before_set);
         assert_eq!(state.oracle_quorum, before_quorum);
+    }
+
+    #[test]
+    fn apply_oracle_registration_preserves_legacy_uppercase_replay_state_root() {
+        let (_sk, lower) = oracle_identity(525);
+        let upper = lower.to_ascii_uppercase();
+
+        // Replay path: ApplyOracleRegistration with uppercase hex in both
+        // oracle_set and identity (previously accepted pre-hardening).
+        let mut replayed = State::new();
+        replayed
+            .apply_transition(StateTransition::ApplyOracleRegistration {
+                oracle_set: vec![upper.clone()],
+                oracle_quorum: 1,
+                identity: upper.clone(),
+                public_key: upper.clone(),
+                epoch: 1,
+                activated_at: 1_700_000_000,
+            })
+            .expect("legacy uppercase registration must still replay cleanly");
+
+        // Expected pre-hardening state: exact uppercase string in oracle_set,
+        // governance params, and signing-key registry.
+        let mut expected = State::new();
+        let mut raw_set = FxHashSet::default();
+        raw_set.insert(upper.clone());
+        expected.set_oracle_config(raw_set, 1).unwrap();
+        expected.governance.params.oracle_set = expected.oracle_set.clone();
+        expected.governance.params.oracle_quorum = expected.oracle_quorum;
+        expected
+            .signing_keys
+            .register_key_epoch(&upper, SigningRole::Oracle, 1, upper.clone(), 1_700_000_000)
+            .unwrap();
+
+        assert!(replayed.oracle_set.contains(&upper));
+        assert_eq!(replayed.recalculate_state_root(), expected.recalculate_state_root());
+        // set_oracle_config registers epoch 0 for the legacy identity key and
+        // ApplyOracleRegistration adds epoch 1 under the same uppercase hex.
+        assert_eq!(
+            replayed
+                .signing_keys
+                .active_keys_at(&upper, SigningRole::Oracle, 1_700_000_000),
+            vec![(0, upper.clone()), (1, upper.clone())]
+        );
+        assert!(replayed
+            .signing_keys
+            .has_identity_role(&upper, SigningRole::Oracle));
+        assert!(!replayed
+            .signing_keys
+            .has_identity_role(&lower, SigningRole::Oracle));
     }
 
     #[test]
