@@ -480,7 +480,9 @@ impl BftFinalityRuntime {
         if let Some(gadget) = self.gadget.as_mut() {
             match gadget.submit_vote_verified(vote.clone()) {
                 Ok(event) => {
-                    CORE_METRICS.bft_finality_votes_received_total.inc();
+                    if !matches!(event, FinalityEvent::DuplicateVoteRejected { .. }) {
+                        CORE_METRICS.bft_finality_votes_received_total.inc();
+                    }
                     if matches!(event, FinalityEvent::BlockFinalized { .. }) {
                         CORE_METRICS.bft_finality_certificates_emitted_total.inc();
                         let bps = gadget.participation_bps();
@@ -549,7 +551,9 @@ impl BftFinalityRuntime {
 
         match gadget.submit_vote_verified(vote) {
             Ok(event) => {
-                CORE_METRICS.bft_finality_votes_received_total.inc();
+                if !matches!(event, FinalityEvent::DuplicateVoteRejected { .. }) {
+                    CORE_METRICS.bft_finality_votes_received_total.inc();
+                }
                 let mut certificate = None;
                 if matches!(event, FinalityEvent::BlockFinalized { .. }) {
                     CORE_METRICS.bft_finality_certificates_emitted_total.inc();
@@ -1512,5 +1516,41 @@ mod tests {
         let _ = std::fs::remove_file(&p1);
         let _ = std::fs::remove_file(&p2);
         let _ = std::fs::remove_file(&p3);
+    }
+
+    #[tokio::test]
+    async fn duplicate_inbound_vote_does_not_inflate_received_metric() {
+        let signers = [test_signer(81), test_signer(82), test_signer(83)];
+        let mut base = make_chain_with_blocks(5);
+        attach_three_producers(&mut base, &signers);
+        let tip_hash: [u8; 32] = base.tip.into();
+        let chain = Arc::new(RwLock::new(base));
+
+        let (tx, _rx) = wrfcoin_shared_protocol::consensus::finality::finality_signal_channel();
+        let mut rt = BftFinalityRuntime::new(
+            "888",
+            "testnet",
+            None,
+            None,
+            None,
+            Arc::new(AtomicU64::new(0)),
+        )
+        .with_feature_active_override(true);
+        assert!(rt.sync_committee(&*chain.read().await, None, None));
+        let committee = rt.gadget.as_ref().expect("committee synced");
+        let vote_wire = vote_for(committee, &signers[0], 5, tip_hash).to_wire().unwrap();
+
+        let out1 = rt.handle_inbound_vote("peer-1", &vote_wire, &chain, None, Some(&tx)).await;
+        assert_eq!(out1, InboundVoteOutcome::Accepted { certificate: None });
+        let after_first = CORE_METRICS.bft_finality_votes_received_total.get();
+
+        let out2 = rt.handle_inbound_vote("peer-1", &vote_wire, &chain, None, Some(&tx)).await;
+        assert_eq!(out2, InboundVoteOutcome::Accepted { certificate: None });
+        let after_dup = CORE_METRICS.bft_finality_votes_received_total.get();
+
+        assert_eq!(
+            after_dup, after_first,
+            "duplicate vote must not increment bft_finality_votes_received_total"
+        );
     }
 }

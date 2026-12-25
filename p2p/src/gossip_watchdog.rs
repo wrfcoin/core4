@@ -130,11 +130,18 @@ impl GossipWatchdog {
         if now.saturating_duration_since(self.last_gossip) < self.silence_timeout {
             return WatchdogAction::None;
         }
+        let mut outstanding = FxHashSet::default();
+        let mut targets = Vec::with_capacity(proven_peers.len());
+        for &peer in proven_peers {
+            if outstanding.insert(peer) {
+                targets.push(peer);
+            }
+        }
         self.probe = Some(Probe {
             deadline: now + self.probe_timeout,
-            outstanding: proven_peers.iter().copied().collect(),
+            outstanding,
         });
-        WatchdogAction::Probe(proven_peers.to_vec())
+        WatchdogAction::Probe(targets)
     }
 
     /// Record a probe answer. Returns `true` when that peer's connection
@@ -276,5 +283,15 @@ mod tests {
         assert!(!w.on_probe_answer(a, ProbeAnswer::Level, t1 + Duration::from_secs(3)));
         assert!(!w.on_probe_answer(a, ProbeAnswer::Ahead, t1 + Duration::from_secs(4)));
         assert_eq!(w.tick(t1 + PROBE * 2, &[a]), WatchdogAction::None);
+    }
+
+    #[test]
+    fn duplicate_proven_peers_produce_a_single_probe_per_peer() {
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let (mut w, t0) = armed(&[a, b]);
+        let WatchdogAction::Probe(probed) = w.tick(t0 + SILENCE, &[a, a, b, a]) else {
+            panic!("silence must probe");
+        };
+        assert_eq!(probed, vec![a, b]);
     }
 }
