@@ -332,6 +332,22 @@ struct PeerInboundRateState {
     per_kind: [u32; crate::message::MessageKind::COUNT],
 }
 
+/// Maximum tracked peer windows retained in `peer_inbound_rate_windows`.
+///
+/// Matches `scoring::MAX_TRACKED_PEERS` and `preauth_budget::MAX_VERIFY_BUDGET_PEERS`
+/// so retaining active windows across disconnect/reconnect cannot grow memory
+/// unboundedly under ephemeral `PeerId` churn.
+const MAX_TRACKED_INBOUND_RATE_PEERS: usize = 8_192;
+
+/// Drop expired per-peer inbound rate windows.
+fn prune_expired_inbound_rate_windows(
+    peer_windows: &mut FxHashMap<PeerId, PeerInboundRateState>,
+    now: Instant,
+    window: Duration,
+) {
+    peer_windows.retain(|_, state| now.duration_since(state.window_started) < window);
+}
+
 /// Which ceiling an inbound message breached (#2115).
 #[derive(Debug, Eq, PartialEq)]
 enum InboundRateBreach {
@@ -344,6 +360,9 @@ enum InboundRateBreach {
         max: u32,
         window: Duration,
     },
+    /// The rate-window table is full with live entries; fail closed without
+    /// evicting active peer windows or penalizing an unseen peer.
+    TableFull { max: usize },
 }
 
 impl InboundRateBreach {
@@ -365,6 +384,9 @@ impl InboundRateBreach {
             } => format!(
                 "inbound {kind:?} message rate exceeded: used={used} max={max} window={}s",
                 window.as_secs()
+            ),
+            InboundRateBreach::TableFull { max } => format!(
+                "inbound gossip rate-window table full: max={max} active peers"
             ),
         }
     }
@@ -1823,14 +1845,15 @@ async fn event_loop(
                             status_announced_peers.remove(&peer_id);
                             pre_proof_statuses.remove(&peer_id);
                             peer_inbound_bytes.remove(&peer_id);
-                            peer_inbound_rate_windows.remove(&peer_id);
+                            // Retain active inbound rate and verify-budget windows
+                            // until expiry so disconnect/reconnect flapping cannot
+                            // reset a peer's flood ceilings. Both maps are swept
+                            // periodically on `preauth_evict_tick` and hard-capped.
                             // Evict the app-level weather-sig score so disconnected peers
                             // don't accumulate in memory indefinitely.  The gossipsub
                             // scoring layer retains its own penalty for `retain_score`
                             // (3600 s) independently of this map.
                             weather_peer_scores.remove(&peer_id);
-                            // #2117: release the peer's pre-auth reservations.
-                            verify_budget.release_peer(&peer_id);
                             metrics.set_connected_peers(peer_manager.connected_count());
                             let _ = event_tx.send(P2pEvent::PeerDisconnected(peer_id)).await;
                             refresh_mesh_peer_metrics(&swarm, &tm, &metrics);
@@ -2011,7 +2034,13 @@ async fn event_loop(
                 // persist forever, which is exactly the unbounded-map shape
                 // that OOM'd the node in #2077. Evicting expired windows makes
                 // the bound hold without depending on a disconnect event.
-                verify_budget.evict_expired(Instant::now());
+                let now = Instant::now();
+                verify_budget.evict_expired(now);
+                prune_expired_inbound_rate_windows(
+                    &mut peer_inbound_rate_windows,
+                    now,
+                    inbound_rate_limit.window,
+                );
             }
 
             _ = handshake_redelivery_tick.tick() => {
@@ -4550,6 +4579,46 @@ mod tests {
     }
 
     #[test]
+    fn inbound_rate_windows_stay_capped_and_prune_expired_entries() {
+        let mut windows = FxHashMap::default();
+        let now = Instant::now();
+        let limit = InboundRateLimit {
+            max_bytes: 100,
+            window: Duration::from_secs(10),
+        };
+        let first = PeerId::random();
+        record_peer_inbound_rate(&mut windows, first, None, 100, now, limit).unwrap();
+        for _ in 1..super::MAX_TRACKED_INBOUND_RATE_PEERS {
+            record_peer_inbound_rate(&mut windows, PeerId::random(), None, 1, now, limit).unwrap();
+        }
+        assert_eq!(windows.len(), super::MAX_TRACKED_INBOUND_RATE_PEERS);
+
+        // Unseen peer fails closed with TableFull without evicting `first`.
+        let newcomer = PeerId::random();
+        let err = record_peer_inbound_rate(&mut windows, newcomer, None, 1, now, limit)
+            .expect_err("full live table must fail closed");
+        assert_eq!(
+            err,
+            super::InboundRateBreach::TableFull {
+                max: super::MAX_TRACKED_INBOUND_RATE_PEERS,
+            }
+        );
+        assert_eq!(windows.len(), super::MAX_TRACKED_INBOUND_RATE_PEERS);
+        assert!(windows.contains_key(&first));
+        // Existing peer's exhausted budget is still enforced.
+        assert!(matches!(
+            record_peer_inbound_rate(&mut windows, first, None, 1, now + Duration::from_secs(1), limit),
+            Err(super::InboundRateBreach::Bytes(_))
+        ));
+
+        // After the window expires, pruning frees room for the newcomer.
+        let later = now + Duration::from_secs(10);
+        super::prune_expired_inbound_rate_windows(&mut windows, later, limit.window);
+        assert!(windows.is_empty());
+        assert!(record_peer_inbound_rate(&mut windows, newcomer, None, 1, later, limit).is_ok());
+    }
+
+    #[test]
     fn inbound_rate_limit_resets_after_window() {
         let peer = PeerId::random();
         let mut windows = FxHashMap::default();
@@ -5123,6 +5192,17 @@ fn record_peer_inbound_rate(
         return Ok(());
     }
 
+    if !peer_windows.contains_key(&peer_id) {
+        if peer_windows.len() >= MAX_TRACKED_INBOUND_RATE_PEERS {
+            prune_expired_inbound_rate_windows(peer_windows, now, limit.window);
+        }
+        if peer_windows.len() >= MAX_TRACKED_INBOUND_RATE_PEERS {
+            return Err(InboundRateBreach::TableFull {
+                max: MAX_TRACKED_INBOUND_RATE_PEERS,
+            });
+        }
+    }
+
     let state = peer_windows.entry(peer_id).or_insert(PeerInboundRateState {
         window_started: now,
         bytes: 0,
@@ -5419,43 +5499,11 @@ async fn handle_behaviour_event(
             let label = topic_label(tm.topic_name(&message.topic));
             metrics.record_inbound_topic(label, msg_bytes);
             *peer_inbound_bytes.entry(propagation_source).or_default() += msg_bytes;
-            // #2117: the aggregate ceiling. `record_peer_inbound_rate` below
-            // bounds each peer individually, but N peers each individually
-            // under that limit still sum to an unbounded total — which is the
-            // shape that OOM'd the node in #2077. A per-peer ceiling cannot
-            // bound a sum over an attacker-chosen N, so this is checked first.
-            if preauth_budget
-                .try_reserve(message.data.len(), Instant::now())
-                .is_err()
-            {
-                warn!(
-                    "Dropping gossipsub message from {propagation_source}: aggregate inbound \
-                     budget exhausted ({}B/window across all peers)",
-                    preauth_budget.limits().max_bytes_total
-                );
-                metrics
-                    .messages_rejected
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // Ignore, not Reject. This ceiling is a sum over every peer,
-                // so the message that arrives once it is used up says nothing
-                // about the peer that delivered it. The per-peer ceiling below
-                // is the one that names a peer at fault.
-                let _ = swarm
-                    .behaviour_mut()
-                    .gossipsub
-                    .report_message_validation_result(
-                        &message_id,
-                        &propagation_source,
-                        gossipsub::MessageAcceptance::Ignore,
-                    );
-                return;
-            }
-
-            // #2115: identify the variant from the wire bytes without
-            // deserializing, so a flood is rate-limited after inspecting a
-            // fixed 4 bytes. `None` (truncated or unknown discriminant) means
-            // only the byte ceiling applies — bincode rejects the message
-            // moments later regardless.
+            // Check per-peer rate limit BEFORE the shared global preauth budget
+            // (both are O(1) lookups over a fixed 4-byte discriminant). A single
+            // flooder exceeding its own ceiling is rejected and penalized
+            // immediately without draining the shared aggregate budget reserved
+            // for honest peers.
             let kind = crate::message::kind_from_wire(&message.data);
             if let Err(breach) = record_peer_inbound_rate(
                 peer_inbound_rate_windows,
@@ -5470,19 +5518,57 @@ async fn handle_behaviour_event(
                 metrics
                     .messages_rejected
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let is_table_full = matches!(breach, InboundRateBreach::TableFull { .. });
+                let acceptance = if is_table_full {
+                    gossipsub::MessageAcceptance::Ignore
+                } else {
+                    gossipsub::MessageAcceptance::Reject
+                };
                 let _ = swarm
                     .behaviour_mut()
                     .gossipsub
                     .report_message_validation_result(
                         &message_id,
                         &propagation_source,
-                        gossipsub::MessageAcceptance::Reject,
+                        acceptance,
                     );
-                let _ = event_tx.try_send(P2pEvent::PeerPenalized {
-                    peer_id: propagation_source,
-                    reason,
-                    banned: false,
-                });
+                if !is_table_full {
+                    let _ = event_tx.try_send(P2pEvent::PeerPenalized {
+                        peer_id: propagation_source,
+                        reason,
+                        banned: false,
+                    });
+                }
+                return;
+            }
+
+            // #2117: the aggregate ceiling. `record_peer_inbound_rate` above
+            // bounds each peer individually, but N peers each individually
+            // under that limit still sum to an unbounded total — which is the
+            // shape that OOM'd the node in #2077.
+            if preauth_budget
+                .try_reserve(message.data.len(), Instant::now())
+                .is_err()
+            {
+                warn!(
+                    "Dropping gossipsub message from {propagation_source}: aggregate inbound \
+                     budget exhausted ({}B/window across all peers)",
+                    preauth_budget.limits().max_bytes_total
+                );
+                metrics
+                    .messages_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Ignore, not Reject. This ceiling is a sum over every peer,
+                // so the message that arrives once it is used up says nothing
+                // about the peer that delivered it.
+                let _ = swarm
+                    .behaviour_mut()
+                    .gossipsub
+                    .report_message_validation_result(
+                        &message_id,
+                        &propagation_source,
+                        gossipsub::MessageAcceptance::Ignore,
+                    );
                 return;
             }
             // Capture before `message` is shadowed by the decoded WrfcoinMessage below.

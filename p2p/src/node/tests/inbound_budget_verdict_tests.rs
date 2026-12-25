@@ -117,3 +117,67 @@ async fn a_peer_over_its_own_inbound_ceiling_is_still_penalised() {
         node_score_of(&net, SENDER)
     );
 }
+
+/// A flooder exceeding its own per-peer ceiling must be rejected and penalized
+/// *before* reserving from the shared global `preauth_budget`, leaving the
+/// global budget intact for honest peers.
+#[tokio::test]
+async fn a_flooder_over_its_own_ceiling_does_not_drain_global_preauth_budget() {
+    const FLOODER: usize = 0;
+    const HONEST: usize = 1;
+
+    let topic = crate::message::TopicManager::new().blocks().clone();
+    let mut net = RawPeerNet::start(2, &topic).await;
+    let flooder = net.peers[FLOODER].peer_id();
+    // Per-peer ceiling rejects a 5 KiB message immediately; global budget has
+    // room for exactly one such message.
+    net.node.inbound_rate_limit = super::InboundRateLimit {
+        max_bytes: 1024,
+        window: Duration::from_secs(600),
+    };
+    net.node.preauth_budget = PreAuthBudget::new(PreAuthLimits {
+        max_bytes_total: BUDGET_BYTES,
+        verify_window: Duration::from_secs(600),
+        ..PreAuthLimits::default()
+    });
+    while net.node_events.try_recv().is_ok() {}
+
+    let rejected_before = net.node.metrics.messages_rejected.load(Ordering::Relaxed);
+    net.peers[FLOODER]
+        .publish(&topic, &block_message(4))
+        .expect("flooder publishes over per-peer ceiling");
+    let dropped = net
+        .run_until(|net| {
+            net.node.metrics.messages_rejected.load(Ordering::Relaxed) == rejected_before + 1
+        })
+        .await;
+    assert!(dropped, "flooder message must be rejected");
+    net.settle(10).await;
+
+    assert_eq!(
+        net.node.preauth_budget.used_in_window(),
+        0,
+        "rejected flooder message must not consume the shared global preauth_budget"
+    );
+    let mut penalised = false;
+    while let Ok(event) = net.node_events.try_recv() {
+        if let P2pEvent::PeerPenalized { peer_id, .. } = event {
+            penalised |= peer_id == flooder;
+        }
+    }
+    assert!(penalised, "flooder must be penalized via PeerPenalized");
+
+    // Honest peer's message still passes cleanly because the global budget was
+    // not drained by the flooder.
+    net.node.inbound_rate_limit = super::InboundRateLimit {
+        max_bytes: 64 * 1024,
+        window: Duration::from_secs(600),
+    };
+    net.peers[HONEST]
+        .publish(&topic, &block_message(5))
+        .expect("honest peer publishes within ceilings");
+    let taken = net
+        .run_until(|net| net.node.metrics.blocks_received.load(Ordering::Relaxed) == 1)
+        .await;
+    assert!(taken, "honest peer must still be served after flooder rejection");
+}
