@@ -25,7 +25,7 @@ use actix_web::{
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::future::{Future, Ready, ready};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -87,6 +87,25 @@ pub(crate) fn trusted_proxies_from_env() -> Vec<IpAddr> {
         .collect()
 }
 
+/// Normalize a client IP into a rate-limit bucket key.
+///
+/// IPv4 addresses stay exact; IPv4-mapped IPv6 (`::ffff:a.b.c.d`) maps to its
+/// IPv4 counterpart; native IPv6 addresses are masked to `/64` so a single
+/// caller holding a `/64` prefix cannot mint fresh buckets indefinitely.
+pub(crate) fn normalize_rate_limit_key(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.to_string();
+            }
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            format!("{}/64", Ipv6Addr::from(octets))
+        },
+    }
+}
+
 /// Derive the logical client IP for rate-limiting purposes.
 ///
 /// When `peer_ip` matches a configured trusted proxy, the first syntactically
@@ -107,16 +126,16 @@ pub(crate) fn resolve_client_ip(
                 .filter(|s| !s.is_empty())
                 .and_then(|s| s.parse::<IpAddr>().ok())
             {
-                return ip.to_string();
+                return normalize_rate_limit_key(ip);
             }
             if let Some(ip) = x_real_ip
                 .map(str::trim)
                 .and_then(|s| s.parse::<IpAddr>().ok())
             {
-                return ip.to_string();
+                return normalize_rate_limit_key(ip);
             }
         }
-        return peer.to_string();
+        return normalize_rate_limit_key(peer);
     }
     "unknown".to_string()
 }
@@ -177,6 +196,76 @@ impl IpBucket {
         Self::prune(&mut self.write_timestamps, now);
         self.read_timestamps.is_empty() && self.write_timestamps.is_empty()
     }
+
+    /// Earliest timestamp at which both queues become empty assuming no new
+    /// requests arrive. `prune` drops timestamps where `ts <= now - WINDOW_MS`,
+    /// so a bucket expires once `now >= last_ts + WINDOW_MS`.
+    fn expires_at(&self) -> Option<i64> {
+        self.read_timestamps
+            .back()
+            .into_iter()
+            .chain(self.write_timestamps.back())
+            .copied()
+            .max()
+            .map(|ts| ts.saturating_add(WINDOW_MS))
+    }
+}
+
+/// Bounded map of per-IP buckets with amortized capacity pruning so repeated
+/// misses from untracked IPs at capacity do not rescan the full table under
+/// the write lock.
+struct BucketTable {
+    buckets: FxHashMap<String, IpBucket>,
+    last_prune_at: Option<i64>,
+    next_possible_expiry: Option<i64>,
+    #[cfg(test)]
+    prune_sweeps: u64,
+}
+
+impl BucketTable {
+    fn new() -> Self {
+        Self {
+            buckets: FxHashMap::default(),
+            last_prune_at: None,
+            next_possible_expiry: None,
+            #[cfg(test)]
+            prune_sweeps: 0,
+        }
+    }
+
+    fn should_prune(&self, now: i64) -> bool {
+        match (self.last_prune_at, self.next_possible_expiry) {
+            (Some(last), Some(next_exp)) if now >= last && now < next_exp => false,
+            _ => true,
+        }
+    }
+
+    fn prune_expired(&mut self, now: i64) {
+        #[cfg(test)]
+        {
+            self.prune_sweeps += 1;
+        }
+        let mut earliest_expiry: Option<i64> = None;
+        self.buckets.retain(|_key, bucket| {
+            if bucket.is_empty_after_prune(now) {
+                return false;
+            }
+            if let Some(exp) = bucket.expires_at() {
+                earliest_expiry = Some(match earliest_expiry {
+                    Some(cur) => cur.min(exp),
+                    None => exp,
+                });
+            }
+            true
+        });
+        self.last_prune_at = Some(now);
+        self.next_possible_expiry = earliest_expiry;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.buckets.len()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -186,7 +275,7 @@ impl IpBucket {
 /// Thread-safe rate limiter state shared across all worker threads.
 #[derive(Clone)] // secret-leak-ok: middleware copies share token_store, buckets, and trusted-proxy list through Arc; no bearer-token table is duplicated
 pub struct RateLimiterState {
-    buckets: Arc<RwLock<FxHashMap<String, IpBucket>>>,
+    buckets: Arc<RwLock<BucketTable>>,
     read_limit: u32,
     write_limit: u32,
     token_store: Arc<FxHashMap<String, AuthPrincipal>>,
@@ -209,7 +298,7 @@ impl RateLimiterState {
              (auth tokens get {AUTH_MULTIPLIER}x); trusted proxies: {proxy_list}"
         );
         Self {
-            buckets: Arc::new(RwLock::new(FxHashMap::default())),
+            buckets: Arc::new(RwLock::new(BucketTable::new())),
             read_limit,
             write_limit,
             token_store,
@@ -235,17 +324,40 @@ impl RateLimiterState {
     /// Attempt to pass the rate limiter for `ip`.  Returns `Ok(())` if
     /// allowed, or `Err(retry_after_secs)` if the caller should be throttled.
     async fn check(&self, ip: &str, is_write: bool, is_authenticated: bool) -> Result<(), u32> {
+        self.check_at(ip, is_write, is_authenticated, MAX_TRACKED_IPS, now_ms())
+            .await
+    }
+
+    async fn check_at(
+        &self,
+        ip: &str,
+        is_write: bool,
+        is_authenticated: bool,
+        max_tracked: usize,
+        now: i64,
+    ) -> Result<(), u32> {
         let limit = self.effective_limit(is_write, is_authenticated);
-        let now = now_ms();
+        let key = match ip.parse::<IpAddr>() {
+            Ok(addr) => normalize_rate_limit_key(addr),
+            Err(_) => ip.to_string(),
+        };
 
         let mut guard = self.buckets.write().await;
 
-        // Capacity check — evict stale entries when we have too many tracked IPs.
-        if guard.len() > MAX_TRACKED_IPS {
-            guard.retain(|_key, bucket| !bucket.is_empty_after_prune(now));
+        // Capacity check — only prune when admitting a new key at capacity
+        // and the earliest known expiry can actually free a slot, failing
+        // closed if the table stays full so an active IP flood cannot grow
+        // the map unboundedly or trigger a full scan on every miss.
+        if !guard.buckets.contains_key(&key) {
+            if guard.buckets.len() >= max_tracked && guard.should_prune(now) {
+                guard.prune_expired(now);
+            }
+            if guard.buckets.len() >= max_tracked {
+                return Err(RETRY_AFTER_SECS);
+            }
         }
 
-        let bucket = guard.entry(ip.to_string()).or_insert_with(IpBucket::new);
+        let bucket = guard.buckets.entry(key).or_insert_with(IpBucket::new);
         if bucket.check_and_record(is_write, limit, now) {
             Ok(())
         } else {
@@ -474,7 +586,7 @@ mod tests {
 
     fn make_state(read_limit: u32, write_limit: u32) -> RateLimiterState {
         RateLimiterState {
-            buckets: Arc::new(RwLock::new(FxHashMap::default())),
+            buckets: Arc::new(RwLock::new(BucketTable::new())),
             read_limit,
             write_limit,
             token_store: Arc::new(FxHashMap::default()),
@@ -618,5 +730,83 @@ mod tests {
     fn resolve_ip_no_peer_addr_returns_unknown() {
         let result = resolve_client_ip(None, Some("9.9.9.9"), None, &[]);
         assert_eq!(result, "unknown");
+    }
+
+    #[tokio::test]
+    async fn ipv6_slash64_shares_one_rate_limit_bucket() {
+        let state = make_state(2, 1);
+        let a: IpAddr = "2001:db8:abcd:1::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:abcd:1::ffff".parse().unwrap();
+        let other: IpAddr = "2001:db8:abcd:2::1".parse().unwrap();
+
+        assert_eq!(resolve_client_ip(Some(a), None, None, &[]), "2001:db8:abcd:1::/64");
+        assert_eq!(
+            resolve_client_ip(Some(a), None, None, &[]),
+            resolve_client_ip(Some(b), None, None, &[])
+        );
+        assert_ne!(
+            resolve_client_ip(Some(a), None, None, &[]),
+            resolve_client_ip(Some(other), None, None, &[])
+        );
+
+        assert!(state.check("2001:db8:abcd:1::1", false, false).await.is_ok());
+        assert!(state.check("2001:db8:abcd:1::2", false, false).await.is_ok());
+        assert_eq!(
+            state.check("2001:db8:abcd:1::3", false, false).await,
+            Err(RETRY_AFTER_SECS)
+        );
+        assert!(state.check("2001:db8:abcd:2::1", false, false).await.is_ok());
+
+        // IPv4-mapped IPv6 shares the IPv4 bucket.
+        assert!(state.check("198.51.100.1", true, false).await.is_ok());
+        assert_eq!(
+            state.check("::ffff:198.51.100.1", true, false).await,
+            Err(RETRY_AFTER_SECS)
+        );
+    }
+
+    #[tokio::test]
+    async fn post_prune_cap_rejects_new_keys_without_exceeding_max_or_blocking_existing() {
+        let state = make_state(5, 5);
+        let now = 1_000_000i64;
+        let cap = 3usize;
+
+        assert!(state.check_at("192.0.2.1", false, false, cap, now).await.is_ok());
+        assert!(state.check_at("192.0.2.2", false, false, cap, now).await.is_ok());
+        assert!(state.check_at("192.0.2.3", false, false, cap, now).await.is_ok());
+        assert_eq!(state.buckets.read().await.len(), cap);
+
+        // Table is full with live entries: repeated misses at the same
+        // timestamp must trigger only one prune sweep and fail closed.
+        assert_eq!(
+            state.check_at("192.0.2.4", false, false, cap, now).await,
+            Err(RETRY_AFTER_SECS)
+        );
+        assert_eq!(
+            state.check_at("192.0.2.5", false, false, cap, now).await,
+            Err(RETRY_AFTER_SECS)
+        );
+        assert_eq!(
+            state.check_at("192.0.2.6", false, false, cap, now + 1).await,
+            Err(RETRY_AFTER_SECS)
+        );
+        {
+            let table = state.buckets.read().await;
+            assert_eq!(table.len(), cap);
+            assert_eq!(table.prune_sweeps, 1);
+        }
+
+        // Existing tracked IPs remain served.
+        assert!(state.check_at("192.0.2.1", false, false, cap, now).await.is_ok());
+        assert_eq!(state.buckets.read().await.len(), cap);
+
+        // Once entries expire, pruning reclaims room for new keys.
+        let later = now + WINDOW_MS + 1;
+        assert!(state.check_at("192.0.2.4", false, false, cap, later).await.is_ok());
+        {
+            let table = state.buckets.read().await;
+            assert_eq!(table.len(), 1);
+            assert_eq!(table.prune_sweeps, 2);
+        }
     }
 }
