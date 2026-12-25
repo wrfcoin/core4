@@ -277,12 +277,12 @@ impl SlashingCircuitBreaker {
 
     /// Record that a slashing event was applied.
     pub fn record_slash(&mut self) {
-        self.events_this_block += 1;
+        self.events_this_block = self.events_this_block.saturating_add(1);
     }
 
     /// Record that a slashing event was skipped due to the cap.
     pub fn record_skipped(&mut self) {
-        self.skipped_this_block += 1;
+        self.skipped_this_block = self.skipped_this_block.saturating_add(1);
     }
 
     /// Reset for a new block.
@@ -465,7 +465,7 @@ impl SlashingEngine {
             .low_quality_counters
             .entry(participant.to_string())
             .or_insert(0);
-        *counter += 1;
+        *counter = counter.saturating_add(1);
         if *counter < policy.low_quality_slash_streak {
             return None;
         }
@@ -832,5 +832,40 @@ mod tests {
             event.amount,
             scaled_penalty(BASE_PENALTY_DATA_QUALITY_VIOLATION, 12)
         );
+    }
+
+    #[test]
+    fn evaluate_quality_saturates_streak_counter_at_u32_max() {
+        let policy = DataQualityPolicy::default();
+        let mut engine = SlashingEngine::default();
+        engine
+            .low_quality_counters
+            .insert("oracle-max".to_string(), u32::MAX);
+        let event = engine
+            .evaluate_quality("oracle-max", Some(&low_quality_score()), &policy)
+            .expect("saturated streak must continue firing rather than wrapping to 0");
+        assert_eq!(event.reason, SlashingReason::RepeatedLowQualityData);
+        assert_eq!(engine.low_quality_counters.get("oracle-max"), Some(&u32::MAX));
+    }
+
+    #[test]
+    fn circuit_breaker_saturates_counters_at_usize_max() {
+        let mut cb = SlashingCircuitBreaker {
+            cap: MAX_SLASHING_EVENTS_PER_BLOCK,
+            events_this_block: usize::MAX,
+            skipped_this_block: usize::MAX,
+        };
+        cb.record_slash();
+        cb.record_skipped();
+        assert_eq!(cb.events_applied(), usize::MAX);
+        assert_eq!(cb.events_skipped(), usize::MAX);
+    }
+
+    #[test]
+    fn scaled_penalty_handles_extreme_inputs_without_overflow_or_panic() {
+        assert_eq!(scaled_penalty(0, 1), SCALED_SLASHING_MIN_PENALTY);
+        assert_eq!(scaled_penalty(u128::MAX, 1), SCALED_SLASHING_MAX_PENALTY);
+        assert_eq!(scaled_penalty(u128::MAX, 1_000), SCALED_SLASHING_MAX_PENALTY);
+        assert_eq!(scaled_penalty(30, usize::MAX), SCALED_SLASHING_MIN_PENALTY);
     }
 }
