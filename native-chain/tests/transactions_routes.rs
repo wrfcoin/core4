@@ -2250,3 +2250,88 @@ async fn contribution_commit_rate_limit_normalizes_contributor_variants() {
     let blocked = helpers::enforce_contribution_commit_rate_limit(&req, &state, upper).await;
     assert_eq!(blocked.unwrap_err().status(), StatusCode::TOO_MANY_REQUESTS);
 }
+
+#[actix_web::test]
+async fn permissionless_distinct_nonces_share_normalized_rate_limit_bucket() {
+    let app_state = test_state(None);
+    let app = test::init_service(
+        App::new()
+            .app_data(app_state.clone())
+            .route(
+                "/transactions/permissionless/submit",
+                web::post().to(transactions::submit_permissionless_transaction),
+            ),
+    )
+    .await;
+
+    let mut rng = StdRng::seed_from_u64(4243);
+    let sk = PrivateKey::generate(&mut rng);
+    let pk = PublicKey::from_private_key(&sk).to_hex();
+    let ts = chrono::Utc::now().timestamp();
+    let payload = serde_json::json!({
+        "from": "0x1111111111111111111111111111111111111111",
+        "to": "0x2222222222222222222222222222222222222222",
+        "amount": 10
+    });
+    let canonical_payload = serde_json::to_string(&payload).unwrap();
+    let max = state::PERMISSIONLESS_SUBMIT_MAX_REQUESTS;
+
+    for i in 0..max {
+        let nonce = format!("nonce-rl-{i}");
+        let msg = format!("permissionless-v1|{pk}|{nonce}|{ts}|data_analysis|{canonical_payload}");
+        let sig = sk.sign(msg.as_bytes()).to_hex();
+        let signer_variant = if i % 2 == 0 {
+            pk.clone()
+        } else {
+            format!("  {pk}  ")
+        };
+        let nonce_variant = if i % 2 == 0 {
+            nonce
+        } else {
+            format!(" {nonce}\t")
+        };
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/transactions/permissionless/submit")
+                .set_json(serde_json::json!({
+                    "signer_public_key": signer_variant,
+                    "signature": sig,
+                    "nonce": nonce_variant,
+                    "timestamp": ts,
+                    "tx_type": "data_analysis",
+                    "payload": payload,
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::CREATED,
+            "distinct nonce {i} should fit in normalized signer bucket"
+        );
+    }
+
+    let overflow_nonce = format!("nonce-rl-{max}");
+    let overflow_msg =
+        format!("permissionless-v1|{pk}|{overflow_nonce}|{ts}|data_analysis|{canonical_payload}");
+    let overflow_sig = sk.sign(overflow_msg.as_bytes()).to_hex();
+    let throttled = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/transactions/permissionless/submit")
+            .set_json(serde_json::json!({
+                "signer_public_key": format!("\t{pk} "),
+                "signature": overflow_sig,
+                "nonce": overflow_nonce,
+                "timestamp": ts,
+                "tx_type": "data_analysis",
+                "payload": payload,
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body: serde_json::Value = test::read_body_json(throttled).await;
+    assert_eq!(body["error"]["code"], "RATE_LIMITED");
+}
