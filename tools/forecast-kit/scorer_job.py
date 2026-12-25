@@ -405,6 +405,9 @@ def run(args, env=os.environ) -> int:
             if not isinstance(raw_decision.get("selected"), bool):
                 raise Refusal(EXIT_INPUT, f"scorer returned non-boolean decision.selected for {cid}")
             decision = raw_decision
+        reason = decision.get("reason")
+        if reason is not None and not isinstance(reason, str):
+            raise Refusal(EXIT_INPUT, f"scorer returned non-string decision reason for {cid}: {reason!r}")
         metrics_json = None
         score_json = None
         if "score" in item:
@@ -419,6 +422,28 @@ def run(args, env=os.environ) -> int:
         if decision["selected"] and "score" not in item:
             raise Refusal(EXIT_INPUT, f"scorer selected {cid} without score metrics")
         validated.append((cid, item, decision, metrics_json, score_json))
+
+    # Pre-serialize the summary payload structure (including resolved reasons,
+    # skill scores, and skipped entries) before creating directories or signing.
+    summary_preview = {
+        "skill_definition": definition,
+        "anti_gaming": anti_gaming["enabled"],
+        "dry_run": args.dry_run,
+        "cap_per_cell_lead": args.cap_per_cell_lead,
+        "skipped": skipped,
+        "forecasts": [
+            {
+                "commit_id": cid,
+                "decision": decision.get("reason"),
+                **({"skill_score": item["score"]["metrics"]["skill_score"]} if "score" in item else {}),
+            }
+            for cid, item, decision, _, _ in validated
+        ],
+    }
+    try:
+        json.dumps(summary_preview, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise Refusal(EXIT_INPUT, f"scorer summary is not strictly JSON-serializable: {exc}") from exc
 
     os.makedirs(args.out, exist_ok=True)
     summary = {"skill_definition": definition, "anti_gaming": anti_gaming["enabled"], "dry_run": args.dry_run, "cap_per_cell_lead": args.cap_per_cell_lead,

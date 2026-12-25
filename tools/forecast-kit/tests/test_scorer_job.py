@@ -437,6 +437,43 @@ class Hardening(unittest.TestCase):
         self.assertFalse(os.path.exists(sign_log))
         self.assertFalse(os.path.exists(out_dir))
 
+    def test_run_rejects_non_finite_decision_reason_on_second_item_without_signing(self):
+        sign_log = os.path.join(self.tmp, "sign-calls-reason.jsonl")
+        fake_cli = os.path.join(self.tmp, "fake-cli-reason")
+        with open(fake_cli, "w") as fh:
+            fh.write(f"#!{sys.executable}\nimport json, sys\nopen({sign_log!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n")
+        os.chmod(fake_cli, os.stat(fake_cli).st_mode | stat.S_IXUSR)
+
+        fake_scorer = os.path.join(self.tmp, "fake-scorer-reason")
+        with open(fake_scorer, "w") as fh:
+            fh.write(f"#!{sys.executable}\nimport json, sys\nreq = json.load(sys.stdin)\n"
+                     "f0 = req['forecasts'][0]['commit_id']\n"
+                     "f1 = req['forecasts'][1]['commit_id']\n"
+                     "good = {'mae': 0.5, 'rmse': 0.5, 'bias': 0.0, 'skill_score': 0.6}\n"
+                     "items = [\n"
+                     "    {'commit_id': f0, 'score': {'metrics': good}, "
+                     "'decision': {'selected': True, 'reason': 'selected'}},\n"
+                     "    {'commit_id': f1, 'score': {'metrics': good}, "
+                     "'decision': {'selected': True, 'reason': 1e400}},\n"
+                     "]\n"
+                     "print(json.dumps({'forecasts': items}))\n")
+        os.chmod(fake_scorer, os.stat(fake_scorer).st_mode | stat.S_IXUSR)
+
+        out_dir = os.path.join(self.tmp, "out-reason")
+        args = job.parser().parse_args([
+            "--reveals", os.path.join(self.tmp, "reveals"),
+            "--observations", os.path.join(self.tmp, "obs"),
+            "--node-status-file", self.status,
+            "--out", out_dir,
+            "--chain-id", "fixture", "--network-id", "fixture",
+            "--scorer-bin", fake_scorer,
+            "--cli", fake_cli,
+        ])
+        with self.assertRaises(job.Refusal):
+            job.run(args, {**ENABLED, "SKILL_DEFINITION": "mae_clim"})
+        self.assertFalse(os.path.exists(sign_log))
+        self.assertFalse(os.path.exists(out_dir))
+
 
 class Fixture(unittest.TestCase):
     def setUp(self):
