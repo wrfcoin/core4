@@ -87,10 +87,19 @@ jobs:
           WRFCOIN_LONG_STATION_TEST: '1'
         run: |
           set -euo pipefail
-          python3 scripts/cargo_test_nonvacuous.py --min-executed 1 --min-summaries 1 -- \
+          report="$(mktemp)"
+          trap 'rm -f "$report"' EXIT
+          if ! python3 scripts/cargo_test_nonvacuous.py --min-executed 1 --min-summaries 1 -- \
             test --locked -p wrfcoin-native-chain --bin launch_api -- \
             --exact tests::mainnet_station_settlement::station_earnings_drive_both_settlements \
-            --nocapture
+            --nocapture 2>&1 | tee "$report"; then
+            echo "::error::Long station settlement test failed"
+            exit 1
+          fi
+          grep -Fq "MAINNET_LONG_HEIGHT_VERIFIED variant=station_fees_off height=360" "$report" \
+            || { echo "::error::Missing terminal height=360 marker for fees=off"; exit 1; }
+          grep -Fq "MAINNET_LONG_HEIGHT_VERIFIED variant=station_fees_on height=360" "$report" \
+            || { echo "::error::Missing terminal height=360 marker for fees=on"; exit 1; }
 
       # Runs both WRFCOIN_MIN_WORK_FACTOR=0 and =1000 child processes at 3,002
       # blocks, including follower replay, WAL replay, and reopened storage.
@@ -100,7 +109,16 @@ jobs:
           WRFCOIN_LONG_PHYSICAL_TEST: '1'
         run: |
           set -euo pipefail
-          python3 scripts/cargo_test_nonvacuous.py --min-executed 1 --min-summaries 1 -- \
+          report="$(mktemp)"
+          trap 'rm -f "$report"' EXIT
+          if ! python3 scripts/cargo_test_nonvacuous.py --min-executed 1 --min-summaries 1 -- \
             test --locked -p wrfcoin-native-chain --bin launch_api -- \
             --exact tests::mainnet_station_settlement::mainnet_physical_station_owner_replay \
-            --nocapture
+            --nocapture 2>&1 | tee "$report"; then
+            echo "::error::Long physical station settlement test failed"
+            exit 1
+          fi
+          grep -Fq "MAINNET_LONG_HEIGHT_VERIFIED variant=physical_work_factor_0 height=3002" "$report" \
+            || { echo "::error::Missing terminal height=3002 marker for work_factor=0"; exit 1; }
+          grep -Fq "MAINNET_LONG_HEIGHT_VERIFIED variant=physical_work_factor_1000 height=3002" "$report" \
+            || { echo "::error::Missing terminal height=3002 marker for work_factor=1000"; exit 1; }

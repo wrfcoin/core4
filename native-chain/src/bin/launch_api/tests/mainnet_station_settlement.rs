@@ -350,8 +350,10 @@ async fn mainnet_physical_station_owner_replay() {
                 .env("WRFCOIN_CHAIN_ID", CHAIN_ID)
                 .env("WRFCOIN_NETWORK_ID", NETWORK_ID)
                 .output().unwrap();
-            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && log.contains("1 passed"),
                 "floor {floor}: {}", String::from_utf8_lossy(&output.stderr));
+            println!("floor={floor}\n{log}");
         }
         return;
     }
@@ -1032,6 +1034,13 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
         if practice.is_some() && h >= 19 {
             practice_forecast::check_replay(state, &follower.state, &wal, &accounts);
         }
+    }
+    if extended {
+        let floor = std::env::var("WRFCOIN_PHYSICAL_OWNER_CHILD").unwrap_or_default();
+        println!("MAINNET_LONG_HEIGHT_VERIFIED variant=physical_work_factor_{floor} height={last_height}");
+    } else if long {
+        let fees_label = if fees { "on" } else { "off" };
+        println!("MAINNET_LONG_HEIGHT_VERIFIED variant=station_fees_{fees_label} height={last_height}");
     }
     if let Some(trial) = votes {
         trial.finish();
