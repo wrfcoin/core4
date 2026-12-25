@@ -8854,9 +8854,12 @@ impl State {
                 "oracle_set cannot exceed {MAX_ORACLE_SET_SIZE} entries"
             )));
         }
+        // Sort so error reporting is order-independent over caller input.
+        let mut sorted_entries = oracle_set;
+        sorted_entries.sort();
         let mut normalized = FxHashSet::default();
         let mut seen_keys = FxHashSet::default();
-        for entry in oracle_set {
+        for entry in sorted_entries {
             let trimmed = entry.trim();
             if trimmed.is_empty() {
                 return Err(StateError::Governance(
