@@ -152,7 +152,7 @@ pub const MAX_PARTICIPANT_ID_LEN: usize = 128;
 pub const MAX_STATION_ID_LEN: usize = 128;
 pub const MAX_NONCE_LEN: usize = 256;
 pub const MAX_NFT_ID_LEN: usize = 128;
-pub const MAX_ORACLE_SET_SIZE: usize = 256;
+pub use wrfcoin_shared_protocol::common::constants::MAX_ORACLE_SET_SIZE;
 pub const MAX_SNAPSHOT_PAGE_SIZE: usize = 1_000;
 pub const MAX_QUALITY_EVENTS_PAGE_SIZE: usize = 500;
 pub const MAX_REWARD_IMPACT_PAGE_SIZE: usize = 500;

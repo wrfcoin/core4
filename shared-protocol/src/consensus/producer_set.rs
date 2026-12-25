@@ -181,6 +181,8 @@ pub enum ProducerSetError {
     /// forks pre-state verify vs replay.
     NotFutureDated { effective_height: u64, containing_block_height: u64 },
     EmptyMemberSet { effective_height: u64 },
+    /// `producer_id` is empty or contains leading/trailing whitespace.
+    InvalidProducerId,
     DuplicateProducerId,
     DuplicateMemberKey,
     MalformedMemberKey,
@@ -201,6 +203,9 @@ fn validate_members(c: &ProducerSetChange) -> Result<(), ProducerSetError> {
     let mut seen_key = BTreeSet::new();
     let mut seen_id = BTreeSet::new();
     for m in &c.members {
+        if m.producer_id.is_empty() || m.producer_id.trim() != m.producer_id {
+            return Err(ProducerSetError::InvalidProducerId);
+        }
         if PublicKey::from_bytes(&m.public_key).is_err() {
             return Err(ProducerSetError::MalformedMemberKey);
         }
@@ -337,6 +342,23 @@ mod tests {
         assert_eq!(
             validate_producer_set_history(&[ProducerSetChange::new(0, 0, vec![bad])]),
             Err(ProducerSetError::MalformedMemberKey)
+        );
+        // empty or whitespace-padded producer_id
+        for bad_id in ["", "   ", " a", "a "] {
+            let bad = member(10, bad_id);
+            assert_eq!(
+                validate_producer_set_history(&[ProducerSetChange::new(0, 0, vec![bad])]),
+                Err(ProducerSetError::InvalidProducerId),
+                "producer_id {bad_id:?} must be rejected"
+            );
+        }
+        // duplicate public_key
+        let dup_key_a = member(11, "alpha");
+        let mut dup_key_b = member(12, "beta");
+        dup_key_b.public_key = dup_key_a.public_key;
+        assert_eq!(
+            validate_producer_set_history(&[ProducerSetChange::new(0, 0, vec![dup_key_a, dup_key_b])]),
+            Err(ProducerSetError::DuplicateMemberKey)
         );
         // non-canonical payout address
         let mut noncanon = member(8, "x");

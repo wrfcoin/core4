@@ -518,3 +518,83 @@ async fn update_oracle_config_updates_set_on_production_route() {
     assert_eq!(body.oracle_set, expected);
     assert_eq!(body.oracle_quorum, 2);
 }
+
+#[actix_web::test]
+async fn update_oracle_config_rejects_empty_entries_and_case_duplicate_keys() {
+    let (_oracle_a_sk, oracle_a) = keypair(461);
+    let state = test_state(None);
+    let app = test::init_service(test_app(state)).await;
+
+    let resp_empty = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri("/transactions/oracle/config")
+            .insert_header(bearer(TEST_OPERATOR_TOKEN))
+            .set_json(serde_json::json!({
+                "oracle_set": [oracle_a.clone(), "   "],
+                "oracle_quorum": 1
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp_empty.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let resp_dup = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri("/transactions/oracle/config")
+            .insert_header(bearer(TEST_OPERATOR_TOKEN))
+            .set_json(serde_json::json!({
+                "oracle_set": [oracle_a.clone(), oracle_a.to_ascii_uppercase()],
+                "oracle_quorum": 2
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp_dup.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[actix_web::test]
+async fn register_oracle_operator_canonicalizes_uppercase_without_duplicating() {
+    let (_oracle_a_sk, oracle_a) = keypair(471);
+    let activated_at = chrono::Utc::now().timestamp();
+    let state = test_state(None);
+    let app = test::init_service(test_app(state)).await;
+
+    let resp1 = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/transactions/oracle/operators")
+            .insert_header(bearer(TEST_OPERATOR_TOKEN))
+            .set_json(serde_json::json!({
+                "oracle_id": oracle_a.clone(),
+                "public_key": oracle_a.clone(),
+                "epoch": 1,
+                "activated_at": activated_at,
+                "oracle_quorum": 1
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp1.status(), StatusCode::CREATED);
+
+    let resp2 = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/transactions/oracle/operators")
+            .insert_header(bearer(TEST_OPERATOR_TOKEN))
+            .set_json(serde_json::json!({
+                "oracle_id": oracle_a.to_ascii_uppercase(),
+                "public_key": oracle_a.clone(),
+                "epoch": 2,
+                "activated_at": activated_at,
+                "oracle_quorum": 1
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp2.status(), StatusCode::CREATED);
+    let body: oracle::OracleOperatorRegisterResponse = test::read_body_json(resp2).await;
+    assert_eq!(body.oracle_set, vec![oracle_a]);
+    assert_eq!(body.oracle_quorum, 1);
+}

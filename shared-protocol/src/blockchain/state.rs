@@ -7,7 +7,7 @@ use crate::blockchain::transaction::{
 };
 use crate::common::constants::{
     DEFAULT_ORACLE_QUORUM, GOVERNANCE_DEFAULT_DEPOSIT, GOVERNANCE_DEFAULT_QUORUM_PERCENT,
-    GOVERNANCE_DEFAULT_VOTING_PERIOD_BLOCKS,
+    GOVERNANCE_DEFAULT_VOTING_PERIOD_BLOCKS, MAX_ORACLE_SET_SIZE,
 };
 use crate::common::types::{Address, Balance, Hash, NFTId, NFTMetadata};
 use crate::consensus::capability::ContributorCapabilityEvidence;
@@ -5692,11 +5692,7 @@ impl State {
                 oracle_set,
                 oracle_quorum,
             } => {
-                let normalized_set: FxHashSet<String> = oracle_set
-                    .into_iter()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
+                let normalized_set = Self::normalize_oracle_set(oracle_set)?;
                 self.set_oracle_config(normalized_set, oracle_quorum)?;
                 self.governance.params.oracle_set = self.oracle_set.clone();
                 self.governance.params.oracle_quorum = self.oracle_quorum;
@@ -5744,19 +5740,15 @@ impl State {
                 // so every peer converges. Delegates to the identical primitives
                 // (`set_oracle_config`, `register_key_epoch`) the discrete
                 // transitions use, so state_root parity holds.
-                let normalized_set: FxHashSet<String> = oracle_set
-                    .into_iter()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                self.set_oracle_config(normalized_set, oracle_quorum)?;
-                self.governance.params.oracle_set = self.oracle_set.clone();
-                self.governance.params.oracle_quorum = self.oracle_quorum;
-                if !self.oracle_set.contains(&identity) {
+                let normalized_set = Self::normalize_oracle_set(oracle_set)?;
+                if !normalized_set.contains(&identity) {
                     return Err(StateError::SigningKey(format!(
                         "oracle identity {identity} is not in the registered oracle_set"
                     )));
                 }
+                self.set_oracle_config(normalized_set, oracle_quorum)?;
+                self.governance.params.oracle_set = self.oracle_set.clone();
+                self.governance.params.oracle_quorum = self.oracle_quorum;
                 self.signing_keys
                     .register_key_epoch(
                         &identity,
@@ -7473,11 +7465,7 @@ impl State {
         activated_at: i64,
         payout_bond: Option<String>,
     ) -> Result<(), StateError> {
-        let normalized_set: FxHashSet<String> = oracle_set
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let normalized_set = Self::normalize_oracle_set(oracle_set)?;
         let bond = payout_bond
             .as_deref()
             .map(|bond| self.checked_attester_payout_bond(&identity, bond, &normalized_set))
@@ -8253,11 +8241,7 @@ impl State {
     ) -> Result<(), StateError> {
         match update {
             GovernanceParameterUpdate::OracleSet(oracles) => {
-                let updated_set = oracles
-                    .into_iter()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect::<FxHashSet<_>>();
+                let updated_set = Self::normalize_oracle_set(oracles)?;
                 Self::validate_oracle_config(&updated_set, self.oracle_quorum)?;
                 self.oracle_set = updated_set;
                 self.governance.params.oracle_set = self.oracle_set.clone();
@@ -8864,6 +8848,48 @@ impl State {
         )
     }
 
+    fn normalize_oracle_set(oracle_set: Vec<String>) -> Result<FxHashSet<String>, StateError> {
+        if oracle_set.len() > MAX_ORACLE_SET_SIZE {
+            return Err(StateError::Governance(format!(
+                "oracle_set cannot exceed {MAX_ORACLE_SET_SIZE} entries"
+            )));
+        }
+        // Sort so error reporting is order-independent over caller input.
+        let mut sorted_entries = oracle_set;
+        sorted_entries.sort();
+        let mut normalized = FxHashSet::default();
+        let mut seen_keys = FxHashSet::default();
+        for entry in sorted_entries {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                return Err(StateError::Governance(
+                    "oracle_set must not contain empty entries".to_string(),
+                ));
+            }
+            let pk = PublicKey::from_hex(trimmed).map_err(|_| {
+                StateError::Governance(
+                    "oracle_set entries must be ed25519 public key hex strings".to_string(),
+                )
+            })?;
+            let key_bytes: [u8; 32] = pk.as_bytes().try_into().map_err(|_| {
+                StateError::Governance(
+                    "oracle_set entries must be ed25519 public key hex strings".to_string(),
+                )
+            })?;
+            if !seen_keys.insert(key_bytes) {
+                return Err(StateError::Governance(
+                    "oracle_set must not contain duplicate oracle public keys".to_string(),
+                ));
+            }
+            // Preserve historical spelling so replaying a pre-fix registration
+            // whose oracle_set and identity were both uppercase yields the
+            // exact same state_root and signing-key lookup; duplicate decoded
+            // keys across casings are still rejected by `seen_keys` above.
+            normalized.insert(trimmed.to_string());
+        }
+        Ok(normalized)
+    }
+
     fn validate_oracle_config(
         oracle_set: &FxHashSet<String>,
         oracle_quorum: usize,
@@ -8872,6 +8898,11 @@ impl State {
             return Err(StateError::Governance(
                 "oracle_set must contain at least one oracle".to_string(),
             ));
+        }
+        if oracle_set.len() > MAX_ORACLE_SET_SIZE {
+            return Err(StateError::Governance(format!(
+                "oracle_set cannot exceed {MAX_ORACLE_SET_SIZE} entries"
+            )));
         }
         if oracle_quorum == 0 {
             return Err(StateError::Governance(
@@ -8883,10 +8914,27 @@ impl State {
                 "oracle_quorum cannot exceed oracle_set size".to_string(),
             ));
         }
+        let mut seen_keys = FxHashSet::default();
         for oracle_id in oracle_set {
-            if PublicKey::from_hex(oracle_id).is_err() {
+            if oracle_id.is_empty() || oracle_id.trim() != oracle_id {
                 return Err(StateError::Governance(
+                    "oracle_set entries must be trimmed non-empty ed25519 public key hex strings"
+                        .to_string(),
+                ));
+            }
+            let pk = PublicKey::from_hex(oracle_id).map_err(|_| {
+                StateError::Governance(
                     "oracle_set entries must be ed25519 public key hex strings".to_string(),
+                )
+            })?;
+            let key_bytes: [u8; 32] = pk.as_bytes().try_into().map_err(|_| {
+                StateError::Governance(
+                    "oracle_set entries must be ed25519 public key hex strings".to_string(),
+                )
+            })?;
+            if !seen_keys.insert(key_bytes) {
+                return Err(StateError::Governance(
+                    "oracle_set must not contain duplicate oracle public keys".to_string(),
                 ));
             }
         }
@@ -17122,6 +17170,150 @@ mod tests {
             })
             .expect_err("invalid oracle id format must be rejected");
         assert!(err_invalid_key.to_string().contains("ed25519"));
+    }
+
+    #[test]
+    fn set_oracle_config_rejects_empty_entries_case_duplicates_and_oversized_sets() {
+        let mut state = State::new();
+        let (_sk, valid_id) = oracle_identity(510);
+
+        // Blank/empty entries must be rejected, not silently dropped.
+        for bad in ["", "   "] {
+            let err = state
+                .apply_transition(StateTransition::SetOracleConfig {
+                    oracle_set: vec![valid_id.clone(), bad.to_string()],
+                    oracle_quorum: 1,
+                })
+                .expect_err("empty oracle_set entry must be rejected");
+            assert!(err.to_string().contains("empty"), "got: {err}");
+        }
+
+        // Case-differing duplicate hex for the same ed25519 key must not
+        // masquerade as two distinct oracles to satisfy quorum = 2.
+        let err_dup = state
+            .apply_transition(StateTransition::SetOracleConfig {
+                oracle_set: vec![valid_id.clone(), valid_id.to_ascii_uppercase()],
+                oracle_quorum: 2,
+            })
+            .expect_err("case-folded duplicate oracle key must be rejected");
+        assert!(err_dup.to_string().contains("duplicate"), "got: {err_dup}");
+
+        // Direct set_oracle_config backstop also catches case-folded duplicates
+        // and oversized sets.
+        let mut raw_dup = FxHashSet::default();
+        raw_dup.insert(valid_id.clone());
+        raw_dup.insert(valid_id.to_ascii_uppercase());
+        let err_direct_dup = state
+            .set_oracle_config(raw_dup, 2)
+            .expect_err("direct set_oracle_config must reject case-folded duplicate keys");
+        assert!(err_direct_dup.to_string().contains("duplicate"), "got: {err_direct_dup}");
+
+        let oversized: Vec<String> = (0..=MAX_ORACLE_SET_SIZE)
+            .map(|i| oracle_identity(10_000 + i as u64).1)
+            .collect();
+        let err_oversized = state
+            .apply_transition(StateTransition::SetOracleConfig {
+                oracle_set: oversized,
+                oracle_quorum: 2,
+            })
+            .expect_err("oracle_set above MAX_ORACLE_SET_SIZE must be rejected");
+        assert!(
+            err_oversized.to_string().contains("exceed"),
+            "got: {err_oversized}"
+        );
+
+        let exact_max: Vec<String> = (0..MAX_ORACLE_SET_SIZE)
+            .map(|i| oracle_identity(20_000 + i as u64).1)
+            .collect();
+        state
+            .apply_transition(StateTransition::SetOracleConfig {
+                oracle_set: exact_max,
+                oracle_quorum: 2,
+            })
+            .expect("oracle_set at exactly MAX_ORACLE_SET_SIZE must be accepted");
+        assert_eq!(state.oracle_set.len(), MAX_ORACLE_SET_SIZE);
+    }
+
+    #[test]
+    fn apply_oracle_registration_rejects_absent_identity_without_mutating_state() {
+        let mut state = State::new();
+        let (_sk_a, oracle_a) = oracle_identity(520);
+        let (_sk_b, oracle_b) = oracle_identity(521);
+        let (_sk_c, oracle_c) = oracle_identity(522);
+        state
+            .apply_transition(StateTransition::SetOracleConfig {
+                oracle_set: vec![oracle_a.clone()],
+                oracle_quorum: 1,
+            })
+            .unwrap();
+        let before_set = state.oracle_set.clone();
+        let before_quorum = state.oracle_quorum;
+
+        let err = state
+            .apply_transition(StateTransition::ApplyOracleRegistration {
+                oracle_set: vec![oracle_b.clone(), oracle_c.clone()],
+                oracle_quorum: 2,
+                identity: oracle_a.clone(),
+                public_key: oracle_a,
+                epoch: 1,
+                activated_at: 1_700_000_000,
+            })
+            .expect_err("identity outside oracle_set must fail");
+        assert!(err.to_string().contains("not in the registered oracle_set"), "got: {err}");
+        assert_eq!(state.oracle_set, before_set);
+        assert_eq!(state.oracle_quorum, before_quorum);
+    }
+
+    #[test]
+    fn apply_oracle_registration_preserves_legacy_uppercase_replay_state_root() {
+        let (_sk, lower) = oracle_identity(525);
+        let upper = lower.to_ascii_uppercase();
+
+        // Replay path: ApplyOracleRegistration with uppercase hex in both
+        // oracle_set and identity (previously accepted pre-hardening).
+        let mut replayed = State::new();
+        replayed
+            .apply_transition(StateTransition::ApplyOracleRegistration {
+                oracle_set: vec![upper.clone()],
+                oracle_quorum: 1,
+                identity: upper.clone(),
+                public_key: upper.clone(),
+                epoch: 1,
+                activated_at: 1_700_000_000,
+            })
+            .expect("legacy uppercase registration must still replay cleanly");
+
+        // Expected pre-hardening state: exact uppercase string in oracle_set,
+        // governance params, and signing-key registry.
+        let mut expected = State::new();
+        let mut raw_set = FxHashSet::default();
+        raw_set.insert(upper.clone());
+        expected.set_oracle_config(raw_set, 1).unwrap();
+        expected.governance.params.oracle_set = expected.oracle_set.clone();
+        expected.governance.params.oracle_quorum = expected.oracle_quorum;
+        expected
+            .signing_keys
+            .register_key_epoch(&upper, SigningRole::Oracle, 1, upper.clone(), 1_700_000_000)
+            .unwrap();
+
+        assert!(replayed.oracle_set.contains(&upper));
+        replayed.recalculate_state_root();
+        expected.recalculate_state_root();
+        assert_eq!(replayed.state_root, expected.state_root);
+        // set_oracle_config registers epoch 0 for the legacy identity key and
+        // ApplyOracleRegistration adds epoch 1 under the same uppercase hex.
+        assert_eq!( // secret-leak-ok: test assertion on non-secret fixture hex
+            replayed
+                .signing_keys
+                .active_keys_at(&upper, SigningRole::Oracle, 1_700_000_000),
+            vec![(0, upper.clone()), (1, upper.clone())]
+        );
+        assert!(replayed // secret-leak-ok: test assertion on non-secret fixture hex
+            .signing_keys
+            .has_identity_role(&upper, SigningRole::Oracle));
+        assert!(!replayed // secret-leak-ok: test assertion on non-secret fixture hex
+            .signing_keys
+            .has_identity_role(&lower, SigningRole::Oracle));
     }
 
     #[test]
