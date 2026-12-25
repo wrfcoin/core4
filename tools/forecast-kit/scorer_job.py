@@ -383,22 +383,45 @@ def run(args, env=os.environ) -> int:
     by_id = {r["record"]["commit_id"]: r for r in reveals
              if not r["problems"] and r["record"].get("commit_id") in submitted_ids}
 
+    # Validate the entire scorer response before creating directories, writing
+    # metrics, or invoking the signer for any forecast.
+    validated = []
+    seen_response_ids = set()
+    for item in response["forecasts"]:
+        if not isinstance(item, dict):
+            raise Refusal(EXIT_INPUT, "scorer returned a non-object forecast entry")
+        cid = item.get("commit_id")
+        if not isinstance(cid, str) or cid not in by_id:
+            raise Refusal(EXIT_INPUT, f"scorer returned unknown commit_id {cid!r}")
+        if cid in seen_response_ids:
+            raise Refusal(EXIT_INPUT, f"scorer returned duplicate commit_id {cid!r}")
+        seen_response_ids.add(cid)
+        raw_decision = item.get("decision")
+        if raw_decision is None:
+            decision = {"selected": False, "reason": item.get("error", "not scored")}
+        else:
+            if not isinstance(raw_decision, dict):
+                raise Refusal(EXIT_INPUT, f"scorer returned non-object decision for {cid}")
+            if not isinstance(raw_decision.get("selected"), bool):
+                raise Refusal(EXIT_INPUT, f"scorer returned non-boolean decision.selected for {cid}")
+            decision = raw_decision
+        if "score" in item:
+            if not isinstance(item["score"], dict):
+                raise Refusal(EXIT_INPUT, f"scorer returned non-object score for {cid}")
+            _validate_metrics(item["score"].get("metrics"), cid)
+        if decision["selected"] and "score" not in item:
+            raise Refusal(EXIT_INPUT, f"scorer selected {cid} without score metrics")
+        validated.append((cid, item, decision))
+
     os.makedirs(args.out, exist_ok=True)
     summary = {"skill_definition": definition, "anti_gaming": anti_gaming["enabled"], "dry_run": args.dry_run, "cap_per_cell_lead": args.cap_per_cell_lead,
                "skipped": skipped, "forecasts": []}
     signed = 0
-    for item in response["forecasts"]:
-        cid = item["commit_id"]
-        if cid not in by_id:
-            raise Refusal(EXIT_INPUT, f"scorer returned unknown commit_id {cid!r}")
-        decision = item.get("decision") or {"selected": False, "reason": item.get("error", "not scored")}
+    for cid, item, decision in validated:
         entry = {"commit_id": cid, "decision": decision.get("reason")}
         if "score" in item:
-            _validate_metrics(item["score"].get("metrics"), cid)
             entry["skill_score"] = item["score"]["metrics"]["skill_score"]
-        if decision.get("selected"):
-            if "score" not in item:
-                raise Refusal(EXIT_INPUT, f"scorer selected {cid} without score metrics")
+        if decision["selected"]:
             out_dir = os.path.join(args.out, cid)
             os.makedirs(out_dir, exist_ok=True)
             metrics_path = os.path.join(out_dir, "metrics.json")

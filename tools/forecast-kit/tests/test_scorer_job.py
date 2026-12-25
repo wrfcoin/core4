@@ -359,6 +359,47 @@ class Hardening(unittest.TestCase):
                 job.run(job.parser().parse_args([*args_base, "--scorer-bin", wrapper]), env)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "out", "summary.json")))
 
+    def test_run_rejects_string_selected_and_duplicate_response_ids_without_signing(self):
+        sign_log = os.path.join(self.tmp, "sign-calls.jsonl")
+        fake_cli = os.path.join(self.tmp, "fake-cli")
+        with open(fake_cli, "w") as fh:
+            fh.write(f"#!{sys.executable}\nimport json, sys\nopen({sign_log!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n")
+        os.chmod(fake_cli, os.stat(fake_cli).st_mode | stat.S_IXUSR)
+
+        fake_scorer = os.path.join(self.tmp, "fake-scorer-resp")
+        with open(fake_scorer, "w") as fh:
+            fh.write(f"#!{sys.executable}\nimport json, sys\nreq = json.load(sys.stdin)\n"
+                     "mode = sys.argv[1]\n"
+                     "f0 = req['forecasts'][0]['commit_id']\n"
+                     "good = {'mae': 0.5, 'rmse': 0.5, 'bias': 0.0, 'skill_score': 0.6}\n"
+                     "if mode == 'string_false':\n"
+                     "    items = [{'commit_id': f0, 'score': {'metrics': good}, "
+                     "'decision': {'selected': 'false', 'reason': 'selected'}}]\n"
+                     "else:\n"
+                     "    items = [{'commit_id': f0, 'score': {'metrics': good}, "
+                     "'decision': {'selected': True, 'reason': 'selected'}}] * 2\n"
+                     "print(json.dumps({'forecasts': items}))\n")
+        os.chmod(fake_scorer, os.stat(fake_scorer).st_mode | stat.S_IXUSR)
+
+        args_base = [
+            "--reveals", os.path.join(self.tmp, "reveals"),
+            "--observations", os.path.join(self.tmp, "obs"),
+            "--node-status-file", self.status,
+            "--out", os.path.join(self.tmp, "out-sign"),
+            "--chain-id", "fixture", "--network-id", "fixture",
+            "--cli", fake_cli,
+        ]
+        env = {**ENABLED, "SKILL_DEFINITION": "mae_clim"}
+        for mode in ("string_false", "duplicate_id"):
+            wrapper = os.path.join(self.tmp, f"wrap-{mode}")
+            with open(wrapper, "w") as fh:
+                fh.write(f"#!/bin/sh\nexec {fake_scorer!r} {mode}\n")
+            os.chmod(wrapper, os.stat(wrapper).st_mode | stat.S_IXUSR)
+            with self.assertRaises(job.Refusal, msg=mode):
+                job.run(job.parser().parse_args([*args_base, "--scorer-bin", wrapper]), env)
+        self.assertFalse(os.path.exists(sign_log))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "out-sign", "summary.json")))
+
 
 class Fixture(unittest.TestCase):
     def setUp(self):
