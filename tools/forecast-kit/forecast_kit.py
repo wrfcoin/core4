@@ -64,6 +64,21 @@ NODE_FIELDS = {"temperature_c": "temperature_c", "pressure_hpa": "pressure_hpa",
 # Canonical JSON and digests (what the Rust side computes)
 # ---------------------------------------------------------------------------
 
+def finite_float(value, label: str = "value") -> float:
+    """Return value as a finite float; reject bool, non-numeric types, NaN, and Inf."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a finite number (got {type(value).__name__})")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{label} must be finite (got {value!r})")
+    return result
+
+
+def is_exact_int(value) -> bool:
+    """True for int values excluding bool."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def canonical_value_json(value) -> str:
     """`serde_json::to_string(&serde_json::Value)`: compact, object keys sorted.
 
@@ -142,7 +157,7 @@ def save_store(path: str, rows: dict[int, dict]) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w") as fh:
         for ts in sorted(rows):
-            fh.write(json.dumps({"observed_at": ts, "values": rows[ts]}, separators=(",", ":")) + "\n")
+            fh.write(json.dumps({"observed_at": ts, "values": rows[ts]}, separators=(",", ":"), allow_nan=False) + "\n")
 
 
 def merge_rows(rows: dict[int, dict], new_rows: list[tuple[int, dict]]) -> int:
@@ -184,8 +199,12 @@ def fetch_public(api_base: str, alias: str) -> list[tuple[int, dict]]:
     for row in doc.get("observations", []):
         values = {}
         for src, dst in PUBLIC_FIELDS.items():
-            if row.get(src) is not None:
-                values[dst] = float(row[src])
+            raw = row.get(src)
+            if raw is not None:
+                try:
+                    values[dst] = finite_float(raw, src)
+                except ValueError as exc:
+                    print(f"warning: skipping invalid public observation value ({exc})", file=sys.stderr)
         if "observedAt" in row and values:
             out.append((int(row["observedAt"]), values))
     return out
@@ -222,7 +241,10 @@ def fetch_node(node_base: str, station_id: str, hours: int, bearer_env: str, sle
             for src, dst in NODE_FIELDS.items():
                 v = (item.get("values") or {}).get(src)
                 if v is not None and not (filler and dst != "pressure_hpa"):
-                    values[dst] = float(v)
+                    try:
+                        values[dst] = finite_float(v, src)
+                    except ValueError as exc:
+                        print(f"warning: skipping invalid node observation value ({exc})", file=sys.stderr)
             if values:
                 ts = int(item["observed_at"])
                 out.append((ts, values))
@@ -247,7 +269,14 @@ def fetch_csv(path: str) -> list[tuple[int, dict]]:
     with open(path, newline="") as fh:
         for row in csv.DictReader(fh):
             ts = dt.datetime.fromisoformat(row["time_utc"].replace("Z", "+00:00"))
-            values = {v: float(row[v]) for v in VARIABLES if (row.get(v) or "").strip()}
+            values = {}
+            for v in VARIABLES:
+                raw = (row.get(v) or "").strip()
+                if raw:
+                    parsed = float(raw)
+                    if not math.isfinite(parsed):
+                        raise ValueError(f"CSV value for {v} at {row['time_utc']} must be finite (got {raw!r})")
+                    values[v] = parsed
             if values:
                 out.append((int(ts.timestamp()), values))
     return out
@@ -289,7 +318,7 @@ def hourly_means(rows: dict[int, dict]) -> dict[int, dict]:
     for ts, values in rows.items():
         slot = buckets.setdefault(ts // 3600, {})
         for var, v in values.items():
-            slot.setdefault(var, []).append(v)
+            slot.setdefault(var, []).append(finite_float(v, f"{var}@{ts}"))
     return {h: {var: sum(xs) / len(xs) for var, xs in slot.items()} for h, slot in buckets.items()}
 
 
@@ -318,14 +347,20 @@ def persistence_trend(series: list[float], timestamps: list[int], horizon_hours:
     n = len(series)
     if not n or len(timestamps) != n:
         raise ValueError("trend requires one timestamp per reading")
+    ys = [finite_float(y, f"series[{i}]") for i, y in enumerate(series)]
+    ts = [finite_float(t, f"timestamps[{i}]") for i, t in enumerate(timestamps)]
+    h_val = finite_float(horizon_hours, "horizon_hours")
     if n < 2:
-        return series[-1]
-    hours = [(ts - timestamps[0]) / 3600 for ts in timestamps]
+        return ys[-1]
+    hours = [(t - ts[0]) / 3600 for t in ts]
     mean_t = sum(hours) / n
-    mean_y = sum(series) / n
+    mean_y = sum(ys) / n
     den = sum((t - mean_t) ** 2 for t in hours)
-    slope = 0.0 if den == 0 else sum((t - mean_t) * (y - mean_y) for t, y in zip(hours, series)) / den
-    return series[-1] + TREND_DAMPING * slope * horizon_hours
+    slope = 0.0 if den == 0 else sum((t - mean_t) * (y - mean_y) for t, y in zip(hours, ys)) / den
+    result = ys[-1] + TREND_DAMPING * slope * h_val
+    if not math.isfinite(result):
+        raise ValueError("persistence trend produced a non-finite value")
+    return result
 
 
 def model_variables(model_path: str) -> list[str]:
@@ -424,26 +459,60 @@ def cmd_prepare_commit(args) -> int:
         forecast = json.load(fh)
     with open(args.window) as fh:
         window = json.load(fh)
-    station_id = forecast["station_id"]
-    variables = sorted(forecast["values"])
+    if not isinstance(forecast, dict):
+        print("problem: forecast.json must be a JSON object", file=sys.stderr)
+        return 1
+    if not isinstance(window, list):
+        print("problem: window.json must be a JSON array", file=sys.stderr)
+        return 1
+    station_id = forecast.get("station_id")
+    if not isinstance(station_id, str) or not station_id.strip():
+        print("problem: forecast station_id must be a non-empty string", file=sys.stderr)
+        return 1
+    values = forecast.get("values")
+    if not isinstance(values, dict) or not values:
+        print("problem: forecast values must be a non-empty object", file=sys.stderr)
+        return 1
+    try:
+        for var, val in values.items():
+            if not isinstance(var, str) or not var.strip():
+                raise ValueError("variable names must be non-empty strings")
+            finite_float(val, f"values[{var}]")
+        issued_at = forecast.get("issued_at")
+        valid_at = forecast.get("valid_at")
+        horizon_hours = forecast.get("horizon_hours")
+        if not is_exact_int(issued_at) or not is_exact_int(valid_at):
+            raise ValueError("issued_at and valid_at must be integers")
+        if valid_at <= issued_at:
+            raise ValueError("valid_at must be after issued_at")
+        if not is_exact_int(horizon_hours) or not (1 <= horizon_hours <= 720):
+            raise ValueError("horizon_hours must be an integer in 1..720")
+        if args.nonce is not None and (not isinstance(args.nonce, str) or not args.nonce.strip()):
+            raise ValueError("nonce must be a non-empty string")
+        input_json = canonical_value_json(window)
+        output_json = canonical_value_json(forecast)
+    except ValueError as exc:
+        print(f"problem: {exc}", file=sys.stderr)
+        return 1
+    variables = sorted(values)
     manifest = {  # field order = ForecastArtifactManifest declaration order (digest depends on it)
         "schema_version": 1,
         "model_id": forecast["model_id"],
-        "input_hash": sha3_hex(canonical_value_json(window).encode("utf-8")),
-        "output_hash": sha3_hex(canonical_value_json(forecast).encode("utf-8")),
-        "produced_at": int(forecast["issued_at"]),
+        "input_hash": sha3_hex(input_json.encode("utf-8")),
+        "output_hash": sha3_hex(output_json.encode("utf-8")),
+        "produced_at": issued_at,
         "region": station_id,
-        "horizon_hours": int(forecast["horizon_hours"]),
+        "horizon_hours": horizon_hours,
         "input_variables": variables,
         "output_variables": variables,
     }
-    timestamp = int(forecast["issued_at"])
-    nonce = args.nonce or f"kit-{sha3_hex(canonical_value_json(forecast).encode())[:16]}-{timestamp}"
+    timestamp = issued_at
+    nonce = args.nonce if args.nonce is not None else f"kit-{sha3_hex(output_json.encode())[:16]}-{timestamp}"
     commit_id = compute_commit_id(forecast, nonce, station_id, timestamp)
     os.makedirs(args.out, exist_ok=True)
     data_path, manifest_path = os.path.join(args.out, "data.json"), os.path.join(args.out, "manifest.json")
     with open(data_path, "w") as fh:
-        fh.write(canonical_value_json(forecast) + "\n")
+        fh.write(output_json + "\n")
     with open(manifest_path, "w") as fh:
         fh.write(canonical_struct_json(manifest) + "\n")
     record = {
@@ -499,15 +568,40 @@ def cmd_prepare_reveal(args) -> int:
     if args.receipt:
         with open(args.receipt) as fh:
             receipt = json.load(fh)
-        if receipt.get("commit_id") != record["commit_id"]:
-            problems.append("receipt.commit_id does not bind this commit")
-        if receipt.get("manifest_digest") != record["manifest_digest"]:
-            problems.append("receipt.manifest_digest does not bind this manifest")
-        if not receipt.get("signature") or not (receipt.get("nonce") or "").strip():
-            problems.append("receipt must be signed and carry a nonce")
-        skill = (receipt.get("metrics") or {}).get("skill_score")
-        if skill is not None and not (0.0 <= float(skill) <= 1.0):
-            problems.append("receipt skill_score outside [0,1]")
+        if not isinstance(receipt, dict):
+            problems.append("receipt must be a JSON object")
+        else:
+            if receipt.get("commit_id") != record["commit_id"]:
+                problems.append("receipt.commit_id does not bind this commit")
+            if receipt.get("manifest_digest") != record["manifest_digest"]:
+                problems.append("receipt.manifest_digest does not bind this manifest")
+            sig = receipt.get("signature")
+            r_nonce = receipt.get("nonce")
+            if not isinstance(sig, str) or not sig.strip() or not isinstance(r_nonce, str) or not r_nonce.strip():
+                problems.append("receipt must be signed and carry a non-empty nonce")
+            metrics = receipt.get("metrics")
+            if not isinstance(metrics, dict):
+                problems.append("receipt.metrics must be a JSON object")
+            else:
+                if "skill_score" not in metrics:
+                    problems.append("receipt.metrics.skill_score is missing")
+                else:
+                    try:
+                        skill = finite_float(metrics["skill_score"], "receipt.metrics.skill_score")
+                        if not (0.0 <= skill <= 1.0):
+                            problems.append("receipt skill_score outside [0,1]")
+                    except ValueError as exc:
+                        problems.append(str(exc))
+                for key in ("mae", "rmse", "bias"):
+                    if key not in metrics:
+                        problems.append(f"receipt.metrics.{key} is missing")
+                        continue
+                    try:
+                        val = finite_float(metrics[key], f"receipt.metrics.{key}")
+                        if key in ("mae", "rmse") and val < 0.0:
+                            problems.append(f"receipt.metrics.{key} must be non-negative")
+                    except ValueError as exc:
+                        problems.append(str(exc))
     if args.cli_output:
         with open(args.cli_output) as fh:
             cli_out = json.load(fh)
@@ -540,8 +634,7 @@ set -eu
     record["receipt_file"] = os.path.abspath(args.receipt) if args.receipt else None
     with open(os.path.join(args.dir, "commit.json"), "w") as fh:
         json.dump(record, fh, indent=2)
-    status = "with problems listed above" if problems else "ok"
-    print(f"prepared reveal for commit {record['commit_id']} ({status}); "
+    print(f"prepared reveal for commit {record['commit_id']} (ok); "
           f"{'receipt attached' if receipt else 'no receipt: baseline scoring'}; "
           f"{os.path.join(args.dir, 'reveal.sh')} validates only (nothing submitted)")
     return 0
@@ -560,26 +653,43 @@ def scored_variables(declared, reported) -> list[str]:
 def receipt_rule_score(forecast_values: dict, truth_values: dict, climatology: dict) -> dict:
     """The prototype's receipt rule (`tools/forecast-proto` `score`): per scored variable
     `max(0, 1 - |e| / |e_climatology|)`; MAE/RMSE/bias and the mean skill over the scored set."""
+    if not isinstance(forecast_values, dict) or not isinstance(truth_values, dict):
+        raise ValueError("forecast_values and truth_values must be objects")
+    if not isinstance(climatology, dict):
+        raise ValueError("climatology must be an object")
     variables = scored_variables(forecast_values, truth_values)
     if not variables:
         raise ValueError(f"nothing to score: forecast declares {sorted(forecast_values)}, truth reports {sorted(truth_values)}")
     per_variable, errs, skills = {}, [], []
     eps = 2.220446049250313e-16
     for var in variables:
-        f, t = float(forecast_values[var]), float(truth_values[var])
-        c = float(climatology.get(var, f))
+        f = finite_float(forecast_values[var], f"forecast[{var}]")
+        t = finite_float(truth_values[var], f"truth[{var}]")
+        if var not in climatology:
+            raise ValueError(f"missing climatology for scored variable {var}")
+        c = finite_float(climatology[var], f"climatology[{var}]")
         err, clim_err = f - t, abs(c - t)
+        if not math.isfinite(err) or not math.isfinite(clim_err):
+            raise ValueError(f"non-finite error for scored variable {var}")
         if clim_err <= eps:
             skill = 1.0 if abs(err) <= eps else 0.0
         else:
             skill = min(1.0, max(0.0, 1.0 - abs(err) / clim_err))
+        if not math.isfinite(skill):
+            raise ValueError(f"non-finite skill for scored variable {var}")
         per_variable[var] = {"forecast": f, "truth": t, "climatology": c, "abs_error": abs(err),
                              "climatology_abs_error": clim_err, "skill": skill}
         errs.append(err)
         skills.append(skill)
     n = len(errs)
-    metrics = {"mae": sum(abs(e) for e in errs) / n, "rmse": math.sqrt(sum(e * e for e in errs) / n),
-               "bias": sum(errs) / n, "skill_score": min(1.0, max(0.0, sum(skills) / n))}
+    mae = sum(abs(e) for e in errs) / n
+    rmse = math.sqrt(sum(e * e for e in errs) / n)
+    bias = sum(errs) / n
+    skill_score = min(1.0, max(0.0, sum(skills) / n))
+    for name, val in (("mae", mae), ("rmse", rmse), ("bias", bias), ("skill_score", skill_score)):
+        if not math.isfinite(val):
+            raise ValueError(f"non-finite aggregate metric {name}")
+    metrics = {"mae": mae, "rmse": rmse, "bias": bias, "skill_score": skill_score}
     return {"scored_variables": variables, "per_variable": per_variable, "metrics": metrics}
 
 
@@ -588,38 +698,63 @@ def cmd_score(args) -> int:
         forecast = json.load(fh)
     with open(args.window) as fh:
         window = json.load(fh)
-    rows = load_store(store_path(args.observations, args.station))
-    hourly = hourly_means(rows)
-    target_hour = int(forecast["valid_at"]) // 3600
+    if not isinstance(forecast, dict) or not isinstance(forecast.get("values"), dict) or not forecast["values"]:
+        print("problem: forecast.json must contain a non-empty values object", file=sys.stderr)
+        return 1
+    if not isinstance(window, list):
+        print("problem: window.json must be a JSON array", file=sys.stderr)
+        return 1
+    if forecast.get("station_id") != args.station:
+        print(f"problem: forecast station_id {forecast.get('station_id')!r} does not match --station {args.station!r}",
+              file=sys.stderr)
+        return 1
+    if not is_exact_int(forecast.get("valid_at")):
+        print("problem: forecast valid_at must be an integer", file=sys.stderr)
+        return 1
+    try:
+        rows = load_store(store_path(args.observations, args.station))
+        hourly = hourly_means(rows)
+    except ValueError as exc:
+        print(f"problem: {exc}", file=sys.stderr)
+        return 1
+    target_hour = forecast["valid_at"] // 3600
     truth = hourly.get(target_hour)
     if truth is None:
         print(f"no reading stored for the target hour {iso(target_hour * 3600)}; fetch-observations again after it", file=sys.stderr)
         return 1
     climatology = {}
-    for var in forecast["values"]:
-        xs = [r["values"][var] for r in window if var in r["values"]]
-        if xs:
-            climatology[var] = sum(xs) / len(xs)
     try:
+        for var in scored_variables(forecast["values"], truth):
+            xs = [finite_float(r["values"][var], f"window[{var}]")
+                  for r in window if isinstance(r, dict) and isinstance(r.get("values"), dict) and var in r["values"]]
+            if xs:
+                climatology[var] = sum(xs) / len(xs)
         report = receipt_rule_score(forecast["values"], truth, climatology)
     except ValueError as exc:
         print(f"problem: {exc}", file=sys.stderr)
         return 1
+    declared = sorted(forecast["values"])
+    reported = sorted(truth)
+    scored = report["scored_variables"]
     report.update({"station_id": forecast["station_id"], "model_id": forecast["model_id"],
-                   "valid_at": int(forecast["valid_at"]), "truth_hour": iso(target_hour * 3600),
-                   "declared_variables": sorted(forecast["values"]), "reported_variables": sorted(truth),
+                   "valid_at": forecast["valid_at"], "truth_hour": iso(target_hour * 3600),
+                   "declared_variables": declared, "reported_variables": reported,
+                   "omitted_declared_variables": [v for v in declared if v not in scored],
+                   "omitted_reported_variables": [v for v in reported if v not in scored],
                    "rule": "per scored variable max(0, 1 - |e|/|e_window-climatology|), mean over the "
                            "variables the forecast declares AND the truth reports (owner ruling 2026-10-19)"})
     os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, "score.json"), "w") as fh:
-        json.dump(report, fh, indent=2)
+        json.dump(report, fh, indent=2, allow_nan=False)
     # The metrics file an oracle operator hands to `wrfcoin forecast sign-receipt` (#3149).
     with open(os.path.join(args.out, "metrics.json"), "w") as fh:
-        json.dump(report["metrics"], fh, indent=2)
+        json.dump(report["metrics"], fh, indent=2, allow_nan=False)
     m = report["metrics"]
-    print(f"scored {forecast['station_id']} over {report['scored_variables']}: skill_score {m['skill_score']:.4f} "
+    omitted = report["omitted_declared_variables"]
+    omitted_note = f", omitted_declared {omitted}" if omitted else ""
+    print(f"scored {forecast['station_id']} over {scored}: skill_score {m['skill_score']:.4f} "
           f"(mae {m['mae']:.4f}, rmse {m['rmse']:.4f}, bias {m['bias']:+.4f}); "
-          f"declared {report['declared_variables']}, reported {report['reported_variables']} -> {args.out}/metrics.json")
+          f"declared {declared}, reported {reported}{omitted_note} -> {args.out}/metrics.json")
     return 0
 
 

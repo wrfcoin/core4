@@ -264,3 +264,180 @@ class ReviewRegressions(unittest.TestCase):
             self.assertEqual(len(kit.fetch_node("http://example.invalid", "station", 240, "READER", 0, 5)), 2)
         self.assertIn("240.0 h", error.getvalue())
         self.assertNotIn("WARNING", error.getvalue())
+
+
+class HardeningTests(unittest.TestCase):
+    def test_variable_subset_scoring_labels_omitted_variables_and_zero_clim_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = os.path.join(tmp, "obs")
+            base = 1700000000
+            rows = {base + 3600 * i: {"temperature_c": 10.0, "pressure_hpa": 1000.0, "wind_speed_ms": 3.0} for i in range(31)}
+            rows[base + 3600 * 29]["temperature_c"] = 12.0
+            kit.save_store(kit.store_path(store, "PWS-SUB"), rows)
+            forecast = {"model_id": "persistence-trend/v1", "issued_at": base + 3600 * 23, "valid_at": base + 3600 * 29,
+                        "horizon_hours": 6, "station_id": "PWS-SUB",
+                        "values": {"humidity_pct": 55.0, "pressure_hpa": 1000.0, "temperature_c": 11.0}}
+            window = [{"timestamp": base + 3600 * i, "values": {"humidity_pct": 50.0, "temperature_c": 10.0, "pressure_hpa": 1000.0}}
+                      for i in range(24)]
+            fpath, wpath = os.path.join(tmp, "f.json"), os.path.join(tmp, "w.json")
+            with open(fpath, "w") as fh:
+                json.dump(forecast, fh)
+            with open(wpath, "w") as fh:
+                json.dump(window, fh)
+            out = os.path.join(tmp, "score")
+            with mock.patch("sys.stdout", io.StringIO()):
+                rc = kit.main(["score", "--forecast", fpath, "--window", wpath, "--observations", store,
+                               "--station", "PWS-SUB", "--out", out])
+            self.assertEqual(rc, 0)
+            with open(os.path.join(out, "score.json")) as fh:
+                report = json.load(fh)
+            self.assertEqual(report["scored_variables"], ["pressure_hpa", "temperature_c"])
+            self.assertEqual(report["omitted_declared_variables"], ["humidity_pct"])
+            self.assertEqual(report["omitted_reported_variables"], ["wind_speed_ms"])
+            self.assertAlmostEqual(report["metrics"]["skill_score"], 0.75)
+
+        exact = kit.receipt_rule_score({"temperature_c": 10.0}, {"temperature_c": 10.0}, {"temperature_c": 10.0})
+        miss = kit.receipt_rule_score({"temperature_c": 11.0}, {"temperature_c": 10.0}, {"temperature_c": 10.0})
+        self.assertEqual(exact["metrics"]["skill_score"], 1.0)
+        self.assertEqual(miss["metrics"]["skill_score"], 0.0)
+
+    def test_receipt_rule_score_rejects_nonfinite_bool_and_missing_climatology(self):
+        for bad in (float("nan"), float("inf"), float("-inf"), True, False, "1.0", None):
+            with self.assertRaises(ValueError):
+                kit.receipt_rule_score({"temperature_c": bad}, {"temperature_c": 10.0}, {"temperature_c": 9.0})
+            with self.assertRaises(ValueError):
+                kit.receipt_rule_score({"temperature_c": 10.0}, {"temperature_c": bad}, {"temperature_c": 9.0})
+            with self.assertRaises(ValueError):
+                kit.receipt_rule_score({"temperature_c": 10.0}, {"temperature_c": 10.0}, {"temperature_c": bad})
+        with self.assertRaises(ValueError):
+            kit.receipt_rule_score({"temperature_c": 10.0}, {"temperature_c": 10.0}, {})
+
+    def test_score_command_refuses_mismatch_missing_clim_and_nonfinite_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = os.path.join(tmp, "obs")
+            base = 1700000000
+            rows = {base + 3600 * 29: {"temperature_c": 12.0}}
+            kit.save_store(kit.store_path(store, "PWS-A"), rows)
+            fpath, wpath = os.path.join(tmp, "f.json"), os.path.join(tmp, "w.json")
+            out = os.path.join(tmp, "score")
+            forecast = {"model_id": "m/v1", "issued_at": base + 3600 * 23, "valid_at": base + 3600 * 29,
+                        "horizon_hours": 6, "station_id": "PWS-OTHER", "values": {"temperature_c": 11.0}}
+            with open(fpath, "w") as fh:
+                json.dump(forecast, fh)
+            with open(wpath, "w") as fh:
+                json.dump([{"timestamp": base, "values": {"temperature_c": 10.0}}], fh)
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(kit.main(["score", "--forecast", fpath, "--window", wpath, "--observations", store,
+                                           "--station", "PWS-A", "--out", out]), 1)
+            self.assertFalse(os.path.exists(os.path.join(out, "metrics.json")))
+
+            forecast["station_id"] = "PWS-A"
+            with open(fpath, "w") as fh:
+                json.dump(forecast, fh)
+            with open(wpath, "w") as fh:
+                json.dump([], fh)
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(kit.main(["score", "--forecast", fpath, "--window", wpath, "--observations", store,
+                                           "--station", "PWS-A", "--out", out]), 1)
+            self.assertFalse(os.path.exists(os.path.join(out, "metrics.json")))
+
+            with open(wpath, "w") as fh:
+                fh.write('[{"timestamp": 1700000000, "values": {"temperature_c": NaN}}]')
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(kit.main(["score", "--forecast", fpath, "--window", wpath, "--observations", store,
+                                           "--station", "PWS-A", "--out", out]), 1)
+            self.assertFalse(os.path.exists(os.path.join(out, "metrics.json")))
+
+    def test_prepare_commit_rejects_invalid_values_horizon_timestamps_and_nonce(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wpath = os.path.join(tmp, "w.json")
+            with open(wpath, "w") as fh:
+                json.dump([], fh)
+            base = {"model_id": "m/v1", "issued_at": 1700000000, "valid_at": 1700021600,
+                    "horizon_hours": 6, "station_id": "st-1", "values": {"temperature_c": 12.0}}
+            cases = [
+                ({**base, "values": {}}, "n1"),
+                ({**base, "values": {"temperature_c": True}}, "n1"),
+                ({**base, "values": {"temperature_c": float("nan")}}, "n1"),
+                ({**base, "values": {"temperature_c": float("inf")}}, "n1"),
+                ({**base, "horizon_hours": 0}, "n1"),
+                ({**base, "horizon_hours": 721}, "n1"),
+                ({**base, "horizon_hours": True}, "n1"),
+                ({**base, "valid_at": 1700000000}, "n1"),
+                (base, "   "),
+            ]
+            for i, (fc, nonce) in enumerate(cases):
+                fpath = os.path.join(tmp, f"f{i}.json")
+                with open(fpath, "w") as fh:
+                    json.dump(fc, fh)
+                out = os.path.join(tmp, f"out{i}")
+                with mock.patch("sys.stderr", io.StringIO()):
+                    rc = kit.main(["prepare-commit", "--forecast", fpath, "--window", wpath, "--forecaster", "0xabc",
+                                   "--nonce", nonce, "--out", out])
+                self.assertEqual(rc, 1, (i, fc, nonce))
+                self.assertFalse(os.path.exists(os.path.join(out, "commit.json")))
+
+    def test_prepare_reveal_rejects_malformed_receipt_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            forecast = {"model_id": "m/v1", "issued_at": 1700000000, "valid_at": 1700021600,
+                        "horizon_hours": 6, "station_id": "station", "values": {"temperature_c": 12.0}}
+            fpath, wpath = os.path.join(tmp, "f.json"), os.path.join(tmp, "w.json")
+            with open(fpath, "w") as fh:
+                json.dump(forecast, fh)
+            with open(wpath, "w") as fh:
+                json.dump([], fh)
+            out = os.path.join(tmp, "prepared")
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(kit.main(["prepare-commit", "--forecast", fpath, "--window", wpath,
+                                           "--forecaster", "0xabc", "--nonce", "n1", "--out", out]), 0)
+            with open(os.path.join(out, "commit.json")) as fh:
+                record = json.load(fh)
+            valid = {"commit_id": record["commit_id"], "manifest_digest": record["manifest_digest"],
+                     "oracle_id": "aa", "metrics": {"mae": 1.0, "rmse": 1.0, "bias": 0.0, "skill_score": 0.5},
+                     "verified_at": 1700021700, "nonce": "r1", "signature": "bb"}
+            bad_receipts = [
+                {**valid, "nonce": 123},
+                {**valid, "nonce": "   "},
+                {**valid, "signature": "   "},
+                {**valid, "metrics": None},
+                {**valid, "metrics": {"mae": 1.0, "rmse": 1.0, "bias": 0.0}},
+                {**valid, "metrics": {**valid["metrics"], "skill_score": True}},
+                {**valid, "metrics": {**valid["metrics"], "skill_score": "0.5"}},
+                {**valid, "metrics": {**valid["metrics"], "skill_score": float("nan")}},
+                {**valid, "metrics": {**valid["metrics"], "skill_score": 1.1}},
+                {**valid, "metrics": {**valid["metrics"], "mae": -0.1}},
+                {**valid, "metrics": {**valid["metrics"], "rmse": float("inf")}},
+                {**valid, "metrics": {**valid["metrics"], "bias": float("nan")}},
+            ]
+            rpath = os.path.join(tmp, "receipt.json")
+            for i, bad in enumerate(bad_receipts):
+                with open(rpath, "w") as fh:
+                    json.dump(bad, fh)
+                with mock.patch("sys.stderr", io.StringIO()):
+                    rc = kit.main(["prepare-reveal", "--dir", out, "--receipt", rpath, "--allow-early"])
+                self.assertEqual(rc, 1, (i, bad))
+                self.assertFalse(os.path.exists(os.path.join(out, "reveal.sh")))
+
+    def test_nonfinite_and_bool_rejected_in_store_means_trend_csv_and_fetch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                kit.save_store(os.path.join(tmp, "bad.jsonl"), {1700000000: {"temperature_c": float("nan")}})
+            with self.assertRaises(ValueError):
+                kit.hourly_means({1700000000: {"temperature_c": True}})
+            with self.assertRaises(ValueError):
+                kit.persistence_trend([1.0, float("inf")], [0, 3600])
+            with self.assertRaises(ValueError):
+                kit.persistence_trend([1.0, True], [0, 3600])
+
+            bad_csv = os.path.join(tmp, "bad.csv")
+            with open(bad_csv, "w") as fh:
+                fh.write("time_utc,temperature_c,pressure_hpa,humidity_pct\n2026-01-01T00:00:00Z,NaN,1000,50\n")
+            with self.assertRaises(ValueError):
+                kit.fetch_csv(bad_csv)
+
+            pub_doc = {"observations": [{"observedAt": 1700000000, "temperatureC": float("nan"), "pressureHpa": 1001.0}]}
+            stderr = io.StringIO()
+            with mock.patch.object(kit, "http_get_json", return_value=pub_doc), mock.patch("sys.stderr", stderr):
+                rows = kit.fetch_public("http://example.invalid", "st_test")
+            self.assertEqual(rows, [(1700000000, {"pressure_hpa": 1001.0})])
+            self.assertIn("warning:", stderr.getvalue())
