@@ -31,6 +31,9 @@ p256.workspace = true
 # alongside `p256` (#2169) so `wrfcoin-shared-protocol`'s direct-dependency
 # budget (`scripts/check-dep-budget.sh`, 30) is untouched.
 libcrux-ml-dsa.workspace = true
+# Post-launch PQ additions (Draft PR #374): FIPS 203 ML-KEM-768 + FIPS 205 SLH-DSA-SHA2-192s.
+libcrux-ml-kem.workspace = true
+slh-dsa.workspace = true
 
 [dev-dependencies]
 wrf-primitives = { workspace = true, features = ["integration-guard"] }
