@@ -114,3 +114,64 @@ test('a stale peer can be reported separately while others stay connected', () =
   assert.match(get('sync-text').textContent, /Checking sync status/);
   assert.doesNotMatch(get('sync-detail').textContent, /1 peer has not updated/);
 });
+
+test('stuck is told apart from slow, offline and halted', () => {
+  const { run, render, get } = dashboard();
+  const at = (secs, peers, state, extra = '') => {
+    run(
+      `last.sync.progress={no_progress_secs:${secs},import_refused:null,sync_reset:null${extra}}; renderHero(); renderChain()`
+    );
+    return get('sync-text').textContent + ' | ' + get('sync-detail').textContent;
+  };
+  render(66203, 3, 66900, 'downloading');
+  // A block every 12 s, or even one in nine minutes, is slow and not stuck.
+  assert.doesNotMatch(at(12), /Stuck/);
+  assert.doesNotMatch(at(599), /Stuck/);
+  assert.equal(get('chain-pill').textContent, 'catching up');
+  assert.match(at(2520), /^Stuck at block 66,203 for 42 minutes \| .*connected to 3 other nodes and knows of blocks up to 66,900, but/);
+  assert.equal(get('chain-pill').textContent, 'stuck');
+  // A refusal is not something a restart cures.
+  assert.match(at(2520, 3, '', ",import_refused:'local_failure'"), /a restart will not help/);
+  // Offline and halted keep their own words, whatever the clock says.
+  render(66203, 0, 66900, 'downloading');
+  assert.match(at(2520), /^Reconnecting at block/);
+  render(66203, 3, 66900, 'validation_halted');
+  assert.match(at(2520), /^Sync stopped at block/);
+  // Nothing ahead: never stuck.
+  render(66900, 3, 66900, 'complete', 'synced');
+  assert.match(at(2520), /^Up to date/);
+});
+test('what the node and the background check did is shown', () => {
+  const { run, render, get } = dashboard();
+  const show = progress => {
+    run(`last.sync.progress={no_progress_secs:0,import_refused:null,${progress}}; renderHero()`);
+    return get('recovery-note').textContent + ' | ' + get('background-note').textContent;
+  };
+  render(66300, 3, 66300, 'complete', 'synced');
+  assert.equal(show('sync_reset:null,auto_restart:null,background_check:null'), ' | ');
+  assert.equal(get('recovery-note').hidden, true);
+  assert.equal(get('background-note').hidden, true);
+  const t = 'Date.now()/1000-7230';
+  assert.match(show(`sync_reset:{last_reset_unix:${t},last_height:66203}`), /download 2h 0m ago, because it was stuck at block 66,203\./);
+  assert.match(show(`auto_restart:{last_restart_unix:${t}}`), /started the node 2h 0m ago, because it had crashed\./);
+  assert.match(show('background_check:{recovery:false,attester:false}'), /check: off\..*Crash Recovery On/);
+  const on = show(`background_check:{recovery:true,attester:false,last_check_unix:Date.now()/1000-120}`);
+  assert.match(on, /check: on\..*starts the node again if it crashed\. Last check 2m 0s ago\..*Crash Recovery Off\.$/);
+  assert.doesNotMatch(on, /attester/);
+  assert.match(show('background_check:{recovery:true,attester:true}'), /crashed and starts the attester.*not run yet/);
+  assert.equal(get('background-note').hidden, false);
+  // A failed read shows no old news as current.
+  run('failed.sync=503; renderHero()');
+  assert.equal(get('background-note').textContent + get('recovery-note').textContent, '');
+});
+test('a stuck page says what happens next', () => {
+  const { run, render, get } = dashboard();
+  render(66203, 3, 66900, 'downloading');
+  const next = reset => {
+    run(`last.sync.progress={no_progress_secs:900,import_refused:null,sync_reset:${reset}}; renderHero()`);
+    return get('sync-detail').textContent;
+  };
+  assert.match(next('{gave_up:false}'), /restarts its download by itself/);
+  assert.match(next('{gave_up:true}'), /stopped trying. Stop the node and start it again/);
+  assert.match(next('null'), /Stop the node and start it again/);
+});

@@ -73,8 +73,9 @@ from a trusted security professional. Keep backups, keys and personal details pr
   Ctrl+C); once it no longer answers, the page says "Node stopped. Start it again
   from Start menu → WRFCoin Node." The button only works on a page opened from the
   **WRFCoin Node** entry (or after you paste the operator token, below).
-- **Stop from the Start menu:** Start menu → **Stop WRFCoin Node**. This sends the
-  node the same signal as pressing Ctrl+C, waits until it has saved its place and
+- **Stop from the Start menu:** Start menu → **Stop WRFCoin Node**. This asks the
+  node to stop, the same way as the page's button (or with Ctrl+C on its hidden
+  console if it does not answer), waits until it has saved its place and
   exited, and then says so. It always works, even with the page closed.
 
 The next start resumes from where the node stopped.
@@ -232,6 +233,7 @@ go back to the defaults, remove the two lines.
 | Server key (only if you bond, below) | `%LOCALAPPDATA%\WRFCoin\server.key` |
 | Open-port settings (optional) | `%LOCALAPPDATA%\WRFCoin\reachable.conf` |
 | Node log, launcher errors | `%LOCALAPPDATA%\WRFCoin\logs\node.log`, `logs\launcher.log` |
+| Crash recovery decisions | `%LOCALAPPDATA%\WRFCoin\logs\recovery.log` |
 
 `%LOCALAPPDATA%\WRFCoin` is restricted to your Windows account: the launcher
 removes inherited permissions and grants only your user, so other accounts on the
@@ -587,6 +589,34 @@ polling and inclusion in the local block window separately. To verify recovery,
 compare the same block hash with a synced node and check for a new attestation
 in a block produced after the catch-up.
 
+## If the node crashes or gets stuck
+
+**Stuck** (it is connected to other nodes that are ahead of it, but has not added a
+block): the status page says **Stuck at block X for N minutes** from 10 minutes on.
+After 30 minutes the node restarts its own download: it forgets what it had asked
+for, reconnects, and asks again from its last block. The program keeps running. A
+slow PC adds a block every 8 to 12 seconds, so slow is not stuck, and time asleep
+or without a connection does not count. The decisions are in `logs\node.log`, marked `[sync-recovery]`.
+
+**Crashed:** if you switch on **crash recovery**, a background check starts the node
+again. You choose it with a checkbox during setup, or later with Start menu →
+**Crash Recovery On** and **Crash Recovery Off**. Running setup again shows the
+choice as it is now. While it is on there is one
+Windows task, **WRFCoin Background Check** (in Task Scheduler, under `WRFCoin`), that
+runs every 5 minutes while you are signed in, without administrator rights. The
+attester's auto-start uses the same task. The status page says whether it is on,
+what it does and when it last ran. Its decisions are in `logs\recovery.log`.
+
+Neither acts on a node you stopped, nor on one that stopped or refuses blocks for a
+reason of its own: a block that fails its checks, a state that differs from its
+peers, a required update, a refused start or a disk error. A restart cures none of
+those. After Windows restarts or you sign out, the node starts again only if you
+chose **Start the WRFCoin node when I sign in**.
+
+Each is tried at most 3 times in 24 hours, waiting longer each time (30 minutes,
+then 2 hours). After that it stops until you start the node yourself. Your chain
+data, keys and settings are never touched.
+
 ## Which version am I running? Updating
 
 The status page shows the version under **Node version**, for example
@@ -682,9 +712,9 @@ only you can read: a new key means a new oracle registration.
 
 ### Auto-start after seating
 
-Once `oracle.key` exists, **WRFCoin Node** and **Create Attester Key** also
-register a per-user Scheduled Task, `\WRFCoin\WRFCoin Attester` (no admin; it
-runs only while you are signed in). Every 5 minutes it checks, on your own node,
+Start menu → **Attester Auto-Start On** switches this on (it is off until you do; an
+attester that already had it in Preview 12 keeps it). It uses the one task
+[**WRFCoin Background Check**](#if-the-node-crashes-or-gets-stuck). Every 5 minutes it checks, on your own node,
 whether your oracle id is in the chain's oracle set. It starts the attester only
 once your seat is at least 3 blocks deep: the tip must be 3 blocks past the
 first height the check saw you seated (kept in `attester-seat.json`). Until
@@ -692,9 +722,8 @@ then it waits. If your id leaves the set, the count starts again; it never stops
 an attester you started yourself. One line per change goes to
 `logs\attester-auto.log`.
 
-- To turn it off: Start menu → **Attester Auto-Start Off**. This writes
-  `attester-autostart.off` and removes the task, and node starts then leave it
-  off. A running attester keeps running until you stop it.
+- To turn it off: Start menu → **Attester Auto-Start Off**. The task goes too,
+  unless crash recovery uses it. A running attester keeps running until you stop it.
 - To turn it back on: **Attester Auto-Start On**
   (`-Action AttesterTimer`).
 - Uninstalling removes the task.

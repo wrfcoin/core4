@@ -1889,6 +1889,12 @@ fn spawn_mempool_age_sweep(state: &web::Data<AppState>, node_role: NodeRole) {
     }
 }
 
+/// Only a node that follows the chain restarts its own download when stuck.
+#[cfg(feature = "p2p")]
+fn sync_watch(node_role: NodeRole) -> routes::network::sync_progress::SyncWatch {
+    routes::network::sync_progress::SyncWatch::new(node_role == NodeRole::SyncOnly)
+}
+
 /// Start the timed pass for `node_role`, or return `None` for a producing node.
 fn start_mempool_age_sweep(
     mempool: Arc<RwLock<Mempool>>,
@@ -3924,6 +3930,50 @@ async fn main() -> std::io::Result<()> {
         });
     }
 
+    // Sample progress for `/node/sync/status`: how long this node has been
+    // behind and connected without applying a block.
+    #[cfg(feature = "p2p")]
+    if let Some(client) = state.p2p.clone() {
+        use routes::network::sync_progress::{Clocks, NodeView, SAMPLE_INTERVAL};
+        let blockchain = state.blockchain.clone();
+        let state_diverged = state.state_diverged.clone();
+        let mut watch = sync_watch(node_role);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(SAMPLE_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                // Never waits for the chain: a look that comes late means the PC
+                // slept, not that a block took long.
+                let accepted = blockchain
+                    .try_read()
+                    .ok()
+                    .map(|chain| (chain.height, chain.tip, chain.state.state_root.0));
+                let stats = client.stats();
+                let node = NodeView {
+                    height: accepted.map(|(height, ..)| height),
+                    target: stats.sync_target_height,
+                    peers: stats.connected_peers,
+                    sync_state: &stats.sync_state,
+                    state_diverged: state_diverged.load(std::sync::atomic::Ordering::SeqCst),
+                };
+                watch.step(node, Clocks::now(), || {
+                    let Some((height, tip, state_root)) = accepted else { return };
+                    // Never waits: a network task that does not read its commands
+                    // must not stop this clock too.
+                    let command = wrfcoin_p2p::P2pCommand::RestartSync {
+                        accepted_height: height,
+                        accepted_tip_hash: tip.into(),
+                        accepted_state_root: state_root,
+                    };
+                    if let Err(error) = client.command_tx.try_send(command) {
+                        log::error!("[sync-recovery] the network task did not take the restart: {error}");
+                    }
+                });
+            }
+        });
+    }
+
     // Spawn P2P event consumer to process incoming blocks/transactions from peers.
     #[cfg(feature = "p2p")]
     if let Some(event_rx) = p2p_event_rx {
@@ -4109,7 +4159,7 @@ async fn main() -> std::io::Result<()> {
 
     // The dashboard's Stop button (`POST /node/shutdown`, Operator) raises this;
     // the graceful-shutdown task below waits for it alongside the signals.
-    let node_shutdown = web::Data::new(routes::node_shutdown::NodeShutdown::new());
+    let node_shutdown = web::Data::new(routes::node_shutdown::NodeShutdown::for_launcher());
     let node_shutdown_app = node_shutdown.clone();
 
     let server = HttpServer::new(move || {
@@ -6507,6 +6557,33 @@ mod tests {
         assert_eq!(body["already_requested"], true);
     }
 
+    /// The page's Stop button is the user's stop: the launcher must find it on
+    /// disk before the shutdown begins, and never after a refused request.
+    #[actix_web::test]
+    async fn node_shutdown_records_the_users_stop_for_the_launcher() {
+        use routes::node_shutdown::NodeShutdown;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wanted = dir.path().join("node.wanted");
+        std::fs::write(&wanted, "running").expect("write");
+        let shutdown = web::Data::new(NodeShutdown::recording_to(Some(wanted.clone())));
+        let app = test::init_service(test_app(test_state(None)).app_data(shutdown.clone())).await;
+        for (token, expected) in [(TEST_READER_TOKEN, "running"), (TEST_OPERATOR_TOKEN, "stopped")] {
+            let request = test::TestRequest::post().uri("/node/shutdown")
+                .insert_header(("Authorization", format!("Bearer {token}"))) // secret-leak-ok: fixed test tokens, never deployed credentials.
+                .to_request();
+            test::call_service(&app, request).await;
+            assert_eq!(std::fs::read_to_string(&wanted).expect("read"), expected); // key-file-exempt: test reads the run/stop word it wrote, never a key
+        }
+        // An unwritable record never keeps the node from stopping.
+        let shutdown = web::Data::new(NodeShutdown::recording_to(Some(dir.path().join("no/such"))));
+        let app = test::init_service(test_app(test_state(None)).app_data(shutdown.clone())).await;
+        let request = test::TestRequest::post().uri("/node/shutdown")
+            .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}"))) // secret-leak-ok: fixed test bearer, never a deployed credential.
+            .to_request();
+        assert_eq!(test::call_service(&app, request).await.status(), StatusCode::ACCEPTED);
+        assert!(shutdown.is_requested());
+    }
+
     /// Without the shared request registered (no shutdown task to wake), the
     /// operator is told so instead of being answered "shutting down".
     #[actix_web::test]
@@ -6525,7 +6602,7 @@ mod tests {
         let code = strip_comments_and_literals(include_str!("main.rs"));
         let builder = code.find("let server = HttpServer::new(").expect("server builder");
         let created = code
-            .find("let node_shutdown = web::Data::new(routes::node_shutdown::NodeShutdown::new());")
+            .find("let node_shutdown = web::Data::new(routes::node_shutdown::NodeShutdown::for_launcher());")
             .expect("main creates one NodeShutdown");
         assert!(created < builder, "the request is created before the server factory");
         let run = code[builder..].find(".run();").expect("builder runs") + builder;
@@ -14071,6 +14148,41 @@ mod tests {
             "synced",
             "N5 Pro study cadence shows healthy blocks can arrive slightly over 5 minutes apart",
         );
+    }
+
+    /// The Windows recovery check reads these; without `progress` it never acts.
+    #[cfg(feature = "p2p")]
+    #[actix_web::test]
+    async fn node_sync_status_reports_progress_beside_the_downloader() {
+        let p2p = P2pClient::from_stats(wrfcoin_p2p::NetworkStats {
+            connected_peers: 2,
+            sync_target_height: 500,
+            sync_state: "downloading".to_string(),
+            ..Default::default()
+        });
+        let app = test::init_service(test_app(test_state_with_p2p(None, p2p))).await;
+        let request = test::TestRequest::get().uri("/node/sync/status").to_request();
+        let body: serde_json::Value =
+            test::read_body_json(test::call_service(&app, request).await).await;
+        assert_eq!(body["p2p_sync"]["target_height"], 500);
+        let progress = body["progress"].as_object().expect("progress object");
+        assert!(progress["no_progress_secs"].is_u64());
+        assert!(progress.contains_key("import_refused"));
+        for field in ["auto_restart", "background_check"] {
+            assert!(progress[field].is_null(), "{field}: no launcher folder is configured");
+        }
+    }
+
+    #[cfg(feature = "p2p")]
+    #[::core::prelude::v1::test]
+    fn only_a_sync_only_node_restarts_its_download() {
+        for (role, restarts) in [
+            (NodeRole::SyncOnly, true),
+            (NodeRole::Producing, false),
+            (NodeRole::ReceiptConsumer, false),
+        ] {
+            assert_eq!(sync_watch(role).restarts_download(), restarts, "{role:?}");
+        }
     }
 
     #[actix_web::test]

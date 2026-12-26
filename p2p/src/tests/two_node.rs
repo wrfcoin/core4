@@ -650,6 +650,72 @@ async fn restored_tip_dispatches_catch_up_request_to_single_peer_2796() {
     let _ = follower.command_tx.send(P2pCommand::Shutdown).await;
 }
 
+/// `RestartSync` drops the connection, comes back by itself and asks for the
+/// block after the accepted tip again.
+#[tokio::test]
+async fn restart_sync_reconnects_and_requests_the_next_block() {
+    let _multi_node_guard = super::helpers::serialize_multi_node_test();
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let port = allocate_port().await;
+    let addr: libp2p::Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}").parse().expect("valid addr");
+    // The producer's own tip is ahead, so every fresh connection advertises it.
+    let mut producer = P2pNode::start_with_initial_chain_state(
+        P2pConfig {
+            listen_addresses: vec![addr.clone()],
+            bootstrap_peers: Vec::new(),
+            ..super::helpers::peering_config()
+        },
+        InitialChainState { height: 12_801, tip_hash: [0xc3; 32], state_root: [0xd4; 32] },
+    )
+    .await
+    .expect("producer should start");
+    let follower = P2pNode::start_with_initial_chain_state(
+        P2pConfig {
+            listen_addresses: vec!["/ip4/127.0.0.1/tcp/0".parse().expect("valid multiaddr")],
+            bootstrap_peers: vec![addr.with(Protocol::P2p(producer.local_peer_id))],
+            bootstrap_redial_interval: Duration::from_secs(2),
+            ..super::helpers::peering_config()
+        },
+        InitialChainState { height: 11_016, tip_hash: [0xa1; 32], state_root: [0xb2; 32] },
+    )
+    .await
+    .expect("follower should start");
+
+    async fn next_request(producer: &mut crate::P2pHandle, after_disconnect: bool) -> u64 {
+        timeout(TEST_TIMEOUT, async {
+            let mut ready = !after_disconnect;
+            loop {
+                match producer.event_rx.recv().await {
+                    Some(P2pEvent::PeerDisconnected(_)) => ready = true,
+                    Some(P2pEvent::InboundBlockSyncRequest { request, .. }) if ready => {
+                        break request.start_height;
+                    },
+                    Some(_) => {},
+                    None => panic!("producer event channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("a block request should arrive")
+    }
+
+    assert_eq!(next_request(&mut producer, false).await, 11_017);
+    follower
+        .command_tx
+        .send(P2pCommand::RestartSync {
+            accepted_height: 11_016,
+            accepted_tip_hash: [0xa1; 32],
+            accepted_state_root: [0xb2; 32],
+        })
+        .await
+        .expect("restart should enqueue");
+    assert_eq!(next_request(&mut producer, true).await, 11_017);
+
+    let _ = producer.command_tx.send(P2pCommand::Shutdown).await;
+    let _ = follower.command_tx.send(P2pCommand::Shutdown).await;
+}
+
 /// Start two nodes, publish a DA challenge from node 1, and verify node 2
 /// receives the same challenge over gossipsub.
 #[tokio::test]

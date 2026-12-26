@@ -140,13 +140,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-node-build
+      # One revision for every binary and label: the tree that is checked out. On a
+      # pull_request run that is the merge commit, not the pull request's head.
+      - name: Resolve build revision
+        shell: bash
+        run: |
+          sha="$(git rev-parse HEAD)"
+          # The revision comes from the run, not from whatever is in the tree.
+          test "$sha" = "$GITHUB_SHA" || { echo "checkout $sha is not the run revision $GITHUB_SHA"; exit 1; }
+          changed="$(git status --porcelain --untracked-files=no)"
+          test -z "$changed" || { echo "tracked files changed before the build: $changed"; exit 1; }
+          echo "BUILD_SHA=$sha" >> "$GITHUB_ENV"
+          echo "WRFCOIN_BUILD_COMMIT=${sha:0:8}" >> "$GITHUB_ENV"
       - name: Build release binary
         shell: bash
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         # The node reports this short commit as node_build (/network/info, dashboard
         # "v0.12.0 (68f6d291)"), matching the installer's <VERSION>-g<commit> name.
-        run: WRFCOIN_BUILD_COMMIT="${HEAD_SHA:0:8}" cargo build --release --locked --bin launch_api --features full-mining,p2p,hsm
+        run: cargo build --release --locked --bin launch_api --features full-mining,p2p,hsm
       # The operator CLI (bond, receipts, grant request), shipped as wrfcoin.exe.
       # On Windows its key files are checked for an owner-only DACL instead of Unix
       # mode 0600. With `hsm` it can also read and sign with a PKCS#11 token
@@ -166,7 +176,14 @@ jobs:
         shell: bash
         run: |
           ls -l target/release/launch_api.exe target/release/wrfcoin.exe target/release/oracle_attester.exe
-          target/release/wrfcoin.exe --version
+          target/release/wrfcoin.exe --version | tee target/release/wrfcoin-version.txt
+          # --version prints "commit:    <40 hex>" and "tree:      <state>". An ordinary
+          # build says unverified; dirty and unknown are refused.
+          tr -d '\r' < target/release/wrfcoin-version.txt > target/release/wrfcoin-version.lf
+          grep -qx "commit:    $BUILD_SHA" target/release/wrfcoin-version.lf \
+            || { echo "wrfcoin.exe was not built from $BUILD_SHA"; exit 1; }
+          grep -qxE 'tree:      (clean|unverified)' target/release/wrfcoin-version.lf \
+            || { echo "wrfcoin.exe reports a dirty or unknown tree"; exit 1; }
           # Both carry the PKCS#11 signer (`hsm`): its module-not-found message is
           # compiled in only with that feature.
           for exe in launch_api wrfcoin; do
@@ -176,6 +193,8 @@ jobs:
           # Offline: --help touches no config, key or network.
           target/release/oracle_attester.exe --help | tee target/release/oracle_attester-help.txt
           grep -q WRFCOIN_ATTESTER_NODE_URL target/release/oracle_attester-help.txt
+          grep -q "(build $WRFCOIN_BUILD_COMMIT)" target/release/oracle_attester-help.txt \
+            || { echo "oracle_attester.exe was not built from $BUILD_SHA"; exit 1; }
           # With no environment it must refuse to start (non-zero), not run.
           if env -u WRFCOIN_ATTESTER_NODE_URL target/release/oracle_attester.exe 2> target/release/oracle_attester-noenv.txt; then
             echo 'oracle_attester.exe started with no configuration'; exit 1
@@ -185,46 +204,44 @@ jobs:
           if target/release/oracle_attester.exe foo --help > /dev/null 2>&1; then
             echo 'oracle_attester.exe accepted an unrecognised argument'; exit 1
           fi
-      - uses: actions/upload-artifact@v7
-        with:
-          name: wrfcoin-node-windows-x86_64
-          path: |
-            target/release/launch_api.exe
-            target/release/wrfcoin.exe
-            target/release/oracle_attester.exe
-          retention-days: 14
-
       # ---- Windows package (packaging/windows) --------------------------------
       - name: Dashboard recovery tests
         run: node --test packaging/windows/test_sync_status.cjs
       - name: Package config and launcher tests
         shell: bash
         run: python -m unittest discover -s packaging/windows -p 'test_*.py' -v
+      # The installer's scripts and config files carry no revision of their own.
+      - name: Installer inputs are unchanged
+        shell: bash
+        run: |
+          changed="$(git status --porcelain --untracked-files=no)"
+          test -z "$changed" || { echo "tracked files changed during the build: $changed"; exit 1; }
       - name: Build installer (Inno Setup 6)
         shell: pwsh
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
           if (-not (Test-Path $iscc)) {
             choco install innosetup --no-progress -y
             if ($LASTEXITCODE -ne 0) { throw 'Inno Setup install failed' }
           }
-          $version = "$((Get-Content VERSION -Raw).Trim())-g$($env:HEAD_SHA.Substring(0, 8))"
+          $version = "$((Get-Content VERSION -Raw).Trim())-g$($env:BUILD_SHA.Substring(0, 8))"
           & $iscc /Q "/DAppVersion=$version" "/DSourceExe=$PWD\target\release\launch_api.exe" "/DSourceCli=$PWD\target\release\wrfcoin.exe" "/DSourceAttester=$PWD\target\release\oracle_attester.exe" `
             "/DOutputDir=$PWD\target\installer" packaging\windows\wrfcoin-node.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+          # All four digests, from the step that builds the setup. The owner copies them from this log into
+          # the artifacts record; they are never computed from downloaded files.
+          $setup = (Get-ChildItem target\installer\*-setup.exe).FullName
+          python scripts/release_intake.py digests "setup=$setup" "node=$PWD\target\release\launch_api.exe" "cli=$PWD\target\release\wrfcoin.exe" "attester=$PWD\target\release\oracle_attester.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'could not print the four digests' }
           Get-ChildItem target\installer
       # Code-signing programmes require each signed file to carry a product name and
       # version. The installer's Windows version info (Properties > Details) must
       # name the product and carry VERSION, not Inno's 0.0.0.0 default.
       - name: Installer version info
         shell: pwsh
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           $base = (Get-Content VERSION -Raw).Trim()
-          $text = "$base-g$($env:HEAD_SHA.Substring(0, 8))"
+          $text = "$base-g$($env:BUILD_SHA.Substring(0, 8))"
           $vi = (Get-Item (Get-ChildItem target\installer\*-setup.exe).FullName).VersionInfo
           $vi | Format-List ProductName, ProductVersion, FileVersion, FileVersionRaw, ProductVersionRaw, CompanyName, FileDescription
           $raw = $vi.FileVersionRaw; $praw = $vi.ProductVersionRaw
@@ -245,6 +262,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          . .\packaging\windows\smoke_guard.ps1
           $setup = (Get-ChildItem target\installer\*-setup.exe).FullName
           $p = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER',"/LOG=$PWD\target\installer\install.log" -Wait -PassThru
           Write-Host '::group::install.log'; Get-Content target\installer\install.log; Write-Host '::endgroup::'
@@ -276,7 +294,7 @@ jobs:
             if (-not $hsmOut.Contains($want)) { throw "installed wrfcoin.exe custody --check: '$want' missing from: $hsmOut" }
           }
           Write-Host 'installed wrfcoin.exe PKCS#11 (hsm) module error: OK'
-          foreach ($f in 'WRFCoin Node.lnk','Stop WRFCoin Node.lnk','WRFCoin Node Status.lnk','Uninstall WRFCoin Node.lnk','Create Attester Key.lnk','Start WRFCoin Attester.lnk','Stop WRFCoin Attester.lnk','Attester Auto-Start On.lnk','Attester Auto-Start Off.lnk') {
+          foreach ($f in 'WRFCoin Node.lnk','Stop WRFCoin Node.lnk','WRFCoin Node Status.lnk','Uninstall WRFCoin Node.lnk','Create Attester Key.lnk','Start WRFCoin Attester.lnk','Stop WRFCoin Attester.lnk','Attester Auto-Start On.lnk','Attester Auto-Start Off.lnk','Crash Recovery On.lnk','Crash Recovery Off.lnk') {
             if (-not (Test-Path (Join-Path $menu $f))) { throw "missing Start-menu entry: $f" }
           }
           # The Status entry asks the launcher (it follows the API port in reachable.conf); no fixed-port .url file.
@@ -316,6 +334,28 @@ jobs:
           }
           $nodeLog = Join-Path $root 'logs\node.log'
           function Show-NodeLog { Write-Host '::group::node.log (tail)'; Get-Content $nodeLog -Tail 80 -ErrorAction SilentlyContinue; Write-Host '::endgroup::' }
+          function Wait-Listener([int]$Port, [string]$Address = '', [int]$Seconds = 20) {
+            # The API answers before P2P has its port, and one query can miss it.
+            $until = (Get-Date).AddSeconds($Seconds)
+            for ($looks = 1; ; $looks++) {
+              $problem = @()
+              $all = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue -ErrorVariable problem)
+              $onPort = @($all | Where-Object LocalPort -eq $Port)
+              if (@($onPort | Where-Object { -not $Address -or $_.LocalAddress -eq $Address }).Count -gt 0) {
+                Write-Host "port ${Port}: listening, seen at look $looks"
+                return
+              }
+              if ((Get-Date) -ge $until) { break }
+              Start-Sleep -Milliseconds 500
+            }
+            # A second source, in case the query is what fails.
+            $net = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object Port -eq $Port
+            $node = @(Get-Process launch_api -ErrorAction SilentlyContinue | ForEach-Object Id)
+            throw ("P2P is not listening on $(if ($Address) { $Address } else { 'any address' }):$Port after $Seconds s ($looks looks). " +
+              "On port ${Port}: [$(($onPort | ForEach-Object { "$($_.LocalAddress) pid $($_.OwningProcess)" }) -join ', ')]; .NET sees [$($net -join ', ')]. " +
+              "Node pid [$($node -join ', ')] listens on [$(($all | Where-Object OwningProcess -in $node | ForEach-Object { "$($_.LocalAddress):$($_.LocalPort)" }) -join ', ')]. " +
+              "Query: $($all.Count) listeners, errors [$($problem -join '; ')]")
+          }
 
           try {
             # Start exactly as the Start-menu entry does (it returns once the API answers).
@@ -336,6 +376,7 @@ jobs:
             $info | ConvertTo-Json -Depth 4
             if ("$($info.chain_id)" -ne '888') { throw "chain_id $($info.chain_id)" }
             if (("$($info.genesis_hash)".ToLower() -replace '^0x', '') -ne $cfg['WRFCOIN_GENESIS_HASH']) { throw "genesis_hash $($info.genesis_hash)" }
+            if ("$($info.node_build)" -cne $env:WRFCOIN_BUILD_COMMIT) { throw "node_build is '$($info.node_build)', expected $($env:WRFCOIN_BUILD_COMMIT)" }
             $dash = Invoke-WebRequest http://127.0.0.1:8556/dashboard -UseBasicParsing
             if ($dash.StatusCode -ne 200 -or $dash.Content -notmatch '<html') { throw 'dashboard' }
             foreach ($text in 'id="stop-btn"', "What's next", "shutdown: '/node/shutdown'") {
@@ -357,11 +398,13 @@ jobs:
             Assert-UserOnly $key
             if ((Get-Item $nodeLog).Length -eq 0) { throw 'node.log is empty' }
 
-            # Stop exactly as the Start-menu entry does: Ctrl+C on the node's hidden console.
+            # Stop exactly as the Start-menu entry does: through the node's API, no Ctrl+C needed.
             Invoke-Shortcut 'Stop WRFCoin Node.lnk' '-Quiet'
             if (@(Get-Process launch_api -ErrorAction SilentlyContinue).Count -ne 0) { throw 'node still running after Stop' }
             if (-not (Select-String -Path $nodeLog -Pattern 'initiating graceful shutdown' -Quiet)) { throw 'node.log shows no graceful shutdown' }
-            Write-Host 'Stop: graceful shutdown confirmed in node.log'
+            if (-not (Select-String -Path $nodeLog -Pattern 'POST /node/shutdown\), initiating graceful shutdown' -Quiet)) { throw 'Stop did not go through the API of a running node' }
+            if ((Get-Content -LiteralPath (Join-Path $root 'logs\launcher.log') -Raw -ErrorAction SilentlyContinue) -match 'sending Ctrl\+C') { throw 'Stop fell back to Ctrl+C for a running node' }
+            Write-Host 'Stop: graceful shutdown through the API confirmed in node.log'
 
             # The dashboard's Stop button: start again, then POST /node/shutdown the
             # way the page does - refused without the operator token, accepted with
@@ -383,6 +426,52 @@ jobs:
             if (-not (Select-String -Path $nodeLog -Pattern 'POST /node/shutdown\), initiating graceful shutdown' -Quiet)) { throw 'node.log shows no stop request from the route' }
             if (-not (Select-String -Path $nodeLog -Pattern 'Graceful shutdown complete' -Quiet)) { throw 'node.log shows no completed graceful shutdown after the route' }
             Write-Host 'Dashboard Stop route: 401 without token, 403 wrong token, 202 + graceful shutdown with the operator token'
+
+            # The background check: a silent setup and node Start create no task;
+            # 'Crash Recovery On' does. A node stopped from the dashboard or the
+            # Start menu stays stopped; one that really crashes comes back.
+            $recLauncher = Join-Path $app 'wrfcoin-node.ps1'
+            $recPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $recLog = Join-Path $root 'logs\recovery.log'
+            if (Get-ScheduledTask -TaskPath '\WRFCoin\' -ErrorAction SilentlyContinue) { throw 'a task exists that nobody asked for' }
+            Invoke-Shortcut 'Crash Recovery On.lnk' '-Quiet'
+            $task = Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Background Check' -ErrorAction SilentlyContinue
+            if (-not $task) { throw 'Crash Recovery On did not register the task' }
+            if ("$($task.Actions[0].Arguments)" -notlike '*-Action BackgroundCheck -Quiet*') { throw "task arguments: $($task.Actions[0].Arguments)" }
+            if ("$($task.Triggers[0].Repetition.Interval)" -ne 'PT5M') { throw "task interval: $($task.Triggers[0].Repetition.Interval)" }
+            if ("$($task.Principal.RunLevel)" -ne 'Limited' -or "$($task.Principal.LogonType)" -ne 'Interactive') { throw "task principal: $($task.Principal.RunLevel) $($task.Principal.LogonType)" }
+            function Invoke-RecoveryPass([int]$ExpectNodes, [string]$ExpectLog) {
+              & $recPs -NoProfile -ExecutionPolicy Bypass -File $recLauncher -Action BackgroundCheck -Quiet
+              if ($LASTEXITCODE -ne 0) { throw "a background check exited $LASTEXITCODE" }
+              Get-Content -LiteralPath $recLog -Tail 3 | ForEach-Object { Write-Host "recovery.log: $_" }
+              if (-not (Select-String -LiteralPath $recLog -Pattern $ExpectLog -Quiet)) { throw "recovery.log does not say '$ExpectLog'" }
+              $n = @(Get-Process launch_api -ErrorAction SilentlyContinue).Count
+              if ($n -ne $ExpectNodes) { throw "after the check $n node(s) run, expected $ExpectNodes" }
+            }
+            # Our own passes only: the task must not run one in between.
+            Disable-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Background Check' | Out-Null
+            Start-Sleep 2   # cmd.exe writes the exit code just after the node ends
+            Remove-Item -LiteralPath $recLog -ErrorAction SilentlyContinue
+            if ((Get-Content -LiteralPath (Join-Path $root 'node.wanted') -Raw).Trim() -ne 'stopped') { throw 'the dashboard Stop was not recorded as the user''s stop' }
+            Invoke-RecoveryPass 0 'nothing to do: you stopped the node'
+            Invoke-Shortcut 'WRFCoin Node.lnk' '-NoBrowser -Quiet'
+            Add-Type -Namespace Ci -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool TerminateProcess(System.IntPtr h, uint code);'
+            $victim = Get-Process launch_api
+            if (-not [Ci.Native]::TerminateProcess($victim.Handle, [uint32]3221226505)) { throw 'could not end the node' }   # 0xC0000409
+            $null = $victim.WaitForExit(30000); Start-Sleep 2
+            Invoke-RecoveryPass 1 'starting the node again \(1 of 3 in 24 hours\): the node crashed \(exit 0xC0000409\)'
+            $shown = (Invoke-RestMethod http://127.0.0.1:8556/node/sync/status -TimeoutSec 10).progress
+            if (-not $shown.auto_restart.last_restart_unix -or -not $shown.background_check.recovery) { throw "the node does not report the start or the check: $($shown | ConvertTo-Json)" }
+            Invoke-Shortcut 'Stop WRFCoin Node.lnk' '-Quiet'
+            if (@(Get-Process launch_api -ErrorAction SilentlyContinue).Count -ne 0) { throw 'a recovered node did not stop' }
+            if (-not (Select-String -Path $nodeLog -Pattern 'Graceful shutdown complete' -Quiet)) { throw 'a recovered node did not stop cleanly' }
+            Invoke-RecoveryPass 0 'nothing to do: you stopped the node'
+            Invoke-Shortcut 'Crash Recovery Off.lnk' '-Quiet'
+            if (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Background Check' -ErrorAction SilentlyContinue) { throw 'Crash Recovery Off left the task' }
+            foreach ($log in $recLog, (Join-Path $root 'logs\launcher.log')) {
+              if ((Test-Path -LiteralPath $log) -and (Get-Content -LiteralPath $log -Raw).Contains($tok)) { throw "$log contains the operator token" }
+            }
+            Write-Host 'background check: exists only by choice, a crash is started again and stops cleanly, a stopped node stays stopped, Off removes it'
 
             # Testnet software server key (a bonded node's snapshot signer):
             # -Action ServerKey writes a user-only seed file, the next Start hands
@@ -503,19 +592,13 @@ jobs:
             }
             Write-Host 'attester: unset reference mode refused; runs on the user-only key file with its own token; Stop Attester and Stop (node) stop it'
 
-            # Attester auto-start: the node Start above (oracle.key present)
-            # registered the per-user, seat-gated task by itself. With the node
-            # stopped a pass is one quiet wait line; 'Attester Auto-Start Off'
-            # removes the task and sticks; 'On' brings it back; StopAttesterTimer
-            # (the uninstaller's step) removes it.
+            # Attester auto-start: off until 'Attester Auto-Start On', which uses
+            # the one background task. With the node stopped a pass is one quiet
+            # wait line; 'Off' removes the task again and sticks.
             $attLauncher = Join-Path $app 'wrfcoin-node.ps1'
             $autoLog = Join-Path $root 'logs\attester-auto.log'
             $optOut = Join-Path $root 'attester-autostart.off'
-            $task = Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Attester' -ErrorAction SilentlyContinue
-            if (-not $task) { throw 'node Start with oracle.key did not register the attester auto-start task' }
-            if ("$($task.Actions[0].Arguments)" -notlike '*-Action AttesterAutoStart -Quiet*') { throw "task arguments: $($task.Actions[0].Arguments)" }
-            if ("$($task.Triggers[0].Repetition.Interval)" -ne 'PT5M') { throw "task interval: $($task.Triggers[0].Repetition.Interval)" }
-            if ("$($task.Principal.RunLevel)" -ne 'Limited' -or "$($task.Principal.LogonType)" -ne 'Interactive') { throw "task principal: $($task.Principal.RunLevel) $($task.Principal.LogonType)" }
+            if (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Background Check' -ErrorAction SilentlyContinue) { throw 'node Start or Create Attester Key switched on a task by itself' }
             try {
               Remove-Item -LiteralPath $autoLog -ErrorAction SilentlyContinue
               foreach ($i in 1, 2) {
@@ -527,21 +610,21 @@ jobs:
               if ($lines.Count -ne 1 -or $lines[0] -notmatch 'waiting \(node not running\)') { throw 'attester-auto.log should hold one wait line for two identical passes' }
               if (@(Get-Process oracle_attester -ErrorAction SilentlyContinue).Count -ne 0) { throw 'an unseated pass started the attester' }
               Invoke-Shortcut 'Attester Auto-Start Off.lnk' '-Quiet'
-              if (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Attester' -ErrorAction SilentlyContinue) { throw 'Attester Auto-Start Off left the task' }
+              if (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Background Check' -ErrorAction SilentlyContinue) { throw 'Attester Auto-Start Off left the task' }
               if (-not (Test-Path -LiteralPath $optOut)) { throw 'Attester Auto-Start Off wrote no opt-out file' }
               & $ps -NoProfile -ExecutionPolicy Bypass -File $attLauncher -Action AttesterAutoStart -Quiet
               if ((Get-Content -LiteralPath $autoLog -Tail 1) -notmatch 'auto-start is off') { throw 'a pass after the opt-out did not say auto-start is off' }
               Invoke-Shortcut 'Attester Auto-Start On.lnk' '-Quiet'
-              if (-not (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Attester' -ErrorAction SilentlyContinue)) { throw 'Attester Auto-Start On did not register the task' }
+              if (-not (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Background Check' -ErrorAction SilentlyContinue)) { throw 'Attester Auto-Start On did not register the task' }
               if (Test-Path -LiteralPath $optOut) { throw 'Attester Auto-Start On left the opt-out file' }
               $logText = Get-Content -LiteralPath $autoLog -Raw
               if ($logText.Contains($tok) -or $logText.Contains($seed) -or $logText.Contains($oracleTok)) { throw 'attester-auto.log contains a token or the seed' }
             } finally {
-              & $ps -NoProfile -ExecutionPolicy Bypass -File $attLauncher -Action StopAttesterTimer -Quiet
+              & $ps -NoProfile -ExecutionPolicy Bypass -File $attLauncher -Action StopBackgroundCheck -Quiet
               $global:LASTEXITCODE = 0
             }
-            if (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Attester' -ErrorAction SilentlyContinue) { throw 'StopAttesterTimer left the task' }
-            Write-Host 'attester auto-start: registered by node Start once oracle.key exists, per user every 5 min, an unseated pass is one quiet wait line, Off sticks, On restores, removed by StopAttesterTimer'
+            if (Get-ScheduledTask -TaskPath '\WRFCoin\' -TaskName 'WRFCoin Background Check' -ErrorAction SilentlyContinue) { throw 'StopBackgroundCheck left the task' }
+            Write-Host 'attester auto-start: only by choice, in the one background task, an unseated pass is one quiet wait line, Off sticks, On restores'
 
             # reachable.conf ("Open your port"): the two allowed keys reach the node
             # and the dashboard shows the announced address; any other key stops
@@ -553,8 +636,7 @@ jobs:
             Invoke-Shortcut 'WRFCoin Node.lnk' '-NoBrowser -Quiet'
             $peer = Invoke-RestMethod http://127.0.0.1:8556/network/peer_id -TimeoutSec 10
             if ("$($peer.external_addr)" -notlike "$extAddr/p2p/*") { throw "external_addr is '$($peer.external_addr)', expected $extAddr/p2p/<id>" }
-            $listen = @(Get-NetTCPConnection -LocalPort 9000 -State Listen -ErrorAction SilentlyContinue | Where-Object LocalAddress -eq '0.0.0.0')
-            if ($listen.Count -eq 0) { throw 'P2P is not listening on 0.0.0.0:9000 with WRFCOIN_P2P_HOST=0.0.0.0' }
+            Wait-Listener 9000 '0.0.0.0'   # WRFCOIN_P2P_HOST=0.0.0.0
             $dash = Invoke-WebRequest http://127.0.0.1:8556/dashboard -UseBasicParsing
             if (-not $dash.Content.Contains('id="fact-reach"') -or -not $dash.Content.Contains("peer: '/network/peer_id'")) { throw 'dashboard has no "Reachable at" fact' }
             Invoke-Shortcut 'Stop WRFCoin Node.lnk' '-Quiet'
@@ -611,7 +693,7 @@ jobs:
             $defaultAnswers = $true
             try { $null = Invoke-WebRequest http://127.0.0.1:8556/health -UseBasicParsing -TimeoutSec 3 } catch { $defaultAnswers = $false }
             if ($defaultAnswers) { throw 'the default API port 8556 still answers with WRFCOIN_API_PORT=8566' }
-            if (@(Get-NetTCPConnection -LocalPort 9010 -State Listen -ErrorAction SilentlyContinue).Count -eq 0) { throw 'P2P is not listening on port 9010 with WRFCOIN_P2P_PORT=9010' }
+            Wait-Listener 9010   # WRFCOIN_P2P_PORT=9010
             Invoke-Shortcut 'WRFCoin Node Status.lnk' '-NoBrowser -Quiet'
             Remove-Item -LiteralPath $autoLog -ErrorAction SilentlyContinue
             & $ps -NoProfile -ExecutionPolicy Bypass -File $launcherPs1 -Action AttesterAutoStart -Quiet
@@ -761,14 +843,42 @@ jobs:
             Get-Process launch_api -ErrorAction SilentlyContinue | Stop-Process -Force
           }
 
+          Invoke-Shortcut 'Crash Recovery On.lnk' '-Quiet'
           $un = Start-Process (Join-Path $app 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
           if ($un.ExitCode -ne 0) { throw "uninstaller exit $($un.ExitCode)" }
           Start-Sleep 3
           if (Test-Path (Join-Path $app 'launch_api.exe')) { throw 'uninstall left launch_api.exe' }
           if (Test-Path (Join-Path $app 'oracle_attester.exe')) { throw 'uninstall left oracle_attester.exe' }
           if (Test-Path $menu) { throw 'uninstall left the Start-menu folder' }
+          if (Get-ScheduledTask -TaskPath '\WRFCoin\' -ErrorAction SilentlyContinue) { throw 'uninstall left a task' }
           if (-not (Test-Path (Join-Path $root 'data'))) { throw 'silent uninstall must keep the chain data' }
+          Move-SmokeData 'install'
           Write-Host 'install / hidden start / chain-888 check / clean stop / dashboard Stop route / uninstall: OK'
+      # Upgrades over a running node, repairs of a damaged install, and the refusals (silent setups).
+      - name: Installer upgrade and repair smoke test
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem target\installer\*-setup.exe).FullName
+          .\packaging\windows\smoke_upgrade.ps1 -Setup $setup
+          if (-not $?) { throw 'upgrade and repair cases failed' }
+      # From the published Preview 12, whose checksum the script checks before it runs it.
+      - name: Preview 12 upgrade smoke test
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem target\installer\*-setup.exe).FullName
+          $old = Join-Path $env:RUNNER_TEMP 'preview12-setup.exe'
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri 'https://github.com/wrfcoin/core4/releases/download/v888-windows-preview-12/wrfcoin-node-0.12.0-gf1fc7adb-windows-x86_64-setup.exe' -OutFile $old
+          .\packaging\windows\smoke_preview12_upgrade.ps1 -Setup $setup -Preview12 $old
+          if (-not $?) { throw 'Preview 12 upgrade cases failed' }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wrfcoin-node-windows-x86_64
+          path: |
+            target/release/launch_api.exe
+            target/release/wrfcoin.exe
+            target/release/oracle_attester.exe
+          retention-days: 14
       - uses: actions/upload-artifact@v7
         with:
           name: wrfcoin-node-windows-x86_64-setup

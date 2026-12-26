@@ -1,12 +1,11 @@
 """Checks on wrfcoin-node.ps1's attester auto-start (the seat-gated Scheduled Task).
 
--Action AttesterTimer registers a per-user Scheduled Task, \\WRFCoin\\WRFCoin Attester,
-that runs -Action AttesterAutoStart every 5 minutes. One pass starts the attester
+-Action AttesterTimer switches it on in the one background task (see
+test_launcher_recovery.py), which then runs this pass every 5 minutes. One pass starts the attester
 only when this node's oracle id is in the chain's oracle set and the tip is at
 least 3 blocks past the first height the launcher saw it seated; leaving the set
-restarts the count and never stops a running attester. Node Start and 'Create Attester Key'
-register the task by themselves once oracle.key exists, unless the operator
-turned auto-start off (-Action AttesterAutoStartOff, attester-autostart.off).
+restarts the count and never stops a running attester. Only the operator switches it on
+or off (-Action AttesterTimer, -Action AttesterAutoStartOff).
 
 The source checks need no PowerShell. The behaviour checks run the launcher's
 own functions under PowerShell with the node, HTTP and process calls stubbed;
@@ -42,45 +41,25 @@ def function_body(name: str) -> str:
 class Source(unittest.TestCase):
     def test_actions_are_offered_and_dispatched(self) -> None:
         self.assertIn("'AttesterTimer', 'AttesterAutoStart', 'AttesterAutoStartOff', 'StopAttesterTimer')]", LAUNCHER)
-        self.assertIn("'AttesterTimer' { Initialize-UserState; Register-AttesterTimer }", LAUNCHER)
+        self.assertIn("'AttesterTimer' { Initialize-UserState; Enable-AttesterAutoStart }", LAUNCHER)
         self.assertIn("'AttesterAutoStart' { Initialize-UserState; Invoke-AttesterAutoStart }", LAUNCHER)
         self.assertIn("'AttesterAutoStartOff' { Initialize-UserState; Disable-AttesterAutoStart }", LAUNCHER)
-        self.assertIn("'StopAttesterTimer' { Unregister-AttesterTimer }", LAUNCHER)
+        self.assertIn("'StopAttesterTimer' { Stop-BackgroundCheck }", LAUNCHER)
 
-    def test_start_and_key_creation_turn_it_on_by_themselves(self) -> None:
-        self.assertIn("'Start' { Initialize-UserState; Start-Node; Enable-AttesterAutoStart }", LAUNCHER)
-        self.assertIn("'NewOracleKey' { Initialize-UserState; New-OracleKey; Enable-AttesterAutoStart }", LAUNCHER)
+    def test_nothing_turns_it_on_but_the_operator(self) -> None:
+        self.assertIn("'Start' { Initialize-UserState; Start-Node }", LAUNCHER)
+        self.assertIn("'NewOracleKey' { Initialize-UserState; New-OracleKey }", LAUNCHER)
+        self.assertEqual(LAUNCHER.count("Set-BackgroundChoice 'attester' $true"), 1)
         body = function_body("Enable-AttesterAutoStart")
-        # The opt-out and a missing key both skip; an existing task is kept.
-        self.assertIn("(Test-Path -LiteralPath $AttesterOptOutFile) -or -not (Test-OracleKey)", body)
-        self.assertIn("Get-ScheduledTask -TaskPath $AttesterTaskPath -TaskName $AttesterTaskName", body)
-        self.assertIn("Register-AttesterTimer $true", body)
-        # Never fails the node start: refusals throw into its own catch.
-        self.assertIn("$script:FailThrows = $true", body)
-        self.assertIn("} catch {", body)
-
-    def test_task_is_per_user_limited_every_five_minutes_and_quiet(self) -> None:
-        body = function_body("Register-AttesterTimer")
-        self.assertIn("-LogonType Interactive -RunLevel Limited", body)
-        self.assertIn("GetCurrent().Name", body)
-        self.assertIn("-RepetitionInterval (New-TimeSpan -Minutes $AttesterIntervalMinutes)", body)
-        self.assertIn("-MultipleInstances IgnoreNew", body)
-        self.assertIn("-Action AttesterAutoStart -Quiet", body)
-        self.assertIn("-WindowStyle Hidden", body)
-        self.assertIn("-TaskPath $AttesterTaskPath -TaskName $AttesterTaskName", body)
-        self.assertIn("$AttesterIntervalMinutes = 5", LAUNCHER)
-        self.assertIn("$AttesterTaskName = 'WRFCoin Attester'", LAUNCHER)
+        # Testnet and a key are checked before it is switched on.
+        self.assertLess(body.index("Test-OracleKey"), body.index("Set-BackgroundChoice"))
+        self.assertLess(body.index("'testnet'"), body.index("Set-BackgroundChoice"))
         self.assertIn("$AttesterSeatDepthBlocks = 3", LAUNCHER)
-        # Testnet and a key are checked before a task exists.
-        self.assertLess(body.index("Test-OracleKey"), body.index("Register-ScheduledTask"))
-        self.assertLess(body.index("'testnet'"), body.index("Register-ScheduledTask"))
-        # Only an explicit "on" clears the opt-out; the automatic path never does.
-        self.assertIn("if (-not $Automatic -and (Test-Path -LiteralPath $AttesterOptOutFile))", body)
 
     def test_opt_out_is_explicit_and_sticky(self) -> None:
         body = function_body("Disable-AttesterAutoStart")
         self.assertIn("WriteAllText($AttesterOptOutFile", body)
-        self.assertIn("Unregister-ScheduledTask -TaskPath $AttesterTaskPath -TaskName $AttesterTaskName -Confirm:$false", body)
+        self.assertIn("Set-BackgroundChoice 'attester' $false", body)
         self.assertIn("$AttesterOptOutFile = Join-Path $Root 'attester-autostart.off'", LAUNCHER)
         self.assertIn("auto-start is off", function_body("Invoke-AttesterAutoStart"))
 
@@ -105,14 +84,12 @@ class Source(unittest.TestCase):
     def test_installer_offers_on_off_and_removes_the_task(self) -> None:
         self.assertRegex(INSTALLER, r'Name: "\{group\}\\Attester Auto-Start On";[^\n]*-Action AttesterTimer"')
         self.assertRegex(INSTALLER, r'Name: "\{group\}\\Attester Auto-Start Off";[^\n]*-Action AttesterAutoStartOff"')
-        self.assertIn('-Action StopAttesterTimer -Quiet"; Flags: runhidden waituntilterminated; RunOnceId: "StopAttesterTimer"', INSTALLER)
-        body = function_body("Unregister-AttesterTimer")
-        self.assertIn("Unregister-ScheduledTask -TaskPath $AttesterTaskPath -TaskName $AttesterTaskName -Confirm:$false", body)
+        self.assertIn('RunOnceId: "StopBackgroundCheck"', INSTALLER)
 
     def test_windows_smoke_exercises_the_timer(self) -> None:
         self.assertIn("'Attester Auto-Start On.lnk'", WORKFLOW)
         self.assertIn("'Attester Auto-Start Off.lnk'", WORKFLOW)
-        self.assertIn("-TaskName 'WRFCoin Attester'", WORKFLOW)
+        self.assertIn("-TaskName 'WRFCoin Background Check'", WORKFLOW)
         self.assertIn("-Action AttesterAutoStart -Quiet", WORKFLOW)
 
 
@@ -120,12 +97,10 @@ HARNESS = r"""
 param([string]$Launcher, [string]$Root, [string]$OutFile)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3.0
-$parseErrors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($Launcher, [ref]$null, [ref]$parseErrors)
-if ($parseErrors.Count -gt 0) { throw "wrfcoin-node.ps1 does not parse: $($parseErrors[0])" }
-foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
-    . ([scriptblock]::Create($fn.Extent.Text))
-}
+. (Join-Path (Split-Path -Parent $Launcher) 'launcher_test_guard.ps1')
+$safe = Get-SafeLauncher $Launcher $PSCommandPath
+$ast = $safe.Ast
+. ([scriptblock]::Create($safe.Code))
 $Config = Join-Path $Root 'chain-888.conf'
 $TokenFile = Join-Path $Root 'operator.token'
 $OracleKeyFile = Join-Path $Root 'oracle.key'
@@ -151,7 +126,7 @@ function Get-NodeProcess { if ($script:NodeUp) { @(1) } else { @() } }
 function Get-AttesterProcess { if ($script:AttUp) { @(1) } else { @() } }
 function Start-Attester { $script:AttUp = $true; $script:Starts++ }
 function Stop-Attester([bool]$Report = $true) { $script:AttUp = $false; $script:Stops++ }
-function Invoke-RestMethod([string]$Uri, $TimeoutSec, $Headers) {
+function Test-InvokeRestMethod([string]$Uri, $TimeoutSec, $Headers) {
     $script:Uris += $Uri
     if ($Uri -like '*/transactions/oracle/config') {
         $script:Tokens += $Headers['Authorization']
