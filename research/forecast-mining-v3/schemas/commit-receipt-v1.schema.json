@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wrfcoin.com/schemas/wrfcoin-commit-receipt-v1.schema.json",
+  "title": "WRFCoin Forecast Commit Receipt (wrfcoin-commit-v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "job_id",
+    "miner_id",
+    "commit_hash",
+    "artifact_sha256",
+    "committed_at_utc",
+    "entry_count"
+  ],
+  "properties": {
+    "schema": { "const": "wrfcoin-commit-v1" },
+    "job_id": { "type": "string", "minLength": 4, "maxLength": 128 },
+    "miner_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "commit_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "artifact_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "committed_at_utc": { "type": "string" },
+    "entry_count": { "type": "integer", "minimum": 1 },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alg", "role", "signer_pubkey_hex", "sig_hex"],
+      "properties": {
+        "alg": { "enum": ["ed25519", "hmac-sha256-offline-sim"] },
+        "role": { "const": "forecaster" },
+        "signer_pubkey_hex": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "sig_hex": { "type": "string", "pattern": "^[0-9a-f]{64,128}$" }
+      }
+    }
+  }
+}
