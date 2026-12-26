@@ -179,7 +179,9 @@ param(
     [ValidateSet('Start', 'Stop', 'Status', 'Setup', 'ServerKey', 'NewOracleKey', 'StartAttester', 'StopAttester', 'ReceiptTimer', 'Receipt', 'StopReceiptTimer', 'AddressTimer', 'PublishAddress', 'StopAddressTimer', 'AttesterTimer', 'AttesterAutoStart', 'AttesterAutoStartOff', 'StopAttesterTimer')]
     [string]$Action = 'Start',
     [switch]$NoBrowser,
-    [switch]$Quiet
+    [switch]$Quiet,
+    # Stop only: act on the install in this folder. Setup runs its own copy of this script that way.
+    [string]$InstallDir
 )
 
 # Started from PowerShell 7 (or anything it launched, such as an installer),
@@ -197,7 +199,7 @@ if ($PSVersionTable.PSEdition -ne 'Core') {
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3.0
 
-$AppDir    = Split-Path -Parent $MyInvocation.MyCommand.Path
+$AppDir    = if ($InstallDir) { $InstallDir } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $Exe       = Join-Path $AppDir 'launch_api.exe'
 $Config    = Join-Path $AppDir 'chain-888.conf'
 $Root      = Join-Path $env:LOCALAPPDATA 'WRFCoin'
@@ -1296,7 +1298,9 @@ function Unregister-AttesterTimer {
 }
 
 try {
-    if (-not (Test-Path -LiteralPath $Config)) { Fail "missing $Config - reinstall the package" }
+    if ($InstallDir -and $Action -ne 'Stop') { Fail '-InstallDir is for -Action Stop only' }
+    # Stopping reads no configuration, and must work on a damaged install so that it can be reinstalled.
+    if (($Action -notin 'Stop', 'StopAttester') -and -not (Test-Path -LiteralPath $Config)) { Fail "missing $Config - reinstall the package" }
     switch ($Action) {
         'Setup' { Initialize-UserState }
         'ServerKey' { Initialize-UserState; New-ServerKey }
