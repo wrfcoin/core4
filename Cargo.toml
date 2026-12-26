@@ -32,6 +32,7 @@ exclude = [
     "shared-protocol/fuzz",
     "vendor/cryptoki",
     "vendor/libp2p-gossipsub",
+    "wvm",
 ]
 
 [workspace.package]
