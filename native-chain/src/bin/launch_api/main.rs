@@ -17889,6 +17889,50 @@ mod tests {
         }
     }
 
+    /// One key in two spellings would count as two attesters towards the quorum.
+    /// Correctly signed, such a list is still refused here; a clean one is taken.
+    #[actix_web::test]
+    async fn oracle_registrations_refuse_one_key_in_two_spellings() {
+        let _guard = crate::helpers::test_env::lock();
+        let (gov_sk, gov_pk) = keypair(2570);
+        unsafe {
+            std::env::set_var(
+                wrfcoin_native_chain::crypto::domain_signing::ORACLE_GOVERNANCE_PUBKEYS_ENV,
+                &gov_pk,
+            );
+        }
+        let (id, other) = (keypair(2571).1, keypair(2572).1);
+        let state = test_state(None);
+        let app = test::init_service(test_app(state.clone())).await;
+        for (set, expected) in [
+            (vec![id.clone(), id.to_ascii_uppercase()], StatusCode::UNPROCESSABLE_ENTITY),
+            (vec![id.clone(), "  ".to_string(), other.clone()], StatusCode::UNPROCESSABLE_ENTITY),
+            (vec![id.clone(), other.clone()], StatusCode::CREATED),
+        ] {
+            let now = chrono::Utc::now().timestamp();
+            let tx = wrfcoin_native_chain::blockchain::transaction::Transaction::new_oracle_registration(
+                set.clone(), 2, &id, &id, 1, now, &gov_sk,
+            );
+            let resp = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri("/transactions/oracle/registrations")
+                    .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}"))) // secret-leak-ok: a test-only constant token, never a real credential
+                    .set_json(registration_batch_body(&signing_chain_id(), &signing_network_id(), &[tx]))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), expected, "{set:?}");
+            let pending = state.mempool.read().await.get_transactions().len();
+            assert_eq!(pending, usize::from(expected == StatusCode::CREATED));
+        }
+        unsafe {
+            std::env::remove_var(
+                wrfcoin_native_chain::crypto::domain_signing::ORACLE_GOVERNANCE_PUBKEYS_ENV,
+            );
+        }
+    }
+
     /// Registrations signed by a key outside the allowlist must not enter the
     /// mempool, even when every other field is well formed.
     #[actix_web::test]

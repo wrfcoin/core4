@@ -7,7 +7,7 @@ use crate::helpers::{
     validate_nonce, validate_participant_id, validate_timestamp,
 };
 use crate::state::{AppState, MAX_ORACLE_SET_SIZE};
-use wrfcoin_native_chain::blockchain::state::StateTransition;
+use wrfcoin_native_chain::blockchain::state::{State, StateTransition};
 use wrfcoin_native_chain::blockchain::transaction::{
     OracleAttestationPayload, Transaction, TransactionType,
 };
@@ -750,6 +750,14 @@ pub async fn submit_oracle_registrations(
                      allowlisted governance key",
                     payload.identity
                 ),
+            );
+        }
+        if let Err(why) = State::check_new_oracle_set(&payload.oracle_set) {
+            return envelope_error(
+                &req,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "UNPROCESSABLE_ENTITY",
+                format!("transactions[{index}]: {why}"),
             );
         }
         // Block assembly drops any transaction outside the submission window
