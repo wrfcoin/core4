@@ -962,7 +962,14 @@ pub async fn enforce_contribution_commit_rate_limit(
         }
     }
 
-    let counter = guard.entry(contributor.to_string()).or_insert_with(|| {
+    // Normalize account spelling (`0x`, case, surrounding whitespace) so
+    // variants of the same contributor share one commit rate-limit bucket.
+    let bucket_key = contributor
+        .trim()
+        .parse::<wrfcoin_native_chain::common::types::Address>()
+        .map(|address| address.to_hex())
+        .unwrap_or_else(|_| contributor.trim().to_ascii_lowercase());
+    let counter = guard.entry(bucket_key).or_insert_with(|| {
         SlidingWindowCounter::new(
             CONTRIBUTION_COMMIT_RATE_LIMIT_WINDOW_SECS * 1_000,
             max_requests,

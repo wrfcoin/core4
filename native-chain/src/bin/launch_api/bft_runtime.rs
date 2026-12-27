@@ -480,7 +480,9 @@ impl BftFinalityRuntime {
         if let Some(gadget) = self.gadget.as_mut() {
             match gadget.submit_vote_verified(vote.clone()) {
                 Ok(event) => {
-                    CORE_METRICS.bft_finality_votes_received_total.inc();
+                    if !matches!(event, FinalityEvent::DuplicateVoteRejected { .. }) {
+                        CORE_METRICS.bft_finality_votes_received_total.inc();
+                    }
                     if matches!(event, FinalityEvent::BlockFinalized { .. }) {
                         CORE_METRICS.bft_finality_certificates_emitted_total.inc();
                         let bps = gadget.participation_bps();
@@ -549,7 +551,9 @@ impl BftFinalityRuntime {
 
         match gadget.submit_vote_verified(vote) {
             Ok(event) => {
-                CORE_METRICS.bft_finality_votes_received_total.inc();
+                if !matches!(event, FinalityEvent::DuplicateVoteRejected { .. }) {
+                    CORE_METRICS.bft_finality_votes_received_total.inc();
+                }
                 let mut certificate = None;
                 if matches!(event, FinalityEvent::BlockFinalized { .. }) {
                     CORE_METRICS.bft_finality_certificates_emitted_total.inc();
@@ -759,6 +763,12 @@ fn certificate_participation_bps(cert: &TaggedFinalityCertificate, committee_siz
     (num / total).min(10_000) as u16
 }
 
+/// Serializes tests that read exact deltas on the process-global
+/// `CORE_METRICS.bft_finality_votes_received_total` counter across `.await`.
+#[cfg(test)]
+pub(crate) static BFT_VOTE_COUNTER_GUARD: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,6 +927,7 @@ mod tests {
     /// was in force at that height.
     #[tokio::test]
     async fn delayed_votes_and_certificates_across_a_set_change_use_their_own_height_committee() {
+        let _vote_guard = super::BFT_VOTE_COUNTER_GUARD.lock().await;
         let a = [test_signer(71), test_signer(72), test_signer(73)];
         let b3 = test_signer(74);
         // Set A from height 1, set B (a0, a1, b3) from height 6; tip 7 is under B.
@@ -1002,6 +1013,7 @@ mod tests {
 
     #[tokio::test]
     async fn three_producer_runtime_votes_finalizes_gossips_cert_and_blocks_restart_equivocation() {
+        let _vote_guard = super::BFT_VOTE_COUNTER_GUARD.lock().await;
         let signers = [test_signer(11), test_signer(22), test_signer(33)];
         let mut base_chain = make_chain_with_blocks(5);
         attach_three_producers(&mut base_chain, &signers);
@@ -1168,6 +1180,7 @@ mod tests {
 
     #[tokio::test]
     async fn unfinalized_same_tip_rebroadcasts_cached_vote_and_recovers_after_restart() {
+        let _vote_guard = super::BFT_VOTE_COUNTER_GUARD.lock().await;
         let signers = [test_signer(41), test_signer(42), test_signer(43)];
         let mut base_chain = make_chain_with_blocks(6);
         attach_three_producers(&mut base_chain, &signers);
@@ -1307,6 +1320,7 @@ mod tests {
 
     #[tokio::test]
     async fn hybrid_signer_prestages_classical_and_casts_mldsa65_bft_votes_in_hybrid_committee() {
+        let _vote_guard = super::BFT_VOTE_COUNTER_GUARD.lock().await;
         use wrfcoin_consensus_engines::TaggedFinalityValidator;
         use wrfcoin_shared_protocol::crypto::chain_binding::{
             FeatureSchedule, install_feature_schedule,
@@ -1512,5 +1526,49 @@ mod tests {
         let _ = std::fs::remove_file(&p1);
         let _ = std::fs::remove_file(&p2);
         let _ = std::fs::remove_file(&p3);
+    }
+
+    #[tokio::test]
+    async fn duplicate_inbound_vote_does_not_inflate_received_metric() {
+        let _vote_guard = super::BFT_VOTE_COUNTER_GUARD.lock().await;
+        let signers = [test_signer(81), test_signer(82), test_signer(83)];
+        let mut base = make_chain_with_blocks(5);
+        attach_three_producers(&mut base, &signers);
+        let tip_hash: [u8; 32] = base.tip.into();
+        let chain = Arc::new(RwLock::new(base));
+
+        let (tx, _rx) = wrfcoin_shared_protocol::consensus::finality::finality_signal_channel();
+        let mut rt = BftFinalityRuntime::new(
+            "888",
+            "testnet",
+            None,
+            None,
+            None,
+            Arc::new(AtomicU64::new(0)),
+        )
+        .with_feature_active_override(true);
+        assert!(rt.sync_committee(&*chain.read().await, None, None));
+        let committee = rt.gadget.as_ref().expect("committee synced");
+        let vote_wire = vote_for(committee, &signers[0], 5, tip_hash).to_wire().unwrap();
+
+        let before = CORE_METRICS.bft_finality_votes_received_total.get();
+
+        let out1 = rt.handle_inbound_vote("peer-1", &vote_wire, &chain, None, Some(&tx)).await;
+        assert_eq!(out1, InboundVoteOutcome::Accepted { certificate: None });
+        let after_first = CORE_METRICS.bft_finality_votes_received_total.get();
+        assert_eq!(
+            after_first,
+            before + 1,
+            "first accepted vote must increment bft_finality_votes_received_total by 1"
+        );
+
+        let out2 = rt.handle_inbound_vote("peer-1", &vote_wire, &chain, None, Some(&tx)).await;
+        assert_eq!(out2, InboundVoteOutcome::Accepted { certificate: None });
+        let after_dup = CORE_METRICS.bft_finality_votes_received_total.get();
+
+        assert_eq!(
+            after_dup, after_first,
+            "duplicate vote must not increment bft_finality_votes_received_total"
+        );
     }
 }

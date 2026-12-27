@@ -260,6 +260,15 @@ fn ipv4_slash24(addr: &Multiaddr) -> Option<[u8; 3]> {
             let o: [u8; 4] = Ipv4Addr::octets(&ip);
             Some([o[0], o[1], o[2]])
         },
+        // Canonicalize IPv4-mapped IPv6 (`::ffff:a.b.c.d`) so dual-stack
+        // addresses cannot bypass the IPv4 `/24` diversity ceiling.
+        Protocol::Ip6(ip) => ip
+            .to_ipv4_mapped()
+            .filter(|v4| !v4.is_loopback())
+            .map(|v4| {
+                let o: [u8; 4] = Ipv4Addr::octets(&v4);
+                [o[0], o[1], o[2]]
+            }),
         _ => None,
     })
 }
@@ -875,5 +884,23 @@ mod tests {
                 + set.count_from_source(DiscoverySource::Kademlia),
             set.len()
         );
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_counts_against_ipv4_subnet_ceiling() {
+        let mut set = OutboundPeerSet::new(OutboundDiversityPolicy {
+            max_per_ipv4_subnet: 1,
+            max_per_discovery_source: 0,
+            ..policy()
+        });
+        set.record(peer(1), &addr("203.0.113.1"), DiscoverySource::Kademlia);
+        let mapped: Multiaddr = "/ip6/::ffff:203.0.113.2/tcp/9000".parse().unwrap();
+        assert_eq!(
+            set.admits(&mapped, DiscoverySource::Kademlia),
+            Err(DiversityRejection::Ipv4Subnet)
+        );
+        // Loopback IPv4-mapped IPv6 stays exempt like 127.0.0.1.
+        let mapped_loopback: Multiaddr = "/ip6/::ffff:127.0.0.1/tcp/9000".parse().unwrap();
+        assert_eq!(set.admits(&mapped_loopback, DiscoverySource::Kademlia), Ok(()));
     }
 }
