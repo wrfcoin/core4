@@ -66,6 +66,10 @@ shopt -s nullglob
 
 EXPECTED=()
 for f in wrfcoin-node-*; do
+    if [ -L "$f" ]; then
+        fail "refusing symlinked release artifact '$f'"
+        continue
+    fi
     [ -f "$f" ] || continue
     case "$f" in
         *.sha256 | *.sha512 | *.sig | *.asc) continue ;;
@@ -82,7 +86,9 @@ if [ ${#EXPECTED[@]} -eq 0 ]; then
 fi
 
 # The signed checksum file is part of the contract, not optional.
-if [ -f CHECKSUMS.txt ]; then
+if [ -L CHECKSUMS.txt ]; then
+    fail "refusing symlinked CHECKSUMS.txt"
+elif [ -f CHECKSUMS.txt ]; then
     EXPECTED+=("CHECKSUMS.txt")
 else
     fail "CHECKSUMS.txt is missing; the release must publish a signed checksum file"
@@ -95,7 +101,9 @@ for f in "${EXPECTED[@]}"; do echo "    $f"; done
 echo ""
 echo "Checking every expected artifact has exactly one signature..."
 for f in "${EXPECTED[@]}"; do
-    if [ ! -f "$f.asc" ]; then
+    if [ -L "$f.asc" ]; then
+        fail "refusing symlinked signature file '$f.asc'"
+    elif [ ! -f "$f.asc" ]; then
         fail "$f is NOT SIGNED (expected $f.asc)"
     elif [ ! -s "$f.asc" ]; then
         fail "$f.asc is empty"
@@ -114,7 +122,7 @@ for f in "${EXPECTED[@]}"; do
         # `gpg --list-packets` parses the OpenPGP structure and emits one
         # `:signature packet:` record per signature, catching both the multi-header and
         # the multi-packet-single-header representations.
-        sig_packets=$(gpg --list-packets "$f.asc" 2>/dev/null | grep -c ':signature packet:' || true)
+        sig_packets=$(gpg --list-packets -- "$f.asc" 2>/dev/null | grep -c ':signature packet:' || true)
         if [ "${sig_packets:-0}" -ne 1 ]; then
             fail "$f.asc contains ${sig_packets:-0} signature packet(s); exactly one is required (duplicate or malformed signature)"
         fi
@@ -125,6 +133,10 @@ done
 # artifact was dropped or the signature belongs to something unpublished.
 echo "Checking for orphaned or unexpected signatures..."
 for sig in *.asc; do
+    if [ -L "$sig" ]; then
+        fail "refusing symlinked signature file '$sig'"
+        continue
+    fi
     base="${sig%.asc}"
     if [ ! -f "$base" ]; then
         fail "orphaned signature $sig has no corresponding artifact '$base'"
@@ -149,7 +161,7 @@ fi
 echo ""
 echo "Verifying signatures with GPG..."
 for f in "${EXPECTED[@]}"; do
-    if gpg --verify "$f.asc" "$f" >/dev/null 2>&1; then
+    if gpg --verify -- "$f.asc" "$f" >/dev/null 2>&1; then
         echo "  OK    $f"
     else
         fail "$f.asc is NOT a valid signature for $f"
