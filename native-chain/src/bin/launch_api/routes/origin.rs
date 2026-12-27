@@ -226,9 +226,26 @@ pub struct OriginMiddleware<S> {
     inner: Arc<Inner>,
 }
 
+/// Extract at most one valid UTF-8 header value for `name`. Duplicate or
+/// non-UTF-8 headers return `Err(())` so admission fails closed instead of
+/// inspecting only the first value or treating malformed bytes as absent.
+fn single_utf8_header<'a>(
+    headers: &'a actix_web::http::header::HeaderMap,
+    name: &actix_web::http::header::HeaderName,
+) -> Result<Option<&'a str>, ()> {
+    let mut values = headers.get_all(name);
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    first.to_str().map(Some).map_err(|_| ())
+}
+
 /// True when `origin` (`scheme://authority`, as a browser sends it) names exactly
 /// the authority in the raw `Host` header, ignoring ASCII case. No `Host` header,
-/// a path, or any other scheme is never a match.
+/// a path, userinfo, query, fragment, backslash, or any other scheme is never a match.
 pub fn origin_names_host(origin: &str, host_header: Option<&str>) -> bool {
     let Some(host) = host_header.map(str::trim).filter(|h| !h.is_empty()) else {
         return false;
@@ -238,7 +255,10 @@ pub fn origin_names_host(origin: &str, host_header: Option<&str>) -> bool {
         .strip_prefix("http://")
         .or_else(|| origin.strip_prefix("https://"));
     match authority {
-        Some(authority) if !authority.is_empty() && !authority.contains('/') => {
+        Some(authority)
+            if !authority.is_empty()
+                && !authority.contains(['/', '?', '#', '@', '\\']) =>
+        {
             authority.eq_ignore_ascii_case(host)
         }
         _ => false,
@@ -279,29 +299,45 @@ where
         Box::pin(async move {
             let verdict = {
                 let headers = req.headers();
+                let sec_fetch_site_name =
+                    actix_web::http::header::HeaderName::from_static("sec-fetch-site");
                 // The raw Host header — never `connection_info().host()`, which
-                // honours X-Forwarded-Host. A client that sent none (no browser
-                // ever does) is judged by the server's own configured host.
-                let host_header = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+                // honours X-Forwarded-Host. Duplicate or non-UTF-8 headers fail
+                // closed instead of falling back to absent or first-value-only.
+                let host_header = match single_utf8_header(headers, &header::HOST) {
+                    Ok(v) => v,
+                    Err(()) => {
+                        let response = refusal(
+                            req.request(),
+                            &OriginError::HostNotAllowed("<malformed>".to_string()),
+                        );
+                        return Ok(req.into_response(response).map_into_right_body());
+                    },
+                };
                 let configured_host = req.app_config().host();
                 let host = host_header.or(Some(configured_host));
-                let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-                // `Sec-Fetch-Site: same-origin` is the browser's own statement (a
-                // forbidden header name: a page can neither set nor strip it) that
-                // the requesting page was served from this very origin — by this
-                // node, once the Host allowlist inside `check_origin` has passed.
-                // A same-origin GET never carries `Origin` (the Fetch standard adds
-                // it only to cross-origin or non-GET requests), so without this the
-                // node's own `/dashboard` (#3599) could never read an `admin`
-                // method. Such a request is judged like a non-browser client:
-                // admitted while `allow_no_origin` holds, the handler's bearer check
-                // still ahead of it. DNS rebinding is unaffected: a rebound page's
-                // `Host` names the attacker's site and fails the host allowlist
-                // first.
-                let same_origin_page = headers
-                    .get("sec-fetch-site")
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("same-origin"));
+                let origin = match single_utf8_header(headers, &header::ORIGIN) {
+                    Ok(v) => v,
+                    Err(()) => {
+                        let response = refusal(
+                            req.request(),
+                            &OriginError::OriginNotAllowed("<malformed>".to_string()),
+                        );
+                        return Ok(req.into_response(response).map_into_right_body());
+                    },
+                };
+                let sec_fetch_site = match single_utf8_header(headers, &sec_fetch_site_name) {
+                    Ok(v) => v,
+                    Err(()) => {
+                        let response = refusal(
+                            req.request(),
+                            &OriginError::OriginNotAllowed("<malformed>".to_string()),
+                        );
+                        return Ok(req.into_response(response).map_into_right_body());
+                    },
+                };
+                let same_origin_page =
+                    sec_fetch_site.is_some_and(|v| v.trim().eq_ignore_ascii_case("same-origin"));
                 // A same-origin POST (the page's Stop button, `POST /node/shutdown`)
                 // does carry `Origin`, naming this very node. When the browser
                 // asserts same-origin AND that `Origin` names the `Host` the
@@ -341,5 +377,76 @@ where
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::{App, HttpResponse, test as actix_test, web};
+
+    fn test_guard() -> OriginGuard {
+        let policy = policy_from_values(None, Some("http://localhost:3000"), false, Some("1"))
+            .expect("valid test policy");
+        OriginGuard::with_policy(policy)
+    }
+
+    #[test]
+    fn origin_names_host_rejects_userinfo_query_fragment_and_backslash() {
+        assert!(origin_names_host("http://localhost:8556", Some("localhost:8556")));
+        assert!(!origin_names_host("HTTPS://LOCALHOST:8556", Some("localhost:8556")));
+        assert!(!origin_names_host("http://user@localhost:8556", Some("user@localhost:8556")));
+        assert!(!origin_names_host("http://localhost:8556?x=1", Some("localhost:8556?x=1")));
+        assert!(!origin_names_host("http://localhost:8556#x", Some("localhost:8556#x")));
+        assert!(!origin_names_host("http://localhost:8556\\x", Some("localhost:8556\\x")));
+    }
+
+    #[actix_web::test]
+    async fn origin_guard_rejects_duplicate_and_non_utf8_headers() {
+        let app = actix_test::init_service(
+            App::new().wrap(test_guard()).route("/ping", web::get().to(|| async { HttpResponse::Ok().finish() })),
+        )
+        .await;
+
+        // Baseline valid request succeeds.
+        let ok = actix_test::TestRequest::get()
+            .uri("/ping")
+            .insert_header((header::HOST, "localhost:8556"))
+            .to_request();
+        assert_eq!(actix_test::call_service(&app, ok).await.status(), StatusCode::OK);
+
+        // Duplicate Host header fails closed.
+        let dup_host = actix_test::TestRequest::get()
+            .uri("/ping")
+            .append_header((header::HOST, "localhost:8556"))
+            .append_header((header::HOST, "evil.example"))
+            .to_request();
+        assert_eq!(actix_test::call_service(&app, dup_host).await.status(), StatusCode::FORBIDDEN);
+
+        // Duplicate Origin header fails closed.
+        let dup_origin = actix_test::TestRequest::get()
+            .uri("/ping")
+            .insert_header((header::HOST, "localhost:8556"))
+            .append_header((header::ORIGIN, "http://localhost:3000"))
+            .append_header((header::ORIGIN, "https://evil.example"))
+            .to_request();
+        assert_eq!(actix_test::call_service(&app, dup_origin).await.status(), StatusCode::FORBIDDEN);
+
+        // Non-UTF-8 Origin header fails closed (never treated as absent).
+        let bad_origin = actix_test::TestRequest::get()
+            .uri("/ping")
+            .insert_header((header::HOST, "localhost:8556"))
+            .insert_header((header::ORIGIN, header::HeaderValue::from_bytes(b"\xff\xfe").unwrap()))
+            .to_request();
+        assert_eq!(actix_test::call_service(&app, bad_origin).await.status(), StatusCode::FORBIDDEN);
+
+        // Duplicate Sec-Fetch-Site header fails closed.
+        let dup_sfs = actix_test::TestRequest::get()
+            .uri("/ping")
+            .insert_header((header::HOST, "localhost:8556"))
+            .append_header(("sec-fetch-site", "same-origin"))
+            .append_header(("sec-fetch-site", "cross-site"))
+            .to_request();
+        assert_eq!(actix_test::call_service(&app, dup_sfs).await.status(), StatusCode::FORBIDDEN);
     }
 }

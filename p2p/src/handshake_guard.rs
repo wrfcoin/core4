@@ -138,11 +138,13 @@ impl std::fmt::Display for DropReason {
     }
 }
 
-/// Source IP of a multiaddr, if it has one.
+/// Source IP of a multiaddr, if it has one (canonicalizing IPv4-mapped IPv6
+/// addresses so `::ffff:a.b.c.d` shares the same cap/loopback semantics as
+/// `a.b.c.d`).
 fn source_ip(addr: &Multiaddr) -> Option<IpAddr> {
     addr.iter().find_map(|proto| match proto {
         Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
-        Protocol::Ip6(ip) => Some(IpAddr::V6(ip)),
+        Protocol::Ip6(ip) => Some(IpAddr::V6(ip).to_canonical()),
         _ => None,
     })
 }
@@ -657,5 +659,27 @@ mod tests {
             DropReason::Timeout.as_str(),
             DropReason::ConcurrentPerIp.as_str()
         );
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_shares_cap_and_loopback_semantics_with_ipv4() {
+        let mut guard = UnprovenPeers::new(HandshakeLimits {
+            max_concurrent_per_ip: 1,
+            ..Default::default()
+        });
+        let start = t0();
+        let v4: Multiaddr = "/ip4/203.0.113.1/tcp/9000".parse().unwrap();
+        let mapped: Multiaddr = "/ip6/::ffff:203.0.113.1/tcp/9000".parse().unwrap();
+        guard.admit(peer(1), &v4, start).unwrap();
+        assert_eq!(
+            guard.admit(peer(2), &mapped, start),
+            Err(DropReason::ConcurrentPerIp),
+            "IPv4-mapped IPv6 must not double the per-IP unproven allowance"
+        );
+
+        let mapped_loopback: Multiaddr = "/ip6/::ffff:127.0.0.1/tcp/9000".parse().unwrap();
+        for i in 10..15 {
+            assert_eq!(guard.admit(peer(i), &mapped_loopback, start), Ok(()));
+        }
     }
 }

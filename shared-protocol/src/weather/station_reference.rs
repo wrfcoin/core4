@@ -118,10 +118,13 @@ pub fn pair_station_reference(
     references: &[StationReferenceObservation],
     max_pair_delta_secs: i64,
 ) -> Option<ReferenceComparison> {
+    if max_pair_delta_secs < 0 {
+        return None;
+    }
     let nearest = references
         .iter()
-        .min_by_key(|obs| (obs.timestamp - reading_timestamp).abs())?;
-    if (nearest.timestamp - reading_timestamp).abs() > max_pair_delta_secs {
+        .min_by_key(|obs| obs.timestamp.abs_diff(reading_timestamp))?;
+    if nearest.timestamp.abs_diff(reading_timestamp) > max_pair_delta_secs as u64 {
         return None;
     }
 
@@ -129,6 +132,11 @@ pub fn pair_station_reference(
     // determinism-ok: attester-side residual arithmetic (observed − reference); runs only in the attester process, never in block production/application/replay, and reaches the chain solely inside the signed attestation whose bytes every node parses identically
     let mut push = |variable: &str, observed: Option<f64>, reference: Option<f64>| {
         if let (Some(observed), Some(reference)) = (observed, reference) {
+            // Treat non-finite reference values as missing data rather than
+            // penalizing an honest station for an upstream fetch bug.
+            if !reference.is_finite() {
+                return;
+            }
             residuals.push(ReferenceResidual {
                 source: NWS_STATION_SOURCE.to_string(),
                 variable: variable.to_string(),
@@ -1349,5 +1357,48 @@ mod tests {
         );
         assert_eq!(decision.outcome, SeaLevelPressureOutcome::NoElevation);
         assert_eq!(decision.pairing, PressurePairing::Raw);
+    }
+
+    #[test]
+    fn extreme_timestamp_diff_does_not_overflow_or_wrap() {
+        let refs = vec![reference(i64::MIN, 20.0), reference(i64::MAX, 20.0)];
+        assert_eq!(pair_station_reference(&reading(20.0), 1, &refs, 1_800), None);
+        assert_eq!(pair_station_reference(&reading(20.0), -1, &refs, 1_800), None);
+        // Negative pairing window always returns None without panicking.
+        assert_eq!(
+            pair_station_reference(&reading(20.0), NOW, &[reference(NOW, 20.0)], -1),
+            None
+        );
+        // Exact inclusive boundary still pairs.
+        assert!(pair_station_reference(&reading(20.0), NOW, &[reference(NOW - 1_800, 20.0)], 1_800).is_some());
+        assert!(pair_station_reference(&reading(20.0), NOW, &[reference(NOW - 1_801, 20.0)], 1_800).is_none());
+    }
+
+    #[test]
+    fn non_finite_reference_value_is_skipped_not_penalized_as_outlier() {
+        let mut corrupt = reference(NOW, 21.0);
+        corrupt.temperature_c = Some(f64::NAN);
+        corrupt.pressure_hpa = Some(f64::INFINITY);
+        let comparison = pair_station_reference(&reading(21.0), NOW, &[corrupt], 1_800).unwrap();
+        let vars: Vec<&str> = comparison.residuals.iter().map(|r| r.variable.as_str()).collect();
+        assert_eq!(vars, ["humidity_pct", "wind_speed_ms"]);
+
+        // All non-finite reference values behave identically to no reference data.
+        let all_bad = StationReferenceObservation {
+            timestamp: NOW,
+            temperature_c: Some(f64::NAN),
+            pressure_hpa: Some(f64::INFINITY),
+            humidity_pct: Some(f64::NEG_INFINITY),
+            wind_speed_ms: None,
+        };
+        assert_eq!(pair_station_reference(&reading(21.0), NOW, &[all_bad], 1_800), None);
+
+        // Non-finite observed value is still emitted so it tiers Outlier.
+        let mut bad_obs = reading(f64::NAN);
+        bad_obs.pressure_hpa = None;
+        bad_obs.humidity_percent = None;
+        bad_obs.wind_speed_ms = None;
+        let cmp = pair_station_reference(&bad_obs, NOW, &[reference(NOW, 21.0)], 1_800).unwrap();
+        assert_eq!(cmp.tier(&ReferenceBands::builtin()), ReadingQualityTier::Outlier);
     }
 }
