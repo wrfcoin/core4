@@ -51,6 +51,9 @@ const WINDOW_MS: i64 = 60_000;
 const MAX_TRACKED_IPS: usize = 50_000;
 /// Seconds to report in the Retry-After header.
 const RETRY_AFTER_SECS: u32 = 60;
+
+/// `/64` buckets one IPv6 `/48` may hold before the rest of it shares one.
+const MAX_IPV6_KEYS_PER_SITE: usize = 256;
 /// Env var for comma-separated list of trusted reverse-proxy IP addresses.
 const TRUSTED_PROXY_ENV_VAR: &str = "WRFCOIN_TRUSTED_PROXY";
 
@@ -104,6 +107,14 @@ pub(crate) fn normalize_rate_limit_key(ip: IpAddr) -> String {
             format!("{}/64", Ipv6Addr::from(octets))
         },
     }
+}
+
+/// The `/48` an IPv6 `/64` bucket key belongs to, as a bucket key of its own.
+/// `None` for every other key.
+fn ipv6_site_key(key: &str) -> Option<String> {
+    let mut octets = key.strip_suffix("/64")?.parse::<Ipv6Addr>().ok()?.octets();
+    octets[6..].fill(0);
+    Some(format!("{}/48", Ipv6Addr::from(octets)))
 }
 
 /// Derive the logical client IP for rate-limiting purposes.
@@ -216,6 +227,8 @@ impl IpBucket {
 /// the write lock.
 struct BucketTable {
     buckets: FxHashMap<String, IpBucket>,
+    /// Tracked `/64` buckets per IPv6 `/48`.
+    ipv6_sites: FxHashMap<String, usize>,
     last_prune_at: Option<i64>,
     next_possible_expiry: Option<i64>,
     #[cfg(test)]
@@ -226,6 +239,7 @@ impl BucketTable {
     fn new() -> Self {
         Self {
             buckets: FxHashMap::default(),
+            ipv6_sites: FxHashMap::default(),
             last_prune_at: None,
             next_possible_expiry: None,
             #[cfg(test)]
@@ -258,8 +272,36 @@ impl BucketTable {
             }
             true
         });
+        self.ipv6_sites.clear();
+        for site in self.buckets.keys().filter_map(|key| ipv6_site_key(key)) { // determinism-ok: counts per site, the order does not matter; request limits only
+            *self.ipv6_sites.entry(site).or_insert(0) += 1;
+        }
         self.last_prune_at = Some(now);
         self.next_possible_expiry = earliest_expiry;
+    }
+
+    /// The bucket a caller is counted in. One IPv6 `/48` holds 65,536 `/64`s, so
+    /// a single caller could fill the whole table and lock every new caller out.
+    /// Past [`MAX_IPV6_KEYS_PER_SITE`] the rest of that `/48` shares one bucket.
+    fn key_for(&mut self, key: String, now: i64) -> String {
+        if self.buckets.contains_key(&key) {
+            return key;
+        }
+        let Some(site) = ipv6_site_key(&key) else { return key };
+        let full = |table: &Self| table.ipv6_sites.get(&site).copied().unwrap_or(0) >= MAX_IPV6_KEYS_PER_SITE;
+        if full(self) && self.should_prune(now) {
+            self.prune_expired(now);
+        }
+        if full(self) { site } else { key }
+    }
+
+    fn insert(&mut self, key: String) -> &mut IpBucket {
+        if !self.buckets.contains_key(&key) {
+            if let Some(site) = ipv6_site_key(&key) {
+                *self.ipv6_sites.entry(site).or_insert(0) += 1;
+            }
+        }
+        self.buckets.entry(key).or_insert_with(IpBucket::new)
     }
 
     #[cfg(test)]
@@ -343,6 +385,7 @@ impl RateLimiterState {
         };
 
         let mut guard = self.buckets.write().await;
+        let key = guard.key_for(key, now);
 
         // Capacity check — only prune when admitting a new key at capacity
         // and the earliest known expiry can actually free a slot, failing
@@ -357,7 +400,7 @@ impl RateLimiterState {
             }
         }
 
-        let bucket = guard.buckets.entry(key).or_insert_with(IpBucket::new);
+        let bucket = guard.insert(key);
         if bucket.check_and_record(is_write, limit, now) {
             Ok(())
         } else {
@@ -763,6 +806,35 @@ mod tests {
             state.check("::ffff:198.51.100.1", true, false).await,
             Err(RETRY_AFTER_SECS)
         );
+    }
+
+    /// One caller with a whole `/48` cannot fill the table: past its share, its
+    /// other `/64`s are counted together, and callers from elsewhere still get in.
+    #[tokio::test]
+    async fn one_ipv6_site_cannot_lock_new_callers_out() {
+        let state = make_state(2, 1);
+        let now = 1_000_000i64;
+        let cap = MAX_IPV6_KEYS_PER_SITE + 10;
+        let from = |i: usize| format!("2001:db8:1:{i:x}::1");
+        for i in 0..MAX_IPV6_KEYS_PER_SITE {
+            assert!(state.check_at(&from(i), false, false, cap, now).await.is_ok());
+        }
+        let mut served = 0;
+        for i in MAX_IPV6_KEYS_PER_SITE..4 * MAX_IPV6_KEYS_PER_SITE {
+            served += usize::from(state.check_at(&from(i), false, false, cap, now).await.is_ok());
+        }
+        assert_eq!(served, 2, "the rest of the /48 shares one allowance");
+        assert_eq!(state.buckets.read().await.len(), MAX_IPV6_KEYS_PER_SITE + 1);
+        for new in ["198.51.100.7", "2001:db8:2::1"] {
+            assert!(state.check_at(new, false, false, cap, now).await.is_ok(), "{new}");
+        }
+        assert!(state.check_at(&from(0), false, false, cap, now).await.is_ok(), "a tracked /64 keeps its own");
+        // The share is free again once the window has passed.
+        let later = now + WINDOW_MS + 1;
+        for _ in 0..2 {
+            assert!(state.check_at(&from(5_000), false, false, cap, later).await.is_ok());
+        }
+        assert!(state.check_at(&from(5_001), false, false, cap, later).await.is_ok());
     }
 
     #[tokio::test]
