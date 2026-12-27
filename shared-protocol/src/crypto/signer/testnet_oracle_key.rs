@@ -313,7 +313,9 @@ mod tests {
     /// that signs and then checks could see two different ids.
     fn ran_in_own_process(test: &str) -> bool {
         const CHILD: &str = "WRFCOIN_SIGNER_ENV_TEST_CHILD";
-        if std::env::var(CHILD).as_deref() == Ok(test) {
+        // Miri cannot start a process. It runs one test at a time, so there the
+        // test simply runs here.
+        if cfg!(miri) || std::env::var(CHILD).as_deref() == Ok(test) {
             return false;
         }
         let module = module_path!().split_once("::").expect("module path has the crate name").1;
