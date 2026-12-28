@@ -160,3 +160,49 @@ impl Journal {
         Ok(self.review.commit(prepared))
     }
 }
+
+#[cfg(all(test, unix))]
+#[test]
+fn journal_lock_child_drop_preserves_parent_lock() {
+    use std::fs::TryLockError;
+    use std::os::fd::AsFd;
+    use std::process::{Command, id};
+
+    const OWNER: &str = "WRF_TEST_FORECAST_LOCK_PARENT_PID";
+    const DONE: &str = "inherited guard dropped";
+    if let Ok(parent) = std::env::var(OWNER) {
+        // Exec preserves the shared open file description via stdin. Rebuild
+        // the inherited guard with its original owner, without reacquiring.
+        let owner = parent.parse::<u32>().unwrap();
+        assert_ne!(owner, id());
+        let file = File::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+        drop(LockedFile { file, owner });
+        println!("{DONE}");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("child-drop");
+    let parent = LockedFile::acquire(File::create_new(&path).unwrap()).unwrap();
+    let contender = File::options().read(true).write(true).open(&path).unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "forecast_settlement::journal::journal_lock_child_drop_preserves_parent_lock",
+            "--nocapture",
+        ])
+        .env(OWNER, parent.owner.to_string())
+        .stdin(parent.file.try_clone().unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success() && String::from_utf8_lossy(&child.stdout).contains(DONE),
+        "{child:?}"
+    );
+    assert!(matches!(
+        contender.try_lock(),
+        Err(TryLockError::WouldBlock)
+    ));
+    drop(parent);
+    contender.try_lock().unwrap();
+}
