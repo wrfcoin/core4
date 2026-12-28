@@ -32,6 +32,12 @@ function With([string]$Line) {
     return $file
 }
 Try-Guard 'as it is' $Launcher @()
+$badDispatch = Join-Path $Work 'dispatch.ps1'
+$source = [System.IO.File]::ReadAllText($Launcher)
+$changed = $source.Replace("'BackgroundCheck' { Invoke-BackgroundCheck }", "'BackgroundCheck' { Get-Service }")
+if ($source -ceq $changed) { throw 'dispatch mutation missed' }
+[System.IO.File]::WriteAllText($badDispatch, $changed)
+Try-Guard 'unchecked dispatch' $badDispatch @()
 Try-Guard 'one real name' $Launcher @('Get-ScheduledTask')
 Try-Guard 'new command' (With 'Get-Service') @()
 Try-Guard 'task program' (With 'schtasks.exe /query') @()
@@ -89,7 +95,7 @@ class Guard(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr or out.stdout)
         self.assertEqual(said.pop("as it is"), "allowed True")
         self.assertIn("GitHub-hosted runner only", said.pop("real elsewhere"))
-        expected = {"one real name": "Get-ScheduledTask", "new command": "Get-Service", "task program": "schtasks.exe",
+        expected = {"unchecked dispatch": "Get-Service", "one real name": "Get-ScheduledTask", "new command": "Get-Service", "task program": "schtasks.exe",
                     "dynamic": "a command known only when it runs: $name", "method": "[System.Diagnostics.Process]::GetProcesses",
                     "member": ".Kill()", "object": "New-Object -ComObject", "registry": "the registry (HKCU:)",
                     "test script": "the test script's own Get-ScheduledTask"}

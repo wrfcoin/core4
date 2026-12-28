@@ -1030,8 +1030,16 @@ const agoText = (unix) => compactDuration(Math.max(0, Date.now() / 1000 - unix))
 // What the node and the Windows launcher did by themselves; empty elsewhere.
 function recoveryNote(progress) {
   const reset = progress?.sync_reset, start = progress?.auto_restart, notes = [];
-  if (reset?.delivery === 'pending') notes.push('Waiting for confirmation of a download restart.');
-  if (reset?.delivery === 'refused') notes.push('The requested download restart was not applied.');
+  if (reset?.manual_restart) {
+    notes.push((reset.delivery === 'pending' ? 'The downloader has not answered.' : 'Download restart requests keep failing.')
+      + ' Stop the node and start it again.');
+  } else if (reset?.delivery === 'unknown') {
+    notes.push('The previous download restart outcome is unknown. Its safety hold lasts up to 24 hours.');
+  } else if (reset?.delivery === 'pending') {
+    notes.push('Waiting for confirmation of a download restart.');
+  } else if (reset?.delivery === 'refused') {
+    notes.push('The requested download restart was not applied.');
+  }
   if (Number.isFinite(reset?.last_reset_unix)) {
     notes.push('The node last restarted its download ' + agoText(reset.last_reset_unix) + ', because it was stuck'
       + (Number.isFinite(reset.last_height) ? ' at block ' + fmtInt(reset.last_height) : '') + '.');
@@ -1107,6 +1115,8 @@ function renderHero() {
     detail = 'This node is connected to ' + fmtInt(peers) + ' other node' + (peers === 1 ? '' : 's')
       + ' and knows of blocks up to ' + fmtInt(target) + ', but it has not added a block in that time.'
       + (sync.progress.import_refused ? ' It is refusing the next block, so a restart will not help. The node\'s log says why.'
+        : reset?.manual_restart ? ' The downloader could not confirm a restart. Stop the node and start it again.'
+        : reset?.delivery === 'unknown' ? ' The previous restart outcome is unknown. Automatic restarts are on hold.'
         : reset?.delivery === 'pending' ? ' Waiting for confirmation of the download restart.'
         : reset?.delivery === 'refused' ? ' The restart was not applied. The node will retry if it stays stuck.'
         : reset && !reset.gave_up ? ' After 30 minutes the node restarts its download by itself.'
