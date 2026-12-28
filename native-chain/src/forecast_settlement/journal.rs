@@ -1,9 +1,10 @@
 //! Optional, standalone review journal. Never open a node database here.
-use super::{Anchor, Event, Policy, Receipt, Review};
+use super::{Anchor, Event, NativeGrades, Policy, Receipt, Review};
 use anyhow::{Context, Result, ensure};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
+use wrfcoin_shared_protocol::blockchain::chain::Blockchain;
 
 const MAGIC: &[u8] = b"FORECAST-REVIEW\x01";
 pub(super) const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
@@ -96,6 +97,18 @@ impl Journal {
 
     pub fn anchor(&self) -> Anchor {
         self.review.anchor()
+    }
+
+    /// Validate two native replay views before appending a projected close.
+    /// Reopening replays the derived accounting event, not the underlying chain.
+    pub fn append_native(
+        &mut self,
+        parent: &Blockchain,
+        observed: &Blockchain,
+        input: NativeGrades,
+    ) -> Result<Receipt> {
+        let event = self.review.native_event(parent, observed, input)?;
+        self.append(event)
     }
 
     /// Reject invalid input before writing. After any uncertain write or sync,

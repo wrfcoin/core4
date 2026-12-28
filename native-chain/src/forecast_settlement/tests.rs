@@ -490,3 +490,6 @@ fn uncapped_preview_budgets_match_both_mainnet_sources_at_every_tier() {
         }
     }
 }
+
+#[path = "native_tests.rs"]
+mod native_tests;
