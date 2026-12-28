@@ -26937,3 +26937,7 @@ mod feature_schedule_extension_state_tests_3277 {
         assert_eq!(back, state.feature_schedule_extensions);
     }
 }
+
+#[cfg(test)]
+#[path = "forecast_expiry_test.rs"]
+mod forecast_expiry_test;
