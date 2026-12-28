@@ -1563,3 +1563,77 @@ fn expiry_mixed_close_preserves_station_accounting() {
     }
     println!("B2_OK");
 }
+
+/// Model-only checkpoint replay. These records are not native WAL transitions.
+#[test]
+fn mixed_expiry_checkpoint_replay() {
+    const CHILD: &str = "WRFCOIN_MIXED_REPLAY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "blockchain::state::forecast_expiry_test::mixed_expiry_checkpoint_replay", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("MIXED_REPLAY_OK"),
+            "{}", String::from_utf8_lossy(&result.stderr));
+        return;
+    }
+    install_mainnet_111_protocol();
+    // Checkpoints are block boundaries. The station credit counter is deliberately
+    // block-local and must be rebuilt by applying the observation on both paths.
+    let prior = ExpiryLedger::new(opening_state(HEIGHT_BASE - 1));
+    let begin = |mut base: ExpiryLedger| {
+        base.open_block(HEIGHT_BASE);
+        base.state = observe(base.state, HEIGHT_BASE, 10_000_000);
+        base
+    };
+    let parent = begin(prior.clone());
+    let (station, loss) = station_grade_scores();
+    let grades = vec![
+        make_grade(Lane::Station, 110, "s-i", "s-r", Some("s-truth"), station, false, 100_000),
+        make_grade(Lane::Airports, 112, "a-i", "a-r", Some("a-truth"), airport_grade_scores().0, false, 100_000),
+        make_grade(Lane::Station, 114, "l-i", "l-r", Some("l-truth"), loss, false, 0),
+    ];
+    let settle = |base: &ExpiryLedger, entries: &[ExpiryGrade]| {
+        settle_expiry_batch(base, T_NOW, HEIGHT_BASE, entries, 6000, ConcentrationMode::AvailableCapacity, true)
+    };
+    let (producer, expected) = settle(&parent, &grades).unwrap();
+    let encoded = bincode::serialize(&grades).unwrap();
+    let mut decoded: Vec<ExpiryGrade> = bincode::deserialize(&encoded).unwrap();
+    let (replay, actual) = settle(&begin(prior.checkpoint_round_trip()), &decoded).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(producer.used_ids, replay.used_ids);
+    assert_eq!(producer.accepted_losses, replay.accepted_losses);
+    assert_eq!(producer.settled_seals, replay.settled_seals);
+    assert_eq!(actual.forecast_minted, 200_000);
+    assert_eq!(actual.observation_minted, 10_000_000);
+    assert_eq!(replay.used_ids.len(), 6);
+    assert!(replay.accepted_losses.contains(&grades[2].intent_id));
+
+    // A dropped loss leaves balances unchanged but must change the batch commitment.
+    let (_, omitted) = settle(&parent, &decoded[..2]).unwrap();
+    assert_eq!(omitted.issued_total, expected.issued_total);
+    assert_eq!(omitted.state_root, expected.state_root);
+    assert_ne!(omitted.closure_root, expected.closure_root);
+    decoded[0].owner_id = 111;
+    let (_, redirected) = settle(&parent, &decoded).unwrap();
+    assert_ne!(expected.closure_root, redirected.closure_root);
+    assert_ne!(expected.state_root, redirected.state_root);
+
+    let mut restarted = replay.checkpoint_round_trip();
+    restarted.open_block(HEIGHT_BASE + 1);
+    for grade in &grades {
+        let mut regraded = grade.clone();
+        regraded.skill = station;
+        regraded.amount = 100_000;
+        assert!(matches!(settle_expiry_batch(&restarted, T_NOW, HEIGHT_BASE + 1,
+            &[regraded], 6000, ConcentrationMode::AvailableCapacity, true),
+            Err(SettlementReject::AlreadyConsumed(_))));
+    }
+    let height = HEIGHT_BASE + 1;
+    assert!(restarted.state.apply_transparent_transfer(
+        make_transfer(110, 150, 202, 1000), 0, 0, height, None, None).is_err());
+    restarted.state.apply_transparent_transfer(
+        make_transfer(110, 150, 110, 1000), 0, 0, height, None, None).unwrap();
+    assert_eq!(restarted.state.get_account(&who(150)).unwrap().spendable_balance.0, 1000);
+    restarted.state.check_supply_conservation().unwrap();
+    println!("MIXED_REPLAY_OK");
+}
