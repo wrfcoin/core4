@@ -103,6 +103,28 @@ mod tests {
         )
     }
 
+    fn station(owner_address: String) -> wrfcoin_shared_protocol::station_registry::WeatherStation {
+        use wrfcoin_shared_protocol::station_registry::{
+            ContributionProvenanceClass, DataQualityTier, StationLocation, WeatherStation,
+        };
+        WeatherStation {
+            station_id: "synthetic-owner".into(),
+            owner_address,
+            location: StationLocation {
+                latitude: 0.0,
+                longitude: 0.0,
+                elevation_meters: None,
+            },
+            hardware_model: "fixture".into(),
+            calibration_date: None,
+            is_active: true,
+            reputation_score: 0,
+            data_quality_tier: DataQualityTier::Unverified,
+            provenance_class: ContributionProvenanceClass::Synthetic,
+            ring_public_key: None,
+        }
+    }
+
     fn bearer() -> (&'static str, String) {
         ("Authorization", format!("Bearer {TEST_CONTRIBUTOR_TOKEN}")) // secret-leak-ok: synthetic test bearer only.
     }
@@ -128,6 +150,13 @@ mod tests {
             return;
         }
         let server = test_state(None);
+        server
+            .blockchain
+            .write()
+            .await
+            .state
+            .register_weather_station(station(owner_address().to_string()))
+            .unwrap();
         let app = test::init_service(test_app(server.clone())).await;
 
         let status = test::call_service(
@@ -207,6 +236,13 @@ mod tests {
         }
         activate();
         let server = test_state(None);
+        server
+            .blockchain
+            .write()
+            .await
+            .state
+            .register_weather_station(station(TO.to_string()))
+            .unwrap();
         let app = test::init_service(test_app(server.clone())).await;
 
         let (forged_payload, _, _) = classical_to_hybrid_upgrade(true);
@@ -238,6 +274,92 @@ mod tests {
         let body: serde_json::Value = test::read_body_json(ok).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         assert_eq!(body["data"]["suite_tag"], 16);
+        let pending = server.mempool.read().await.get_all_transactions();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].tx_type, TransactionType::TaggedKeyUpgrade);
+    }
+
+    #[actix_web::test]
+    async fn registered_owner_refuses_first_upgrade_but_can_rotate_an_existing_key() {
+        const NAME: &str = "tests::tagged_key_route::tests::registered_owner_refuses_first_upgrade_but_can_rotate_an_existing_key";
+        if crate::helpers::test_env::isolated_chain_domain(
+            NAME,
+            "777",
+            "testnet",
+            "0x2727272727272727272727272727272727272727",
+            "none",
+        ) {
+            return;
+        }
+        activate();
+        let server = test_state(None);
+        let account = owner_address();
+        let alias = format!("wrf{}", hex::encode_upper(account.as_bytes()));
+        server
+            .blockchain
+            .write()
+            .await
+            .state
+            .register_weather_station(station(alias))
+            .unwrap();
+        let app = test::init_service(test_app(server.clone())).await;
+        let (first, current_pq, current_pk) = classical_to_hybrid_upgrade(false);
+        let post = |payload: &TaggedKeyUpgradePayload| {
+            test::TestRequest::post()
+                .uri("/accounts/tagged-key/upgrade")
+                .insert_header(bearer())
+                .set_json(payload)
+                .to_request()
+        };
+        let refused = test::call_service(&app, post(&first)).await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = test::read_body_json(refused).await;
+        assert!(body.to_string().contains("TAGGED_KEY_UPGRADE_STATION_OWNER"), "{body}");
+        assert!(server.mempool.read().await.get_all_transactions().is_empty());
+
+        // Model a previously upgraded account in the committed state.
+        let id = ChainIdentity::active();
+        {
+            let mut chain = server.blockchain.write().await;
+            assert!(!chain.state.authorization_declarations.contains_key(&account));
+            apply_upgrade(
+                &mut chain.state.authorization_declarations,
+                &first,
+                1,
+                &id.chain_id,
+                &id.network_id,
+            )
+            .unwrap();
+        }
+        let (next_ed, next_pq, next_pk) = hybrid_pair(0x61);
+        let auth = upgrade_current_auth_message_with_domain(
+            &id.chain_id,
+            &id.network_id,
+            &account,
+            1,
+            current_pk.suite(),
+            &next_pk,
+        );
+        let pop = upgrade_new_pop_message_with_domain(
+            &id.chain_id,
+            &id.network_id,
+            &account,
+            1,
+            &next_pk,
+        );
+        let rotation = TaggedKeyUpgradePayload {
+            account: account.to_string(),
+            nonce: 1,
+            new_public_key: next_pk.to_hex(),
+            current_auth_public_key: current_pk.to_hex(),
+            current_auth_signature: sign_hybrid65(&owner_ed_key(), &current_pq, &auth).to_hex(),
+            new_key_pop_signature: sign_hybrid65(&next_ed, &next_pq, &pop).to_hex(),
+        };
+        let admitted = test::call_service(&app, post(&rotation)).await;
+        let status = admitted.status();
+        let body: serde_json::Value = test::read_body_json(admitted).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["data"]["nonce"], 1);
         let pending = server.mempool.read().await.get_all_transactions();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].tx_type, TransactionType::TaggedKeyUpgrade);
