@@ -4,6 +4,7 @@ import copy
 from pathlib import Path
 import sys
 import unittest
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_staged_schedule as check
@@ -21,6 +22,22 @@ class Schedule(unittest.TestCase):
         fields[fields.index(old)] = new
         with self.assertRaisesRegex(ValueError, why):
             check.check(changed, self.source)
+
+    def test_each_source_digest_rejects_drift(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in check.SOURCES:
+                target = root / "shared-protocol" / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((check.ROOT / "shared-protocol" / name).read_bytes())
+            self.assertEqual(check.source(root), self.source)
+            for name in check.SOURCES:
+                target = root / "shared-protocol" / name
+                original = target.read_bytes()
+                target.write_bytes(original + b"\n")
+                with self.assertRaisesRegex(ValueError, "review source drift"):
+                    check.source(root)
+                target.write_bytes(original)
 
     def test_exact_delta(self):
         self.assertEqual(

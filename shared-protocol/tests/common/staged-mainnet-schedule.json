@@ -1,6 +1,5 @@
 {
   "purpose": "review_only",
-  "source_commit": "adb8896864414c3616d5df89c7c5d732b7c07b45",
   "chain_id": "111",
   "network_id": "mainnet",
   "deferred": [

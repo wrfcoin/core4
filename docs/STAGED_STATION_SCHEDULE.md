@@ -21,6 +21,10 @@ The [device enforcement predicate](../shared-protocol/src/crypto/chain_binding.r
 | 2,002–4,001 | On | On | On | Off |
 | 4,002 onward | On | On | On | On |
 
+## Review scope
+
+This is a one-time comparison against the reviewed [PR #482 head](https://github.com/wrfcoin/core4/commit/adb8896864414c3616d5df89c7c5d732b7c07b45). A squash merge may give the same source a different commit ID. The checker reads local files and compares their exact SHA-256 digests, so it needs no branch name, Git history or network. It intentionally refuses even unrelated edits to a pinned file. Review any new source and its assumptions separately before refreshing those pins. This manual check is outside the regular CI suite.
+
 ## Reproduce from the repository root
 
 ```sh

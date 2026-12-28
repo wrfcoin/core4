@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check a review fixture against pinned source without invoking the node."""
+"""One-time offline review of a fixture against three pinned public source files."""
 
 from hashlib import sha256
 import json
@@ -8,12 +8,13 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = "adb8896864414c3616d5df89c7c5d732b7c07b45"
+# Public PR head and SHA-256 hashes of the reviewed Rust files only.
+BASE = "adb8896864414c3616d5df89c7c5d732b7c07b45"  # pragma: allowlist secret
 FIXTURE = ROOT / "shared-protocol/tests/common/staged-mainnet-schedule.json"
 SOURCES = {
-    "src/crypto/mainnet.rs": "0c7ebf2983a02275d862e2b5d0271317d374ab4e78144cc78805fca3bbd50fd7",
-    "src/crypto/chain_binding.rs": "225b48a468810f961846742339f491374fa36d39fde9325ba69ad8954da4157c",
-    "tests/common/mainnet_fixture.rs": "7f7ea4b6f60720053337f9d467613a0ab82a03662f632ac246033fec5b479a3f",
+    "src/crypto/mainnet.rs": "0c7ebf2983a02275d862e2b5d0271317d374ab4e78144cc78805fca3bbd50fd7",  # pragma: allowlist secret
+    "src/crypto/chain_binding.rs": "225b48a468810f961846742339f491374fa36d39fde9325ba69ad8954da4157c",  # pragma: allowlist secret
+    "tests/common/mainnet_fixture.rs": "7f7ea4b6f60720053337f9d467613a0ab82a03662f632ac246033fec5b479a3f",  # pragma: allowlist secret
 }
 DEFERRED = ["paymaster", "transfer_fee_burn"]
 KEY = "station_submitter_key"
@@ -66,11 +67,10 @@ def source(root=ROOT):
 def check(packet, ordered):
     require(
         type(packet) is dict
-        and set(packet)
-        == {"purpose", "source_commit", "chain_id", "network_id", "deferred", "entries"},
+        and set(packet) == {"purpose", "chain_id", "network_id", "deferred", "entries"},
         "fixture fields",
     )
-    require(packet["purpose"] == "review_only" and packet["source_commit"] == BASE, "review scope")
+    require(packet["purpose"] == "review_only", "review scope")
     require((packet["chain_id"], packet["network_id"]) == ("111", "mainnet"), "network identity")
     require(packet["deferred"] == DEFERRED, "fee pair must stay deferred")
     entries = packet["entries"]
