@@ -11224,6 +11224,64 @@ mod tests {
         true
     }
 
+    /// Exercise just the three station gates in the synthetic producer fixture.
+    /// The full block-one profile is checked separately by mainnet_genesis.
+    #[tokio::test]
+    async fn station_lead_boundary_replays_late_pay_3565() {
+        use wrfcoin_shared_protocol::consensus::proof_of_publishing::late_data_multiplier_bps;
+        use wrfcoin_shared_protocol::crypto::chain_binding::{
+            device_submission_limit_active, feature_active, install_feature_schedule, ConsensusFeature,
+            FeatureSchedule,
+        };
+        use wrfcoin_shared_protocol::station_registry::ContributionProvenanceClass;
+
+        if reexec_child_3565(
+            "p2p_events::tests::station_lead_boundary_replays_late_pay_3565",
+            "WRFCOIN_STATION_LEAD_PARITY_CHILD",
+        ) {
+            return;
+        }
+        install_feature_schedule(
+            FeatureSchedule::from_entries(vec![
+                (ConsensusFeature::StationSubmitterKey.name().into(), 2),
+                (ConsensusFeature::DeviceSubmissionLimit.name().into(), 2),
+                (ConsensusFeature::LateDataPay.name().into(), 2),
+            ])
+            .unwrap(),
+        );
+        for height in [1, 2, 2_001, 2_002] {
+            let base = height - 1;
+            assert_eq!(device_submission_limit_active(height), height == 2_002);
+            assert_eq!(feature_active(ConsensusFeature::LateDataPay, height), height >= 2);
+            let mine = |age| {
+                mine_attested_reward_block_with_options(
+                    1.0,
+                    ContributionProvenanceClass::Real,
+                    Arc::new(|_| {}),
+                    base,
+                    None,
+                    1,
+                    age,
+                    true,
+                    &[],
+                    &[],
+                )
+            };
+            let fresh = mine(5).await;
+            let late = mine(1_805).await;
+            assert_eq!(fresh.block_1.height, height);
+            assert_eq!(late.block_1.height, height);
+            let (full, fresh_age) = reward_and_age_3565(&fresh.block_1);
+            let (actual, late_age) = reward_and_age_3565(&late.block_1);
+            assert!(full > 0 && fresh_age <= 600);
+            let bps = late_data_multiplier_bps(late_age);
+            assert!(bps > 5_000 && bps < 10_000);
+            let expected = if height == 1 { full } else { full * bps / 10_000 };
+            assert_eq!(actual, expected, "late observation at height {height}");
+            assert_producer_applier_wal_root_parity_at_base_3565(&late, "station-lead", base).await;
+        }
+    }
+
     /// #3565 gate ON (scheduled from height 1, isolated child: the schedule is
     /// process-global). Two quorum-attested reveals from ONE station are staged
     /// in the mempool; the real producer keeps exactly one and both commits.

@@ -83,6 +83,25 @@ pub fn validate_identity(chain: &str, network: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Compare a proposed cut with both station lead rules used by extension
+/// admission. Genesis validity and historical replay still use the recorded
+/// schedule. Report each conflict independently, even if both apply.
+pub fn station_lead_conflicts(schedule: &FeatureSchedule) -> Vec<ConsensusFeature> {
+    use ConsensusFeature::{DeviceSubmissionLimit, LateDataPay, StationSubmitterKey};
+
+    let keys = schedule.activation_height(StationSubmitterKey.name());
+    let limit = schedule.activation_height(DeviceSubmissionLimit.name());
+    let pay = schedule.activation_height(LateDataPay.name());
+    let mut conflicts = Vec::new();
+    if limit.is_some_and(|height| !device_submission_limit_schedule_allowed(height, keys)) {
+        conflicts.push(DeviceSubmissionLimit);
+    }
+    if pay.is_some_and(|height| !late_data_pay_schedule_allowed(height, limit)) {
+        conflicts.push(LateDataPay);
+    }
+    conflicts
+}
+
 pub fn validate_schedule(raw: &str) -> Result<(), String> {
     let mut parsed = parse_genesis_activation_schedule(raw).map_err(|e| e.to_string())?;
     // The optional sponsor pair is one decision. Comparing sorted lists

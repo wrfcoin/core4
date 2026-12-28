@@ -67,6 +67,269 @@ fn mainnet_genesis_requires_explicit_v2_and_full_schedule_before_cut() {
     assert!(resolve_uncut_chain_protocol_with_schedule(Some(SigningProtocolVersion::V2), &id, Some("0:v2")).is_err());
 }
 
+#[test]
+fn mainnet_inventory_accounts_for_every_registered_feature() {
+    use wrfcoin_shared_protocol::crypto::mainnet;
+    let block = genesis();
+    let raw = &block.metadata[GENESIS_ACTIVATION_SCHEDULE_KEY];
+    let schedule = FeatureSchedule::from_genesis(&block).unwrap();
+    mainnet::validate_schedule(raw).unwrap();
+    assert_eq!(schedule.entries().len(), 28); // 27 named features plus the derived signing version.
+    assert_eq!(schedule.activation_height("signing_v2"), Some(0));
+    assert_eq!(ConsensusFeature::ALL.len(), 56);
+    let mut omitted = Vec::new();
+    for &feature in ConsensusFeature::ALL {
+        let name = feature.name();
+        assert_eq!(ConsensusFeature::parse(name), Some(feature));
+        if feature == ConsensusFeature::SigningV2 {
+            continue;
+        }
+        match schedule.activation_height(name) {
+            Some(height) => assert_eq!(height, 2, "{name}"),
+            None => {
+                // No individual addition is allowed, including either half of the fee pair.
+                assert!(
+                    mainnet::validate_schedule(&format!("{raw},2:{name}")).is_err(),
+                    "{name}"
+                );
+                if !matches!(
+                    feature,
+                    ConsensusFeature::Paymaster | ConsensusFeature::TransferFeeBurn
+                ) {
+                    omitted.push(name);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        omitted,
+        vec![
+            "domain_separated_preimages",
+            "social_recovery",
+            "session_keys",
+            "reference_sea_level_pressure",
+            "faucet_sink_binding",
+            "forecast_skill_baseline",
+            "stake_submission_nonce",
+            "slash_evidence_reports",
+            "streak_replay_node_service",
+            "station_coordinates_fixed_point",
+            "forecast_late_score",
+            "bond_admission_key_retire_0",
+            "bond_admission_key_retire_1",
+            "station_registrar_key_retire_0",
+            "station_registrar_key_retire_1",
+            "forecast_late_score_v2",
+            "station_registrar_web_v1",
+            "passkey_station_owner",
+            "weather_contract_v1",
+            "nft_mutation_v1",
+            "state_root_check_v1",
+            "producer_set_change_v1",
+            "producer_turn_order_v1",
+            "producer_equivocation_v1",
+            "attester_equivocation_v1",
+            "short_schedule_runup_v1",
+        ]
+    );
+    mainnet::validate_schedule(&format!("{raw},2:paymaster,2:transfer_fee_burn")).unwrap();
+}
+
+#[test]
+fn mainnet_genesis_and_extension_station_leads_are_distinct() {
+    use wrfcoin_shared_protocol::crypto::mainnet;
+    use ConsensusFeature::{DeviceSubmissionLimit, LateDataPay, StationSubmitterKey};
+
+    let block = genesis();
+    let raw = &block.metadata[GENESIS_ACTIVATION_SCHEDULE_KEY];
+    mainnet::validate_schedule(raw).unwrap();
+    let schedule = FeatureSchedule::from_genesis(&block).unwrap();
+    let proposed = FeatureScheduleExtension {
+        chain_id: "111".into(),
+        network_id: "mainnet".into(),
+        genesis_hash: block.calculate_hash().to_hex(),
+        sequence: 0,
+        entries: [DeviceSubmissionLimit, LateDataPay, StationSubmitterKey]
+            .into_iter()
+            .map(|f| ScheduleEntry::new(f.name(), schedule.activation_height(f.name()).unwrap()))
+            .collect(),
+        version_steps: vec![],
+        min_protocol_version: 1,
+        release_commit: "ab".repeat(20),
+    };
+    // The combined admission policy stops on the first prerequisite.
+    // Exercise the other predicate independently so it cannot be masked.
+    assert!(matches!(
+        check_admission_policy(&proposed, None),
+        Err(ScheduleExtensionError::DeviceSubmissionLimitTooEarly { .. })
+    ));
+    assert!(matches!(
+        check_device_submission_limit_dependency(&proposed, None, None),
+        Err(ScheduleExtensionError::DeviceSubmissionLimitTooEarly {
+            activation_height: 2,
+            submitter_key_activation: Some(2),
+        })
+    ));
+    assert!(matches!(
+        check_late_data_pay_dependency(&proposed, None, None),
+        Err(ScheduleExtensionError::LateDataPayTooEarly {
+            activation_height: 2,
+            device_limit_activation: Some(2),
+        })
+    ));
+    assert_eq!(
+        mainnet::station_lead_conflicts(&schedule),
+        vec![DeviceSubmissionLimit, LateDataPay]
+    );
+
+    // Synthetic controls for each independent admission predicate.
+    for (limit, pay, expected) in [
+        (2, 2_002, vec![DeviceSubmissionLimit]),
+        (2_002, 4_001, vec![LateDataPay]),
+        (2_002, 4_002, vec![]),
+    ] {
+        let example = FeatureSchedule::from_entries(vec![
+            (StationSubmitterKey.name().into(), 2),
+            (DeviceSubmissionLimit.name().into(), limit),
+            (LateDataPay.name().into(), pay),
+        ])
+        .unwrap();
+        assert_eq!(mainnet::station_lead_conflicts(&example), expected);
+    }
+}
+
+#[test]
+fn mainnet_station_commit_admission_and_transition_replay() {
+    use wrfcoin_shared_protocol::{
+        blockchain::transaction::{CommitPayload, CommitSignerClass, Transaction},
+        consensus::proof_of_publishing::SP_DEVICE_COMMIT_NOT_OWNER,
+        station_registry::{ContributionProvenanceClass, DataQualityTier, StationLocation, WeatherStation},
+    };
+    use ConsensusFeature::{DeviceSubmissionLimit, LateDataPay, StationSubmitterKey};
+
+    // The active schedule is installed once per process. Exercise the real
+    // state transition in a child with the complete block-one schedule.
+    const NAME: &str = "mainnet_station_commit_admission_and_transition_replay";
+    const CHILD: &str = "WRFCOIN_STATION_LEAD_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(CHILD, "1")
+            .env("WRFCOIN_CHAIN_ID", "111")
+            .env("WRFCOIN_NETWORK_ID", "mainnet")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let block = genesis();
+    let resolved = resolve_uncut_chain_protocol_with_schedule(
+        Some(SigningProtocolVersion::V2),
+        &ChainIdentity::new("111", "mainnet"),
+        Some(&block.metadata[GENESIS_ACTIVATION_SCHEDULE_KEY]),
+    )
+    .unwrap();
+    let replay = FeatureSchedule::from_genesis(&block).unwrap();
+    assert_eq!(resolved.features, replay);
+    install_uncut_chain_protocol(resolved);
+
+    for height in 1..=2_002 {
+        for feature in [StationSubmitterKey, DeviceSubmissionLimit, LateDataPay] {
+            assert_eq!(
+                feature_active(feature, height),
+                height >= 2,
+                "{feature} at {height}"
+            );
+            assert_eq!(replay.active(feature, height), feature_active(feature, height));
+        }
+        assert_eq!(device_submission_limit_active(height), height >= 2_002);
+        assert_eq!(
+            device_submission_limit_active_with(|f, h| replay.active(f, h), height),
+            device_submission_limit_active(height),
+        );
+    }
+
+    const STATION: &str = "schedule-fixture";
+    let owner = PrivateKey::from_bytes(&[31; 32]).unwrap();
+    let other = PrivateKey::from_bytes(&[32; 32]).unwrap();
+    let mut initial = State::new();
+    initial
+        .register_weather_station(WeatherStation {
+            station_id: STATION.into(),
+            owner_address: PublicKey::from_private_key(&owner).to_address(),
+            location: StationLocation {
+                latitude: 10.0,
+                longitude: 20.0,
+                elevation_meters: None,
+            },
+            hardware_model: "synthetic".into(),
+            calibration_date: None,
+            is_active: true,
+            reputation_score: 50,
+            data_quality_tier: DataQualityTier::Gold,
+            provenance_class: ContributionProvenanceClass::Real,
+            ring_public_key: None,
+        })
+        .unwrap();
+    initial.recalculate_state_root();
+    for height in [1, 2, 2_001, 2_002] {
+        for (key, is_owner) in [(&owner, true), (&other, false)] {
+            let timestamp = 1_762_646_400;
+            let data = serde_json::json!({"temperature_c": 12.5});
+            let id = Transaction::compute_commit_id(&data, "fixture", STATION, timestamp, "weather");
+            let mut payload = CommitPayload {
+                commit_id: id.clone(),
+                station_id: STATION.into(),
+                timestamp,
+                contribution_type: "weather".into(),
+                auth_pubkey: None,
+                auth_signature: None,
+            };
+            payload.sign_authorization(key);
+            assert!(payload.verify_authorization());
+            let step = StateTransition::RegisterCommit {
+                payload,
+                block_height: height,
+            };
+            // The native WAL stores each transition as JSON inside the record envelope.
+            let restored: StateTransition =
+                serde_json::from_slice(&serde_json::to_vec(&step).unwrap()).unwrap();
+            let mut direct = initial.clone();
+            let mut follower = initial.clone();
+            let direct_result = direct.apply_transitions_batch_at_height(height, [step]);
+            let replay_result = follower.apply_transitions_batch_at_height(height, [restored]);
+            let allowed = is_owner || height < 2_002;
+            for result in [direct_result, replay_result] {
+                if allowed {
+                    result.unwrap();
+                } else {
+                    assert!(result
+                        .unwrap_err()
+                        .to_string()
+                        .contains(SP_DEVICE_COMMIT_NOT_OWNER));
+                }
+            }
+            for state in [&direct, &follower] {
+                assert_eq!(state.pending_commits.contains_key(&id), allowed);
+                let class = state
+                    .station_submitters
+                    .commit_signers
+                    .get(&id)
+                    .map(|entry| entry.class);
+                assert_eq!(
+                    class,
+                    (is_owner && height == 2_002).then_some(CommitSignerClass::Owner)
+                );
+            }
+            assert_eq!(direct.state_root, follower.state_root);
+        }
+    }
+}
+
 #[tokio::test]
 async fn producer_share_empty_block_and_full_partial_accounting() {
     use std::sync::Arc;
