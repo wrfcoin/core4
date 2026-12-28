@@ -14,14 +14,19 @@ use anyhow::{Context, Result, anyhow, bail};
 use cryptoki::context::{CInitializeArgs, Pkcs11};
 use cryptoki::mechanism::Mechanism;
 use cryptoki::object::{Attribute, AttributeType, ObjectClass, ObjectHandle};
-use cryptoki::session::{Session, UserType};
-use cryptoki::slot::Slot;
+use cryptoki::session::{Session, SessionState, UserType};
+use cryptoki::slot::{Slot, TokenInfo};
 use cryptoki::types::AuthPin;
 use std::collections::HashMap;
 use std::path::Path;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use zeroize::Zeroizing;
+
+mod recovery;
+use recovery::{SessionGuard, SessionIssue, check_binding};
 
 /// Config parsed from the `WRFCOIN_HSM_*` env vars.
 #[derive(Debug, Clone)]
@@ -510,7 +515,7 @@ fn split_sign_entry_points(
 ) -> Result<(SplitSignInit, SplitSign, Option<cryptoki_sys::Pkcs11>)> {
     let module_path = context_login.module_path.as_str();
     // SAFETY: `ContextLogin` is private and `Pkcs11Signer::new` clones this path from the same
-    // SAFETY: config used to create and retain `_ctx`; the returned `raw` keeps that module
+    // SAFETY: config used to create and retain `ctx`; the returned `raw` keeps that module
     // SAFETY: loaded while its symbols are called. Deployment must keep the path on that
     // SAFETY: ABI-compatible PKCS#11 module; replacing it could misinterpret retained handles.
     let raw = unsafe {
@@ -548,11 +553,56 @@ type SplitSign = unsafe extern "C" fn(
     *mut cryptoki_sys::CK_ULONG,
 ) -> cryptoki_sys::CK_RV;
 
+// Object handles belong to one session. Discard both together before any
+// attempt to open a replacement, even if the module recycles handle values.
+struct BoundSession {
+    session: Session,
+    private_key_handle: ObjectHandle,
+}
+
+impl BoundSession {
+    fn issue(&self, payload: &[u8], login: Option<&ContextLogin>) -> Result<Signature> {
+        let bytes = if let Some(login) = login {
+            sign_with_context_login(&self.session, self.private_key_handle, payload, login)?
+        } else {
+            self.session
+                .sign(&Mechanism::Eddsa, self.private_key_handle, payload)
+                .context("PKCS#11 C_Sign (Eddsa) failed")?
+        };
+        Signature::from_bytes(normalize_eddsa_signature(&bytes))
+            .context("PKCS#11 signer returned malformed signature bytes")
+    }
+}
+
+// The slot is only a reader location. A label alone cannot identify the
+// original device after removal. Keep these values out of Debug and errors.
+#[derive(PartialEq, Eq)]
+struct DeviceIdentity {
+    label: String,
+    manufacturer: String,
+    model: String,
+    serial: String,
+}
+
+impl From<&TokenInfo> for DeviceIdentity {
+    fn from(info: &TokenInfo) -> Self {
+        Self {
+            label: info.label().trim().to_owned(),
+            manufacturer: info.manufacturer_id().trim().to_owned(),
+            model: info.model().trim().to_owned(),
+            serial: info.serial_number().trim().to_owned(),
+        }
+    }
+}
+
 /// PKCS#11-backed signer. The `Session` is kept alive inside a `Mutex` so
 /// concurrent sign calls serialise on a single logged-in session.
 pub struct Pkcs11Signer {
-    session: Mutex<Session>,
-    private_key_handle: ObjectHandle,
+    session: Mutex<SessionGuard<BoundSession>>,
+    stopped: AtomicBool,
+    slot: Slot,
+    device: DeviceIdentity,
+    labels: super::ResolvedKeypairLabels,
     context_login: Option<ContextLogin>,
     public_key: PublicKey,
     provenance: SignerProvenance,
@@ -560,7 +610,7 @@ pub struct Pkcs11Signer {
     // would invalidate `session`. Shared process-wide via `shared_context`
     // (#2724) so a second signer on the same module reuses this context
     // instead of calling `C_Initialize` again.
-    _ctx: Arc<Pkcs11>,
+    ctx: Arc<Pkcs11>,
 }
 
 impl fmt::Debug for Pkcs11Signer {
@@ -597,7 +647,7 @@ impl Pkcs11Signer {
         // second signer here previously re-ran `C_Initialize` and failed.
         let (ctx, entry_points) = shared_context_with_entry_points(&config.module_path)?;
 
-        let slot = find_slot_by_token_label(&ctx, &config.token_label)?;
+        let (slot, device) = find_slot_by_token_label(&ctx, &config.token_label)?;
         let session = ctx
             .open_ro_session(slot)
             .with_context(|| format!("failed to open read-only session on slot {slot:?}"))?;
@@ -697,58 +747,142 @@ impl Pkcs11Signer {
             );
         }
 
-        let signer = Self {
-            session: Mutex::new(session),
-            private_key_handle,
-            context_login: requires_context_login.then(|| ContextLogin {
-                module_path: config.module_path.clone(),
-                entry_points,
-                credential: match context_credential {
-                    ContextCredential::Environment(pin_env) => ContextPin::Environment(pin_env),
-                    ContextCredential::RetainInMemory => ContextPin::InMemory(pin),
-                },
-            }),
-            public_key,
-            provenance,
-            _ctx: ctx,
-        };
+        let bound = BoundSession { session, private_key_handle };
+        let context_login = requires_context_login.then(|| ContextLogin {
+            module_path: config.module_path.clone(),
+            entry_points,
+            credential: match context_credential {
+                ContextCredential::Environment(pin_env) => ContextPin::Environment(pin_env),
+                ContextCredential::RetainInMemory => ContextPin::InMemory(pin),
+            },
+        });
 
         // #2405 fail-closed startup self-check. Sign a fixed payload with the
         // resolved PRIVATE key and verify it under the resolved PUBLIC key. This
         // is the only check that can prove the two halves belong together —
         // comparing labels cannot, because the labels are what was misconfigured.
-        let probe = signer
-            .sign(crate::crypto::signer::KEYPAIR_SELFCHECK_PAYLOAD)
+        let probe = bound
+            .issue(super::KEYPAIR_SELFCHECK_PAYLOAD, context_login.as_ref())
             .context(
                 "PKCS#11 startup self-check could not sign with the resolved private key \
                  (#2405). Refusing to start rather than assume the key is usable.", // secret-leak-ok: fixed context string; the underlying error carries PKCS#11 status, not key bytes
             )?;
-        crate::crypto::signer::assert_keypair_consistency(&probe, &signer.public_key, &labels)?;
+        super::assert_keypair_consistency(&probe, &public_key, &labels)?;
+        let checked = SessionGuard::checked(bound, |bound| {
+            Self::inspect(&ctx, slot, &device, &bound.session)
+        })?;
         log::info!(
             "[signer] keypair self-check PASSED — the resolved private and public keys \
              are the same pair (#2405)" // secret-leak-ok: fixed success text with no formatted signer or credential data
         );
 
-        Ok(signer)
+        Ok(Self {
+            session: Mutex::new(checked),
+            stopped: AtomicBool::new(false),
+            slot,
+            device,
+            labels,
+            context_login,
+            public_key,
+            provenance,
+            ctx,
+        })
     }
+
+    /// Permanently stop this instance. No queued caller can resume it. A
+    /// module call already in flight cannot safely be cancelled or retried.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.session.try_lock() {
+            *guard = SessionGuard::Halted;
+        }
+    }
+
+    fn inspect(ctx: &Pkcs11, slot: Slot, device: &DeviceIdentity, session: &Session) -> Result<()> {
+        let info = session.get_session_info()?;
+        validate_session(info.slot_id() == slot, info.session_state(), info.device_error())?;
+        if DeviceIdentity::from(&ctx.get_token_info(slot)?) != *device {
+            return Err(SessionIssue::DeviceChanged.into());
+        }
+        Ok(())
+    }
+
+    fn reopen(&self) -> Result<BoundSession> {
+        // Never reuse a PIN to reconstruct lost authentication. Some modules
+        // keep the user authenticated via another session in this application.
+        // A per-operation login would require another PIN for the pair probe.
+        if self.context_login.is_some() {
+            return Err(SessionIssue::LoginRequired.into());
+        }
+        if self.device.serial.is_empty() {
+            return Err(SessionIssue::NoSerial.into());
+        }
+        let current = DeviceIdentity::from(&self.ctx.get_token_info(self.slot)?);
+        if current != self.device {
+            return Err(SessionIssue::DeviceChanged.into());
+        }
+        let session = self.ctx.open_ro_session(self.slot)?;
+        Self::inspect(&self.ctx, self.slot, &self.device, &session)?;
+        let public = find_key_object(&session, ObjectClass::PUBLIC_KEY, &self.labels.public_label)
+            .context(SessionIssue::PublicLookup)?;
+        let resolved = read_ed25519_public_key(&session, public).context(SessionIssue::PublicRead)?;
+        let private = find_key_object(&session, ObjectClass::PRIVATE_KEY, &self.labels.private_label)
+            .context(SessionIssue::HandleLookup)?;
+        let requires_login = private_key_requires_context_login(&session, private)
+            .context(SessionIssue::PolicyRead)?;
+        check_binding(
+            (&self.device, &self.public_key),
+            (&current, &resolved),
+            requires_login,
+        )?;
+        Ok(BoundSession { session, private_key_handle: private })
+    }
+}
+
+fn validate_session(same_slot: bool, state: SessionState, device_error: u64) -> Result<()> {
+    if !same_slot {
+        return Err(SessionIssue::SlotChanged.into());
+    }
+    if state != SessionState::RoUser {
+        return Err(SessionIssue::LoginLost.into());
+    }
+    if device_error != 0 {
+        return Err(SessionIssue::DeviceFault.into());
+    }
+    Ok(())
 }
 
 impl BlockSigner for Pkcs11Signer {
     fn sign(&self, payload: &[u8]) -> Result<Signature> {
-        let session = self
-            .session
-            .lock()
+        let mut guard = self.session.lock()
             .map_err(|_| anyhow!("PKCS#11 session mutex poisoned"))?;
-        let sig_bytes = if let Some(context_login) = &self.context_login {
-            sign_with_context_login(&session, self.private_key_handle, payload, context_login)?
-        } else {
-            session
-                .sign(&Mechanism::Eddsa, self.private_key_handle, payload)
-                .context("PKCS#11 C_Sign (Eddsa) failed")?
-        };
-        let normalized = normalize_eddsa_signature(&sig_bytes);
-        Signature::from_bytes(normalized)
-            .context("PKCS#11 signer returned malformed signature bytes")
+        // determinism-ok: monotonic time gates local device availability only, never consensus data.
+        let now = Instant::now();
+        guard.run(
+            now,
+            &self.stopped,
+            |bound| Self::inspect(&self.ctx, self.slot, &self.device, &bound.session),
+            || self.reopen(),
+            |bound, reopened| {
+                if reopened {
+                    // Public object equality alone cannot prove the private
+                    // handle still belongs to it. Test only the fixed challenge
+                    // before allowing any request bytes to reach that handle.
+                    let proof = bound.issue(super::KEYPAIR_SELFCHECK_PAYLOAD, None)?;
+                    if !self.public_key.verify(super::KEYPAIR_SELFCHECK_PAYLOAD, &proof) {
+                        return Err(SessionIssue::KeyChanged.into());
+                    }
+                    if self.stopped.load(Ordering::Acquire) {
+                        bail!("PKCS#11 signer stopped");
+                    }
+                }
+                let signed = bound.issue(payload, self.context_login.as_ref())?;
+                if !self.public_key.verify(payload, &signed) {
+                    bail!("PKCS#11 signature verification failed; signer halted");
+                }
+                Ok(signed)
+            },
+        )
     }
 
     fn public_key(&self) -> PublicKey {
@@ -762,7 +896,7 @@ impl BlockSigner for Pkcs11Signer {
 
 struct ContextLogin {
     module_path: String,
-    /// The entry points of the load `_ctx` was built from (Windows split signing).
+    /// The entry points of the load `ctx` was built from (Windows split signing).
     #[cfg_attr(not(windows), allow(dead_code))]
     entry_points: ModuleEntryPoints,
     credential: ContextPin,
@@ -827,7 +961,7 @@ fn sign_with_context_login(
         ulParameterLen: 0,
     };
 
-    // SAFETY: `Pkcs11Signer` retains `_ctx`, and its `Mutex` guard keeps this session live and
+    // SAFETY: `Pkcs11Signer` retains `ctx`, and its `Mutex` guard keeps this session live and
     // SAFETY: exclusive; `key_handle` was resolved in that same session. `mechanism` is a fully
     // SAFETY: initialized stack `CKM_EDDSA` value with a null parameter and zero parameter length.
     // SAFETY: Alien/stale handles or a mismatched module/layout would expose invalid state to FFI.
@@ -894,7 +1028,7 @@ fn ensure_ck_ok(rv: cryptoki_sys::CK_RV, op: &str) -> Result<()> {
     }
 }
 
-fn find_slot_by_token_label(ctx: &Pkcs11, label: &str) -> Result<Slot> {
+fn find_slot_by_token_label(ctx: &Pkcs11, label: &str) -> Result<(Slot, DeviceIdentity)> {
     let slots = ctx
         .get_slots_with_token()
         .context("C_GetSlotList returned no token slots")?;
@@ -903,7 +1037,7 @@ fn find_slot_by_token_label(ctx: &Pkcs11, label: &str) -> Result<Slot> {
             .get_token_info(slot)
             .with_context(|| format!("C_GetTokenInfo failed for slot {slot:?}"))?;
         if info.label().trim() == label {
-            return Ok(slot);
+            return Ok((slot, DeviceIdentity::from(&info)));
         }
     }
     Err(anyhow!("no PKCS#11 token found with label {label:?}"))
@@ -1059,6 +1193,8 @@ fn normalize_eddsa_signature(bytes: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod session_recovery;
 
     /// Serializes the tests that mutate the process-global `HSM_*` environment
     /// variables. Without this, `config_from_env_requires_all_vars` (which
