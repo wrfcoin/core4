@@ -12,7 +12,9 @@ on:
 
 env:
   RUST_VERSION: '1.98.0'
-  RELEASE_NODE_FEATURES: 'full-mining,p2p'
+  # Signed nodes support producer, snapshot and sync roles, like the operator image.
+  # The separate Windows client workflow intentionally omits peer notice fetching.
+  RELEASE_NODE_FEATURES: 'full-mining,p2p,hsm,upgrade-notice-fetch'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -81,6 +83,46 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
 
+      # upgrade-notice-fetch uses reqwest's native TLS backend. Keep the
+      # Jammy ports index, packages and target headers out of the host setup.
+      - name: Stage ARM64 OpenSSL
+        if: matrix.cross
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/arm64-openssl"
+          mkdir "$root"
+          cd "$root"
+          mkdir -p lists/partial cache/archives/partial
+          : > status
+          for suite in jammy jammy-updates jammy-security; do
+            echo "deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://ports.ubuntu.com/ubuntu-ports $suite main"
+          done > ports.list
+          apt=(apt-get -o APT::Architecture=arm64
+            -o Dir::Etc::sourcelist="$root/ports.list" -o Dir::Etc::sourceparts=-
+            -o Dir::State::lists="$root/lists" -o Dir::State::status="$root/status"
+            -o Dir::Cache="$root/cache" -o APT::Update::Error-Mode=any)
+          "${apt[@]}" update
+          "${apt[@]}" download libssl-dev:arm64 libssl3:arm64
+          for package in libssl-dev libssl3; do
+            matches=("${package}"_*_arm64.deb)
+            test "${#matches[@]}" = 1
+            deb="${matches[0]}"
+            test "$(dpkg-deb -f "$deb" Architecture)" = arm64
+            test "$(dpkg-deb -f "$deb" Package)" = "$package"
+            dpkg-deb -x "$deb" "$root"
+          done
+          # The cross compiler has no implicit include path into this private
+          # multiarch tree. Combine common and architecture-specific headers.
+          cp -a usr/include/aarch64-linux-gnu/openssl/. usr/include/openssl/
+          lib="$root/usr/lib/aarch64-linux-gnu"
+          test -s usr/include/openssl/opensslconf.h
+          test -s "$lib/libssl.so"
+          test -s "$lib/libcrypto.so"
+          # Link only. Never execute a target binary on the x86_64 runner.
+          printf '%s\n' '#include <openssl/ssl.h>' 'int main(void) { return OPENSSL_init_ssl(0, 0); }' |
+            aarch64-linux-gnu-gcc -x c - -I"$root/usr/include" -L"$lib" -Wl,-rpath-link,"$lib" -lssl -lcrypto -o tls-probe
+
       - name: Cache Rust dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -107,6 +149,10 @@ jobs:
             # Cross-compilation
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
             env_prefix="$env_prefix CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"
+            export AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_INCLUDE_DIR="$RUNNER_TEMP/arm64-openssl/usr/include"
+            export AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR="$RUNNER_TEMP/arm64-openssl/usr/lib/aarch64-linux-gnu"
+            env_prefix="$env_prefix AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_INCLUDE_DIR=$(printf '%q' "$AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_INCLUDE_DIR")"
+            env_prefix="$env_prefix AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR=$(printf '%q' "$AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR")"
           fi
           "${build_cmd[@]}"
           mkdir -p buildinfo
@@ -160,6 +206,11 @@ jobs:
             --command-file buildinfo/build-command.txt \
             --rustc-vv-file buildinfo/rustc-vV.txt \
             --expect-release "${RUST_VERSION}"
+          "$PY" scripts/check_release_features.py \
+            --target "${{ matrix.target }}" \
+            --manifest "artifacts/${{ matrix.asset_name }}.build-manifest.env" \
+            --command-file buildinfo/build-command.txt \
+            --build-info "artifacts/${{ matrix.asset_name }}.buildinfo.json"
 
       - name: Generate checksums
         shell: bash
@@ -255,6 +306,11 @@ jobs:
             --command-file buildinfo/build-command.txt \
             --rustc-vv-file buildinfo/rustc-vV.txt \
             --expect-release "${RUST_VERSION}"
+          "$PY" scripts/check_release_features.py \
+            --target "${{ matrix.target }}" \
+            --manifest "artifacts/${{ matrix.asset_name }}.build-manifest.env" \
+            --command-file buildinfo/build-command.txt \
+            --build-info "artifacts/${{ matrix.asset_name }}.buildinfo.json"
 
       - name: Generate checksums
         shell: bash
