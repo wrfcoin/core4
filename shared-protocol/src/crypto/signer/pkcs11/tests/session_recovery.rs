@@ -329,7 +329,7 @@ fn startup_driver_failure_does_not_enter_recovery_or_disclose_context() {
 // The subscriber is thread-local, but tracing caches callsite interest across
 // the process. Isolate each capture from concurrent signer tests and other
 // subscriber registrations. A successful empty test selection must never pass.
-fn isolated_capture(case: &str, check: fn()) {
+fn isolated_capture(case: &str, check: impl FnOnce()) {
     const CHILD: &str = "WRFCOIN_SIGNER_CAPTURE_CHILD";
     let name = format!("crypto::signer::pkcs11::tests::session_recovery::{case}");
     let marker = format!("SIGNER_CAPTURE_PASSED {case}");
@@ -388,16 +388,15 @@ impl tracing::Subscriber for SessionEvents {
 fn recovery_events_report_waiting_and_exhaustion_once() {
     isolated_capture(
         "recovery_events_report_waiting_and_exhaustion_once",
-        check_recovery_events,
+        || check_recovery_events(Instant::now()),
     );
 }
 
-fn check_recovery_events() {
+fn check_recovery_events(now: Instant) {
     let events = SessionEvents::default();
     tracing::subscriber::with_default(events.clone(), || {
         let mut state = SessionGuard::Ready(());
         let stop = AtomicBool::new(false);
-        let now = Instant::now();
         for millis in [0, 1, 250, 251, 1250, 5250, 6000, 12000] {
             let result = state.run(
                 now + Duration::from_millis(millis),
@@ -423,11 +422,11 @@ fn check_recovery_events() {
 fn terminal_events_exclude_error_context_and_do_not_repeat() {
     isolated_capture(
         "terminal_events_exclude_error_context_and_do_not_repeat",
-        check_terminal_events,
+        || check_terminal_events(Instant::now()),
     );
 }
 
-fn check_terminal_events() {
+fn check_terminal_events(now: Instant) {
     let events = SessionEvents::default();
     tracing::subscriber::with_default(events.clone(), || {
         for step in 0..3 {
@@ -435,7 +434,7 @@ fn check_terminal_events() {
             let stop = AtomicBool::new(false);
             for _ in 0..3 {
                 let result = state.run(
-                    Instant::now(),
+                    now,
                     &stop,
                     |_| {
                         if step == 0 {
