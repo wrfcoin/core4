@@ -16,25 +16,41 @@ use std::time::{Duration, Instant};
 
 use libp2p::{Multiaddr, PeerId};
 
-/// Windows may pause the monotonic clock during suspend. If the event loop
-/// was absent for two minutes or more and the node has no connections, make
-/// one bootstrap retry eligible at the next normal admission check.
-/// Keep failure history, dial limits and any in-progress attempt intact.
-pub(crate) fn resume_disconnected(
-    bootstrap_peers: &mut [BootstrapPeerRedial],
-    offline: bool,
-    elapsed: Duration,
-    now: Instant,
-) {
-    if !offline || elapsed < Duration::from_secs(120) {
-        return;
-    }
-    if let Some(bootstrap) = bootstrap_peers
-        .iter_mut()
-        .filter(|bootstrap| bootstrap.pending_dial.is_none())
-        .min_by_key(|bootstrap| bootstrap.next_attempt)
-    {
-        bootstrap.next_attempt = bootstrap.next_attempt.min(now);
+/// A stale connection can close just after the first post-suspend tick.
+/// Remember one wake for up to six normal redial ticks. Never bypass dial
+/// admission, reset peer health or interrupt a pending dial.
+#[derive(Default)]
+pub(crate) struct WakeRetry {
+    since: Option<Instant>,
+}
+
+impl WakeRetry {
+    pub(crate) fn tick(
+        &mut self,
+        peers: &mut [BootstrapPeerRedial],
+        offline: bool,
+        elapsed: Duration,
+        now: Instant,
+    ) {
+        if elapsed >= Duration::from_secs(120) {
+            self.since = Some(now);
+        }
+        let Some(start) = self.since else { return };
+        if now.saturating_duration_since(start) > Duration::from_secs(30) {
+            self.since = None;
+            return;
+        }
+        if !offline {
+            return;
+        }
+        self.since = None;
+        if let Some(peer) = peers
+            .iter_mut()
+            .filter(|peer| peer.pending_dial.is_none())
+            .min_by_key(|peer| peer.next_attempt)
+        {
+            peer.next_attempt = peer.next_attempt.min(now);
+        }
     }
 }
 
@@ -209,10 +225,30 @@ mod tests {
         let mut seeds = [BootstrapPeerRedial::new(
             "/ip4/127.0.0.1/tcp/9000".parse().unwrap(), None, now, delay,
         )];
-        resume_disconnected(&mut seeds, true, Duration::from_millis(119_999), now);
+        WakeRetry::default().tick(&mut seeds, true, Duration::from_millis(119_999), now);
         assert_eq!(seeds[0].next_attempt, now + delay);
-        resume_disconnected(&mut seeds, true, Duration::from_secs(120), now);
+        WakeRetry::default().tick(&mut seeds, true, Duration::from_secs(120), now);
         assert_eq!(seeds[0].next_attempt, now, "retry is eligible at the wake boundary");
+    }
+
+    #[test]
+    fn wake_retries_once_when_a_stale_connection_closes_after_resume() {
+        let mut wake = WakeRetry::default();
+        let start = Instant::now();
+        let now = start + Duration::from_secs(5);
+        let delay = Duration::from_secs(300);
+        let mut seeds = [BootstrapPeerRedial::new(
+            "/ip4/127.0.0.1/tcp/9000".parse().unwrap(), None, start, delay,
+        )];
+        wake.tick(&mut seeds, false, Duration::from_secs(120), start);
+        assert_eq!(seeds[0].next_attempt, start + delay);
+        seeds[0].schedule_after_disconnect(start + Duration::from_secs(1), delay);
+        wake.tick(&mut seeds, true, Duration::from_secs(5), now);
+        assert_eq!(seeds[0].next_attempt, now);
+        seeds[0].schedule_after_failure(now, delay, delay);
+        let later = seeds[0].next_attempt;
+        wake.tick(&mut seeds, true, Duration::from_secs(5), now + Duration::from_secs(5));
+        assert_eq!(seeds[0].next_attempt, later, "one acceleration per wake");
     }
 
     #[test]
@@ -229,10 +265,11 @@ mod tests {
         });
         bootstrap_peers[0].pending_dial = Some(libp2p::swarm::ConnectionId::new_unchecked(1));
         bootstrap_peers[1].consecutive_failures = 4;
-        resume_disconnected(&mut bootstrap_peers, false, Duration::from_secs(3600), now);
-        resume_disconnected(&mut bootstrap_peers, true, Duration::from_secs(5), now);
+        let mut wake = WakeRetry::default();
+        wake.tick(&mut bootstrap_peers, false, Duration::from_secs(3600), now);
+        wake.tick(&mut bootstrap_peers, true, Duration::from_secs(5), now + Duration::from_secs(31));
         assert!(bootstrap_peers.iter().all(|bootstrap| bootstrap.next_attempt > now));
-        resume_disconnected(&mut bootstrap_peers, true, Duration::from_secs(3600), now);
+        WakeRetry::default().tick(&mut bootstrap_peers, true, Duration::from_secs(3600), now);
         assert_eq!(bootstrap_peers[1].next_attempt, now);
         assert_eq!(bootstrap_peers[1].consecutive_failures, 4);
         assert!(bootstrap_peers[0].next_attempt > now && bootstrap_peers[2].next_attempt > now);

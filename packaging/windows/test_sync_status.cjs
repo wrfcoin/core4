@@ -212,3 +212,31 @@ test('a reservation surviving restart has no live reply', () => {
     assert.doesNotMatch(get(id).textContent, /waiting for confirmation|last restarted/i);
   }
 });
+
+test('silent network publisher never looks healthy or promises a download restart', () => {
+  const { run, render, get } = dashboard();
+  for (const [peers, target] of [[2, 108], [0, 108], [1, 100]]) {
+    render(100, peers, target, 'idle', 'synced');
+    run('last.sync.progress={publisher_stalled:true,no_progress_secs:2100}; renderHero(); renderChain()');
+    assert.equal(get('chain-pill').textContent, 'stuck');
+    assert.match(get('sync-text').textContent, /Network task stopped responding/);
+    assert.match(get('sync-detail').textContent, /Stop the node and start it again/);
+    assert.doesNotMatch(get('sync-detail').textContent, /connected to|by itself|Up to date/);
+    assert.equal(get('fact-peers').textContent, '—');
+    assert.equal(get('st-peers-hint').textContent, 'no recent update');
+  }
+  render(100, 2, 108, 'validation_halted');
+  run('last.sync.progress={publisher_stalled:true}; renderHero(); renderChain()');
+  assert.equal(get('chain-pill').textContent, 'halted');
+  assert.doesNotMatch(get('sync-detail').textContent, /start it again/);
+});
+
+test('a level peer and remembered target keep the observed stall visible', () => {
+  const { run, render, get } = dashboard();
+  render(100, 1, 108, 'idle');
+  run('last.sync.progress={no_progress_secs:2400,peer_ahead:false,publisher_stalled:false,sync_reset:{gave_up:false}}; renderHero()');
+  assert.match(get('sync-text').textContent, /Stuck at block 100 for 40 minutes/);
+  assert.match(get('sync-detail').textContent, /No connected peer has recently reported/);
+  assert.doesNotMatch(get('sync-detail').textContent, /by itself/);
+  assert.match(render(108, 1, 108, 'complete', 'synced'), /Up to date/);
+});

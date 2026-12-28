@@ -996,7 +996,22 @@ Write-JsonFile $BackgroundFile @{ recovery = $true; attester = $false }
 [System.IO.File]::WriteAllText((Join-Path $DataDir 'peer_identity.key'), 'synthetic-peer-id')
 $script:HealthCalls = 0
 function Test-Url([string]$Url) { $script:HealthCalls++; return ($script:HealthCalls -gt 1) }
+# Keep only the synthetic file comparison result in the test output.
+[System.IO.File]::WriteAllText($AttesterUserConfig, 'fixture-config')
+[System.IO.File]::WriteAllText($OracleKeyFile, 'fixture-attester')
+[System.IO.File]::WriteAllText($OracleTokenFile, 'fixture-role')
+$durable = @((Join-Path $DataDir 'wrfcoin.redb'), (Join-Path $DataDir 'peer_identity.key'),
+             $AttesterUserConfig, $OracleKeyFile, $OracleTokenFile, $TokenFile)
+$before = @($durable | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash })
 Run-Dispatch 'crashed_healthy_state' 'BackgroundCheck'
+Run-Dispatch 'explicit_stop' 'Stop'
+# Even an old crash marker after the backoff must not undo Stop.
+$script:Now += 7201
+[System.IO.File]::WriteAllText($NodeExitFile, "-1073740791`r`n")
+Run-Dispatch 'stopped_after_crash' 'BackgroundCheck'
+$after = @($durable | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash })
+$results['stopped_after_crash']['unchanged'] = (($before -join ',') -ceq ($after -join ','))
+$results['stopped_after_crash']['wanted'] = Test-NodeWanted
 
 [System.IO.File]::WriteAllText($OutFile, (ConvertTo-Json -InputObject $results -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
 """
@@ -1136,6 +1151,15 @@ class BackgroundDispatch(unittest.TestCase):
         self.assertEqual((s["launched"], s["restarts"]), (0, 0), s)
         self.assertFalse(s["locked"], s)
         self.assertTrue(any("node database is missing" in line for line in self.log_lines("crashed_empty_data_dir")), s)
+
+    def test_stop_survives_a_late_crash_marker_and_retains_attester_state(self) -> None:
+        self.assertEqual(self.r["explicit_stop"]["error"], "")
+        state = self.r["stopped_after_crash"]
+        self.assertEqual(state["error"], "")
+        self.assertFalse(state["wanted"])
+        self.assertTrue(state["unchanged"])
+        self.assertEqual(state["acl_calls"], [])
+        self.assertEqual((state["launched"], state["restarts"]), (0, 1))
 
     def test_crashed_healthy_durable_state_allows_recovery(self) -> None:
         s = self.r["crashed_healthy_state"]
