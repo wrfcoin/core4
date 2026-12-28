@@ -325,3 +325,136 @@ fn startup_driver_failure_does_not_enter_recovery_or_disclose_context() {
     assert!(!detail.contains("synthetic identifier"));
     assert!(!detail.contains("delayed recovery"));
 }
+
+// The subscriber is thread-local, but tracing caches callsite interest across
+// the process. Isolate each capture from concurrent signer tests and other
+// subscriber registrations. A successful empty test selection must never pass.
+fn isolated_capture(case: &str, check: impl FnOnce()) {
+    const CHILD: &str = "WRFCOIN_SIGNER_CAPTURE_CHILD";
+    let name = format!("crypto::signer::pkcs11::tests::session_recovery::{case}");
+    let marker = format!("SIGNER_CAPTURE_PASSED {case}");
+    // determinism-ok: child-process test isolation only, never a signing input.
+    if std::env::var(CHILD).ok().as_deref() == Some(name.as_str()) {
+        check();
+        eprintln!("{marker}");
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name.as_str(), "--nocapture", "--test-threads=1"])
+        .env(CHILD, &name)
+        .output()
+        .expect("start isolated signer event test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success()
+            && stdout.contains("1 passed")
+            && stderr.lines().filter(|line| *line == marker.as_str()).count() == 1,
+        "isolated capture failed for {name}: {stdout}\n{stderr}"
+    );
+}
+
+#[derive(Clone, Default)]
+struct SessionEvents(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for SessionEvents {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "signer_session"
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        assert!(event.is_root());
+        let mut fields = Vec::new();
+        event.record(&mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+            fields.push(format!("{}={value:?}", field.name()));
+        });
+        assert_eq!(fields.len(), 1);
+        let level = event.metadata().level();
+        self.0.lock().unwrap().push(format!("{level} {}", fields[0]));
+    }
+}
+
+#[test]
+fn recovery_events_report_waiting_and_exhaustion_once() {
+    isolated_capture(
+        "recovery_events_report_waiting_and_exhaustion_once",
+        || check_recovery_events(Instant::now()),
+    );
+}
+
+fn check_recovery_events(now: Instant) {
+    let events = SessionEvents::default();
+    tracing::subscriber::with_default(events.clone(), || {
+        let mut state = SessionGuard::Ready(());
+        let stop = AtomicBool::new(false);
+        for millis in [0, 1, 250, 251, 1250, 5250, 6000, 12000] {
+            let result = state.run(
+                now + Duration::from_millis(millis),
+                &stop,
+                |_| Err(fault(RvError::SessionClosed, Function::GetSessionInfo)),
+                || Err(fault(RvError::TokenNotPresent, Function::GetTokenInfo)),
+                |_, _| -> Result<()> { panic!("unexpected dispatch") },
+            );
+            assert!(result.is_err());
+        }
+        assert!(matches!(state, SessionGuard::Halted));
+    });
+    assert_eq!(
+        events.0.lock().unwrap().as_slice(),
+        [
+            "WARN event_code=SIGNER_SESSION_WAITING",
+            "ERROR event_code=SIGNER_SESSION_EXHAUSTED",
+        ]
+    );
+}
+
+#[test]
+fn terminal_events_exclude_error_context_and_do_not_repeat() {
+    isolated_capture(
+        "terminal_events_exclude_error_context_and_do_not_repeat",
+        || check_terminal_events(Instant::now()),
+    );
+}
+
+fn check_terminal_events(now: Instant) {
+    let events = SessionEvents::default();
+    tracing::subscriber::with_default(events.clone(), || {
+        for step in 0..3 {
+            let mut state = SessionGuard::Ready(());
+            let stop = AtomicBool::new(false);
+            for _ in 0..3 {
+                let result = state.run(
+                    now,
+                    &stop,
+                    |_| {
+                        if step == 0 {
+                            anyhow::bail!("synthetic inspection context");
+                        }
+                        Ok(())
+                    },
+                    || panic!("unexpected reopen"),
+                    |_, _| {
+                        if step == 1 {
+                            anyhow::bail!("synthetic dispatch context");
+                        }
+                        stop.store(true, Ordering::Release);
+                        Ok(())
+                    },
+                );
+                assert!(result.is_err());
+                assert!(matches!(state, SessionGuard::Halted));
+            }
+        }
+    });
+    assert_eq!(events.0.lock().unwrap().as_slice(), ["ERROR event_code=SIGNER_SESSION_HALTED"; 3]);
+}

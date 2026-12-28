@@ -19,6 +19,12 @@ pub(super) enum SessionGuard<S> {
     Halted,
 }
 
+// Emit a root event once per fault transition. Never attach caller spans,
+// driver errors, request data or signer identity to the operational signal.
+fn report_halt() {
+    tracing::error!(target: "signer_session", parent: None, event_code = %"SIGNER_SESSION_HALTED");
+}
+
 fn stale(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<Error>(),
@@ -138,10 +144,24 @@ impl<S> SessionGuard<S> {
                 if stale(&error) {
                     if let Some(delay) = BACKOFF.get(next) {
                         *self = Self::Waiting { due: now + *delay, attempt: next };
+                        if !reopened {
+                            tracing::warn!(
+                                target: "signer_session",
+                                parent: None,
+                                event_code = %"SIGNER_SESSION_WAITING"
+                            );
+                        }
                         return Err(safe_cause(error).context(
                             "PKCS#11 session unavailable; delayed recovery pending",
                         ));
                     }
+                    tracing::error!(
+                        target: "signer_session",
+                        parent: None,
+                        event_code = %"SIGNER_SESSION_EXHAUSTED"
+                    );
+                } else {
+                    report_halt();
                 }
                 return Err(safe_cause(error).context(
                     "PKCS#11 session unavailable; operator review required",
@@ -150,8 +170,9 @@ impl<S> SessionGuard<S> {
         };
         // This boundary includes any context-specific login and the first
         // signing call. Never classify an error from this region as stale.
-        let result = issue(&session, reopened)?;
+        let result = issue(&session, reopened).inspect_err(|_| report_halt())?;
         if stop.load(Ordering::Acquire) {
+            report_halt();
             bail!("PKCS#11 signer stopped during operation; outcome uncertain");
         }
         *self = Self::Ready(session);
