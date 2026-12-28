@@ -2649,6 +2649,15 @@ async fn main() -> std::io::Result<()> {
                          (#3092)"
                     );
                 }
+                use wrfcoin_shared_protocol::crypto::mainnet;
+                if mainnet::matches(&identity.chain_id, &identity.network_id) {
+                    for feature in mainnet::station_lead_conflicts(&resolved.features) {
+                        log::warn!(
+                            "Uncut mainnet: {feature} does not meet its schedule-extension lead time. \
+                             Check the station activation schedule before producing block 1."
+                        );
+                    }
+                }
                 install_uncut_chain_protocol(resolved)
             })
         } else {
