@@ -43,7 +43,8 @@ RECOVERY = LAUNCHER[LAUNCHER.index("function Write-RecoveryLog"):LAUNCHER.index(
 class Source(unittest.TestCase):
     def test_actions_are_offered_and_dispatched(self) -> None:
         self.assertIn("'RecoveryTimer', 'BackgroundCheck', 'RecoveryOff', 'StopBackgroundCheck', ", LAUNCHER)
-        self.assertIn("'BackgroundCheck' { Initialize-UserState; Invoke-BackgroundCheck }", LAUNCHER)
+        self.assertIn("'BackgroundCheck' { Invoke-BackgroundCheck }", LAUNCHER)
+        self.assertIn("'AttesterAutoStart' { Invoke-AttesterAutoStart }", LAUNCHER)
         self.assertIn("'StopBackgroundCheck' { Stop-BackgroundCheck }", LAUNCHER)
         self.assertIn("Set-BackgroundChoice 'recovery' $true", LAUNCHER)
         self.assertIn("Set-BackgroundChoice 'recovery' $false", LAUNCHER)
@@ -137,6 +138,9 @@ $ast = $safe.Ast
 $Quiet = $true; $NoBrowser = $true; $Action = 'Recover'
 $DataDir = Join-Path $Root 'data'; $LogDir = Join-Path $Root 'logs'
 foreach ($d in $DataDir, $LogDir) { $null = New-Item -ItemType Directory -Path $d -Force }
+# Synthetic durable node state (metadata checked by automatic recovery).
+[System.IO.File]::WriteAllText((Join-Path $DataDir 'wrfcoin.redb'), 'synthetic-db')
+[System.IO.File]::WriteAllText((Join-Path $DataDir 'peer_identity.key'), 'synthetic-peer-id')
 $LogFile = Join-Path $LogDir 'node.log'
 # The launcher's own limits, file names and Ctrl+C helper, not copies of them.
 foreach ($a in $ast.EndBlock.Statements) {
@@ -230,8 +234,9 @@ function Start-Node([bool]$ByUser = $true) {
     if ($script:UserStops) { Set-NodeWanted 'stopped' }
 }
 function Fresh {
-    # A node the user started, with a clean history and log.
+    # A node the user started with crash recovery enabled, clean history and log.
     foreach ($f in $RecoveryStateFile, $NodeExitFile, $RecoveryLog, $LogFile, $SyncRecoveryFile) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f } }
+    Write-JsonFile $BackgroundFile @{ recovery = $true; attester = $false }
     $script:UserStops = $false
     Start-Node | Out-Null
     $script:Starts = 0
@@ -305,24 +310,155 @@ function Task([string]$Name) {
     $script:Ran = @(); Invoke-BackgroundCheck; $b = Read-Background
     $results["task: $Name"] = [ordered]@{ tasks = (@($script:Tasks.Keys | Sort-Object) -join ','); ran = ($script:Ran -join ','); last = (Get-JsonField (Read-JsonFile $BackgroundCheckFile) 'last_check_unix') }
 }
+if (Test-Path -LiteralPath $BackgroundFile) { Remove-Item -LiteralPath $BackgroundFile }
 Restore-BackgroundTask; Task 'nothing chosen'
 Set-BackgroundChoice 'recovery' $true; Task 'recovery on'
 $results['choices'] = [System.IO.File]::ReadAllText($BackgroundFile)
 Set-BackgroundChoice 'attester' $true; Task 'both on'
 Stop-BackgroundCheck | Out-Null; Task 'removed by setup'
 Restore-BackgroundTask; Task 'back at the next start'
-# 'Off' clicked while a pass is writing: the click must win.
+# 'Off' clicked while a pass is writing: the click must win, recovery must not
+# run, the independent attester choice must stay on and run, and the crash
+# recovery budget must stay unchanged.
+$script:Ran = @()
 $clock = ${function:Get-UnixNow}
 function Get-UnixNow { Set-BackgroundChoice 'recovery' $false; $script:Now }
 Invoke-BackgroundCheck; $b = Read-Background
 ${function:Get-UnixNow} = $clock
-$results['off during a pass'] = @($b.recovery, $b.attester)
+$results['off during a pass'] = [ordered]@{
+    recovery = $b.recovery
+    attester = $b.attester
+    ran = ($script:Ran -join ',')
+    tasks = (@($script:Tasks.Keys | Sort-Object) -join ',')
+}
 Set-BackgroundChoice 'recovery' $false; Task 'recovery off'
 Set-BackgroundChoice 'attester' $false; Task 'both off'
 Restore-BackgroundTask; Task 'both off, next start'
 $script:Tasks[$LegacyAttesterTaskName] = 'old'; Restore-BackgroundTask; Task 'from preview 12'
 Set-BackgroundChoice 'attester' $false; [System.IO.File]::WriteAllText($AttesterOptOutFile, 'off')
 $script:Tasks[$LegacyAttesterTaskName] = 'old'; Restore-BackgroundTask; Task 'from preview 12, opted out'
+
+# Real recovery pass race: 'Off' clicked while writing the heartbeat must not
+# spend crash budget or launch the node, while attester stays enabled and runs.
+. ([scriptblock]::Create($safe.Code))
+function Test-GetTask($TaskPath, $TaskName, $ErrorAction) { if ($script:Tasks.Contains($TaskName)) { return [pscustomobject]@{ Actions = @([pscustomobject]@{ Arguments = $script:Tasks[$TaskName] }) } } }
+function Test-UnregisterTask($TaskPath, $TaskName, [switch]$Confirm) { $script:Tasks.Remove($TaskName) }
+function Register-BackgroundTask { $script:Tasks[$BackgroundTaskName] = "-File `"$PSCommandPath`"" }
+$script:Up = 0; $script:Starts = 0; $script:Ran = @()
+function Get-NodeProcess { @() }
+function Start-Node([bool]$ByUser = $true) {
+    if ($ByUser) { Set-NodeWanted 'running'; Reset-Recovery } elseif (-not (Test-NodeWanted)) { return }
+    $script:Up = 1; $script:Starts++
+}
+function Invoke-AttesterAutoStart { $script:Ran += 'attester' }
+function Reset-RaceFixture {
+    foreach ($f in $RecoveryStateFile, $NodeExitFile, $RecoveryLog, $LogFile, $SyncRecoveryFile, $BackgroundCheckFile) {
+        if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f }
+    }
+    $script:Up = 0; $script:Starts = 0; $script:Ran = @()
+    Set-NodeWanted 'running'
+    [System.IO.File]::WriteAllText($NodeExitFile, "-1073740791`r`n")
+    Set-BackgroundChoice 'recovery' $true
+    Set-BackgroundChoice 'attester' $true
+}
+Reset-RaceFixture
+$script:Injected = $false
+function Get-UnixNow {
+    if (-not $script:Injected) {
+        $script:Injected = $true
+        Set-BackgroundChoice 'recovery' $false
+    }
+    return $script:Now
+}
+Invoke-BackgroundCheck
+$b = Read-Background
+$state = Read-JsonFile $RecoveryStateFile
+$results['off during a pass: real recovery'] = [ordered]@{
+    recovery = $b.recovery
+    attester = $b.attester
+    ran = ($script:Ran -join ',')
+    starts = $script:Starts
+    up = $script:Up
+    restarts = if ($null -ne $state) { @($state.restarts).Count } else { 0 }
+    locked = ($null -ne $script:NodeLock)
+    tasks = (@($script:Tasks.Keys | Sort-Object) -join ',')
+}
+
+# Recovery turned off after Invoke-Recover entered the lock (before final launch).
+Reset-RaceFixture
+$script:Injected = $false
+function Get-UnixNow {
+    if (-not $script:Injected) {
+        $script:Injected = $true
+        Set-BackgroundChoice 'recovery' $false
+    }
+    return $script:Now
+}
+Invoke-Recover
+$b = Read-Background
+$state = Read-JsonFile $RecoveryStateFile
+$results['off during locked recovery'] = [ordered]@{
+    recovery = $b.recovery
+    attester = $b.attester
+    starts = $script:Starts
+    up = $script:Up
+    restarts = if ($null -ne $state) { @($state.restarts).Count } else { 0 }
+    locked = ($null -ne $script:NodeLock)
+}
+
+# Cross-process serialization: Recovery Off must wait for the node lock before
+# saving and returning, preserving the independent attester choice.
+Reset-RaceFixture
+$savedWait = $NodeLockWaitMs
+$NodeLockWaitMs = 5000
+$ready = New-Object System.Threading.ManualResetEvent($false)
+$holder = [powershell]::Create().AddScript({
+    param($n, $ev)
+    $m = New-Object System.Threading.Mutex($false, $n)
+    $got = $false
+    try {
+        $got = $m.WaitOne(5000)
+        if (-not $got) { throw 'mutex holder did not acquire lock' }
+        $null = $ev.Set()
+        Start-Sleep -Milliseconds 1200
+    } finally {
+        if ($got) { $m.ReleaseMutex() }
+        $m.Dispose()
+    }
+}).AddArgument($NodeLockName).AddArgument($ready)
+$holderAsync = $holder.BeginInvoke()
+if (-not $ready.WaitOne(5000)) { throw 'mutex holder did not acquire lock' }
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+Set-BackgroundChoice 'recovery' $false
+$sw.Stop()
+$NodeLockWaitMs = $savedWait
+$null = $holder.EndInvoke($holderAsync)
+$holder.Dispose()
+$ready.Dispose()
+$b = Read-Background
+$results['recovery off waits for lock'] = [ordered]@{
+    waited_ms = $sw.ElapsedMilliseconds
+    recovery = $b.recovery
+    attester = $b.attester
+    locked = ($null -ne $script:NodeLock)
+}
+
+# Direct recovery launch attempt while recovery is off must refuse to start.
+$script:Starts = 0; $script:Up = 0; $script:HealthCalls = 0; $script:Launched = @()
+. ([scriptblock]::Create($safe.Code))
+function Test-GetTask($TaskPath, $TaskName, $ErrorAction) { if ($script:Tasks.Contains($TaskName)) { return [pscustomobject]@{ Actions = @([pscustomobject]@{ Arguments = $script:Tasks[$TaskName] }) } } }
+function Test-UnregisterTask($TaskPath, $TaskName, [switch]$Confirm) { $script:Tasks.Remove($TaskName) }
+function Register-BackgroundTask { $script:Tasks[$BackgroundTaskName] = "-File `"$PSCommandPath`"" }
+function Test-OracleKey { $false }
+function Get-AttesterProcess { @() }
+function Get-NodeProcess { if ($script:Up -gt 0) { @(1) } else { @() } }
+function Test-Url([string]$Url) { $script:HealthCalls++; return ($script:HealthCalls -gt 1) }
+function Test-StartProcess($Info) { $script:Launched += $Info.Arguments }
+Set-NodeWanted 'running'
+Set-BackgroundChoice 'recovery' $false
+Set-BackgroundChoice 'attester' $true
+Start-Node $false | Out-Null
+$results['recovery start while off'] = $script:Launched.Count
 
 [System.IO.File]::WriteAllText($OutFile, (ConvertTo-Json -InputObject $results -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
 """
@@ -496,7 +632,29 @@ class Behaviour(unittest.TestCase):
         self.assertEqual((self.r["settings"]["name"], self.r["settings"]["level"]), ("WRFCoin Background Check", "Limited"))
 
     def test_a_choice_made_during_a_pass_is_kept(self) -> None:
-        self.assertEqual(self.r["off during a pass"], [False, True])
+        step = self.r["off during a pass"]
+        self.assertEqual((step["recovery"], step["attester"]), (False, True))
+        self.assertEqual(step["ran"], "attester", step)
+        self.assertEqual(step["tasks"], "WRFCoin Background Check", step)
+
+        real = self.r["off during a pass: real recovery"]
+        self.assertEqual((real["recovery"], real["attester"]), (False, True), real)
+        self.assertEqual(real["ran"], "attester", real)
+        self.assertEqual((real["starts"], real["up"], real["restarts"]), (0, 0, 0), real)
+        self.assertFalse(real["locked"], real)
+        self.assertEqual(real["tasks"], "WRFCoin Background Check", real)
+
+        locked = self.r["off during locked recovery"]
+        self.assertEqual((locked["recovery"], locked["attester"]), (False, True), locked)
+        self.assertEqual((locked["starts"], locked["up"], locked["restarts"]), (0, 0, 0), locked)
+        self.assertFalse(locked["locked"], locked)
+
+        waited = self.r["recovery off waits for lock"]
+        self.assertGreaterEqual(waited["waited_ms"], 700, waited)
+        self.assertEqual((waited["recovery"], waited["attester"]), (False, True), waited)
+        self.assertFalse(waited["locked"], waited)
+
+        self.assertEqual(self.r["recovery start while off"], 0, "a recovery start ran while recovery was off")
 
     def test_a_pass_never_overlaps_a_start_or_stop(self) -> None:
         self.assert_untouched("another start or stop", "is under way")
@@ -562,6 +720,439 @@ class Behaviour(unittest.TestCase):
         self.assertEqual(self.log("limit: ten days on"), self.log("limit: 4th"))
         for line in re.findall(r"Write-RecoveryLog .*", LAUNCHER):
             self.assertNotRegex(line, r"(?i)token|key")
+
+
+DISPATCH_HARNESS = r"""
+param([string]$Launcher, [string]$Conf, [string]$Root, [string]$OutFile)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 3.0
+. (Join-Path (Split-Path -Parent $Launcher) 'launcher_test_guard.ps1')
+$safe = Get-SafeLauncher $Launcher $PSCommandPath
+$ast = $safe.Ast
+. ([scriptblock]::Create($safe.Code))
+$Quiet = $true; $NoBrowser = $true
+foreach ($a in $ast.EndBlock.Statements) {
+    if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $a.Left.Extent.Text -match '^\$(Recovery(LogMaxBytes|BackoffSeconds|WindowSeconds|LogTailLines|NeverPattern)|NodeLock|script:NodeLock|script:FailThrows|ConsoleCtrl|AttesterSeatDepthBlocks|AttesterAutoLogMaxBytes|ReachableKeys|PortKeys|StopWaitSeconds|Background(TaskPath|TaskName|IntervalMinutes|TaskPriority)|LegacyAttesterTaskName)') {
+        . ([scriptblock]::Create($a.Extent.Text))
+    }
+}
+$BaseRoot = $Root
+$Config = $Conf
+$Exe = Join-Path $BaseRoot 'fake-node.exe'
+$AttesterExe = Join-Path $BaseRoot 'fake-attester.exe'
+$CliExe = Join-Path $BaseRoot 'fake-cli.exe'
+$AttesterConfig = Join-Path $BaseRoot 'attester-888.conf'
+$AppDir = $BaseRoot
+$NodeLockName = "Local\WRFCoinDispatchTest$PID"
+$NodeLockWaitMs = 1000
+trap { [System.IO.File]::WriteAllText("$OutFile.error", "$_ $($_.InvocationInfo.PositionMessage)"); exit 1 }
+
+# Find the real switch ($Action) dispatch statement inside wrfcoin-node.ps1.
+$switchAst = $ast.Find({
+    param($n)
+    $n -is [System.Management.Automation.Language.SwitchStatementAst] -and $n.Condition.Extent.Text -eq '$Action'
+}, $true)
+if ($null -eq $switchAst) { throw 'could not find switch ($Action) in wrfcoin-node.ps1' }
+$dispatch = [scriptblock]::Create($switchAst.Extent.Text)
+
+# Track ACL mutations without modifying real ACLs on synthetic fixtures.
+$script:AclCalls = @()
+function Protect-UserOnly([string]$Path) { $script:AclCalls += $Path }
+$script:Launched = @()
+function Test-StartProcess($Info) { $script:Launched += $Info.Arguments }
+function Test-OpenProcess { param([Parameter(ValueFromRemainingArguments=$true)]$Args) }
+function Test-InvokeWebRequest { throw 'offline test' }
+function Test-InvokeRestMethod { throw 'offline test' }
+function Test-GetTask($TaskPath, $TaskName, $ErrorAction) { $null }
+function Test-RegisterTask { param([Parameter(ValueFromRemainingArguments=$true)]$Args) }
+function Test-UnregisterTask { param([Parameter(ValueFromRemainingArguments=$true)]$Args) }
+function Test-ShowBox { param([Parameter(ValueFromRemainingArguments=$true)]$Args) }
+function Test-RunCli { param([Parameter(ValueFromRemainingArguments=$true)]$Args) throw 'cli should not run' }
+function Get-NodeProcess { @() }
+function Get-AttesterProcess { @() }
+function Test-Url([string]$Url) { $false }
+$script:Now = 1800000000
+function Get-UnixNow { $script:Now }
+
+function Set-ProfilePaths([string]$ProfileRoot) {
+    $script:Root = $ProfileRoot
+    $script:DataDir = Join-Path $ProfileRoot 'data'
+    $script:LogDir = Join-Path $ProfileRoot 'logs'
+    $script:LogFile = Join-Path $script:LogDir 'node.log'
+    $script:LauncherLog = Join-Path $script:LogDir 'launcher.log'
+    $script:TokenFile = Join-Path $ProfileRoot 'operator.token'
+    $script:ServerKeyFile = Join-Path $ProfileRoot 'server.key'
+    $script:ReachableConfig = Join-Path $ProfileRoot 'reachable.conf'
+    $script:AttesterUserConfig = Join-Path $ProfileRoot 'attester.conf'
+    $script:OracleKeyTmp = Join-Path $ProfileRoot 'oracle.key.tmp'
+    $script:OracleKeyFile = Join-Path $ProfileRoot 'oracle.key'
+    $script:OracleTokenFile = Join-Path $ProfileRoot 'oracle.token'
+    $script:OraclePublicFile = Join-Path $ProfileRoot 'oracle-public.txt'
+    $script:AttesterLog = Join-Path $script:LogDir 'attester.log'
+    $script:AttesterSeatFile = Join-Path $ProfileRoot 'attester-seat.json'
+    $script:AttesterOptOutFile = Join-Path $ProfileRoot 'attester-autostart.off'
+    $script:AttesterAutoLog = Join-Path $script:LogDir 'attester-auto.log'
+    $script:BackgroundFile = Join-Path $ProfileRoot 'background.json'
+    $script:BackgroundCheckFile = Join-Path $ProfileRoot 'background-check.json'
+    $script:NodeWantedFile = Join-Path $ProfileRoot 'node.wanted'
+    $script:NodeExitFile = Join-Path $ProfileRoot 'node.exit'
+    $script:RecoveryStateFile = Join-Path $ProfileRoot 'recovery.json'
+    $script:SyncRecoveryFile = Join-Path $ProfileRoot 'sync-recovery.json'
+    $script:RecoveryLog = Join-Path $script:LogDir 'recovery.log'
+}
+
+function Run-Dispatch([string]$Name, [string]$ActionName) {
+    $script:AclCalls = @()
+    $script:Launched = @()
+    $script:NodeLock = $null
+    $script:FailThrows = $false
+    $Action = $ActionName
+    $err = ''
+    try { & $dispatch } catch { $err = "$($_.Exception.Message)" }
+    $state = Read-JsonFile $RecoveryStateFile
+    $results[$Name] = [ordered]@{
+        error = $err
+        root_exists = (Test-Path -LiteralPath $Root)
+        data_exists = (Test-Path -LiteralPath $DataDir)
+        logs_exists = (Test-Path -LiteralPath $LogDir)
+        token_exists = (Test-Path -LiteralPath $TokenFile)
+        oracle_token_exists = (Test-Path -LiteralPath $OracleTokenFile)
+        acl_calls = @($script:AclCalls)
+        launched = @($script:Launched).Count
+        restarts = if ($null -ne $state -and $state.PSObject.Properties['restarts']) { @($state.restarts).Count } else { 0 }
+        locked = ($null -ne $script:NodeLock)
+        recovery_log = if (Test-Path -LiteralPath $RecoveryLog) { @(Get-Content -LiteralPath $RecoveryLog | ForEach-Object { "$_" }) } else { @() }
+    }
+}
+
+$results = [ordered]@{}
+[System.IO.File]::WriteAllText($Exe, '')
+
+# 1. Stopped profile with missing $Root (and thus missing data/logs/tokens).
+Set-ProfilePaths (Join-Path $BaseRoot 'stopped_missing_root')
+Run-Dispatch 'stopped_missing_root' 'BackgroundCheck'
+
+# 2. Stopped profile with existing $Root, keys present, missing data/logs/tokens.
+$p2 = Join-Path $BaseRoot 'stopped_missing_data_and_tokens'
+$null = New-Item -ItemType Directory -Path $p2 -Force
+Set-ProfilePaths $p2
+[System.IO.File]::WriteAllText($NodeWantedFile, 'stopped')
+Write-JsonFile $BackgroundFile @{ recovery = $true; attester = $false }
+[System.IO.File]::WriteAllText($ServerKeyFile, 'fake-server-key')
+[System.IO.File]::WriteAllText($OracleKeyFile, 'fake-oracle-key')
+Run-Dispatch 'stopped_missing_data_and_tokens' 'BackgroundCheck'
+
+# 3. Crashed profile with missing $DataDir (and missing $OracleTokenFile).
+$p3 = Join-Path $BaseRoot 'crashed_missing_data_dir'
+$null = New-Item -ItemType Directory -Path $p3 -Force
+Set-ProfilePaths $p3
+$null = New-Item -ItemType Directory -Path $LogDir -Force
+[System.IO.File]::WriteAllText($NodeWantedFile, 'running')
+[System.IO.File]::WriteAllText($NodeExitFile, "-1073740791`r`n")
+Write-JsonFile $BackgroundFile @{ recovery = $true; attester = $false }
+[System.IO.File]::WriteAllText($TokenFile, 'existing-operator-token')
+[System.IO.File]::WriteAllText($ServerKeyFile, 'fake-server-key')
+[System.IO.File]::WriteAllText($OracleKeyFile, 'fake-oracle-key')
+Run-Dispatch 'crashed_missing_data_dir' 'BackgroundCheck'
+
+# 4. Crashed profile with missing $TokenFile ($DataDir, durable files, and $LogDir present).
+$p4 = Join-Path $BaseRoot 'crashed_missing_token_file'
+$null = New-Item -ItemType Directory -Path $p4 -Force
+Set-ProfilePaths $p4
+$null = New-Item -ItemType Directory -Path $DataDir -Force
+$null = New-Item -ItemType Directory -Path $LogDir -Force
+[System.IO.File]::WriteAllText((Join-Path $DataDir 'wrfcoin.redb'), 'synthetic-db')
+[System.IO.File]::WriteAllText((Join-Path $DataDir 'peer_identity.key'), 'synthetic-peer-id')
+[System.IO.File]::WriteAllText($NodeWantedFile, 'running')
+[System.IO.File]::WriteAllText($NodeExitFile, "-1073740791`r`n")
+Write-JsonFile $BackgroundFile @{ recovery = $true; attester = $false }
+Run-Dispatch 'crashed_missing_token_file' 'BackgroundCheck'
+
+# 5. Crashed profile with empty $TokenFile ($DataDir, durable files, and $LogDir present).
+$p5e = Join-Path $BaseRoot 'crashed_empty_token_file'
+$null = New-Item -ItemType Directory -Path $p5e -Force
+Set-ProfilePaths $p5e
+$null = New-Item -ItemType Directory -Path $DataDir -Force
+$null = New-Item -ItemType Directory -Path $LogDir -Force
+[System.IO.File]::WriteAllText((Join-Path $DataDir 'wrfcoin.redb'), 'synthetic-db')
+[System.IO.File]::WriteAllText((Join-Path $DataDir 'peer_identity.key'), 'synthetic-peer-id')
+[System.IO.File]::WriteAllText($NodeWantedFile, 'running')
+[System.IO.File]::WriteAllText($NodeExitFile, "-1073740791`r`n")
+Write-JsonFile $BackgroundFile @{ recovery = $true; attester = $false }
+[System.IO.File]::WriteAllText($TokenFile, "  `r`n")
+Run-Dispatch 'crashed_empty_token_file' 'BackgroundCheck'
+
+# 6. Crashed profile with missing $DataDir, $LogDir, and $TokenFile.
+$p6 = Join-Path $BaseRoot 'crashed_missing_all_dirs_and_token'
+$null = New-Item -ItemType Directory -Path $p6 -Force
+Set-ProfilePaths $p6
+[System.IO.File]::WriteAllText($NodeWantedFile, 'running')
+[System.IO.File]::WriteAllText($NodeExitFile, "-1073740791`r`n")
+Write-JsonFile $BackgroundFile @{ recovery = $true; attester = $false }
+Run-Dispatch 'crashed_missing_all_dirs_and_token' 'BackgroundCheck'
+
+# 7. AttesterAutoStart dispatch with missing data/logs/tokens.
+$p7 = Join-Path $BaseRoot 'attester_autostart_missing_state'
+$null = New-Item -ItemType Directory -Path $p7 -Force
+Set-ProfilePaths $p7
+[System.IO.File]::WriteAllText($NodeWantedFile, 'stopped')
+Write-JsonFile $BackgroundFile @{ recovery = $false; attester = $true }
+[System.IO.File]::WriteAllText($ServerKeyFile, 'fake-server-key')
+[System.IO.File]::WriteAllText($OracleKeyFile, 'fake-oracle-key')
+Run-Dispatch 'attester_autostart_missing_state' 'AttesterAutoStart'
+
+# 8. Direct Start-Node $false with missing $DataDir must hold and not launch.
+$p8 = Join-Path $BaseRoot 'direct_auto_start_missing_data'
+$null = New-Item -ItemType Directory -Path $p8 -Force
+Set-ProfilePaths $p8
+$null = New-Item -ItemType Directory -Path $LogDir -Force
+[System.IO.File]::WriteAllText($NodeWantedFile, 'running')
+Write-JsonFile $BackgroundFile @{ recovery = $true; attester = $false }
+[System.IO.File]::WriteAllText($TokenFile, 'existing-operator-token')
+$script:AclCalls = @(); $script:Launched = @(); $script:FailThrows = $true; $err8 = ''
+try { Start-Node $false | Out-Null } catch { $err8 = "$($_.Exception.Message)" }
+$results['direct_auto_start_missing_data'] = [ordered]@{
+    error = $err8
+    data_exists = (Test-Path -LiteralPath $DataDir)
+    acl_calls = @($script:AclCalls)
+    launched = @($script:Launched).Count
+    recovery_log = if (Test-Path -LiteralPath $RecoveryLog) { @(Get-Content -LiteralPath $RecoveryLog | ForEach-Object { "$_" }) } else { @() }
+}
+
+# 9. Crashed profile with intact $DataDir/$TokenFile but missing wrfcoin.redb.
+$p9 = Join-Path $BaseRoot 'crashed_missing_db'
+$null = New-Item -ItemType Directory -Path $p9 -Force
+Set-ProfilePaths $p9
+$null = New-Item -ItemType Directory -Path $DataDir -Force
+$null = New-Item -ItemType Directory -Path $LogDir -Force
+[System.IO.File]::WriteAllText($NodeWantedFile, 'running')
+[System.IO.File]::WriteAllText($NodeExitFile, "-1073740791`r`n")
+Write-JsonFile $BackgroundFile @{ recovery = $true; attester = $false }
+[System.IO.File]::WriteAllText($TokenFile, 'existing-operator-token')
+[System.IO.File]::WriteAllText((Join-Path $DataDir 'peer_identity.key'), 'synthetic-peer-id')
+Run-Dispatch 'crashed_missing_db' 'BackgroundCheck'
+$results['crashed_missing_db']['db_exists'] = (Test-Path -LiteralPath (Join-Path $DataDir 'wrfcoin.redb'))
+$results['crashed_missing_db']['peer_exists'] = (Test-Path -LiteralPath (Join-Path $DataDir 'peer_identity.key'))
+
+# 10. Crashed profile with empty (0-byte) wrfcoin.redb.
+$p10 = Join-Path $BaseRoot 'crashed_empty_db'
+$null = New-Item -ItemType Directory -Path $p10 -Force
+Set-ProfilePaths $p10
+$null = New-Item -ItemType Directory -Path $DataDir -Force
+$null = New-Item -ItemType Directory -Path $LogDir -Force
+[System.IO.File]::WriteAllText($NodeWantedFile, 'running')
+[System.IO.File]::WriteAllText($NodeExitFile, "-1073740791`r`n")
+Write-JsonFile $BackgroundFile @{ recovery = $true; attester = $false }
+[System.IO.File]::WriteAllText($TokenFile, 'existing-operator-token')
+[System.IO.File]::WriteAllBytes((Join-Path $DataDir 'wrfcoin.redb'), [byte[]]@())
+[System.IO.File]::WriteAllText((Join-Path $DataDir 'peer_identity.key'), 'synthetic-peer-id')
+Run-Dispatch 'crashed_empty_db' 'BackgroundCheck'
+
+# 11. Crashed profile with intact $DataDir/$TokenFile/wrfcoin.redb but missing peer_identity.key.
+$p11 = Join-Path $BaseRoot 'crashed_missing_peer_id'
+$null = New-Item -ItemType Directory -Path $p11 -Force
+Set-ProfilePaths $p11
+$null = New-Item -ItemType Directory -Path $DataDir -Force
+$null = New-Item -ItemType Directory -Path $LogDir -Force
+[System.IO.File]::WriteAllText($NodeWantedFile, 'running')
+[System.IO.File]::WriteAllText($NodeExitFile, "-1073740791`r`n")
+Write-JsonFile $BackgroundFile @{ recovery = $true; attester = $false }
+[System.IO.File]::WriteAllText($TokenFile, 'existing-operator-token')
+[System.IO.File]::WriteAllText((Join-Path $DataDir 'wrfcoin.redb'), 'synthetic-db')
+Run-Dispatch 'crashed_missing_peer_id' 'BackgroundCheck'
+$results['crashed_missing_peer_id']['db_exists'] = (Test-Path -LiteralPath (Join-Path $DataDir 'wrfcoin.redb'))
+$results['crashed_missing_peer_id']['peer_exists'] = (Test-Path -LiteralPath (Join-Path $DataDir 'peer_identity.key'))
+
+# 12. Crashed profile with empty (0-byte) peer_identity.key.
+$p12 = Join-Path $BaseRoot 'crashed_empty_peer_id'
+$null = New-Item -ItemType Directory -Path $p12 -Force
+Set-ProfilePaths $p12
+$null = New-Item -ItemType Directory -Path $DataDir -Force
+$null = New-Item -ItemType Directory -Path $LogDir -Force
+[System.IO.File]::WriteAllText($NodeWantedFile, 'running')
+[System.IO.File]::WriteAllText($NodeExitFile, "-1073740791`r`n")
+Write-JsonFile $BackgroundFile @{ recovery = $true; attester = $false }
+[System.IO.File]::WriteAllText($TokenFile, 'existing-operator-token')
+[System.IO.File]::WriteAllText((Join-Path $DataDir 'wrfcoin.redb'), 'synthetic-db')
+[System.IO.File]::WriteAllBytes((Join-Path $DataDir 'peer_identity.key'), [byte[]]@())
+Run-Dispatch 'crashed_empty_peer_id' 'BackgroundCheck'
+
+# 13. Crashed profile with empty $DataDir (simulating directory recreated by another init).
+$p13 = Join-Path $BaseRoot 'crashed_empty_data_dir'
+$null = New-Item -ItemType Directory -Path $p13 -Force
+Set-ProfilePaths $p13
+$null = New-Item -ItemType Directory -Path $DataDir -Force
+$null = New-Item -ItemType Directory -Path $LogDir -Force
+[System.IO.File]::WriteAllText($NodeWantedFile, 'running')
+[System.IO.File]::WriteAllText($NodeExitFile, "-1073740791`r`n")
+Write-JsonFile $BackgroundFile @{ recovery = $true; attester = $false }
+[System.IO.File]::WriteAllText($TokenFile, 'existing-operator-token')
+Run-Dispatch 'crashed_empty_data_dir' 'BackgroundCheck'
+$results['crashed_empty_data_dir']['data_entries'] = @(Get-ChildItem -LiteralPath $DataDir).Count
+
+# 14. Healthy positive control: intact durable state allows automatic recovery to launch.
+$p14 = Join-Path $BaseRoot 'crashed_healthy_state'
+$null = New-Item -ItemType Directory -Path $p14 -Force
+Set-ProfilePaths $p14
+$null = New-Item -ItemType Directory -Path $DataDir -Force
+$null = New-Item -ItemType Directory -Path $LogDir -Force
+[System.IO.File]::WriteAllText($NodeWantedFile, 'running')
+[System.IO.File]::WriteAllText($NodeExitFile, "-1073740791`r`n")
+Write-JsonFile $BackgroundFile @{ recovery = $true; attester = $false }
+[System.IO.File]::WriteAllText($TokenFile, 'existing-operator-token')
+[System.IO.File]::WriteAllText((Join-Path $DataDir 'wrfcoin.redb'), 'synthetic-db')
+[System.IO.File]::WriteAllText((Join-Path $DataDir 'peer_identity.key'), 'synthetic-peer-id')
+$script:HealthCalls = 0
+function Test-Url([string]$Url) { $script:HealthCalls++; return ($script:HealthCalls -gt 1) }
+Run-Dispatch 'crashed_healthy_state' 'BackgroundCheck'
+
+[System.IO.File]::WriteAllText($OutFile, (ConvertTo-Json -InputObject $results -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+"""
+
+
+class BackgroundDispatch(unittest.TestCase):
+    r: dict = {}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.r = run_harness(DISPATCH_HARNESS, conf=True)
+
+    def log_lines(self, name: str) -> list[str]:
+        log = self.r[name]["recovery_log"]
+        return [log] if isinstance(log, str) else log
+
+    def test_stopped_missing_root_is_not_recreated(self) -> None:
+        s = self.r["stopped_missing_root"]
+        self.assertEqual(s["error"], "", s)
+        self.assertFalse(s["root_exists"], s)
+        self.assertFalse(s["data_exists"], s)
+        self.assertFalse(s["logs_exists"], s)
+        self.assertFalse(s["token_exists"], s)
+        self.assertFalse(s["oracle_token_exists"], s)
+        self.assertEqual(s["acl_calls"], [], s)
+        self.assertEqual((s["launched"], s["restarts"]), (0, 0), s)
+        self.assertFalse(s["locked"], s)
+
+    def test_stopped_missing_data_and_tokens_are_not_recreated(self) -> None:
+        s = self.r["stopped_missing_data_and_tokens"]
+        self.assertEqual(s["error"], "", s)
+        self.assertFalse(s["data_exists"], s)
+        self.assertFalse(s["logs_exists"], s)
+        self.assertFalse(s["token_exists"], s)
+        self.assertFalse(s["oracle_token_exists"], s)
+        self.assertEqual(s["acl_calls"], [], s)
+        self.assertEqual((s["launched"], s["restarts"]), (0, 0), s)
+        self.assertFalse(s["locked"], s)
+
+    def test_crashed_missing_data_dir_holds_without_recreating_or_spending_budget(self) -> None:
+        s = self.r["crashed_missing_data_dir"]
+        self.assertEqual(s["error"], "", s)
+        self.assertFalse(s["data_exists"], s)
+        self.assertFalse(s["oracle_token_exists"], s)
+        self.assertEqual(s["acl_calls"], [], s)
+        self.assertEqual((s["launched"], s["restarts"]), (0, 0), s)
+        self.assertFalse(s["locked"], s)
+        self.assertTrue(any("data folder is missing" in line for line in self.log_lines("crashed_missing_data_dir")), s)
+
+    def test_crashed_missing_token_file_holds_without_recreating_or_spending_budget(self) -> None:
+        s = self.r["crashed_missing_token_file"]
+        self.assertEqual(s["error"], "", s)
+        self.assertFalse(s["token_exists"], s)
+        self.assertEqual(s["acl_calls"], [], s)
+        self.assertEqual((s["launched"], s["restarts"]), (0, 0), s)
+        self.assertFalse(s["locked"], s)
+        self.assertTrue(any("operator token file is missing" in line for line in self.log_lines("crashed_missing_token_file")), s)
+
+    def test_crashed_empty_token_file_holds_without_recreating_or_spending_budget(self) -> None:
+        s = self.r["crashed_empty_token_file"]
+        self.assertEqual(s["error"], "", s)
+        self.assertEqual(s["acl_calls"], [], s)
+        self.assertEqual((s["launched"], s["restarts"]), (0, 0), s)
+        self.assertFalse(s["locked"], s)
+        self.assertTrue(any("operator token file is empty" in line for line in self.log_lines("crashed_empty_token_file")), s)
+
+    def test_crashed_missing_all_dirs_and_token_does_not_crash_or_recreate(self) -> None:
+        s = self.r["crashed_missing_all_dirs_and_token"]
+        self.assertEqual(s["error"], "", s)
+        self.assertFalse(s["data_exists"], s)
+        self.assertFalse(s["logs_exists"], s)
+        self.assertFalse(s["token_exists"], s)
+        self.assertEqual(s["acl_calls"], [], s)
+        self.assertEqual((s["launched"], s["restarts"]), (0, 0), s)
+        self.assertFalse(s["locked"], s)
+
+    def test_attester_autostart_missing_state_is_not_recreated(self) -> None:
+        s = self.r["attester_autostart_missing_state"]
+        self.assertEqual(s["error"], "", s)
+        self.assertFalse(s["data_exists"], s)
+        self.assertFalse(s["logs_exists"], s)
+        self.assertFalse(s["token_exists"], s)
+        self.assertFalse(s["oracle_token_exists"], s)
+        self.assertEqual(s["acl_calls"], [], s)
+        self.assertEqual((s["launched"], s["restarts"]), (0, 0), s)
+        self.assertFalse(s["locked"], s)
+
+    def test_direct_auto_start_missing_data_dir_holds_without_launching(self) -> None:
+        s = self.r["direct_auto_start_missing_data"]
+        self.assertEqual(s["error"], "", s)
+        self.assertFalse(s["data_exists"], s)
+        self.assertEqual(s["acl_calls"], [], s)
+        self.assertEqual(s["launched"], 0, s)
+        self.assertTrue(any("data folder is missing" in line for line in self.log_lines("direct_auto_start_missing_data")), s)
+
+    def test_crashed_missing_db_holds_without_launching_or_spending_budget(self) -> None:
+        s = self.r["crashed_missing_db"]
+        self.assertEqual(s["error"], "", s)
+        self.assertFalse(s["db_exists"], s)
+        self.assertTrue(s["peer_exists"], s)
+        self.assertEqual(s["acl_calls"], [], s)
+        self.assertEqual((s["launched"], s["restarts"]), (0, 0), s)
+        self.assertFalse(s["locked"], s)
+        self.assertTrue(any("node database is missing" in line for line in self.log_lines("crashed_missing_db")), s)
+
+    def test_crashed_empty_db_holds_without_launching_or_spending_budget(self) -> None:
+        s = self.r["crashed_empty_db"]
+        self.assertEqual(s["error"], "", s)
+        self.assertEqual(s["acl_calls"], [], s)
+        self.assertEqual((s["launched"], s["restarts"]), (0, 0), s)
+        self.assertFalse(s["locked"], s)
+        self.assertTrue(any("node database is empty" in line for line in self.log_lines("crashed_empty_db")), s)
+
+    def test_crashed_missing_peer_id_holds_without_launching_or_spending_budget(self) -> None:
+        s = self.r["crashed_missing_peer_id"]
+        self.assertEqual(s["error"], "", s)
+        self.assertTrue(s["db_exists"], s)
+        self.assertFalse(s["peer_exists"], s)
+        self.assertEqual(s["acl_calls"], [], s)
+        self.assertEqual((s["launched"], s["restarts"]), (0, 0), s)
+        self.assertFalse(s["locked"], s)
+        self.assertTrue(any("peer identity file is missing" in line for line in self.log_lines("crashed_missing_peer_id")), s)
+
+    def test_crashed_empty_peer_id_holds_without_launching_or_spending_budget(self) -> None:
+        s = self.r["crashed_empty_peer_id"]
+        self.assertEqual(s["error"], "", s)
+        self.assertEqual(s["acl_calls"], [], s)
+        self.assertEqual((s["launched"], s["restarts"]), (0, 0), s)
+        self.assertFalse(s["locked"], s)
+        self.assertTrue(any("peer identity file is empty" in line for line in self.log_lines("crashed_empty_peer_id")), s)
+
+    def test_crashed_empty_data_dir_holds_without_creating_files_or_spending_budget(self) -> None:
+        s = self.r["crashed_empty_data_dir"]
+        self.assertEqual(s["error"], "", s)
+        self.assertEqual(s["data_entries"], 0, s)
+        self.assertEqual(s["acl_calls"], [], s)
+        self.assertEqual((s["launched"], s["restarts"]), (0, 0), s)
+        self.assertFalse(s["locked"], s)
+        self.assertTrue(any("node database is missing" in line for line in self.log_lines("crashed_empty_data_dir")), s)
+
+    def test_crashed_healthy_durable_state_allows_recovery(self) -> None:
+        s = self.r["crashed_healthy_state"]
+        self.assertEqual(s["error"], "", s)
+        self.assertEqual(s["acl_calls"], [], s)
+        self.assertEqual((s["launched"], s["restarts"]), (1, 1), s)
+        self.assertFalse(s["locked"], s)
+        self.assertTrue(any("node started again" in line for line in self.log_lines("crashed_healthy_state")), s)
 
 
 if __name__ == "__main__":

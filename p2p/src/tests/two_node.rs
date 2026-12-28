@@ -701,15 +701,18 @@ async fn restart_sync_reconnects_and_requests_the_next_block() {
     }
 
     assert_eq!(next_request(&mut producer, false).await, 11_017);
+    let (reply, received) = tokio::sync::oneshot::channel();
     follower
         .command_tx
         .send(P2pCommand::RestartSync {
+            reply,
             accepted_height: 11_016,
             accepted_tip_hash: [0xa1; 32],
             accepted_state_root: [0xb2; 32],
         })
         .await
         .expect("restart should enqueue");
+    assert!(timeout(TEST_TIMEOUT, received).await.expect("ack timed out").expect("ack dropped"));
     assert_eq!(next_request(&mut producer, true).await, 11_017);
 
     let _ = producer.command_tx.send(P2pCommand::Shutdown).await;

@@ -42,7 +42,7 @@ class Source(unittest.TestCase):
     def test_actions_are_offered_and_dispatched(self) -> None:
         self.assertIn("'AttesterTimer', 'AttesterAutoStart', 'AttesterAutoStartOff', 'StopAttesterTimer')]", LAUNCHER)
         self.assertIn("'AttesterTimer' { Initialize-UserState; Enable-AttesterAutoStart }", LAUNCHER)
-        self.assertIn("'AttesterAutoStart' { Initialize-UserState; Invoke-AttesterAutoStart }", LAUNCHER)
+        self.assertIn("'AttesterAutoStart' { Invoke-AttesterAutoStart }", LAUNCHER)
         self.assertIn("'AttesterAutoStartOff' { Initialize-UserState; Disable-AttesterAutoStart }", LAUNCHER)
         self.assertIn("'StopAttesterTimer' { Stop-BackgroundCheck }", LAUNCHER)
 

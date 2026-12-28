@@ -368,6 +368,37 @@ function Test-NodeWanted {
     try { return ([System.IO.File]::ReadAllText($NodeWantedFile).Trim() -ceq 'running') } catch { return $false }
 }
 
+function Get-AutoStartStateProblem {
+    # Empty string when existing per-user state needed by an automatic start is
+    # intact; otherwise a short reason without reading database/key contents or
+    # logging secrets.
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) { return 'launcher state folder is missing' }
+    if (-not (Test-Path -LiteralPath $DataDir -PathType Container)) { return 'data folder is missing' }
+    if (-not (Test-Path -LiteralPath $LogDir -PathType Container)) { return 'log folder is missing' }
+    $dbFile = Join-Path $DataDir 'wrfcoin.redb'
+    if (-not (Test-Path -LiteralPath $dbFile -PathType Leaf)) { return 'node database is missing' }
+    try {
+        if ((Get-Item -LiteralPath $dbFile -ErrorAction Stop).Length -le 0) { return 'node database is empty' }
+    } catch {
+        return 'node database cannot be inspected'
+    }
+    $peerIdFile = Join-Path $DataDir 'peer_identity.key'
+    if (-not (Test-Path -LiteralPath $peerIdFile -PathType Leaf)) { return 'peer identity file is missing' }
+    try {
+        if ((Get-Item -LiteralPath $peerIdFile -ErrorAction Stop).Length -le 0) { return 'peer identity file is empty' }
+    } catch {
+        return 'peer identity file cannot be inspected'
+    }
+    if (-not (Test-Path -LiteralPath $TokenFile -PathType Leaf)) { return 'operator token file is missing' }
+    try {
+        if ((Get-Item -LiteralPath $TokenFile -ErrorAction Stop).Length -le 0) { return 'operator token file is empty' }
+        if ([System.IO.File]::ReadAllText($TokenFile).Trim() -eq '') { return 'operator token file is empty' }
+    } catch {
+        return 'operator token file cannot be read'
+    }
+    return ''
+}
+
 function Protect-UserOnly([string]$Path) {
     # Exactly one entry: full control for the current user, by SID (works on
     # non-English Windows and for domain/Microsoft accounts), with inheritance
@@ -834,6 +865,11 @@ function Start-Node([bool]$ByUser = $true) {
         Open-StatusPage $api
         return
     }
+    if (-not $ByUser) {
+        if (-not (Test-NodeWanted) -or -not (Read-Background).recovery) { return }
+        $stateProblem = Get-AutoStartStateProblem
+        if ($stateProblem) { Write-RecoveryLog "not acting: $stateProblem. Start the node yourself to repair it"; return }
+    }
     if (-not (Test-Path -LiteralPath $Exe)) { Fail "missing $Exe - reinstall the package" }
     # Something else (another node on this PC?) already answers on the API
     # port: this node could not bind it, and the status page would be the
@@ -866,7 +902,7 @@ function Start-Node([bool]$ByUser = $true) {
     # shows of recovery.json and background.json.
     [Environment]::SetEnvironmentVariable('WRFCOIN_LAUNCHER_STATE_DIR', $Root, 'Process')
 
-    if ($ByUser) { Set-NodeWanted 'running'; Reset-Recovery; Restore-BackgroundTask } elseif (-not (Test-NodeWanted)) { return }
+    if ($ByUser) { Set-NodeWanted 'running'; Reset-Recovery; Restore-BackgroundTask } elseif (-not (Test-NodeWanted) -or -not (Read-Background).recovery -or (Get-AutoStartStateProblem)) { return }
     if (Test-Path -LiteralPath $NodeExitFile) { Remove-Item -LiteralPath $NodeExitFile -Force }
     if (Test-Path -LiteralPath $LogFile) { Move-Item -LiteralPath $LogFile -Destination "$LogFile.1" -Force }
 
@@ -1283,6 +1319,7 @@ function Unregister-AddressTimer {
 function Write-AttesterAutoLog([string]$Line) {
     # One line per change: a pass whose outcome matches the last line writes
     # nothing, so a five-minute "waiting for your seat" never piles up.
+    if (-not (Test-Path -LiteralPath (Split-Path -Parent $AttesterAutoLog) -PathType Container)) { return }
     if (Test-Path -LiteralPath $AttesterAutoLog) {
         $last = Get-Content -LiteralPath $AttesterAutoLog -Tail 1 -ErrorAction SilentlyContinue
         if ($last -and (($last -replace '^\S+ ', '') -ceq $Line)) { return }
@@ -1409,6 +1446,7 @@ function Disable-AttesterAutoStart {
 
 function Write-RecoveryLog([string]$Line) {
     # One line per decision; a pass that decides the same again writes nothing.
+    if (-not (Test-Path -LiteralPath (Split-Path -Parent $RecoveryLog) -PathType Container)) { return }
     if (Test-Path -LiteralPath $RecoveryLog) {
         $last = Get-Content -LiteralPath $RecoveryLog -Tail 1 -ErrorAction SilentlyContinue
         if ($last -and (($last -replace '^\S+ ', '') -ceq $Line)) { return }
@@ -1521,7 +1559,10 @@ function Get-ExitDecision([string]$ExitText, [string]$Hold) {
 
 function Invoke-RecoverLocked {
     if (-not (Test-NodeWanted)) { Write-RecoveryLog 'nothing to do: you stopped the node'; return }
+    if (-not (Read-Background).recovery) { Write-RecoveryLog 'nothing to do: crash recovery is off'; return }
     if (@(Get-NodeProcess).Count -gt 0) { Write-RecoveryLog 'the node is running'; return }
+    $stateProblem = Get-AutoStartStateProblem
+    if ($stateProblem) { Write-RecoveryLog "not acting: $stateProblem. Start the node yourself to repair it"; return }
     $state = Read-RecoveryState
     if ($null -eq $state) { Write-RecoveryLog 'not acting: recovery.json cannot be read, so the limit cannot be kept. Start the node yourself to reset it'; return }
     $exit = ''
@@ -1531,17 +1572,25 @@ function Invoke-RecoverLocked {
     $now = Get-UnixNow
     $refused = Test-RestartAllowed $state $now
     if ($refused) { Write-RecoveryLog "the node crashed; $refused"; return }
+    # Recheck immediately before spending budget or starting the node.
+    if (-not (Test-NodeWanted)) { Write-RecoveryLog 'nothing to do: you stopped the node'; return }
+    if (-not (Read-Background).recovery) { Write-RecoveryLog 'nothing to do: crash recovery is off'; return }
+    $stateProblem = Get-AutoStartStateProblem
+    if ($stateProblem) { Write-RecoveryLog "not acting: $stateProblem. Start the node yourself to repair it"; return }
     # On record before the node starts, so a pass that dies here still counts.
     $state.restarts = @(@($state.restarts | Where-Object { $now - $_ -lt $RecoveryWindowSeconds }) + $now)
     $state.last_restart_unix = $now
     Write-JsonFile $RecoveryStateFile $state
     Write-RecoveryLog "starting the node again ($($state.restarts.Count) of $($RecoveryBackoffSeconds.Count) in 24 hours): $($decision.Why)"
     Start-Node $false | Out-Null
-    if (Test-NodeWanted) { Write-RecoveryLog 'node started again' } else { Write-RecoveryLog 'you stopped the node in the meantime' }
+    if (-not (Test-NodeWanted)) { Write-RecoveryLog 'you stopped the node in the meantime' }
+    elseif (-not (Read-Background).recovery) { Write-RecoveryLog 'crash recovery was turned off in the meantime' }
+    else { Write-RecoveryLog 'node started again' }
 }
 
 function Invoke-Recover {
     if (-not (Test-NodeWanted)) { Write-RecoveryLog 'nothing to do: you stopped the node'; return }
+    if (-not (Read-Background).recovery) { Write-RecoveryLog 'nothing to do: crash recovery is off'; return }
     if (-not (Enter-NodeLock 0)) { Write-RecoveryLog 'not acting: a start or stop of the node is under way'; return }
     $script:FailThrows = $true
     $script:NoBrowser = $true
@@ -1565,7 +1614,10 @@ function Read-Background {
 
 function Invoke-BackgroundCheck {
     $background = Read-Background
-    try { Write-JsonFile $BackgroundCheckFile @{ last_check_unix = (Get-UnixNow) } } catch { }   # only for the status page
+    if (Test-Path -LiteralPath $Root -PathType Container) {
+        try { Write-JsonFile $BackgroundCheckFile @{ last_check_unix = (Get-UnixNow) } } catch { }   # only for the status page
+    }
+    $background = Read-Background
     if ($background.recovery) { Invoke-Recover }
     if ($background.attester) { Invoke-AttesterAutoStart }
 }
@@ -1605,11 +1657,25 @@ function Import-LegacyAttesterTask {
 
 function Set-BackgroundChoice([string]$Part, [bool]$On) {
     # The user's own choice: the only way a part is switched on.
-    Import-LegacyAttesterTask
-    $background = Read-Background
-    $background[$Part] = $On
-    Write-JsonFile $BackgroundFile $background
-    if ($background.recovery -or $background.attester) { Register-BackgroundTask } else { Remove-BackgroundTask }
+    # Serialize with the node lock so concurrent updates keep every choice and
+    # turning recovery off cannot finish while a recovery launch is in flight.
+    $alreadyLocked = ($null -ne $script:NodeLock)
+    $locked = $alreadyLocked
+    if (-not $alreadyLocked) {
+        if (-not (Enter-NodeLock $NodeLockWaitMs)) {
+            Fail 'another start, stop, or recovery check is still under way; try again in a minute'
+        }
+        $locked = $true
+    }
+    try {
+        Import-LegacyAttesterTask
+        $background = Read-Background
+        $background[$Part] = $On
+        Write-JsonFile $BackgroundFile $background
+        if ($background.recovery -or $background.attester) { Register-BackgroundTask } else { Remove-BackgroundTask }
+    } finally {
+        if ($locked -and -not $alreadyLocked) { Exit-NodeLock }
+    }
 }
 
 function Restore-BackgroundTask {
@@ -1662,7 +1728,7 @@ try {
         'PublishAddress' { Initialize-UserState; Invoke-AddressPublish }
         'StopAddressTimer' { Unregister-AddressTimer }
         'AttesterTimer' { Initialize-UserState; Enable-AttesterAutoStart }
-        'AttesterAutoStart' { Initialize-UserState; Invoke-AttesterAutoStart }
+        'AttesterAutoStart' { Invoke-AttesterAutoStart }
         'AttesterAutoStartOff' { Initialize-UserState; Disable-AttesterAutoStart }
         'StopAttesterTimer' { Stop-BackgroundCheck }
         'RecoveryTimer' {
@@ -1670,7 +1736,7 @@ try {
             Set-BackgroundChoice 'recovery' $true
             Show-Message "Crash recovery is on: checked every $BackgroundIntervalMinutes minutes while you are signed in. Log: $RecoveryLog"
         }
-        'BackgroundCheck' { Initialize-UserState; Invoke-BackgroundCheck }
+        'BackgroundCheck' { Invoke-BackgroundCheck }
         'RecoveryOff' {
             Initialize-UserState
             Set-BackgroundChoice 'recovery' $false

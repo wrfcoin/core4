@@ -629,6 +629,7 @@ pub enum P2pCommand {
     /// reconnect every peer. For a node that has stood still for a long time
     /// although peers are ahead. Ignored while sync is halted on purpose.
     RestartSync {
+        reply: tokio::sync::oneshot::Sender<bool>,
         accepted_height: u64,
         accepted_tip_hash: [u8; 32],
         accepted_state_root: [u8; 32],
@@ -902,6 +903,39 @@ fn apply_authoritative_chain_state(
         *chain_status_interval = next_chain_status_interval;
         *chain_status_tick = new_chain_status_tick(height);
     }
+}
+
+/// Return the acknowledgement only when the downloader accepted the
+/// restart. A halt can latch after the watch sampled its last status.
+fn accept_restart(
+    sync: &mut SyncManager,
+    height: u64,
+    reply: tokio::sync::oneshot::Sender<bool>,
+) -> Option<tokio::sync::oneshot::Sender<bool>> {
+    if reply.is_closed() || !sync.restart_downloads(height) {
+        let _ = reply.send(false);
+        return None;
+    }
+    Some(reply)
+}
+
+#[cfg(test)]
+#[test]
+fn late_halt_refuses_restart_delivery() {
+    let mut sync = SyncManager::new(10);
+    let now = Instant::now();
+    let peers = [PeerId::random(), PeerId::random()];
+    for peer in peers {
+        sync.record_peer_status_at(peer, 20, now);
+    }
+    let (reply, mut received) = tokio::sync::oneshot::channel();
+    for peer in peers {
+        sync.note_rule_rejection_at(&peer, 11, [7; 32], now);
+    }
+    assert!(sync.validation_halt().is_some());
+    assert!(accept_restart(&mut sync, 10, reply).is_none());
+    assert!(!received.try_recv().expect("explicit refusal"));
+    assert!(sync.validation_halt().is_some());
 }
 
 /// The line logged when a peer's last connection closes, with libp2p's reason.
@@ -2502,14 +2536,15 @@ async fn event_loop(
                         );
                     }
                     Some(P2pCommand::RestartSync {
+                        reply,
                         accepted_height,
                         accepted_tip_hash,
                         accepted_state_root,
                     }) => {
-                        if !sync_manager.restart_downloads(accepted_height) {
-                            warn!("Sync restart ignored: sync is halted, and downloading again cannot cure that");
+                        let Some(reply) = accept_restart(&mut sync_manager, accepted_height, reply) else {
+                            warn!("Sync restart refused: halted or requester gone");
                             continue;
-                        }
+                        };
                         // As after an authoritative rejection: the shadow goes back to the accepted tip.
                         sync_chain = Blockchain::default();
                         apply_authoritative_chain_state(
@@ -2532,6 +2567,7 @@ async fn event_loop(
                         for peer in peers {
                             let _ = swarm.disconnect_peer_id(peer);
                         }
+                        let _ = reply.send(true);
                     }
                     Some(P2pCommand::DisconnectPeer { peer_id, reason }) => {
                         // #1406: evict a graylisted peer. Log first (Display

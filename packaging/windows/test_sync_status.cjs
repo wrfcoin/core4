@@ -175,3 +175,17 @@ test('a stuck page says what happens next', () => {
   assert.match(next('{gave_up:true}'), /stopped trying. Stop the node and start it again/);
   assert.match(next('null'), /Stop the node and start it again/);
 });
+
+test('delivery failures and pending requests never claim a download restart', () => {
+  const { run, render, get } = dashboard();
+  render(66203, 3, 66900, 'downloading');
+  for (const delivery of ['pending', 'refused']) {
+    run(`last.sync.progress={no_progress_secs:1850,import_refused:null,
+      sync_reset:{delivery:'${delivery}',gave_up:false,last_reset_unix:null}}; renderHero()`);
+    const note = get('recovery-note').textContent;
+    assert.match(note, delivery === 'pending' ? /waiting for confirmation/i : /not applied/i);
+    assert.doesNotMatch(note, /last restarted/);
+    assert.doesNotMatch(get('sync-detail').textContent, /restarts its download by itself/);
+  }
+  assert.match(run("recoveryNote({sync_reset:{delivery:'applied',last_reset_unix:1}})"), /last restarted/);
+});

@@ -3957,11 +3957,12 @@ async fn main() -> std::io::Result<()> {
                     sync_state: &stats.sync_state,
                     state_diverged: state_diverged.load(std::sync::atomic::Ordering::SeqCst),
                 };
-                watch.step(node, Clocks::now(), || {
+                watch.step(node, Clocks::now(), |reply| {
                     let Some((height, tip, state_root)) = accepted else { return };
                     // Never waits: a network task that does not read its commands
                     // must not stop this clock too.
                     let command = wrfcoin_p2p::P2pCommand::RestartSync {
+                        reply,
                         accepted_height: height,
                         accepted_tip_hash: tip.into(),
                         accepted_state_root: state_root,

@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 
 /// How often `main` samples the node.
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
@@ -186,11 +187,24 @@ const STUCK_SECS: u64 = 1800;
 /// window. A further need within the window ends the attempts.
 const RESET_BACKOFF_SECS: [i64; 3] = [0, 1800, 7200];
 const RESET_WINDOW_SECS: i64 = 86_400;
+const DELIVERY_RETRY: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Delivery {
+    Pending,
+    Refused,
+    Applied,
+}
 
 /// `sync-recovery.json`: the resets so far, and the hold for the launcher,
 /// which reads it if the node crashes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ResetHistory {
+    // Persist before sending. An interrupted process cannot know whether
+    // the receiver acted. Keep that reservation separate from confirmed resets.
+    #[serde(default)]
+    pending: Option<(i64, u64)>,
     resets: Vec<i64>,
     last_height: Option<u64>,
     gave_up: bool,
@@ -219,6 +233,9 @@ struct SyncRecovery {
     path: Option<PathBuf>,
     /// `None`: the file exists but cannot be read.
     history: Option<ResetHistory>,
+    reply: Option<oneshot::Receiver<bool>>,
+    retry_at: Option<Instant>,
+    dirty: bool,
 }
 
 impl SyncRecovery {
@@ -232,11 +249,53 @@ impl SyncRecovery {
             Some(path) if path.exists() => read_small_json(path),
             _ => Some(ResetHistory::default()),
         };
-        Self { path, history }
+        Self { path, history, reply: None, retry_at: None, dirty: false }
     }
 
-    /// One check. A reset is on disk before it is returned, so it counts even
-    /// if the node dies during it.
+    /// Poll without blocking the sampler. Only the downloader can confirm a
+    /// restart. Dropping an unsent command also drops its reply sender.
+    fn poll(&mut self, now: i64, instant: Instant) -> bool {
+        let Some(reply) = &mut self.reply else { return false };
+        let applied = match reply.try_recv() {
+            Ok(applied) => applied,
+            Err(oneshot::error::TryRecvError::Empty) => return false,
+            Err(oneshot::error::TryRecvError::Closed) => false,
+        };
+        self.reply = None;
+        self.finish(applied, now, instant);
+        applied
+    }
+
+    fn finish(&mut self, applied: bool, now: i64, instant: Instant) {
+        let Some(history) = &mut self.history else { return };
+        let Some((_, height)) = history.pending.take() else { return };
+        if applied {
+            history.resets.push(now);
+            history.last_height = Some(height);
+            self.retry_at = None;
+            log::info!("[sync-recovery] downloader confirmed restart at height {height}");
+        } else {
+            self.retry_at = Some(instant + DELIVERY_RETRY);
+            log::warn!("[sync-recovery] restart not applied at height {height}; retry in 60 s if still eligible");
+        }
+        // If this write fails the disk still contains the reservation. Retry
+        // persisting the decision before permitting another request.
+        self.dirty = true;
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        if self.dirty {
+            if let Some(history) = &self.history {
+                match self.save(history) {
+                    Ok(()) => self.dirty = false,
+                    Err(error) => log::warn!("sync restart outcome could not be saved: {error}"),
+                }
+            }
+        }
+    }
+
+    /// A reservation must reach disk before any command can be sent.
     fn check(
         &mut self,
         height: u64,
@@ -244,6 +303,10 @@ impl SyncRecovery {
         hold: Option<Hold>,
         now: i64,
     ) -> ResetDecision {
+        self.flush();
+        if self.dirty {
+            return ResetDecision::NoHistory;
+        }
         let stuck = no_progress_secs >= STUCK_SECS;
         let Some(history) = &self.history else {
             return match hold {
@@ -260,6 +323,13 @@ impl SyncRecovery {
             ResetDecision::None
         } else if let Some(hold) = hold {
             ResetDecision::Held(hold)
+        } else if self.reply.is_some()
+            || self.retry_at.is_some()
+            || next.pending.is_some_and(|(at, _)| now.saturating_sub(at) < RESET_WINDOW_SECS)
+        {
+            // Never duplicate a queued request. A pending reservation surviving
+            // a crash waits out its safety window or an explicit manual start.
+            ResetDecision::Wait
         } else if next.gave_up {
             ResetDecision::GaveUp
         } else {
@@ -281,9 +351,8 @@ impl SyncRecovery {
                     ResetDecision::Wait
                 },
                 Some(_) => {
-                    next.resets.push(now);
-                    next.last_height = Some(height);
-                    ResetDecision::Reset(next.resets.len())
+                    next.pending = Some((now, height));
+                    ResetDecision::Reset(next.resets.len() + 1)
                 },
             }
         };
@@ -302,6 +371,13 @@ impl SyncRecovery {
 
     fn view(&self) -> Option<SyncReset> {
         self.history.as_ref().map(|history| SyncReset {
+            delivery: if history.pending.is_some() {
+                Some(Delivery::Pending)
+            } else if self.retry_at.is_some() {
+                Some(Delivery::Refused)
+            } else {
+                history.resets.last().map(|_| Delivery::Applied)
+            },
             last_reset_unix: history.resets.last().copied(),
             last_height: history.last_height,
             gave_up: history.gave_up,
@@ -384,7 +460,7 @@ impl SyncWatch {
 
     /// One look. Calls `restart` exactly when the download is to be restarted;
     /// each change of decision is one log line.
-    pub fn step(&mut self, node: NodeView<'_>, clocks: Clocks, restart: impl FnOnce()) {
+    pub fn step(&mut self, node: NodeView<'_>, clocks: Clocks, restart: impl FnOnce(oneshot::Sender<bool>)) {
         let NodeView { target, peers, .. } = node;
         let mut progress = self
             .progress
@@ -395,6 +471,19 @@ impl SyncWatch {
             target,
             peers,
         };
+        let unix = clocks.wall.duration_since(SystemTime::UNIX_EPOCH);
+        let unix = unix.map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        });
+        if let Some(recovery) = &mut self.recovery {
+            if recovery.poll(unix, clocks.monotonic) {
+                progress.clock = None;
+            }
+            if recovery.retry_at.is_some_and(|at| clocks.monotonic >= at) {
+                recovery.retry_at = None;
+            }
+            progress.resets = recovery.view();
+        }
         progress.sample(look, clocks.monotonic, clocks.wall);
         // While a block is being applied there is nothing to decide.
         let Some(height) = node.height else { return };
@@ -412,17 +501,24 @@ impl SyncWatch {
             node.state_diverged,
             progress.refusal_at(height),
         );
-        let unix = clocks.wall.duration_since(SystemTime::UNIX_EPOCH);
-        let unix = unix.map_or(0, |since| {
-            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
-        });
         let decision = recovery.check(height, still, hold, unix);
         progress.resets = recovery.view();
-        if matches!(decision, ResetDecision::Reset(_)) {
-            // Each restart gets its own 30 minutes to work, the last one too.
-            progress.clock = None;
-        }
         drop(progress);
+        if let ResetDecision::Reset(n) = decision {
+            // Sending is deliberately independent of log deduplication.
+            self.last_decision = decision;
+            let (reply, receive) = oneshot::channel();
+            recovery.reply = Some(receive);
+            log::info!("[sync-recovery] requesting download restart at height {height} ({n} of 3)");
+            restart(reply);
+            let applied = recovery.poll(unix, clocks.monotonic);
+            let mut progress = self.progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if applied {
+                progress.clock = None;
+            }
+            progress.resets = recovery.view();
+            return;
+        }
         // A short loss of peers is no news either: nothing is logged twice for it.
         if peers == 0 || decision == self.last_decision {
             return;
@@ -433,13 +529,7 @@ impl SyncWatch {
             ResetDecision::Held(why) => log::warn!(
                 "[sync-recovery] no block applied for {still} s at height {height}; left alone: {why:?}"
             ),
-            ResetDecision::Reset(n) => {
-                log::warn!(
-                    "[sync-recovery] no block applied for {still} s at height {height} with {peers} \
-                     peer(s) and target {target}: restarting the download ({n} of 3 in 24 hours)"
-                );
-                restart();
-            },
+            ResetDecision::Reset(_) => {},
             ResetDecision::Wait => log::warn!(
                 "[sync-recovery] still stuck at height {height}; the next download restart is not due yet"
             ),
@@ -458,6 +548,7 @@ impl SyncWatch {
 /// The last download restarts, as the status page shows them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SyncReset {
+    delivery: Option<Delivery>,
     pub last_reset_unix: Option<i64>,
     pub last_height: Option<u64>,
     pub gave_up: bool,
@@ -745,7 +836,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = Some(dir.path().join("sync-recovery.json"));
         // Loaded afresh each time: a node restart does not reset the limit.
-        let check = |now| SyncRecovery::load(path.clone()).check(66_203, STUCK_SECS, None, now);
+        let check = |now| {
+            let mut recovery = SyncRecovery::load(path.clone());
+            let result = recovery.check(66_203, STUCK_SECS, None, now);
+            if matches!(result, ResetDecision::Reset(_)) {
+                recovery.finish(true, now, Instant::now());
+            }
+            result
+        };
         assert_eq!(check(T0), ResetDecision::Reset(1));
         assert_eq!(check(T0 + 1799), ResetDecision::Wait);
         assert_eq!(check(T0 + 1800), ResetDecision::Reset(2));
@@ -848,6 +946,88 @@ mod tests {
         state_diverged: false,
     };
 
+    fn delivery_tick(watch: &mut SyncWatch, start: Instant, at: u64, send: impl FnOnce(oneshot::Sender<bool>)) {
+        let clocks = Clocks {
+            monotonic: start + Duration::from_secs(at),
+            wall: SystemTime::UNIX_EPOCH + Duration::from_secs(T0 as u64 + at),
+        };
+        watch.step(BEHIND, clocks, send);
+    }
+
+    fn failed_delivery(closed: bool) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        if closed {
+            rx.close();
+        } else {
+            tx.try_send(oneshot::channel().0).expect("fill queue");
+        }
+        let start = Instant::now();
+        let mut watch = SyncWatch::isolated(true);
+        assert!(restarts(&mut watch, start, 0, 1800, |_| BEHIND).is_empty());
+        let mut attempts = 0;
+        for at in (1800..1980).step_by(10) {
+            delivery_tick(&mut watch, start, at, |reply| {
+                attempts += 1;
+                let error = tx.try_send(reply).expect_err("delivery must fail");
+                assert_eq!(matches!(error, tokio::sync::mpsc::error::TrySendError::Closed(_)), closed);
+            });
+            let progress = watch.progress.lock().expect("lock");
+            let view = progress.resets.as_ref().expect("status");
+            assert_eq!(view.delivery, Some(Delivery::Refused));
+            assert_eq!(view.last_reset_unix, None);
+            assert!(!view.gave_up);
+            assert!(progress.clock.expect("still stuck").counted.as_secs() >= STUCK_SECS);
+        }
+        assert_eq!(attempts, 3, "one retry per minute, not every sample");
+        delivery_tick(&mut watch, start, 1980, |reply| reply.send(true).unwrap());
+        let view = watch.recovery.as_ref().unwrap().view().unwrap();
+        assert_eq!(view.delivery, Some(Delivery::Applied));
+        assert_eq!(view.last_reset_unix, Some(T0 + 1980));
+        assert!(!view.gave_up);
+        assert!(watch.progress.lock().unwrap().clock.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn full_restart_queue_does_not_consume_allowance() {
+        failed_delivery(false);
+    }
+
+    #[::core::prelude::v1::test]
+    fn closed_restart_queue_does_not_consume_allowance() {
+        failed_delivery(true);
+    }
+
+    #[::core::prelude::v1::test]
+    fn pending_restart_is_reserved_until_a_late_refusal_or_acceptance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Some(dir.path().join("sync-recovery.json"));
+        let mut watch = SyncWatch::isolated(true);
+        watch.recovery = Some(SyncRecovery::load(path.clone()));
+        let start = Instant::now();
+        assert!(restarts(&mut watch, start, 0, 1800, |_| BEHIND).is_empty());
+        let mut ack = None;
+        delivery_tick(&mut watch, start, 1800, |reply| {
+            let mut saved = SyncRecovery::load(path.clone());
+            let view = saved.view().unwrap();
+            assert_eq!(view.delivery, Some(Delivery::Pending));
+            assert_eq!(view.last_reset_unix, None);
+            assert_eq!(saved.check(HEIGHT, STUCK_SECS, None, T0 + 1800), ResetDecision::Wait);
+            ack = Some(reply);
+        });
+        delivery_tick(&mut watch, start, 1810, |_| panic!("duplicate pending restart"));
+        ack.take().unwrap().send(false).unwrap();
+        delivery_tick(&mut watch, start, 1820, |_| panic!("no immediate retry"));
+        assert_eq!(watch.recovery.as_ref().unwrap().view().unwrap().delivery, Some(Delivery::Refused));
+        assert!(SyncRecovery::load(path.clone()).history.unwrap().resets.is_empty());
+        assert!(restarts(&mut watch, start, 1830, 50, |_| BEHIND).is_empty());
+        delivery_tick(&mut watch, start, 1880, |reply| ack = Some(reply));
+        ack.take().unwrap().send(true).unwrap();
+        delivery_tick(&mut watch, start, 1890, |_| panic!("duplicate applied restart"));
+        let saved = SyncRecovery::load(path);
+        assert_eq!(saved.view().unwrap().last_height, Some(HEIGHT));
+        assert_eq!(saved.history.unwrap().resets, vec![T0 + 1890]);
+    }
+
     /// Looks every 10 s for `secs`, `view` saying what each look sees, and
     /// returns the seconds at which the download was restarted.
     fn restarts<'a>(
@@ -863,7 +1043,10 @@ mod tests {
                 monotonic: t0 + Duration::from_secs(at.unsigned_abs()),
                 wall: SystemTime::UNIX_EPOCH + Duration::from_secs((T0 + at).unsigned_abs()),
             };
-            watch.step(view(at), clocks, || fired.push(at));
+            watch.step(view(at), clocks, |reply| {
+                fired.push(at);
+                reply.send(true).expect("watch is listening");
+            });
         }
         fired
     }
