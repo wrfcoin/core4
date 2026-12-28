@@ -95,10 +95,11 @@ def check_evidence(manifest: Path, command_file: Path, build_info: Path, target:
         runner_temp = os.environ.get("RUNNER_TEMP", "")
         require(Path(runner_temp).is_absolute(), "ARM64 verification requires an absolute RUNNER_TEMP")
         root = Path(runner_temp) / "arm64-openssl/usr"
+        target_env = target.upper().replace("-", "_")
         prefix.extend([
-            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc",
-            f"AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_INCLUDE_DIR={root}/include",
-            f"AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR={root}/lib/aarch64-linux-gnu",
+            f"CARGO_TARGET_{target_env}_LINKER=aarch64-linux-gnu-gcc",
+            f"{target_env}_OPENSSL_INCLUDE_DIR={root}/include",
+            f"{target_env}_OPENSSL_LIB_DIR={root}/lib/aarch64-linux-gnu",
         ])
     expected = prefix + ["cargo", "build", "--release", "--locked", "--bin", "launch_api",
                          "--target", target, "--features", GENERAL]
