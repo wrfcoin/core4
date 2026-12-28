@@ -784,6 +784,10 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "staged_mainnet_schedule"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "gross_outlier_guard_activation_3131"
     },
     {
