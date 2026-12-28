@@ -409,6 +409,23 @@ impl StationOwnerRecoveryFilingPayload {
         self.auth_pubkey = Some(PublicKey::from_private_key(governance_key).to_hex());
     }
 
+    /// [`Self::sign_as_governance_with_domain`] with any
+    /// [`BlockSigner`](crate::crypto::signer::BlockSigner) (for example a
+    /// PKCS#11 token), over the same message.
+    pub fn sign_as_governance_with_signer(
+        &mut self,
+        chain_id: &str,
+        network_id: &str,
+        signer: &dyn crate::crypto::signer::BlockSigner,
+    ) -> anyhow::Result<()> {
+        let message =
+            self.message_with_domain(STATION_OWNER_RECOVERY_FILE_DOMAIN, chain_id, network_id);
+        let signature = signer.sign(&message)?;
+        self.auth_signature = Some(signature.to_hex());
+        self.auth_pubkey = Some(signer.public_key().to_hex());
+        Ok(())
+    }
+
     pub fn accept_with_domain(
         &mut self,
         chain_id: &str,
@@ -427,6 +444,29 @@ impl StationOwnerRecoveryFilingPayload {
         chain_id: &str,
         network_id: &str,
     ) -> Result<(), StationOwnerRecoveryRefusal> {
+        self.verify_stateless_for(chain_id, network_id, &is_authorized_oracle_governance)
+    }
+
+    /// Offline (CLI) form of [`Self::verify_stateless_with_domain`] against the
+    /// governance keys the caller names, lowercase hex, instead of the ones this
+    /// process resolves. An empty list authorizes nobody. No node calls it.
+    pub fn verify_stateless_with_governance_keys(
+        &self,
+        chain_id: &str,
+        network_id: &str,
+        governance_keys: &[String],
+    ) -> Result<(), StationOwnerRecoveryRefusal> {
+        self.verify_stateless_for(chain_id, network_id, &|key| {
+            governance_keys.contains(&key.trim().to_ascii_lowercase())
+        })
+    }
+
+    fn verify_stateless_for(
+        &self,
+        chain_id: &str,
+        network_id: &str,
+        authorized: &dyn Fn(&str) -> bool,
+    ) -> Result<(), StationOwnerRecoveryRefusal> {
         use StationOwnerRecoveryRefusal as R;
         if self.tx_kind != Self::TX_KIND
             || self.station_id.is_empty()
@@ -440,7 +480,7 @@ impl StationOwnerRecoveryFilingPayload {
         let Some(auth_pubkey) = self.auth_pubkey.as_deref() else {
             return Err(R::NotGovernance);
         };
-        if !is_authorized_oracle_governance(auth_pubkey) {
+        if !authorized(auth_pubkey) {
             return Err(R::NotGovernance);
         }
         let filing =

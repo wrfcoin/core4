@@ -586,7 +586,15 @@ fn load_token_store() -> Arc<FxHashMap<String, AuthPrincipal>> {
 /// The env-key fallback is `#[cfg(debug_assertions)]` inside
 /// `protocol_signer::load_block_signer`, so release binaries physically
 /// cannot contain the env-key path.
-fn load_snapshot_signer(node_role: NodeRole) -> Option<Arc<dyn BlockSigner>> {
+fn load_snapshot_signer(
+    node_role: NodeRole,
+    recovering: bool,
+    software_server: impl FnOnce() -> anyhow::Result<Option<Arc<dyn BlockSigner>>>,
+) -> Option<Arc<dyn BlockSigner>> {
+    if recovering {
+        log::info!("Recovery observer: local snapshot signing disabled");
+        return None;
+    }
     // Testnet software server key (WRFCOIN_SNAPSHOT_SERVER_KEY_FILE): lets a
     // node without a PKCS#11 token, such as the native Windows package, serve
     // signed snapshots and bonded tickets under its registered server key. It
@@ -594,7 +602,7 @@ fn load_snapshot_signer(node_role: NodeRole) -> Option<Arc<dyn BlockSigner>> {
     // refused key (wrong network, loose file, HSM also set) stops the node
     // instead of falling back. The isolated receipt consumer never takes it.
     if node_role != NodeRole::ReceiptConsumer {
-        match snapshot_server_key::load_from_env() {
+        match software_server() {
             Ok(Some(signer)) => return Some(signer),
             Ok(None) => {},
             Err(e) => {
@@ -612,12 +620,9 @@ fn load_snapshot_signer(node_role: NodeRole) -> Option<Arc<dyn BlockSigner>> {
         std::process::exit(1);
     }
 
-    // #2860: a public sync-only joiner has no signing token by design. It still
-    // loads the independent trusted-signer set used to verify incoming snapshot
-    // payloads; it simply cannot sign payloads served by this process. Producing
-    // nodes continue through the unchanged release fail-closed path below.
+    // A non-producing Testnet joiner may opt into the software server
+    // above. Never fall through to a producer's HSM or debug credentials.
     if node_role == NodeRole::SyncOnly {
-        log::info!("[node-role] sync-only: local snapshot signing disabled");
         return None;
     }
 
@@ -731,6 +736,33 @@ enum NodeRole {
     Producing,
     SyncOnly,
     ReceiptConsumer,
+}
+
+/// A normal Testnet joiner may serve bonded snapshots. A restored producer
+/// must never resolve credentials, even when a server key is configured.
+/// Reading the public reservation metadata does not load a signing key.
+fn recovery_observer(storage: &Storage, role: NodeRole, downgraded: bool) -> bool {
+    downgraded || (role == NodeRole::SyncOnly
+        && (!matches!(storage.load_bft_last_voted(), Ok(None))
+            || !matches!(storage.producer_signing_guard().last(), Ok(None))))
+}
+
+/// A sync-only restore does not depend on access to any vote record outside
+/// the database backup. Never use this exception for a configured producer.
+fn bft_vote_at_boot(storage: &Storage, role: NodeRole) -> std::io::Result<Option<(u64, [u8; 32])>> {
+    if role == NodeRole::SyncOnly {
+        log::info!("Sync-only: BFT voting fenced, skipping local vote history");
+        return Ok(None);
+    }
+    storage.load_bft_last_voted().map_err(|error| {
+        std::io::Error::other(format!("REFUSING TO START: failed to load META_BFT_LAST_VOTED: {error}"))
+    })
+}
+
+fn mark_bft_recovery_fence(status: &mut ProducerAuthorityBootStatus) {
+    status.status = "bft_recovery_fenced".into();
+    status.readiness_gate = true;
+    status.message = "Non-producing recovery: verify vote history and custody before restart".into();
 }
 
 const P2P_PROFILE_ENV: &str = "WRFCOIN_P2P_PROFILE";
@@ -2655,6 +2687,15 @@ async fn main() -> std::io::Result<()> {
                          (#3092)"
                     );
                 }
+                use wrfcoin_shared_protocol::crypto::mainnet;
+                if mainnet::matches(&identity.chain_id, &identity.network_id) {
+                    for feature in mainnet::station_lead_conflicts(&resolved.features) {
+                        log::warn!(
+                            "Uncut mainnet: {feature} does not meet its schedule-extension lead time. \
+                             Check the station activation schedule before producing block 1."
+                        );
+                    }
+                }
                 install_uncut_chain_protocol(resolved)
             })
         } else {
@@ -3269,6 +3310,26 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
+    // A restored DB may precede a durable BFT vote. Resolve the effective
+    // role before loading any producer signer or enabling block production.
+    let recovery_fenced = node_role == NodeRole::Producing
+        && storage.bft_recovery_fenced(blockchain.height).map_err(|e| {
+            std::io::Error::other(format!("refusing producer startup: {e}"))
+        })?;
+    // Check using the requested role before any downgrade for catch-up.
+    let bft_last_voted_init = bft_vote_at_boot(&storage, node_role)?;
+    let node_role = if recovery_fenced {
+        log::error!(
+            "BFT recovery fence: sync-only until past the recorded vote on matching history. \
+             Verify custody and signing history before a supervised restart."
+        );
+        NodeRole::SyncOnly
+    } else {
+        node_role
+    };
+
+    let recovering = recovery_observer(&storage, node_role, recovery_fenced);
+
     // Instantiate consensus engine (Proof-of-Publishing, static dispatch via TypedConsensusManager)
     let pop_config = ConsensusFactory::default_config(ConsensusType::ProofOfPublishing);
     let pop_adapter = ConsensusFactory::create_pop_adapter(&pop_config);
@@ -3287,7 +3348,7 @@ async fn main() -> std::io::Result<()> {
     // / pre-activation), unless producer auth is active. In sync-only mode this
     // call validates auth posture but deliberately skips credential resolution.
     let producer_signer = load_producer_signer(&blockchain.state, node_role);
-    let producer_authority_boot = check_next_producer_authority(
+    let mut producer_authority_boot = check_next_producer_authority(
         &blockchain,
         producer_signer.as_ref(),
         node_role,
@@ -3298,6 +3359,9 @@ async fn main() -> std::io::Result<()> {
             "PRODUCER_NOT_AUTHORIZED_FOR_NEXT_BLOCK — {message}"
         ))
     })?;
+    if recovery_fenced {
+        mark_bft_recovery_fence(&mut producer_authority_boot);
+    }
     // Retain a shared handle for `bft_finality_v1` vote signing so the BFT
     // overlay reuses the node's exact producer signer (YubiKey / HSM / keyfile).
     let producer_signer_for_bft = producer_signer.clone();
@@ -3327,7 +3391,7 @@ async fn main() -> std::io::Result<()> {
             },
         }
     // determinism-ok: startup configuration validation, never enters consensus verification or replay.
-    } else if std::env::var(protocol_signer::env_vars::PRODUCER_PQ_SEALED_ENVELOPE)
+    } else if node_role != NodeRole::SyncOnly && std::env::var(protocol_signer::env_vars::PRODUCER_PQ_SEALED_ENVELOPE)
         .ok()
         .is_some_and(|v| !v.trim().is_empty())
     {
@@ -3554,25 +3618,6 @@ async fn main() -> std::io::Result<()> {
         Arc::new(derived)
     };
 
-    let bft_last_voted_init = match storage.load_bft_last_voted() {
-        Ok(Some((h, hash))) => {
-            log::info!(
-                "Loaded persisted BFT last-voted watermark: height={h} hash={} (bft_finality_v1)",
-                hex::encode(hash)
-            );
-            Some((h, hash))
-        },
-        Ok(None) => None,
-        Err(e) => {
-            log::error!(
-                "REFUSING TO START: failed to load persisted META_BFT_LAST_VOTED ({e}) — \
-                 refusing to boot without crash-safe anti-equivocation state."
-            );
-            return Err(std::io::Error::other(format!(
-                "failed to load META_BFT_LAST_VOTED: {e}"
-            )));
-        },
-    };
     let bft_participation_bps = Arc::new(AtomicU64::new(0));
     let tagged_bft_runtime = Arc::new(RwLock::new(
         bft_runtime::BftFinalityRuntime::new(
@@ -3583,7 +3628,8 @@ async fn main() -> std::io::Result<()> {
             producer_signer_for_bft,
             bft_participation_bps.clone(),
         )
-        .with_hybrid_signer(producer_hybrid_signer),
+        .with_hybrid_signer(producer_hybrid_signer)
+        .with_recovery_fence(recovering),
     ));
 
     #[cfg(feature = "p2p")]
@@ -3602,7 +3648,7 @@ async fn main() -> std::io::Result<()> {
         debug_seed_api_enabled: debug_seed_api_enabled_from_env(),
         mempool: Arc::new(RwLock::new(Mempool::new(&mempool_config))),
         snapshot_sync_seen: Arc::new(RwLock::new(FxHashSet::default())),
-        snapshot_signing_key: load_snapshot_signer(node_role),
+        snapshot_signing_key: load_snapshot_signer(node_role, recovering, snapshot_server_key::load_from_env),
         snapshot_trusted_signers: load_snapshot_trusted_signers(),
         bridge_safety: Arc::new(RwLock::new(BridgeSafetyManager::new(
             BridgeSafetyConfig::default(),
@@ -4649,6 +4695,8 @@ mod tests {
     mod forecast_late_score_route;
     #[path = "nft_action_route.rs"]
     mod nft_action_route;
+    #[path = "node_sdk_contract.rs"]
+    mod node_sdk_contract;
 
     #[path = "mainnet_station_settlement.rs"]
     mod mainnet_station_settlement;
@@ -10510,6 +10558,95 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
+    fn assert_non_signing_observer(storage: &Storage, downgraded: bool) {
+        let blocked = recovery_observer(storage, NodeRole::SyncOnly, downgraded);
+        assert!(blocked);
+        let signer = load_snapshot_signer(NodeRole::SyncOnly, blocked, || {
+            panic!("recovery must not invoke any credential resolver")
+        });
+        assert!(signer.is_none());
+    }
+
+    #[actix_web::test]
+    async fn bft_high_water_distinguishes_clean_joiner_from_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wrfcoin.redb");
+        let db = Storage::open(&path, 100).unwrap();
+        let role = NodeRole::SyncOnly;
+        let recovering = recovery_observer(&db, role, false);
+        assert!(!recovering);
+        // Exercise the actual software-server lookup order without any keys.
+        let mut consulted = false;
+        let signer = load_snapshot_signer(role, recovering, || {
+            consulted = true;
+            Ok(None)
+        });
+        assert!(consulted && signer.is_none());
+        assert_non_signing_observer(&db, true);
+        db.persist_bft_last_voted(15, [15; 32]).await.unwrap();
+        assert_non_signing_observer(&db, false);
+        assert!(!recovery_observer(&db, NodeRole::Producing, false));
+        std::fs::write(dir.path().join("bft_high_water.json"), b"corrupt").unwrap();
+        assert_non_signing_observer(&db, false);
+        assert!(bft_vote_at_boot(&db, role).unwrap().is_none());
+        assert!(bft_vote_at_boot(&db, NodeRole::Producing).is_err());
+    }
+
+    #[actix_web::test]
+    async fn bft_high_water_proposal_only_history_disables_snapshot_lookup() {
+        use wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Storage::open(&dir.path().join("wrfcoin.redb"), 100).unwrap();
+        db.producer_signing_guard().reserve(12, [12; 32]).unwrap();
+        assert_eq!(db.load_bft_last_voted().unwrap(), None);
+        assert_non_signing_observer(&db, false);
+    }
+
+    #[actix_web::test]
+    async fn bft_high_water_backup_without_sidecar_is_sync_only() {
+        use wrfcoin_native_chain::db::backup::{create_backup, restore_native_store_from_backup};
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("source.redb");
+        let backup = dir.path().join("backup.redb");
+        let target = dir.path().join("wrfcoin.redb");
+        let db = Storage::open(&original, 100).unwrap();
+        db.persist_bft_last_voted(15, [15; 32]).await.unwrap();
+        drop(db);
+        create_backup(&original, &backup).unwrap();
+        restore_native_store_from_backup(&backup, &target).unwrap();
+        let restored = Storage::open(&target, 100).unwrap();
+        assert!(restored.bft_recovery_fenced(15).is_err());
+        assert!(bft_vote_at_boot(&restored, NodeRole::Producing).is_err());
+        assert_eq!(bft_vote_at_boot(&restored, NodeRole::SyncOnly).unwrap(), None);
+        assert_non_signing_observer(&restored, false);
+        assert!(!dir.path().join("bft_high_water.json").exists());
+    }
+
+    #[actix_web::test]
+    async fn bft_high_water_fenced_producer_is_not_ready() {
+        let base = test_state(None);
+        let mut boot = ProducerAuthorityBootStatus::default();
+        mark_bft_recovery_fence(&mut boot);
+        let state = web::Data::new(AppState {
+            producer_authority_boot: Arc::new(boot),
+            ..(**base).clone()
+        });
+        let app = test::init_service(test_app(state)).await;
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/readyz")
+                .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}"))) // secret-leak-ok: fixed test bearer, never a deployed credential.
+                .to_request(),
+        ).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        let check = &body["checks"]["next_block_producer_authority"];
+        assert_eq!(check["status"], "bft_recovery_fenced");
+        assert_eq!(check["readiness_gate"], true);
+    }
+
     #[actix_web::test]
     async fn readyz_blocks_on_an_unauthorized_next_block_producer() {
         let base = test_state(None);
@@ -11919,6 +12056,31 @@ mod tests {
         );
         assert_eq!(limited.1["error"]["code"], "RATE_LIMITED");
         assert_eq!(state.mempool.read().await.get_all_transactions().len(), 3);
+    }
+
+    /// Once the replay window has passed, a transfer that still waits gets its
+    /// own code: it is not refused, and neither is another one with its nonce.
+    #[actix_web::test]
+    async fn a_transfer_that_still_waits_is_reported_as_pending() {
+        let _env = hold_signing_domain_3337();
+        let state = test_state(None);
+        let app = test::init_service(test_app(state.clone())).await;
+        let (sk, pk) = keypair(0x3337_08);
+        let body = signed_transfer_3337(&sk, &pk, 0);
+        assert_eq!(submit_3337!(&app, &body).0, 202);
+
+        for _ in 0..2 {
+            state.permissionless_replay_seen.write().await.clear();
+            elapse_legacy_rate_window_3337(&state).await;
+            let again = submit_3337!(&app, &body);
+            assert_eq!((again.0, &again.1["error"]["code"]), (409, &json!("TRANSACTION_ALREADY_PENDING")), "{again:?}");
+            assert_eq!(
+                again.1["error"]["message"],
+                "Failed to add transaction: Launch protocol replay detected",
+                "kits match this text"
+            );
+        }
+        assert_eq!(state.mempool.read().await.get_all_transactions().len(), 1);
     }
 
     /// #3337: a valid transfer the mempool refuses (400 TRANSACTION_REJECTED)
@@ -15080,6 +15242,7 @@ mod tests {
             let mut tx = test_mempool_tx(7300 + tag);
             tx.tx_type = TransactionType::Transfer;
             tx.sender_address = Address::new([0x76; 20]); // legacy field is NOT authoritative
+            tx.nonce = u64::MAX - u64::from(tag);
             tx.data = Some(
                 json!({ "from": from.to_string(), "to": to.to_string(),
                 "amount": u64::MAX, "transparent_opt_out": true })
@@ -15101,11 +15264,12 @@ mod tests {
         let body: serde_json::Value = test::read_body_json(resp).await;
         let txs = body["data"]["transactions"].as_array().unwrap();
         assert_eq!(txs.len(), 3);
-        for (tx, direction, counterparty) in [
-            (&txs[0], "self", owner),
-            (&txs[1], "sent", peer),
-            (&txs[2], "received", peer),
+        for (tx, direction, counterparty, tag) in [
+            (&txs[0], "self", owner, 3),
+            (&txs[1], "sent", peer, 2),
+            (&txs[2], "received", peer, 1),
         ] {
+            assert_eq!(tx["nonce"], (u64::MAX - tag).to_string());
             assert_eq!(tx["direction"], direction);
             assert_eq!(tx["counterparty"], counterparty.to_string());
             assert_eq!(tx["amount_base_units"], u64::MAX.to_string());
@@ -17968,6 +18132,50 @@ mod tests {
         let mempool = state.mempool.read().await;
         assert_eq!(mempool.get_transactions().len(), 0);
 
+        unsafe {
+            std::env::remove_var(
+                wrfcoin_native_chain::crypto::domain_signing::ORACLE_GOVERNANCE_PUBKEYS_ENV,
+            );
+        }
+    }
+
+    /// One key in two spellings would count as two attesters towards the quorum.
+    /// Correctly signed, such a list is still refused here; a clean one is taken.
+    #[actix_web::test]
+    async fn oracle_registrations_refuse_one_key_in_two_spellings() {
+        let _guard = crate::helpers::test_env::lock();
+        let (gov_sk, gov_pk) = keypair(2570);
+        unsafe {
+            std::env::set_var(
+                wrfcoin_native_chain::crypto::domain_signing::ORACLE_GOVERNANCE_PUBKEYS_ENV,
+                &gov_pk,
+            );
+        }
+        let (id, other) = (keypair(2571).1, keypair(2572).1);
+        let state = test_state(None);
+        let app = test::init_service(test_app(state.clone())).await;
+        for (set, expected) in [
+            (vec![id.clone(), id.to_ascii_uppercase()], StatusCode::UNPROCESSABLE_ENTITY),
+            (vec![id.clone(), "  ".to_string(), other.clone()], StatusCode::UNPROCESSABLE_ENTITY),
+            (vec![id.clone(), other.clone()], StatusCode::CREATED),
+        ] {
+            let now = chrono::Utc::now().timestamp();
+            let tx = wrfcoin_native_chain::blockchain::transaction::Transaction::new_oracle_registration(
+                set.clone(), 2, &id, &id, 1, now, &gov_sk,
+            );
+            let resp = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri("/transactions/oracle/registrations")
+                    .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}"))) // secret-leak-ok: a test-only constant token, never a real credential
+                    .set_json(registration_batch_body(&signing_chain_id(), &signing_network_id(), &[tx]))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), expected, "{set:?}");
+            let pending = state.mempool.read().await.get_transactions().len();
+            assert_eq!(pending, usize::from(expected == StatusCode::CREATED));
+        }
         unsafe {
             std::env::remove_var(
                 wrfcoin_native_chain::crypto::domain_signing::ORACLE_GOVERNANCE_PUBKEYS_ENV,

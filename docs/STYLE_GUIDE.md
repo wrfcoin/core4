@@ -715,6 +715,5 @@ For questions or suggestions about this style guide, please:
 
 - Open an issue in the documentation repository
 - Contact the documentation team
-- Discuss in the #documentation Discord channel
 
 **Last Updated**: January 22, 2025 **Version**: 1.0.0

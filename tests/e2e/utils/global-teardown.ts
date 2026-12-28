@@ -7,15 +7,6 @@ const execAsync = promisify(exec);
 async function globalTeardown(config: FullConfig) {
   console.log('🧹 Starting WRFCoin E2E Test Environment Teardown...');
 
-  // Cleanup test data
-  console.log('🗑️ Cleaning up test data...');
-  try {
-    await execAsync('npm run cleanup:test');
-    console.log('✅ Test data cleaned up');
-  } catch (error) {
-    console.warn('⚠️ Test data cleanup failed');
-  }
-
   // Stop background services if they were started during setup
   if (process.env.CLEANUP_SERVICES === 'true') {
     console.log('🛑 Stopping test services...');

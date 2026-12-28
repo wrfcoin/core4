@@ -1,14 +1,13 @@
-# WRFCoin Enterprise Documentation Configuration
-# Unified documentation system integrating all team deliverables
+# Site menu and theme for the docs folder
 
-site_name: WRFCoin Platform Documentation
-site_description: Enterprise Climate Blockchain Platform - Complete Documentation
+site_name: WRFCoin Core documentation
+site_description: The node and protocol of the WRFCoin test network
 site_author: WRFCoin Development Team
 site_url: https://docs.wrfcoin.org
 
 # Repository information
-repo_name: wrfcoin/wrfcoin
-repo_url: https://github.com/wrfcoin/wrfcoin
+repo_name: wrfcoin/core4
+repo_url: https://github.com/wrfcoin/core4
 edit_uri: edit/main/docs/
 
 # Copyright
@@ -189,18 +188,13 @@ extra:
     provider: mike
   social:
     - icon: fontawesome/brands/github
-      link: https://github.com/wrfcoin/platform
-    - icon: fontawesome/brands/twitter
-      link: https://twitter.com/wrfcoin
-    - icon: fontawesome/brands/discord
-      link: https://discord.gg/wrfcoin
+      link: https://github.com/wrfcoin/core4
 
 # Navigation structure
 nav:
   - Home: 
     - index.md
     - getting-started.md
-    - QUICK_REFERENCE.md
     
   - Architecture:
     - architecture/README.md
@@ -222,7 +216,8 @@ nav:
     
   - Development:
     - development/README.md
-    - Getting Started: developer-getting-started.md
+    - First Transfer: first-transfer.md
+    - Send a Test Transfer: send-test-transfer.md
     - TypeScript Roadmap: development/TYPESCRIPT_ROADMAP_2025.md
     - Compilation Fixes: development/COMPILATION_FIXES_REPORT.md
     - Error Analysis: development/TYPESCRIPT_ERROR_ANALYSIS.md
@@ -232,15 +227,13 @@ nav:
     - Webhook Setup: development/webhook_setup_guide.md
     
   - API Reference:
-    - API_DOCUMENTATION.md
-    - api-reference.md
-    - api_reference_complete.md
+    - api/README.md
+    - api-reference/api_reference_complete.md
     - Interactive Explorer: api-reference/interactive-api-explorer.md
     - Smart Contracts API: api/smart-contracts-api.md
     - SDK Complete Reference: sdk_reference_complete.md
     
   - SDK Documentation:
-    - sdk/README.md
     - JavaScript/TypeScript: generated/index.html
     - Python: sdk/python-sdk-guide.md
     - Go: sdk/go-sdk-guide.md
@@ -248,12 +241,11 @@ nav:
     - iOS: sdk/ios/README.md
     - Cross-Platform: sdk/cross-platform/README.md
     - Best Practices: sdk/best-practices/README.md
-    - SDK Portal: sdk/portal/index.html
+    - Developer Kits: sdk/portal/index.html
     
   - Smart Contracts:
     - smart-contracts.md
     - smart_contract_development_guide.md
-    - Generated Docs: generated/contracts/
     
   - Security:
     - SECURITY.md
@@ -263,7 +255,7 @@ nav:
     - XMSS Implementation: security/XMSS_IMPLEMENTATION_PLAN.md
     - XMSS Security Audit: security/XMSS_SECURITY_AUDIT.md
     - CI/CD Security: CICD_SECURITY_GATEKEEPING.md
-    - Compliance: advanced-blockchain-iso-implementation.md
+    - Compliance: features/advanced-blockchain-iso-implementation.md
     
   - Governance:
     - governance/README.md
@@ -273,34 +265,7 @@ nav:
     
   - Tutorials:
     - tutorials/README.md
-    - Getting Started:
-      - Environment Setup: tutorials/getting-started/01-setup-environment.md
-      - First Transaction: tutorials/getting-started/02-first-transaction.md
-      - Understanding Concepts: tutorials/getting-started/03-understanding-concepts.md
-    - Intermediate:
-      - API Integration:
-        - REST API: tutorials/intermediate/api-integration/01-rest-api-integration.md
-        - GraphQL: tutorials/intermediate/api-integration/02-graphql-integration.md
-      - SDK Integration:
-        - JavaScript Advanced: tutorials/intermediate/sdk-integration/01-javascript-sdk-advanced.md
-        - Python Advanced: tutorials/intermediate/sdk-integration/02-python-sdk-advanced.md
-      - Smart Contracts:
-        - Contract Interaction: tutorials/intermediate/smart-contracts/01-basic-contract-interaction.md
-        - Contract Deployment: tutorials/intermediate/smart-contracts/02-contract-deployment.md
-      - Cross-Chain:
-        - Bridge Integration: tutorials/intermediate/cross-chain/01-bridge-integration.md
-      - IoT Integration:
-        - Weather Station Setup: tutorials/intermediate/iot-integration/01-weather-station-setup.md
-        - Air Quality Monitoring: tutorials/intermediate/iot-integration/02-air-quality-monitoring.md
-    - Advanced:
-      - Consensus Mechanisms: tutorials/advanced-consensus-mechanisms.md
-      - Privacy Features: tutorials/advanced-privacy-features.md
-      - Computational NFTs: tutorials/computational-nfts.md
-      - Cross-Chain Bridge: tutorials/cross-chain-bridge.md
-      - Governance: tutorials/governance.md
-      - Mining Guide: tutorials/mining-guide.md
-      - Wallet Management: tutorials/wallet-management.md
-      - Weather Integration: tutorials/weather-integration-tutorial.md
+    - Cross-Chain Bridge: tutorials/cross-chain-bridge.md
     
   - Testing:
     - testing/README.md
@@ -405,14 +370,10 @@ nav:
     - Blockchain Features Needing UI: guides/blockchain-features-needing-ui.md
     
   - Examples:
-    - examples/README.md
-    - Complete Applications: examples/complete-applications/
     - Custom Node Implementation: examples/custom-node-implementation.md
     - Docker Development Setup: examples/docker-development-setup.md
     - Enterprise Integrations: examples/enterprise-integrations.md
-    - Integration Patterns: examples/integration-patterns/
     - Local Testnet Deployment: examples/local-testnet-deployment.md
-    - Testing Examples: examples/testing-examples/
     
   - Features:
     - features/gamification-system.md
@@ -426,9 +387,6 @@ nav:
     - Architectural Diagrams: visualization/architectural_diagrams.html
     - Dependency Graph: visualization/interactive_dependency_graph.html
     - Unified Dashboard: visualization/unified_dashboard.html
-    
-  - Archive:
-    - archive/README.md
 
 # Watch files for changes during development
 watch:

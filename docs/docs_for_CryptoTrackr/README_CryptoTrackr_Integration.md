@@ -135,7 +135,6 @@ more details.
 For questions or support:
 
 - Developer Forum: [https://forum.wrfcoin.network](https://forum.wrfcoin.network)
-- Discord: [Wrfcoin Community](https://discord.gg/wrfcoin)
 - Email: developers@wrfcoin.network
 
 ## License

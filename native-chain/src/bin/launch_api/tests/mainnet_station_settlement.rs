@@ -350,8 +350,10 @@ async fn mainnet_physical_station_owner_replay() {
                 .env("WRFCOIN_CHAIN_ID", CHAIN_ID)
                 .env("WRFCOIN_NETWORK_ID", NETWORK_ID)
                 .output().unwrap();
-            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && log.contains("1 passed"),
                 "floor {floor}: {}", String::from_utf8_lossy(&output.stderr));
+            println!("floor={floor}\n{log}");
         }
         return;
     }
@@ -451,6 +453,24 @@ async fn mainnet_rejects_unbound_pressure_work() {
 #[tokio::test]
 async fn practice_forecast_issuance() {
     practice_forecast::compare().await;
+}
+
+/// An unpayable forecast must stay unpayable after a cold checkpoint + WAL restart.
+#[tokio::test]
+async fn forecast_receipt_cold_replay() {
+    const CHILD: &str = "WRFCOIN_RECEIPT_REPLAY_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        run_chain(Some(Work::Receipt), false).await;
+        return;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::mainnet_station_settlement::forecast_receipt_cold_replay", "--nocapture"])
+        .env(CHILD, "1")
+        .env("WRFCOIN_CHAIN_ID", CHAIN_ID)
+        .env("WRFCOIN_NETWORK_ID", NETWORK_ID)
+        .output().unwrap();
+    assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("COLD_RECEIPT_OK"),
+        "{}", String::from_utf8_lossy(&result.stderr));
 }
 
 #[cfg(test)]
@@ -559,6 +579,9 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
         // A fresh verifier must recover block one's policy before the
         // collector commitments and before their mixed-type reveals.
         10
+    } else if practice == Some(Work::Receipt) && std::env::var_os("WRFCOIN_RECEIPT_REPLAY_CHILD").is_some() {
+        // Place both the commit and the reveal after the last checkpoint.
+        18
     } else if practice.is_some() {
         // Reload the reveal from the persisted WAL before the next checkpoint.
         21
@@ -1032,6 +1055,49 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
         if practice.is_some() && h >= 19 {
             practice_forecast::check_replay(state, &follower.state, &wal, &accounts);
         }
+    }
+    if practice == Some(Work::Receipt) && std::env::var_os("WRFCOIN_RECEIPT_REPLAY_CHILD").is_some() {
+        // No in-memory transition fallback. Reopen only after all nine later blocks have landed.
+        drop(storage);
+        let disk = Storage::open(&db, interval).unwrap();
+        assert_eq!((interval, last_height), (18, 27));
+        let mut recovered = disk.load_checkpoint_at(18).unwrap().expect("height 18 checkpoint");
+        let blocks = disk.load_blocks_range(19, 27).unwrap();
+        assert_eq!(blocks.len(), 9);
+        for (height, block) in (19..=27).zip(blocks) {
+            let rows = disk.load_wal_transitions_range(height, height).unwrap();
+            assert!(!rows.is_empty() && rows.iter().all(|(h, _)| *h == height));
+            if height == 20 {
+                use wrfcoin_shared_protocol::blockchain::state::StateTransition;
+                let receipts = rows.iter().filter(|(_, step)| matches!(step,
+                    StateTransition::ApplyReveal { payload, block_height: 20, .. }
+                        if payload.contribution_type == "forecast"
+                            && payload.verification_receipt.is_some())).count();
+                assert_eq!(receipts, 1, "missing or repeated persisted forecast receipt");
+            }
+            let batch = rows.into_iter().map(|(_, transition)| transition).collect::<Vec<_>>();
+            recovered.apply_transitions_batch_at_height(height, batch).unwrap();
+            recovered.apply_block_finalization_checked(&block).unwrap();
+        }
+        assert_eq!(recovered.state_root, follower.state.state_root);
+        assert_eq!(recovered.state_root, wal.state_root);
+        practice_forecast::check_replay(&wal, &follower.state, &recovered, &accounts);
+        let (_, boot) = wrfcoin_native_chain::storage::gate_then_load_state(&disk, |db| {
+            wrfcoin_native_chain::upgrade::arm_block1_protocol_at_boot(
+                db, Some(SigningProtocolVersion::V2), &ChainIdentity::new("111", "mainnet"),
+            )
+        }).expect("recover the durable schedule before loading state");
+        let boot = boot.expect("load a persisted chain");
+        assert_eq!(boot.height, last_height);
+        assert_eq!(boot.state.state_root, follower.state.state_root);
+        println!("COLD_RECEIPT_OK");
+    }
+    if extended {
+        let floor = std::env::var("WRFCOIN_PHYSICAL_OWNER_CHILD").unwrap_or_default();
+        println!("MAINNET_LONG_HEIGHT_VERIFIED variant=physical_work_factor_{floor} height={last_height}");
+    } else if long {
+        let fees_label = if fees { "on" } else { "off" };
+        println!("MAINNET_LONG_HEIGHT_VERIFIED variant=station_fees_{fees_label} height={last_height}");
     }
     if let Some(trial) = votes {
         trial.finish();

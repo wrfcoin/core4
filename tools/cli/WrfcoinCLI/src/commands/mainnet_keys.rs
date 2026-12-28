@@ -99,6 +99,38 @@ pub(super) fn resolve_registrar_key(
     Ok(global.registrar.clone())
 }
 
+/// Resolve the mainnet governance key strictly from a verified block one, given
+/// as `--mainnet-block-one` + `--genesis-hash` or pre-loaded at top level.
+pub(super) fn resolve_governance_key(
+    block_one_file: Option<&Path>,
+    genesis_hash: Option<&str>,
+) -> Result<String> {
+    let expected = genesis_hash.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(path) = block_one_file {
+        let expected =
+            expected.ok_or_else(|| anyhow!("--genesis-hash is required with --mainnet-block-one"))?;
+        let pins = verify_file(path, expected)?;
+        if let Some(global) = PINS.get() {
+            ensure!(
+                global.hash == pins.hash,
+                "subcommand --mainnet-block-one disagrees with top-level --mainnet-block-one"
+            );
+        }
+        return Ok(pins.governance);
+    }
+    let global = PINS.get().ok_or_else(|| {
+        anyhow!(
+            "mainnet requires a verified block-one file: pass --mainnet-block-one <file> \
+             --genesis-hash <hash> (or top-level --mainnet-block-one <file> --mainnet-block-hash <hash>)"
+        )
+    })?;
+    ensure!(
+        expected.is_none_or(|hash| hash == global.hash),
+        "loaded mainnet block-one hash does not match --genesis-hash"
+    );
+    Ok(global.governance.clone())
+}
+
 /// Resolve mainnet `bond_admission_keys` strictly from a verified block-one
 /// file (either passed via `--mainnet-block-one` + `--genesis-hash`, or
 /// pre-loaded via top-level `--mainnet-block-one` + `--mainnet-block-hash`),

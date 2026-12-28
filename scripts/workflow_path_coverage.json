@@ -82,6 +82,8 @@
         "shared-protocol/src/lib.rs",
         "p2p/src/lib.rs",
         "rust-toolchain.toml",
+        "contract-fixtures/launch-api-responses.json",
+        "docs/api/launch-api.uncovered.txt",
         "scripts/check_rpc_surface.py",
         "consensus-engines/src/selection/bft_finality.rs",
         "primitives/src/lib.rs",
@@ -252,6 +254,21 @@
         "scripts/count_test_executables.py"
       ]
     },
+    ".github/workflows/java-node-client.yml": {
+      "why": "Generates, builds and tests the Java node client from the API description and the captured node answers.",
+      "must_trigger": [
+        "sdks/java/pom.xml",
+        "sdks/java/src/test/java/com/wrfcoin/sdk/NodeAnswersTest.java",
+        "sdks/generated/java/src/main/java/com/wrfcoin/sdk/ApiClient.java",
+        "docs/api/launch-api.openapi.yaml",
+        "contract-fixtures/launch-api-responses.json",
+        ".github/workflows/java-node-client.yml"
+      ],
+      "must_not_trigger": [
+        "sdks/generated/rust/src/lib.rs",
+        "shared-protocol/src/lib.rs"
+      ]
+    },
     ".github/workflows/kani.yml": {
       "why": "Bounded proofs of the economic arithmetic in consensus-engines.",
       "must_trigger": [
@@ -305,7 +322,7 @@
       "why": "#3217: intentionally unfiltered because the guard audits every tracked package manifest and public Markdown file for restored React/Vue packaging or availability claims.",
       "must_trigger": [
         "sdks/extensions/react/package.json",
-        "docs/developer-getting-started.md",
+        "docs/first-transfer.md",
         "sdks/extensions/check-retired-components.mjs",
         "package.json",
         "README.md",
@@ -318,9 +335,18 @@
       ]
     },
     ".github/workflows/sdks-extensions-javascript.yml": {
-      "why": "Builds the JavaScript SDK extension and enforces cross-chain release-surface parity.",
+      "why": "Builds the JavaScript SDK extension and enforces cross-chain release-surface parity; builds the TypeScript node kit against the node API contract.",
       "must_trigger": [
         "sdks/extensions/javascript/src/index.js",
+        "sdks/typescript/src/client.ts",
+        "sdks/python-node/wrfcoin_node/client.py",
+        "sdks/rust-node/src/client.rs",
+        "sdks/java/src/main/java/com/wrfcoin/sdk/NodeClient.java",
+        "docs/first-transfer.md",
+        "docs/send-test-transfer.md",
+        "scripts/check_first_transfer.py",
+        "contract-fixtures/launch-api-responses.json",
+        "docs/api/launch-api.openapi.yaml",
         "sdks/generated/typescript/api.ts",
         "docs/api/schemas/openapi.yaml",
         "native-chain/src/bin/launch_api/routes/chain.rs",

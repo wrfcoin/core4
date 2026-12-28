@@ -5,7 +5,7 @@
 //! outside test modules.
 use super::*;
 #[path = "../../../../../shared-protocol/tests/common/node_receipt_fixture.rs"]
-mod fixture;
+pub(super) mod fixture;
 
 pub(super) fn reader_get(uri: &str) -> test::TestRequest {
     test::TestRequest::get()

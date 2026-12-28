@@ -437,7 +437,7 @@ item as you verify functionality.
 
 ## Data Sources Verification
 
-- [ ] AcuRite Weather Station collecting real data (bryan-acurite-iris-2025) ✅ Active - 2.3+ WRF
+- [ ] AcuRite Weather Station collecting real data (example-acurite-station) ✅ Active - 2.3+ WRF
       earned
 - [ ] Blockchain transactions being processed and recorded ✅ Active
 - [ ] Cross-chain bridge transfers operational ✅ Active - 13 protocols
@@ -497,7 +497,7 @@ item as you verify functionality.
 
 ## Data Sources Verification
 
-- [ ] AcuRite Weather Station collecting real data (bryan-acurite-iris-2025)
+- [ ] AcuRite Weather Station collecting real data (example-acurite-station)
 - [ ] Blockchain transactions being processed and recorded
 - [ ] Cross-chain bridge transfers operational
 - [ ] Governance proposals and voting active

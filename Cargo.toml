@@ -28,6 +28,7 @@ members = [
 ]
 exclude = [
     "fuzz",
+    "sdks/rust-node",
     "shared-protocol/fuzz",
     "vendor/cryptoki",
     "vendor/libp2p-gossipsub",

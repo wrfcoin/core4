@@ -4,13 +4,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
+use super::governance_keys::governance_keys;
 use super::governance_signer::GovernanceSignerArgs;
 use wrfcoin_cli::{ApiClient, ApiConfig};
 use wrfcoin_shared_protocol::common::types::Address;
 use wrfcoin_shared_protocol::crypto::chain_binding::{
     ConsensusFeature, LegacyFaucetBinding, refresh_feature_schedule_extensions,
 };
-use wrfcoin_shared_protocol::crypto::domain_signing::oracle_governance_pubkeys;
 use wrfcoin_shared_protocol::crypto::signature::PrivateKey;
 use wrfcoin_shared_protocol::governance::faucet_sink_pop::{
     FaucetSinkPossession, FaucetSinkPossessionProof,
@@ -219,8 +219,8 @@ pub enum ScheduleExtensionCommands {
         #[clap(long)]
         network_id: Option<String>,
 
-        /// Comma-separated governance public keys (hex); defaults to
-        /// WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS
+        /// Comma-separated governance public keys (hex). Required on chain 111;
+        /// elsewhere it defaults to WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS
         #[clap(long)]
         allowlist: Option<String>,
 
@@ -308,8 +308,8 @@ pub enum UpgradeNoticeCommands {
         #[clap(long)]
         network_id: Option<String>,
 
-        /// Comma-separated governance public keys (hex); defaults to
-        /// WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS
+        /// Comma-separated governance public keys (hex). Required on chain 111;
+        /// elsewhere it defaults to WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS
         #[clap(long)]
         allowlist: Option<String>,
     },
@@ -516,24 +516,6 @@ fn read_extension_input(path: &Path) -> Result<SignedFeatureScheduleExtension> {
         extension,
         signatures: Vec::new(),
     })
-}
-
-fn parse_allowlist(allowlist: Option<&String>) -> Result<Vec<String>> {
-    let allow: Vec<String> = match allowlist {
-        Some(raw) => raw
-            .split(',')
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect(),
-        None => oracle_governance_pubkeys(),
-    };
-    if allow.is_empty() {
-        bail!(
-            "no governance allowlist: pass --allowlist or set WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS \
-             (an empty allowlist authorizes nobody)"
-        );
-    }
-    Ok(allow)
 }
 
 /// The faucet key, from a `wrfcoin wallet` keystore JSON or a raw hex
@@ -854,10 +836,10 @@ fn handle_schedule_extension_with_bindings(
             short_schedule_runup_activation_height,
         } => {
             let artifact: SignedFeatureScheduleExtension = read_json(signed, "signed extension")?;
-            let allow = parse_allowlist(allowlist.as_ref())?;
             let chain = chain_id
                 .clone()
                 .unwrap_or_else(|| artifact.extension.chain_id.clone());
+            let allow = governance_keys(allowlist.as_deref(), &chain)?;
             let network = network_id
                 .clone()
                 .unwrap_or_else(|| artifact.extension.network_id.clone());
@@ -971,21 +953,8 @@ pub fn handle_upgrade_notice(action: &UpgradeNoticeCommands) -> Result<Value> {
             allowlist,
         } => {
             let artifact: SignedUpgradeNotice = read_json(signed, "signed notice")?;
-            let allow: Vec<String> = match allowlist {
-                Some(raw) => raw
-                    .split(',')
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-                None => oracle_governance_pubkeys(),
-            };
-            if allow.is_empty() {
-                bail!(
-                    "no governance allowlist: pass --allowlist or set WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS \
-                     (an empty allowlist authorizes nobody)"
-                );
-            }
             let chain = chain_id.clone().unwrap_or_else(|| artifact.notice.chain_id.clone());
+            let allow = governance_keys(allowlist.as_deref(), &chain)?;
             let network = network_id
                 .clone()
                 .unwrap_or_else(|| artifact.notice.network_id.clone());
@@ -1140,7 +1109,7 @@ mod tests {
             assert!(text.contains(needle), "{needle}: {text}");
         };
 
-        refuse(signed.clone(), Some(1_800_000_100), None, "deadbeef", "not in the governance allowlist");
+        refuse(signed.clone(), Some(1_800_000_100), None, &"de".repeat(32), "not in the governance allowlist");
         refuse(signed.clone(), Some(1_800_000_100), Some("888"), &pub_a, "this node is on");
         refuse(signed.clone(), Some(1_900_000_000), None, &pub_a, "expired");
 
@@ -1555,7 +1524,7 @@ mod tests {
             assert!(err.starts_with("REFUSED"), "{err}");
             assert!(err.contains(needle), "{needle}: {err}");
         };
-        refuse(signed.clone(), S1_GENESIS, "deadbeef", None, "not in the governance allowlist");
+        refuse(signed.clone(), S1_GENESIS, &"de".repeat(32), None, "not in the governance allowlist");
         // An uppercase or 0x-prefixed paste of the right hash verifies.
         for spelling in [S1_GENESIS.to_ascii_uppercase(), format!("0x{S1_GENESIS}")] {
             let verdict = handle_schedule_extension(&ScheduleExtensionCommands::Verify {

@@ -692,7 +692,7 @@ export const InteractiveMap = () => {
 
 **Congratulations!** You're now ready to contribute to WRFCoin's frontend development.
 
-**Questions?** Join [#frontend-dev](https://discord.gg/wrfcoin-frontend) on Discord!
+**Questions?** Please [open an issue](https://github.com/wrfcoin/testnet-support/issues).
 
 ---
 

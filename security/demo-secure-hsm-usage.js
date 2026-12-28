@@ -79,7 +79,7 @@ class HSMUsageDemo {
       console.log(`   HSM-signed: ${signature1.hsmSigned ? 'YES' : 'NO (Mock)'}`);
 
       const weatherData = JSON.stringify({
-        stationId: 'bryan-acurite-iris-2025',
+        stationId: 'example-acurite-station',
         temperature: 75.6,
         humidity: 45,
         timestamp: Date.now(),

@@ -147,8 +147,8 @@ fn gross_outlier_guard_activates_at_its_scheduled_height_and_not_before() {
             ReferenceResidual { source: "hrrr".into(), variable: "temperature_c".into(), residual: 0.4 },
             ReferenceResidual { source: "hrrr".into(), variable: "pressure_hpa".into(), residual: -8.0 },
         ],
-        // T7 barometer against KDLH (Steven's live -7.7 hPa): inside the
-        // nws_station good band, with his wind offset Degraded.
+        // T7 barometer against KDLH (a live -7.7 hPa): inside the
+        // nws_station good band, with its wind offset Degraded.
         vec![
             nws("temperature_c", 1.6),
             nws("pressure_hpa", -7.7),

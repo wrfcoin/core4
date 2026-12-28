@@ -97,5 +97,4 @@ Now that you have [feature] working, you can:
 
 ---
 
-**Need Help?** Join our [Discord community](https://discord.gg/wrfcoin) or
-[open an issue](https://github.com/wrfcoin/platform/issues).
+**Need Help?** Please [open an issue](https://github.com/wrfcoin/testnet-support/issues).

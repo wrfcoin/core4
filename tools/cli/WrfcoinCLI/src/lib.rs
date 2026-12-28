@@ -22,6 +22,7 @@ pub mod config;
 pub mod consensus;
 pub mod crypto;
 pub mod db;
+pub mod defi_quote;
 pub mod errors;
 #[path = "commands/forecast_submission.rs"]
 pub mod forecast_submission;
@@ -29,13 +30,15 @@ pub mod output;
 pub mod node_operator;
 pub mod security;
 pub mod security_key;
+pub mod service_url;
+pub mod storage_node;
 pub mod websocket;
 pub mod why_report;
 
 // Re-export commonly used types
 pub use api::{
     AddressInfo, ApiClient, ApiConfig, Block, FeeEstimate, MiningStats, NFT, NetworkStats,
-    PoolLiquidity, ServiceTarget, SubmitAccepted, SwapQuote, TokenPrice, Transaction, Wallet,
+    ServiceTarget, SubmitAccepted, Transaction, Wallet,
     honest_gap_reason,
 };
 pub use config::{CliConfig, ConfigManager, ConfigSource, Network};

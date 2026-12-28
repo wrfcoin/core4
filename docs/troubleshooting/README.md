@@ -81,7 +81,6 @@ solutions to common issues, step-by-step troubleshooting guides, and frequently 
 
 ### Community Support
 
-- **Discord**: [#troubleshooting](https://discord.gg/wrfcoin-troubleshooting)
 - **GitHub Issues**:
   [Report a Bug](https://github.com/wrfcoin/platform/issues/new?template=bug_report.md)
 - **Discussions**: [Community Forum](https://github.com/wrfcoin/platform/discussions)
@@ -123,7 +122,7 @@ Found a solution that's not documented? Help the community by contributing:
 
 ### 4. Escalate if Needed
 
-- **Community Support**: Post in Discord or GitHub discussions
+- **Community Support**: Post in GitHub discussions
 - **Bug Reports**: File detailed bug reports with reproduction steps
 - **Enterprise Support**: Contact support for critical issues
 

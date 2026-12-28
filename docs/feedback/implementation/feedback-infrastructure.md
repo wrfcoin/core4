@@ -998,9 +998,9 @@ echo "🚀 Deploying WRFCoin Documentation Feedback System"
 echo "📦 Building application..."
 npm run build
 
-# Run database migrations
+# Run database migrations (in a checkout of wrfcoin/backend)
 echo "🗄️ Running database migrations..."
-npm run db:migrate
+(cd ../backend && npm run db:migrate)
 
 # Start the services
 echo "🌟 Starting feedback API service..."

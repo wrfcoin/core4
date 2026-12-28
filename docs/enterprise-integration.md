@@ -221,56 +221,9 @@ class GDPRComplianceManager {
 
 ### Insurance Company Integration
 
-```java
-// Java SDK example for insurance integration
-public class ClimateInsuranceService {
-    private WrfcoinClient wrfcoinClient;
-    private RiskCalculationEngine riskEngine;
-
-    public PolicyQuote calculatePremium(PolicyRequest request) {
-        // Get historical climate data
-        List<WeatherData> historicalData = wrfcoinClient
-            .getHistoricalWeather(request.getLocation(), "5 years");
-
-        // Get climate projections
-        ClimateProjection projection = wrfcoinClient
-            .getClimateProjection(request.getLocation(), request.getDuration());
-
-        // Calculate risk using proprietary models
-        RiskAssessment risk = riskEngine.assessRisk(
-            historicalData,
-            projection,
-            request.getCoverageType()
-        );
-
-        // Generate premium quote
-        return PolicyQuote.builder()
-            .baseRate(risk.getBaseRate())
-            .riskMultiplier(risk.getRiskMultiplier())
-            .premium(calculatePremium(risk))
-            .confidence(risk.getConfidence())
-            .dataQuality(getDataQualityScore(historicalData))
-            .build();
-    }
-
-    public void processParametricClaim(String policyId) {
-        Policy policy = policyRepository.findById(policyId);
-
-        // Get real-time weather data
-        WeatherData currentWeather = wrfcoinClient
-            .getCurrentWeather(policy.getLocation());
-
-        // Check trigger conditions
-        if (policy.getTriggerCondition().isMet(currentWeather)) {
-            // Automatic payout via smart contract
-            SmartContract contract = wrfcoinClient
-                .getContract(policy.getContractAddress());
-
-            contract.triggerPayout(policyId, currentWeather);
-        }
-    }
-}
-```
+A Java service reads chain data through the node API client in
+[`sdks/java`](https://github.com/wrfcoin/core4/tree/main/sdks/java), which you build from source. It has no functions for
+climate projections, risk scores or automatic payouts.
 
 ### Financial Institution Integration
 

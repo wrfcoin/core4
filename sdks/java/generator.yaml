@@ -1,0 +1,15 @@
+# Settings for sdks/java/regenerate.sh.
+generatorName: java
+library: apache-httpclient
+additionalProperties:
+  groupId: com.wrfcoin
+  artifactId: wrfcoin-node-client
+  invokerPackage: com.wrfcoin.sdk
+  apiPackage: com.wrfcoin.sdk.api
+  modelPackage: com.wrfcoin.sdk.model
+  hideGenerationTimestamp: true
+  openApiNullable: false
+  # A node newer than this client may send a value the description does not list yet.
+  enumUnknownDefaultCase: true
+  # A section the node did not send stays null instead of becoming an empty map or list.
+  containerDefaultToNull: true

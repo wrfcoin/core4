@@ -121,7 +121,7 @@ npm run test:all
 npm run test:unit              # Unit tests
 npm run test:e2e               # End-to-end tests
 npm run test:smart-contracts   # Smart contract tests
-npm run test:rust              # Rust tests
+cargo test --workspace         # Rust tests
 ```
 
 ### Code Quality
@@ -142,13 +142,7 @@ npm run quality:fix
 # Start documentation server
 wrf-docs
 # or
-npm run docs:handbook:serve
-
-# Build all documentation
-npm run docs:build
-
-# Validate documentation style
-npm run docs:style-check
+npm run docs:handbook:watch
 ```
 
 ## 🔍 Development Shortcuts

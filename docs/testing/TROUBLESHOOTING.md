@@ -298,8 +298,6 @@ module.exports = {
 2. **Run coverage explicitly:**
 
 ```bash
-npm run test:coverage
-# Or
 npx jest --coverage
 ```
 
@@ -917,7 +915,6 @@ When reporting issues:
 
 - **Project Issues**: Create an issue in the GitHub repository
 - **Stack Overflow**: Tag questions with relevant framework tags
-- **Discord/Slack**: Join project communication channels
 
 ### 5. Emergency Recovery
 

@@ -455,4 +455,3 @@ For API support and questions:
 
 - Documentation: https://docs.wrfcoin.network/api/contracts
 - GitHub: https://github.com/wrfcoin/contracts-api
-- Discord: https://discord.gg/wrfcoin-dev

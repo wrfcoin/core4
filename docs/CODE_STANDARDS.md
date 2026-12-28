@@ -841,13 +841,8 @@ npm run compile
 ### Monitoring
 
 ```bash
-# Generate quality reports
-npm run quality:report
-npm run coverage:check
+# Check for vulnerable packages
 npm run security:audit
-
-# View quality dashboard
-npm run quality:dashboard
 ```
 
 ---

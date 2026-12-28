@@ -205,7 +205,6 @@ dependencies {
     // Utilities
     implementation 'com.jakewharton.timber:timber:5.0.1'
     implementation 'com.google.code.findbugs:jsr305:3.0.2'
-    implementation 'org.apache.commons:commons-lang3:3.14.0'
     implementation 'jakarta.ws.rs:jakarta.ws.rs-api:3.1.0'
     implementation 'jakarta.annotation:jakarta.annotation-api:2.1.1'
     

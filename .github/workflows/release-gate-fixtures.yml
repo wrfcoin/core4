@@ -12,8 +12,8 @@ name: Release Gate Fixtures
 # test cannot prevent the gate from regressing (the #2315 line, same pattern #2312/#2316/#2317
 # followed). This wires it in.
 #
-# PR-safe and PATH-FILTERED: it fires ONLY when one of the two gate scripts, the harness, or
-# the two workflows it guards changes, so Actions cost is proportional to churn in exactly
+# PR-safe and PATH-FILTERED: it runs on changes to the gate scripts, fixtures,
+# build profiles and workflows under test, so Actions cost is proportional to churn in
 # those files (the org budget is under pressure). No build step and no language toolchain --
 # the harness is Python + shell fixtures; gpg is preinstalled on ubuntu-latest and pyyaml is
 # the single dependency.
@@ -22,6 +22,10 @@ on:
     branches: [main]
     paths:
       - 'scripts/test_release_gates.py'
+      - 'scripts/test_release_features.py'
+      - 'scripts/check_release_features.py'
+      - 'scripts/write_build_info.py'
+      - '.github/workflows/windows-node-build.yml'
       - 'scripts/test_release_records.py'
       - 'scripts/release_candidate.py'
       - 'scripts/release_intake.py'
@@ -36,6 +40,10 @@ on:
     branches: [main]
     paths:
       - 'scripts/test_release_gates.py'
+      - 'scripts/test_release_features.py'
+      - 'scripts/check_release_features.py'
+      - 'scripts/write_build_info.py'
+      - '.github/workflows/windows-node-build.yml'
       - 'scripts/test_release_records.py'
       - 'scripts/release_candidate.py'
       - 'scripts/release_intake.py'
@@ -67,6 +75,9 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
+
+      - name: Check release feature profiles and measured build fixtures
+        run: python3 -m unittest scripts/test_release_features.py -v
 
       - name: Install pyyaml
         # Lets the deploy-gate startup-probe case run. Without it the harness SKIPS that

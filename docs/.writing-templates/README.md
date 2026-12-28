@@ -64,7 +64,6 @@ If you need help choosing or using a template:
 
 - Review the [Documentation Style Guide](../STYLE_GUIDE.md)
 - Check existing documentation for examples
-- Ask in the #documentation Discord channel
 - Contact the documentation team
 
 ## Contributing

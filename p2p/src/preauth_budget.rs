@@ -384,6 +384,13 @@ impl PreAuthBudget {
     }
 }
 
+/// Maximum tracked peer windows retained by [`VerifyBudget`].
+///
+/// Bounded independently of disconnect events so ephemeral `PeerId` churn
+/// cannot grow the table unboundedly while active windows are retained across
+/// disconnect/reconnect cycles.
+pub const MAX_VERIFY_BUDGET_PEERS: usize = 8_192;
+
 /// Per-peer ceiling on signature verifications per time window.
 ///
 /// This is the replacement for #2117's `max_verify_concurrency`; see the module
@@ -395,6 +402,10 @@ impl PreAuthBudget {
 pub struct VerifyBudget {
     limits: PreAuthLimits,
     windows: FxHashMap<PeerId, Window>,
+    last_prune_at: Option<Instant>,
+    next_possible_expiry: Option<Instant>,
+    #[cfg(test)]
+    prune_sweeps: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -408,6 +419,17 @@ impl VerifyBudget {
         Self {
             limits,
             windows: FxHashMap::default(),
+            last_prune_at: None,
+            next_possible_expiry: None,
+            #[cfg(test)]
+            prune_sweeps: 0,
+        }
+    }
+
+    fn should_prune(&self, now: Instant) -> bool {
+        match (self.last_prune_at, self.next_possible_expiry) {
+            (Some(last), Some(next_exp)) if now >= last && now < next_exp => false,
+            _ => true,
         }
     }
 
@@ -419,6 +441,15 @@ impl VerifyBudget {
     pub fn try_claim(&mut self, peer: PeerId, now: Instant) -> Result<(), BudgetRefusal> {
         if self.limits.max_verify_ops_per_window == 0 {
             return Ok(()); // disabled
+        }
+
+        if !self.windows.contains_key(&peer) {
+            if self.windows.len() >= MAX_VERIFY_BUDGET_PEERS && self.should_prune(now) {
+                self.evict_expired(now);
+            }
+            if self.windows.len() >= MAX_VERIFY_BUDGET_PEERS {
+                return Err(BudgetRefusal::VerifyRateExceeded);
+            }
         }
 
         let window = self.windows.entry(peer).or_insert(Window {
@@ -452,9 +483,26 @@ impl VerifyBudget {
     /// about. `release_peer` on disconnect is not sufficient on its own: a peer
     /// that is never cleanly disconnected would otherwise persist forever.
     pub fn evict_expired(&mut self, now: Instant) {
+        #[cfg(test)]
+        {
+            self.prune_sweeps += 1;
+        }
         let window = self.limits.verify_window;
-        self.windows
-            .retain(|_, w| now.duration_since(w.started) < window);
+        let mut earliest_expiry: Option<Instant> = None;
+        self.windows.retain(|_, w| {
+            if now.duration_since(w.started) >= window {
+                return false;
+            }
+            if let Some(exp) = w.started.checked_add(window) {
+                earliest_expiry = Some(match earliest_expiry {
+                    Some(cur) => cur.min(exp),
+                    None => exp,
+                });
+            }
+            true
+        });
+        self.last_prune_at = Some(now);
+        self.next_possible_expiry = earliest_expiry;
     }
 
     /// Peers with a live window.
@@ -839,6 +887,54 @@ mod tests {
         assert_eq!(budget.tracked_peers(), 1);
         budget.release_peer(&peer(1));
         assert_eq!(budget.tracked_peers(), 0);
+    }
+
+    #[test]
+    fn verify_budget_table_is_capped_without_evicting_active_windows() {
+        let mut budget = VerifyBudget::new(PreAuthLimits {
+            max_verify_ops_per_window: 2,
+            verify_window: Duration::from_secs(10),
+            ..limits()
+        });
+        let start = Instant::now();
+        for i in 0..MAX_VERIFY_BUDGET_PEERS {
+            let p = PeerId::random();
+            if i == 0 {
+                // Keep a deterministic handle via first inserted key check.
+                assert_eq!(budget.try_claim(p, start), Ok(()));
+                continue;
+            }
+            assert_eq!(budget.try_claim(p, start), Ok(()));
+        }
+        assert_eq!(budget.tracked_peers(), MAX_VERIFY_BUDGET_PEERS);
+
+        // Repeated unseen-peer misses at the same time (or before the earliest
+        // expiry) must trigger only one sweep while live windows stay intact.
+        let newcomer = PeerId::random();
+        assert_eq!(
+            budget.try_claim(newcomer, start),
+            Err(BudgetRefusal::VerifyRateExceeded)
+        );
+        assert_eq!(
+            budget.try_claim(PeerId::random(), start),
+            Err(BudgetRefusal::VerifyRateExceeded)
+        );
+        assert_eq!(
+            budget.try_claim(PeerId::random(), start + Duration::from_secs(1)),
+            Err(BudgetRefusal::VerifyRateExceeded)
+        );
+        assert_eq!(budget.tracked_peers(), MAX_VERIFY_BUDGET_PEERS);
+        assert_eq!(budget.prune_sweeps, 1);
+
+        // An already-tracked peer keeps its own remaining allowance.
+        let tracked = *budget.windows.keys().next().unwrap();
+        assert_eq!(budget.try_claim(tracked, start), Ok(()));
+
+        // After the window expires, eviction frees space for the newcomer.
+        let later = start + Duration::from_secs(10);
+        assert_eq!(budget.try_claim(newcomer, later), Ok(()));
+        assert_eq!(budget.tracked_peers(), 1);
+        assert_eq!(budget.prune_sweeps, 2);
     }
 
     #[test]

@@ -76,8 +76,7 @@ npm run test:unit                   # Unit tests only
 npm run test:integration            # Integration tests only
 npm run test:e2e                   # End-to-end tests only
 npm run test:security              # Security tests only
-npm run test:performance           # Performance tests only
-npm run test:fuzz                  # Fuzz tests only
+(cd tests/fuzz && npm run fuzz:all) # Fuzz tests only
 npm run test:smart-contracts       # Smart contract tests only
 ```
 
@@ -85,7 +84,6 @@ npm run test:smart-contracts       # Smart contract tests only
 
 ```bash
 npm run test:watch                 # Watch mode
-npm run test:coverage              # With coverage
 npm run test:e2e:headed           # E2E tests with browser UI
 npm run test:e2e:debug            # E2E tests in debug mode
 npm run test:integration:verbose   # Verbose integration tests
@@ -95,7 +93,6 @@ npm run test:integration:verbose   # Verbose integration tests
 
 ```bash
 npm run test:load                  # Load testing with Artillery
-npm run test:performance          # Comprehensive performance tests
 npm run perf:benchmark            # API benchmarks
 ```
 

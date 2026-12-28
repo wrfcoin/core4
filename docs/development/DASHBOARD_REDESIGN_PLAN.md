@@ -123,7 +123,7 @@ Detailed cards for each of the user's connected weather stations.
 **Card Design** (each station):
 ```
 ┌─────────────────────────────────────────────┐
-│  [Station Icon]  Bryan's AcuRite Station    │
+│  [Station Icon]  Example AcuRite Station    │
 │  ● Online | Last update: 2 min ago          │
 ├─────────────────────────────────────────────┤
 │                                             │
@@ -840,7 +840,7 @@ Competitive element showing user ranking across categories.
 │     4   cloud_nine      876,543       578 WRF         │
 │     5   sunny_days      765,432       505 WRF         │
 │  ──────────────────────────────────────────────       │
-│  → 127  you (bryan_wx)   124,567       82 WRF        │
+│  → 127  you (sunny_wx)   124,567       82 WRF        │
 │                                        ▲ +15 ranks    │
 └────────────────────────────────────────────────────────┘
 ```

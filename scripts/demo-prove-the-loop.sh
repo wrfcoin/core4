@@ -161,7 +161,7 @@ SUBMITTED_AT=$(( $(date +%s) - 5 ))
     --station-id "$STATION_ID" --owner-address "$CONTRIBUTOR" \
     --owner-key "$RUN/owner/validator-1.key" --governance-key "$RUN/gov/validator-1.key" \
     --chain-id "$CHAIN_ID" --network-id "$NETWORK_ID" \
-    --latitude 46.7867 --longitude -92.1005 \
+    --latitude 46.8 --longitude -92.1 \
     --provenance-class "$CLASS" --data-quality-tier gold \
     --submitted-at "$SUBMITTED_AT" --out "$RUN/station-artifact.json" \
     || fail "station build-registration"

@@ -32,12 +32,14 @@ use wrfcoin_shared_protocol::consensus::station_registrar::{
     registrar_shape_refusal, web_shape_refusal,
 };
 use wrfcoin_shared_protocol::crypto::chain_binding::ConsensusFeature;
-use wrfcoin_shared_protocol::crypto::domain_signing::is_authorized_oracle_governance;
 use wrfcoin_shared_protocol::crypto::mainnet;
 use wrfcoin_shared_protocol::crypto::signature::PublicKey;
 use wrfcoin_shared_protocol::crypto::signer::BlockSigner;
-use wrfcoin_shared_protocol::governance::schedule_extension::is_canonical_genesis_hash;
+use wrfcoin_shared_protocol::governance::schedule_extension::{
+    is_canonical_genesis_hash, station_registrar_keys,
+};
 
+use super::governance_keys::{governance_keys, is_governance_key};
 use super::hsm_args::Pkcs11SignerArgs;
 use super::station::{
     RegistrationRow, STATION_ARTIFACT_VERSION, atomic_artifact_write, prepare_registration,
@@ -76,10 +78,58 @@ pub(crate) struct RegistrarSignArgs<'a> {
     pub key_file: Option<&'a PathBuf>,
     pub mainnet_block_one: Option<&'a PathBuf>,
     pub hsm: &'a Pkcs11SignerArgs,
+    /// Governance keys the registrar key must not be; needed to sign.
+    pub allowlist: Option<&'a str>,
     pub submitted_at: Option<i64>,
     pub out: Option<&'a PathBuf>,
     /// `station_registrar_web_v1`: a website row, checked by the website rule.
     pub web: bool,
+}
+
+/// The registrar keys of one chain instance: from the verified block one on
+/// chain 111, from this build's pins elsewhere. Refuses when a governance key
+/// is one of them.
+pub(crate) fn registrar_keys(
+    chain_id: &str,
+    network_id: &str,
+    genesis_hash: &str,
+    mainnet_block_one: Option<&Path>,
+    allowlist: Option<&str>,
+) -> Result<Value> {
+    mainnet::validate_identity(chain_id, network_id).map_err(anyhow::Error::msg)?;
+    let genesis = genesis_hash.trim();
+    if !is_canonical_genesis_hash(genesis) {
+        return Err(anyhow!(
+            "--genesis-hash must be the chain's block-1 hash, 64 lowercase hex"
+        ));
+    }
+    let governance = governance_keys(allowlist, chain_id)?;
+    let keys = if mainnet::matches(chain_id, network_id) {
+        let pinned = super::mainnet_keys::resolve_governance_key(mainnet_block_one, Some(genesis))?;
+        if !is_governance_key(&governance, &pinned) {
+            return Err(anyhow!("--allowlist does not name the governance key in block one"));
+        }
+        vec![super::mainnet_keys::resolve_registrar_key(mainnet_block_one, genesis)?]
+    } else {
+        station_registrar_keys(genesis)
+    };
+    if keys.is_empty() {
+        return Err(anyhow!(
+            "this build pins no station registrar key for chain instance {genesis}"
+        ));
+    }
+    if let Some(key) = keys.iter().find(|key| is_governance_key(&governance, key)) {
+        return Err(anyhow!(
+            "station registrar key {key} is on the governance allowlist; a registrar key must \
+             never be a governance key"
+        ));
+    }
+    Ok(json!({
+        "chain_id": chain_id,
+        "network_id": network_id,
+        "registrar_keys": keys,
+        "governance_keys": governance,
+    }))
 }
 
 pub(crate) fn registrar_sign(args: RegistrarSignArgs<'_>) -> Result<Value> {
@@ -230,6 +280,8 @@ fn registrar_sign_inner(
     }
 
     let out = out.ok_or_else(|| anyhow!("--out is required to sign"))?;
+    // Before any key is read: without the list the check below would mean nothing.
+    let governance = governance_keys(args.allowlist, args.chain_id)?;
     let (registrar_pubkey, tx) = if has_hsm {
         let owned_signer: Option<Box<dyn BlockSigner>> = match injected_hsm {
             Some(_) => None,
@@ -242,7 +294,7 @@ fn registrar_sign_inner(
                 .ok_or_else(|| anyhow!("PKCS#11 HSM signer unavailable"))?,
         };
         let registrar_pubkey = signer.public_key().to_hex();
-        if is_authorized_oracle_governance(&registrar_pubkey) {
+        if is_governance_key(&governance, &registrar_pubkey) {
             return Err(anyhow!(
                 "this key is a governance key; the registrar signer never signs with one"
             ));
@@ -294,7 +346,7 @@ fn registrar_sign_inner(
         // Read only now, after every rule passed.
         let key = read_key(key_file)?;
         let registrar_pubkey = PublicKey::from_private_key(&key).to_hex();
-        if is_authorized_oracle_governance(&registrar_pubkey) {
+        if is_governance_key(&governance, &registrar_pubkey) {
             return Err(anyhow!(
                 "this key is a governance key; the registrar signer never signs with one"
             ));
@@ -374,6 +426,8 @@ mod tests {
     fn pk_hex(seed: u8) -> String {
         PublicKey::from_private_key(&key(seed)).to_hex()
     }
+    /// A governance public key that is none of the registrar keys here.
+    const GOVERNANCE: &str = "4242424242424242424242424242424242424242424242424242424242424242"; // pragma: allowlist secret -- made-up public key
     fn genesis() -> String {
         hex::encode([7u8; 32])
     }
@@ -448,12 +502,22 @@ mod tests {
             key_file: None,
             mainnet_block_one: None,
             hsm: &hsm,
+            allowlist: None,
             submitted_at: None,
             out: None,
             web: false,
         })
     }
     fn sign(row_file: &Path, genesis: &str, key_file: &PathBuf, out: &PathBuf) -> Result<Value> {
+        sign_with_list(row_file, genesis, key_file, out, Some(GOVERNANCE))
+    }
+    fn sign_with_list(
+        row_file: &Path,
+        genesis: &str,
+        key_file: &PathBuf,
+        out: &PathBuf,
+        allowlist: Option<&str>,
+    ) -> Result<Value> {
         let hsm = Pkcs11SignerArgs::default();
         registrar_sign(RegistrarSignArgs {
             row_file,
@@ -465,6 +529,7 @@ mod tests {
             key_file: Some(key_file),
             mainnet_block_one: None,
             hsm: &hsm,
+            allowlist,
             submitted_at: Some(NOW),
             out: Some(out),
             web: false,
@@ -514,6 +579,7 @@ mod tests {
             key_file,
             mainnet_block_one: None,
             hsm: &NO_HSM,
+            allowlist: key_file.map(|_| GOVERNANCE),
             submitted_at: key_file.map(|_| NOW),
             out,
             web,
@@ -616,6 +682,103 @@ mod tests {
             fs::read(d.0.join("online.json")).unwrap(),
             fs::read(again).unwrap()
         );
+    }
+
+    #[test]
+    fn a_governance_key_never_signs_as_registrar() {
+        use wrfcoin_shared_protocol::crypto::domain_signing::{
+            CHAIN_ID_ENV, NETWORK_ID_ENV, ORACLE_GOVERNANCE_PUBKEYS_ENV,
+        };
+        const NAMES: [&str; 3] = [CHAIN_ID_ENV, NETWORK_ID_ENV, ORACLE_GOVERNANCE_PUBKEYS_ENV];
+        struct Restore([Option<String>; 3]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (name, value) in NAMES.iter().zip(&self.0) {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+        let _domain = pin();
+        let _restore = Restore(NAMES.map(|name| std::env::var(name).ok()));
+        let d = dir("governance-key");
+        let row_file = write_row(&d, &row(&key(0xA7)));
+        let key_file = write_key(&d, REGISTRAR);
+        let out = d.0.join("out.json");
+        for (chain, network) in [("111", "mainnet"), (CHAIN, NETWORK)] {
+            // `pin` holds the environment lock of this test binary.
+            std::env::set_var(CHAIN_ID_ENV, chain);
+            std::env::set_var(NETWORK_ID_ENV, network);
+            std::env::set_var(ORACLE_GOVERNANCE_PUBKEYS_ENV, pk_hex(REGISTRAR));
+            let refused = sign_with_list(&row_file, &genesis(), &key_file, &out, None)
+                .expect_err("a governance key must not sign")
+                .to_string();
+            assert!(refused.contains("this key is a governance key"), "{chain}: {refused}");
+            assert!(!out.exists(), "{chain}");
+        }
+    }
+
+    #[test]
+    fn registrar_keys_refuses_a_registrar_key_on_the_governance_list() {
+        use wrfcoin_shared_protocol::crypto::chain_binding::GENESIS_GOVERNANCE_KEYS_KEY;
+        let _domain = pin();
+        let testnet = |list: Option<&str>| registrar_keys(CHAIN, NETWORK, &genesis(), None, list);
+        let shown = testnet(Some(GOVERNANCE)).unwrap();
+        assert_eq!(shown["registrar_keys"], json!([pk_hex(REGISTRAR), pk_hex(SPARE)]));
+        assert_eq!(shown["governance_keys"], json!([GOVERNANCE]));
+        for (list, expected) in [
+            (pk_hex(REGISTRAR), "is on the governance allowlist"),
+            (format!("{GOVERNANCE},{}", pk_hex(SPARE).to_ascii_uppercase()), "is on the governance allowlist"),
+            (String::new(), "no governance allowlist"),
+            ("42".to_string(), "not a public key"),
+        ] {
+            let refused = testnet(Some(&list)).unwrap_err().to_string();
+            assert!(refused.contains(expected), "{list}: {refused}");
+        }
+        let unpinned = registrar_keys(CHAIN, NETWORK, &unpinned_genesis(), None, Some(GOVERNANCE));
+        assert!(unpinned.unwrap_err().to_string().contains("pins no station registrar key"));
+
+        let d = dir("mainnet-keys");
+        let (block1, hash, registrar_key) = write_mainnet_block_one(&d);
+        let on_111 = |file: Option<&Path>, list: Option<&str>| registrar_keys("111", "mainnet", &hash, file, list);
+        let block: Value = serde_json::from_slice(&fs::read(&block1).unwrap()).unwrap();
+        let governance = block["metadata"][GENESIS_GOVERNANCE_KEYS_KEY].as_str().unwrap();
+        assert_eq!(on_111(Some(&block1), Some(governance)).unwrap()["registrar_keys"], json!([registrar_key]));
+        let both = format!("{governance},{registrar_key}");
+        for (file, list, expected) in [
+            (Some(block1.as_path()), Some(both.as_str()), "is on the governance allowlist"),
+            (Some(block1.as_path()), Some(GOVERNANCE), "does not name the governance key in block one"),
+            (Some(block1.as_path()), None, "on chain 111 pass --allowlist"),
+            (None, Some(GOVERNANCE), "verified block-one file"),
+        ] {
+            let refused = on_111(file, list).unwrap_err().to_string();
+            assert!(refused.contains(expected), "{refused}");
+        }
+        assert!(registrar_keys("111", "testnet", &genesis(), None, Some(GOVERNANCE)).is_err());
+    }
+
+    #[test]
+    fn signing_needs_a_usable_governance_list_before_any_key_is_read() {
+        let _domain = pin();
+        let d = dir("governance-list");
+        let row_file = write_row(&d, &row(&key(0xA8)));
+        let out = d.0.join("out.json");
+        let missing_key = d.0.join("no-such.key");
+        for (list, expected) in [("", "no governance allowlist"), (" , ", "no governance allowlist"), ("42", "not a public key")] {
+            let refused = sign_with_list(&row_file, &genesis(), &missing_key, &out, Some(list))
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains(expected), "{list:?}: {refused}");
+        }
+        let key_file = write_key(&d, REGISTRAR);
+        let listed = format!("{GOVERNANCE},{}", pk_hex(REGISTRAR).to_ascii_uppercase());
+        let refused = sign_with_list(&row_file, &genesis(), &key_file, &out, Some(&listed))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("this key is a governance key"), "{refused}");
+        assert!(!out.exists());
     }
 
     #[test]
@@ -763,6 +926,7 @@ mod tests {
             key_file: None,
             mainnet_block_one: None,
             hsm: &NO_HSM,
+            allowlist: None,
             submitted_at: None,
             out: None,
             web: false,
@@ -893,6 +1057,7 @@ mod tests {
             key_file: Some(&key_file),
             mainnet_block_one: Some(&block1),
             hsm: &NO_HSM,
+            allowlist: Some(GOVERNANCE),
             submitted_at: Some(NOW),
             out: Some(&out),
             web: false,
@@ -913,6 +1078,7 @@ mod tests {
             key_file: Some(&key_file),
             mainnet_block_one: Some(&block1),
             hsm: &hsm,
+            allowlist: Some(GOVERNANCE),
             submitted_at: Some(NOW),
             out: Some(&out),
             web: false,
@@ -936,6 +1102,7 @@ mod tests {
                     key_file: None,
                     mainnet_block_one: Some(&block1),
                     hsm: &hsm,
+                    allowlist: Some(GOVERNANCE),
                     submitted_at: Some(NOW),
                     out: Some(&out),
                     web: false,
@@ -973,6 +1140,7 @@ mod tests {
                 key_file: None,
                 mainnet_block_one: Some(&block1),
                 hsm: &hsm,
+                allowlist: Some(GOVERNANCE),
                 submitted_at: Some(NOW),
                 out: Some(&out),
                 web: false,
@@ -999,6 +1167,7 @@ mod tests {
                 key_file: None,
                 mainnet_block_one: Some(&block1),
                 hsm: &hsm,
+                allowlist: Some(GOVERNANCE),
                 submitted_at: Some(NOW),
                 out: Some(&out),
                 web: false,
@@ -1022,6 +1191,7 @@ mod tests {
                 key_file: None,
                 mainnet_block_one: Some(&block1),
                 hsm: &hsm,
+                allowlist: Some(GOVERNANCE),
                 submitted_at: Some(NOW),
                 out: Some(&out),
                 web: false,
@@ -1065,6 +1235,7 @@ mod tests {
             key_file: None,
             mainnet_block_one: Some(&block1),
             hsm: &hsm,
+            allowlist: Some(GOVERNANCE),
             submitted_at: Some(NOW),
             out: Some(&out),
             web: false,

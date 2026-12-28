@@ -68,7 +68,7 @@ CREATE TABLE weather_stations (
 
 **Current Active Station**:
 
-- Station: `bryan-acurite-iris-2025`
+- Station: `example-acurite-station`
 - Hub: `910057`
 - Device: AcuRite Iris® 2025
 - Status: Active (19 successful collections, 1.90 WRF earned)
@@ -121,7 +121,7 @@ analysis.
   blockNumber: 1651,
   blockHash: "wrfc_93ggsicn8a",
   type: "WEATHER_SUBMISSION",
-  stationId: "bryan-acurite-iris-2025",
+  stationId: "example-acurite-station",
   sensorCount: 9,
   reward: "0.1 WRF",
   attestationHash: "content_hash_verification",

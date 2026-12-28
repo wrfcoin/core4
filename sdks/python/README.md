@@ -336,6 +336,5 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 ## Support
 
 - Documentation: https://docs.wrfcoin.io
-- Discord: https://discord.gg/wrfcoin
 - GitHub Issues: https://github.com/wrfcoin/wrfcoin-sdk-python/issues
 - Email: dev@wrfcoin.io

@@ -1,0 +1,23 @@
+{
+  "name": "@wrfcoin/node-sdk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Read a WRFCoin node and send transfers signed with your own key",
+  "license": "Apache-2.0",
+  "repository": { "type": "git", "url": "git+https://github.com/wrfcoin/core4.git", "directory": "sdks/typescript" },
+  "bugs": "https://github.com/wrfcoin/testnet-support/issues",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@noble/curves": "2.5.2",
+    "@noble/hashes": "2.5.1",
+    "@scure/bip39": "2.5.0"
+  },
+  "devDependencies": { "typescript": "^6.0.3" }
+}

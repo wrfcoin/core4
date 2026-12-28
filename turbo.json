@@ -54,7 +54,7 @@
     },
     "docs#build": {
       "dependsOn": ["^build"],
-      "inputs": ["docs/**", "*.md", "typedoc.config.js"],
+      "inputs": ["docs/**", "*.md"],
       "outputs": ["docs/generated/**"]
     }
   },

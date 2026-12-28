@@ -96,10 +96,6 @@ Your script will:
 
 Visit: `docs.wrfcoin.io/troubleshooting/[your_station_type]`
 
-### Community Support:
-
-Join our testnet community: `discord.gg/wrfcoin-testnet`
-
 ## 🔒 Security Notes:
 
 - **Keep your private key safe** - it's like your bank account number

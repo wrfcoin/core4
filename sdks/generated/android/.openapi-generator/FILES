@@ -1,11 +1,8 @@
-.github/workflows/maven.yml
 .gitignore
 .openapi-generator-ignore
-.travis.yml
 README.md
 api/openapi.yaml
 build.gradle
-build.sbt
 docs/AiMlApi.md
 docs/AnalyticsApi.md
 docs/ApiAimlInferencePost200Response.md
@@ -127,7 +124,6 @@ gradle/wrapper/gradle-wrapper.jar
 gradle/wrapper/gradle-wrapper.properties
 gradlew
 gradlew.bat
-pom.xml
 settings.gradle
 src/main/AndroidManifest.xml
 src/main/java/com/wrfcoin/android/sdk/ApiCallback.java

@@ -172,13 +172,6 @@ done
 
 if [ $attempt -lt $max_attempts ]; then
     print_success "Database connection established"
-    
-    # Run database setup if available
-    if [ -f package.json ] && npm run --silent db:setup > /dev/null 2>&1; then
-        print_success "Database setup completed"
-    elif [ -d database/migrations ]; then
-        print_warning "Database migrations exist but couldn't run automatically"
-    fi
 else
     print_warning "Database not ready after ${max_attempts} seconds"
 fi

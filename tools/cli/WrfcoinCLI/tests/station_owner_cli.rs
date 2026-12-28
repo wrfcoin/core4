@@ -275,7 +275,7 @@ fn every_owner_command_builds_an_artifact_the_node_admits() {
         let mut args = vec![
             "station", "build-registration", "--station-id", "ws-cli-reg", "--owner-address",
             "", "--owner-key", "", "--governance-key", "", "--chain-id", CHAIN, "--network-id",
-            NETWORK, "--latitude", "46.7867", "--longitude", "-92.1005", "--submitted-at",
+            NETWORK, "--latitude", "46.8", "--longitude", "-92.1", "--submitted-at",
             "1700000000", "--out", "",
         ];
         let owner_addr = addr(&a);

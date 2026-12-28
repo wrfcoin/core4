@@ -218,7 +218,9 @@ function stationOutputKey(stationId) {
 function writeStationDashboardFiles(station, fetchResult, nwsObs) {
     const key = stationOutputKey(station.stationId);
     const stationMeta = {
-        mac: fetchResult.stationMeta?.mac ?? null,
+        // The dashboard is written even during dry runs. Keep Ecowitt's raw
+        // device binding in memory, outside this copy of the station metadata.
+        mac: station.provider === 'ecowitt' ? null : (fetchResult.stationMeta?.mac ?? null),
         device_model: fetchResult.stationMeta?.device_model ?? 'unknown',
         location: fetchResult.stationMeta?.location ?? null,
         lat: fetchResult.stationMeta?.lat ?? null,

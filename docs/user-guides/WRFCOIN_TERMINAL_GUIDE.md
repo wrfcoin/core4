@@ -334,20 +334,11 @@ curl http://localhost:3002/api/networks/stats
 ### Database Management
 
 ```bash
-# Push database schema changes
-npm run db:push
-
-# View database status
-npm run db:status
-
-# Seed database with test data
-npm run db:seed
+# Apply the database schema, in a checkout of wrfcoin/backend
+npm run db:migrate
 
 # Backup database
 npm run db:backup
-
-# Run database migrations (using Drizzle ORM)
-npx drizzle-kit push:pg
 ```
 
 ### Database Queries
@@ -390,9 +381,6 @@ npm run lint
 
 # Run prettier formatting
 npm run format
-
-# Generate API documentation
-npm run docs:generate
 
 # Build for production
 npm run build

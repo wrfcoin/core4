@@ -257,9 +257,9 @@ PROMETHEUS_ENABLED=true
 GRAFANA_ENABLED=true
 ```
 
-### Service-family subcommands (compute / storage / iot / aiml)
+### Service-family subcommands (compute / iot / aiml)
 
-These four command groups do **not** talk to the node. They were written against
+These three command groups do **not** talk to the node. They were written against
 `wrfcoin/backend`'s per-family microservices, and before #3204 they inherited the node
 default (`WRFCOIN_API_URL` → `http://127.0.0.1:8556`) and 404ed against routes the node
 never served. Each family now has its own base URL (backend's `/api` prefix included):
@@ -267,7 +267,6 @@ never served. Each family now has its own base URL (backend's `/api` prefix incl
 | Group | Env var | Default target | Backend service |
 |---|---|---|---|
 | `compute` | `WRFCOIN_COMPUTE_API_URL` | `http://127.0.0.1:6000/api` | `server/compute_networks_server.ts` |
-| `storage` | `WRFCOIN_STORAGE_API_URL` | `http://127.0.0.1:7000/api` | `server/storage_networks_server.js` |
 | `iot` | `WRFCOIN_IOT_API_URL` | `http://127.0.0.1:3002/api` | `server/iot_sensor_networks_server*.ts` |
 | `aiml` | `WRFCOIN_AIML_API_URL` | `http://127.0.0.1:6001/api` | `server/ai_ml_networks_server*.js` |
 
@@ -283,13 +282,30 @@ What each subcommand actually reaches, as of 2026-09 (epic wrfcoin/infra#943):
 | `compute submit-task`, `golem-task` | `POST /compute/submit` | **501 NOT_IMPLEMENTED** from backend (no provider client); surfaced as `Target reports this capability is not wired: …` |
 | `compute task-status`, `get-results` | `GET /compute/jobs/{id}` | **501** (same) |
 | `compute register-provider` | `POST /compute/providers/register` | **404** — no backend route; node registration is `POST /compute/nodes/register` (backend#57) and needs a `walletAddress` |
-| `storage status` | `GET /storage/networks` | responds, but the service is a **simulation** (backend#1117 pending storage-providers#65 / infra#944) |
-| `storage store`, `retrieve` | `POST /storage/store`, `POST /storage/retrieve` | **simulated** — nothing reaches IPFS/Filecoin/Arweave |
-| `storage list`, `capacity`; `iot list`; `aiml list`, `models` | none (local static tables) | `catalog_only:true`; the figures are not live |
+| `iot list`; `aiml list`, `models` | none (local static tables) | `catalog_only:true`; the figures are not live |
 | `iot status` | `GET /iot/networks` | responds |
 | `iot register`, `read`, `coverage` | `/iot/sensors`, `/iot/readings`, `/iot/coverage` | **404** — no backend route yet; error names the exact URL |
 | `aiml status` | `GET /aiml/networks/status` | responds |
 | `aiml submit`, `job` | `POST /ai/inference`, `GET /ai/inference/{id}` | responds; treat results as unverified |
+
+### Storage
+
+`wrfcoin storage` talks to the `storage-node` of `wrfcoin/storage-providers`. Set
+`WRFCOIN_STORAGE_API_URL` to its address, for example `http://127.0.0.1:7001`. There is no
+default: without it every storage command reports `storage is unavailable` and exits 7. The
+chain node's token is not sent, and each request is sent once. The address is shown in results, so
+one with a user name, password, query or fragment is refused.
+
+| Subcommand | Route |
+|---|---|
+| `storage list`, `storage status [network]` | `GET /health` |
+| `storage capacity <network>` | `GET /stats` (use only; the node publishes no capacity, so `capacity` is `null`) |
+| `storage store <text> [network]`, `storage store --file <path> [network]` | `POST /api/store` |
+| `storage retrieve <provider:hash> [--output <new file>]`, `storage retrieve <hash> <network>` | `GET /api/retrieve/{provider:hash}` |
+
+`retrieve` without `--output` prints text as is and any other bytes as base64, named in `encoding`.
+
+### Service errors
 
 Errors are never silent: a 404 reports `no such route on this service` with the full URL and
 exit code 7 (`NOT_FOUND`); backend's honest-gap 501 envelope (`{unavailable:true, reason}`) is

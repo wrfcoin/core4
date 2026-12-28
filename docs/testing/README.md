@@ -36,9 +36,6 @@ cd wrfcoin
 # Install dependencies
 npm install
 
-# Setup test environment
-npm run setup:test
-
 # Install browsers for E2E tests
 cd test/e2e
 npm install
@@ -169,7 +166,7 @@ npm test sdk/js/__tests__/core/Wallet.test.js
 npx hardhat test test/templates/BaseERC20Token.template.test.js
 
 # Run test suites
-npm run test:sdk:js
+(cd sdks/extensions/javascript && npm test)
 npm run test:smart-contracts
 npm run test:api:integration
 
@@ -198,27 +195,14 @@ npm run test:debug
 npm run test:headed
 ```
 
-### Coverage Reports
-
-```bash
-# Generate coverage reports
-npm run test:coverage
-
-# View coverage reports
-npm run coverage:open
-
-# Coverage thresholds (currently 80%)
-npm run coverage:check
-```
-
 ### Performance Tests
 
 ```bash
 # Load testing
 npm run test:load
 
-# Performance benchmarks
-npm run test:performance
+# API benchmarks
+npm run perf:benchmark
 ```
 
 ## Writing Tests
@@ -545,16 +529,6 @@ npx hardhat compile
 
 # Reset local blockchain
 npx hardhat node --detach
-```
-
-#### Coverage Issues
-
-```bash
-# Clear coverage cache
-npm run coverage:clean
-
-# Regenerate coverage
-npm run test:coverage
 ```
 
 ### Debug Mode

@@ -112,11 +112,8 @@ limits.
 
 Now that you have weather data integration working, you can:
 
-- [Create computational NFTs](../tutorials/computational-nfts.md) - Learn to generate weather-based
-  NFTs
 - [Build weather applications](../examples/weather-dashboard.md) - See complete application examples
 - [Explore advanced features](../api/weather-oracle.md) - Access historical data and forecasts
-- [Join our community](https://discord.gg/wrfcoin) - Get help and share your projects
 
 ## Related Resources
 
@@ -126,5 +123,4 @@ Now that you have weather data integration working, you can:
 
 ---
 
-**Need Help?** Join our [Discord community](https://discord.gg/wrfcoin) or
-[open an issue](https://github.com/wrfcoin/platform/issues).
+**Need Help?** Please [open an issue](https://github.com/wrfcoin/testnet-support/issues).

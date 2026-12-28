@@ -20,12 +20,12 @@ on:
       - 'docs/api-reference/**'
       - 'docs/generated/api/**'
       - 'docs/WRFCOIN_CLI_GUIDE.md'
-      - 'docs/QUICK_REFERENCE.md'
-      - 'docs/developer-getting-started.md'
       - 'docs/examples/local-testnet-deployment.md'
       - 'docs/frontend-integration/cross-chain-bridges.md'
+      - 'docs/getting-started.md'
       - 'docs/guides/frontend-ui-binding-requirements.md'
       - 'docs/guides/wrf-liquidity-path.md'
+      - 'docs/index.md'
       - 'docs/operations/bridge-operations.md'
       - 'docs/skills/openclaw-wrfcoin.md'
       - 'docs/tutorials/cross-chain-bridge.md'
@@ -34,6 +34,18 @@ on:
       - 'native-chain/src/bin/launch_api/routes/**'
       - 'scripts/check-cross-chain-release-surface.mjs'
       - 'scripts/fixtures/cross-chain-release-surface/**'
+      - 'sdks/typescript/**'
+      - 'sdks/python-node/**'
+      - 'sdks/rust-node/**'
+      - 'sdks/java/**'
+      - 'sdks/generated/java/**'
+      - 'docs/first-transfer.md'
+      - 'docs/send-test-transfer.md'
+      - 'scripts/check_first_transfer.py'
+      - 'contract-fixtures/**'
+      - 'packaging/windows/chain-888.conf'
+      - 'scripts/generate_sdk_types.py'
+      - 'shared-protocol/tests/fixtures/golden/signing_preimage_v2.json'
       - '.github/workflows/sdks-extensions-javascript.yml'
   pull_request:
     paths:
@@ -44,12 +56,12 @@ on:
       - 'docs/api-reference/**'
       - 'docs/generated/api/**'
       - 'docs/WRFCOIN_CLI_GUIDE.md'
-      - 'docs/QUICK_REFERENCE.md'
-      - 'docs/developer-getting-started.md'
       - 'docs/examples/local-testnet-deployment.md'
       - 'docs/frontend-integration/cross-chain-bridges.md'
+      - 'docs/getting-started.md'
       - 'docs/guides/frontend-ui-binding-requirements.md'
       - 'docs/guides/wrf-liquidity-path.md'
+      - 'docs/index.md'
       - 'docs/operations/bridge-operations.md'
       - 'docs/skills/openclaw-wrfcoin.md'
       - 'docs/tutorials/cross-chain-bridge.md'
@@ -58,6 +70,18 @@ on:
       - 'native-chain/src/bin/launch_api/routes/**'
       - 'scripts/check-cross-chain-release-surface.mjs'
       - 'scripts/fixtures/cross-chain-release-surface/**'
+      - 'sdks/typescript/**'
+      - 'sdks/python-node/**'
+      - 'sdks/rust-node/**'
+      - 'sdks/java/**'
+      - 'sdks/generated/java/**'
+      - 'docs/first-transfer.md'
+      - 'docs/send-test-transfer.md'
+      - 'scripts/check_first_transfer.py'
+      - 'contract-fixtures/**'
+      - 'packaging/windows/chain-888.conf'
+      - 'scripts/generate_sdk_types.py'
+      - 'shared-protocol/tests/fixtures/golden/signing_preimage_v2.json'
       - '.github/workflows/sdks-extensions-javascript.yml'
   workflow_dispatch: {}
 
@@ -118,3 +142,108 @@ jobs:
         # the logs, but do not fail the job until the follow-up lands.
         continue-on-error: true
         run: npm test --if-present
+
+  # The TypeScript kit for the node API. Its types come from the checked spec, its mock
+  # node serves answers captured from the real handlers, and its signatures are compared
+  # with core4's golden vectors.
+  node-sdk:
+    name: Node SDK (TypeScript)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Types match docs/api/launch-api.openapi.yaml
+        run: |
+          python3 -m pip install --quiet 'PyYAML==6.0.3'
+          python3 scripts/generate_sdk_types.py --check
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: sdks/typescript/package-lock.json
+
+      - name: Build and test
+        working-directory: sdks/typescript
+        run: |
+          npm ci --no-audit
+          npm test
+
+  # The same contract, tests and vectors for the Python kit.
+  python-node-sdk:
+    name: Node SDK (Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install the kit and its type checker
+        run: python -m pip install --quiet ./sdks/python-node 'mypy==2.5.0'
+
+      - name: Test and type-check
+        working-directory: sdks/python-node
+        run: |
+          set -o pipefail
+          python -m unittest discover -s tests 2>&1 | tee "$RUNNER_TEMP/kit.log"
+          # A discovery that finds nothing must not pass.
+          grep -Eq '^Ran [1-9][0-9]+ tests' "$RUNNER_TEMP/kit.log"
+          mypy --strict wrfcoin_node
+
+  # The same contract, tests and vectors for the Rust kit. It is outside the workspace, so no
+  # other job builds it.
+  rust-node-sdk:
+    name: Node SDK (Rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.98.0'
+          components: rustfmt, clippy
+
+      - name: Format, lint and test
+        working-directory: sdks/rust-node
+        run: |
+          set -o pipefail
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked 2>&1 | tee "$RUNNER_TEMP/kit.log"
+          # The unit tests, three suites and the README; a run that finds no tests must not pass.
+          test "$(grep -Ec '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/kit.log")" -eq 5
+
+  # The programs a newcomer copies from the two first-transfer pages, run against a stand-in node.
+  first-transfer-pages:
+    name: First transfer pages (runs their programs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.98.0'
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: sdks/java/pom.xml
+
+      - name: Run every program and compare its output with the page
+        run: python3 scripts/check_first_transfer.py

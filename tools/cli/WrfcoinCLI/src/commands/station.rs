@@ -34,12 +34,14 @@ use wrfcoin_shared_protocol::blockchain::transaction::{
     ComputeReceipt, OracleAttestationPayload, StationRegistrationPayload, Transaction,
     commit_authorization_message_with_domain, station_ownership_message_with_domain,
 };
+use wrfcoin_shared_protocol::consensus::station_registrar::on_tenth_degree_grid;
 use wrfcoin_shared_protocol::crypto::domain_signing::{
-    CHAIN_ID_ENV, NETWORK_ID_ENV, is_authorized_oracle_governance, signing_chain_id,
+    CHAIN_ID_ENV, NETWORK_ID_ENV, signing_chain_id,
     signing_network_id,
 };
 use wrfcoin_shared_protocol::crypto::hash::hash_bytes;
 use wrfcoin_shared_protocol::crypto::{mainnet, signer::BlockSigner};
+use super::governance_keys::{governance_keys, is_governance_key};
 use super::hsm_args::Pkcs11SignerArgs;
 use wrfcoin_shared_protocol::crypto::signature::{PrivateKey, PublicKey, Signature};
 use wrfcoin_shared_protocol::station_registry::{
@@ -111,6 +113,12 @@ pub enum StationCommands {
         #[clap(flatten)]
         hsm: Pkcs11SignerArgs,
 
+        /// Governance public keys (hex, comma-separated) the self-check accepts
+        /// with --governance-key; defaults to WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS.
+        /// Mainnet uses the key in the verified block one instead.
+        #[clap(long, conflicts_with = "pkcs11_module")]
+        allowlist: Option<String>,
+
         /// Chain id the registration is signed for. Required, never inferred:
         /// it is folded into the signature preimage but not stored in the
         /// payload, so a wrong value produces a registration that fails on
@@ -138,8 +146,16 @@ pub enum StationCommands {
         )]
         longitude: Option<f64>,
 
+        /// Refused without --publish-exact-location-forever.
         #[clap(long, allow_hyphen_values = true)]
         elevation_meters: Option<f64>,
+
+        /// Allow a position finer than 0.1 degree, or an elevation. It stays in
+        /// the chain for good, where anyone who runs a node can read it, even if
+        /// the station is registered again later. Use it only if the owner agreed
+        /// to that. With --batch it applies to every row.
+        #[clap(long)]
+        publish_exact_location_forever: bool,
 
         #[clap(long, default_value = "reference-station")]
         hardware_model: String,
@@ -171,6 +187,30 @@ pub enum StationCommands {
         /// Output artifact path.
         #[clap(long)]
         out: PathBuf,
+    },
+
+    /// Print the station registrar public keys of one chain, and refuse if one
+    /// of them is also a governance key. Reads no private key. The registrar
+    /// service runs this before it accepts anything.
+    RegistrarKeys {
+        #[clap(long)]
+        chain_id: String,
+
+        #[clap(long, default_value = "testnet")]
+        network_id: String,
+
+        /// The chain's block-1 hash (64 lowercase hex).
+        #[clap(long)]
+        genesis_hash: String,
+
+        /// Public full block-one JSON; required for chain 111.
+        #[clap(long)]
+        mainnet_block_one: Option<PathBuf>,
+
+        /// Governance public keys (hex, comma-separated). Required on chain 111;
+        /// elsewhere it defaults to WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS.
+        #[clap(long)]
+        allowlist: Option<String>,
     },
 
     /// `station_registrar_key`: check or sign ONE new phone-station
@@ -232,6 +272,12 @@ pub enum StationCommands {
 
         #[clap(flatten)]
         hsm: super::hsm_args::Pkcs11SignerArgs,
+
+        /// Governance public keys (hex, comma-separated). The registrar key must
+        /// not be one of them. Needed to sign, not for --check. Required on
+        /// chain 111; elsewhere it defaults to WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS.
+        #[clap(long)]
+        allowlist: Option<String>,
 
         /// Transaction timestamp (unix seconds).
         #[clap(long, required_unless_present = "check")]
@@ -554,6 +600,31 @@ pub(crate) fn prepare_registration(
     })
 }
 
+/// The chain accepts any position and an elevation, and nothing can remove them
+/// from its history. So this command refuses both unless the operator says so.
+/// The message names no value: terminal output ends up in logs.
+fn refuse_exact_location(payload: &StationRegistrationPayload) -> Result<()> {
+    let finer = !on_tenth_degree_grid(payload.latitude) || !on_tenth_degree_grid(payload.longitude);
+    let elevation = payload.elevation_meters.is_some() || payload.elevation_mm.is_some();
+    let what = match (finer, elevation) {
+        (false, false) => return Ok(()),
+        (true, false) => "a position finer than 0.1 degree",
+        (false, true) => "an elevation",
+        (true, true) => "a position finer than 0.1 degree and an elevation",
+    };
+    Err(CliError::new(
+        CliErrorCode::ValidationError,
+        format!(
+            "station {} has {what}. Once registered, it stays public in the chain for good; registering the \
+             station again does not remove it. Round the position to 0.1 degree and leave out the elevation, \
+             or, if the owner agreed to publish it, add --publish-exact-location-forever. Nothing was signed \
+             with the governance key and nothing was written.",
+            payload.station_id
+        ),
+    )
+    .into())
+}
+
 fn prepare_batch(
     path: &PathBuf,
     chain_id: &str,
@@ -626,7 +697,7 @@ pub(crate) fn atomic_artifact_write(
 }
 
 enum RegistrationSigner<'a> {
-    Legacy(PrivateKey),
+    Legacy { key: PrivateKey, governance: Vec<String> },
     Mainnet { signer: Box<dyn BlockSigner>, pinned: &'a str },
 }
 
@@ -641,7 +712,7 @@ impl RegistrationSigner<'_> {
         let at = DateTime::from_timestamp(submitted_at, 0)
             .ok_or_else(|| anyhow!("submitted_at is outside the supported timestamp range"))?;
         let mut tx = match self {
-            Self::Legacy(key) => {
+            Self::Legacy { key, .. } => {
                 Transaction::new_station_registration_with_domain(chain, network, payload, key)
             },
             Self::Mainnet { signer, pinned } => {
@@ -658,19 +729,19 @@ impl RegistrationSigner<'_> {
         tx.timestamp = at;
         tx.set_id();
         match self {
-            Self::Legacy(gov_sk) => {
-                if !tx.verify_station_registration_authorization_with_domain(chain, network) {
+            Self::Legacy { key: gov_sk, governance } => {
+                if !tx.verify_station_registration_authorization_with_governance_keys(
+                    chain, network, governance,
+                ) {
                     // With the domain unified, a chain-identity mismatch can no
                     // longer cause this. Name the check that actually failed
                     // instead of guessing (#2744, same hazard family as #2713).
-                    if !is_authorized_oracle_governance(
-                        &PublicKey::from_private_key(gov_sk).to_hex(),
-                    ) {
+                    if !is_governance_key(governance, &PublicKey::from_private_key(gov_sk).to_hex()) {
                         return Err(anyhow!(
-                            "self-verification failed: the governance key is not in the \
-                         WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS allowlist. Export the allowlist \
-                         containing this key's PUBLIC hex and rebuild. (This is an offline \
-                         check — no API server is involved.)"
+                            "self-verification failed: the governance key is not in the allowlist \
+                         (--allowlist or WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS). Name this key's \
+                         PUBLIC hex there and rebuild. (This is an offline check — no API server \
+                         is involved.)"
                         ));
                     }
                     return Err(CliError::new(
@@ -728,11 +799,13 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
             batch,
             governance_key,
             hsm,
+            allowlist,
             chain_id,
             network_id,
             latitude,
             longitude,
             elevation_meters,
+            publish_exact_location_forever,
             hardware_model,
             provenance_class,
             data_quality_tier,
@@ -769,6 +842,11 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
                     network_id,
                 )?]
             };
+            if !*publish_exact_location_forever {
+                for prepared in &prepared_rows {
+                    refuse_exact_location(&prepared.payload)?;
+                }
+            }
             // No governance key is read and no artifact is touched until every row passes.
             let signer = match pin {
                 Some(pinned) => {
@@ -783,8 +861,13 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
                     }
                     RegistrationSigner::Mainnet { signer: hsm.build_signer()?, pinned }
                 },
-                None => RegistrationSigner::Legacy(read_key(governance_key.as_ref()
-                    .ok_or_else(|| anyhow!("missing --governance-key"))?)?),
+                None => {
+                    // Before the key is read: without the list nothing can be checked.
+                    let governance = governance_keys(allowlist.as_deref(), chain_id)?;
+                    let key = read_key(governance_key.as_ref()
+                        .ok_or_else(|| anyhow!("missing --governance-key"))?)?;
+                    RegistrationSigner::Legacy { key, governance }
+                },
             };
             let mut transactions = Vec::new();
             let mut summaries = Vec::new();
@@ -863,6 +946,19 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
             }
         },
 
+        StationCommands::RegistrarKeys {
+            chain_id,
+            network_id,
+            genesis_hash,
+            mainnet_block_one,
+            allowlist,
+        } => super::station_registrar::registrar_keys(
+            chain_id,
+            network_id,
+            genesis_hash,
+            mainnet_block_one.as_deref(),
+            allowlist.as_deref(),
+        ),
         StationCommands::RegistrarSign {
             row_file,
             chain_id,
@@ -873,6 +969,7 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
             key_file,
             mainnet_block_one,
             hsm,
+            allowlist,
             submitted_at,
             out,
             web,
@@ -887,6 +984,7 @@ pub async fn handle_station_command(action: &StationCommands) -> Result<Value> {
                 key_file: key_file.as_ref(),
                 mainnet_block_one: mainnet_block_one.as_ref(),
                 hsm,
+                allowlist: allowlist.as_deref(),
                 submitted_at: *submitted_at,
                 out: out.as_ref(),
                 web: *web,
@@ -1263,11 +1361,13 @@ mod tests {
                     batch: None,
                     governance_key: Some(governance_key.clone()),
                     hsm: Default::default(),
+                    allowlist: None,
                     chain_id: CHAIN.to_string(),
                     network_id: NETWORK.to_string(),
                     latitude: Some(latitude),
                     longitude: Some(longitude),
                     elevation_meters: Some(242.5),
+                    publish_exact_location_forever: true,
                     hardware_model: "reference-station".to_string(),
                     provenance_class: "real".to_string(),
                     data_quality_tier: "gold".to_string(),
@@ -1287,6 +1387,136 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         assert!(failures.is_empty(), "#3333 regressions: {failures:#?}");
+    }
+
+    /// One `build-registration` run on a made-up station with throwaway keys.
+    /// Returns the outcome and whether an artifact was written.
+    fn build_at(
+        rows: &[(f64, f64, Option<f64>)],
+        batch: bool,
+        allow: bool,
+        governance_key_exists: bool,
+    ) -> (Result<serde_json::Value, String>, bool) {
+        use super::{StationCommands, handle_station_command};
+        use wrfcoin_shared_protocol::blockchain::transaction::station_ownership_message_with_domain;
+        use wrfcoin_shared_protocol::crypto::signature::{PrivateKey, PublicKey};
+        const GOVERNANCE_ENV: &str = "WRFCOIN_ORACLE_GOVERNANCE_PUBKEYS";
+        const CHAIN: &str = "wrfcoin-testnet-exact";
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _domain = crate::crypto::SIGNING_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var(GOVERNANCE_ENV, v),
+                    None => std::env::remove_var(GOVERNANCE_ENV),
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os(GOVERNANCE_ENV));
+
+        let dir = std::env::temp_dir().join(format!("wrfcoin-cli-exact-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let owner = PrivateKey::from_bytes(&[0x35; 32]).unwrap();
+        let governance = PrivateKey::from_bytes(&[0x46; 32]).unwrap();
+        std::env::set_var(GOVERNANCE_ENV, PublicKey::from_private_key(&governance).to_hex());
+        let owner_pk = PublicKey::from_private_key(&owner);
+        let owner_address = owner_pk.to_address();
+        let (owner_key, governance_key) = (dir.join("owner.key"), dir.join("governance.key"));
+        std::fs::write(&owner_key, owner.to_hex()).unwrap();
+        if governance_key_exists {
+            std::fs::write(&governance_key, governance.to_hex()).unwrap();
+        }
+        let batch_file = dir.join("rows.json");
+        let json_rows: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (latitude, longitude, elevation))| {
+                let id = format!("pws-example-{i}");
+                let proof = station_ownership_message_with_domain(CHAIN, "testnet", &id, &owner_address);
+                serde_json::json!({
+                    "station_id": id, "owner_address": owner_address, "owner_pubkey": owner_pk.to_hex(),
+                    "owner_signature": owner.sign(&proof).to_hex(), "latitude": latitude,
+                    "longitude": longitude, "elevation_meters": elevation, "submitted_at": 1_790_000_000,
+                })
+            })
+            .collect();
+        std::fs::write(&batch_file, serde_json::to_vec(&json_rows).unwrap()).unwrap();
+        let out = dir.join("artifact.json");
+        let (latitude, longitude, elevation) = rows[0];
+        let result = runtime.block_on(handle_station_command(&StationCommands::BuildRegistration {
+            station_id: (!batch).then(|| "pws-example-0".to_string()),
+            owner_address: (!batch).then(|| owner_address.clone()),
+            owner_key: (!batch).then(|| owner_key.clone()),
+            owner_pubkey: None,
+            owner_signature: None,
+            batch: batch.then(|| batch_file.clone()),
+            governance_key: Some(governance_key.clone()),
+            hsm: Default::default(),
+            allowlist: None,
+            chain_id: CHAIN.to_string(),
+            network_id: "testnet".to_string(),
+            latitude: (!batch).then_some(latitude),
+            longitude: (!batch).then_some(longitude),
+            elevation_meters: if batch { None } else { elevation },
+            publish_exact_location_forever: allow,
+            hardware_model: "reference-station".to_string(),
+            provenance_class: "real".to_string(),
+            data_quality_tier: "gold".to_string(),
+            submitted_at: (!batch).then_some(1_790_000_000),
+            expected_nonce: None,
+            out: out.clone(),
+        }));
+        let written = out.exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (result.map_err(|e| format!("{:?} {e:#}", CliErrorCode::from_error(&e))), written)
+    }
+
+    const AREA: (f64, f64, Option<f64>) = (10.1, 20.5, None);
+
+    #[test]
+    fn exact_locations_are_refused_and_the_message_says_why() {
+        for (row, what) in [
+            ((10.11, 20.5, None), "a position finer than 0.1 degree"),
+            ((10.1, 20.5001, None), "a position finer than 0.1 degree"),
+            ((10.1, 20.5, Some(242.5)), "an elevation"),
+            ((10.1, 20.5, Some(0.0)), "an elevation"),
+            ((10.11, 20.5, Some(242.5)), "a position finer than 0.1 degree and an elevation"),
+        ] {
+            for batch in [false, true] {
+                // No governance key file: the refusal comes before it would be read.
+                let (result, written) = build_at(&[row], batch, false, false);
+                let message = result.expect_err("must be refused");
+                assert!(message.starts_with("ValidationError"), "{message}");
+                assert!(message.contains(&format!("has {what}.")), "{message}");
+                assert!(message.contains("stays public in the chain for good"), "{message}");
+                assert!(message.contains("--publish-exact-location-forever"), "{message}");
+                assert!(!message.contains("10.1") && !message.contains("242"), "no values: {message}");
+                assert!(!written);
+            }
+        }
+    }
+
+    #[test]
+    fn one_exact_row_refuses_the_whole_batch() {
+        let (result, written) = build_at(&[AREA, (10.11, 20.5, None)], true, false, true);
+        let message = result.expect_err("must be refused");
+        assert!(message.contains("pws-example-1") && !message.contains("pws-example-0"), "{message}");
+        assert!(!written);
+    }
+
+    #[test]
+    fn the_flag_allows_an_exact_location_and_an_area_never_needs_it() {
+        for batch in [false, true] {
+            for (row, allow) in [((10.11, 20.5001, Some(242.5)), true), (AREA, false), (AREA, true)] {
+                let (result, written) = build_at(&[row], batch, allow, true);
+                result.unwrap_or_else(|e| panic!("batch {batch}, allow {allow}: {e}"));
+                assert!(written);
+            }
+        }
     }
 
     /// Node-side checks on a written `build-registration` artifact (#3333).

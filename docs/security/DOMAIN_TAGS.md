@@ -109,8 +109,9 @@ registry table above still matches `SIGNED_OBJECT_REGISTRY` row for row.
 | External object | Reserved tag | Owning repository / format | Coverage | Tracking |
 | --- | --- | --- | --- | --- |
 | JoinArchiveManifest | `wrfcoin.join_archive.v1` | `wrfcoin/infra`: `wrfcoin.join_archive.signed.v1` JSON envelope | CrossCrateReserved | [infra #1057](https://github.com/wrfcoin/infra/issues/1057), [infra #1198](https://github.com/wrfcoin/infra/pull/1198) |
+| StationArchiveConsent | `wrfcoin_station_archive_consent_v1` | `wrfcoin/backend`: `server/services/station-archive-consent.ts` | CrossCrateReserved | none yet |
 
-Only the infra archive adapter may use this tag. Its preimage is ASCII tag,
+Only the infra archive adapter may use `wrfcoin.join_archive.v1`. Its preimage is ASCII tag,
 one zero separator, eight-byte BIG-ENDIAN payload byte length, and exact UTF-8
 payload bytes. It is not a native `DomainSeparated` encoding. Native registered
 tags are shorter than 256 bytes, so their eight-byte LITTLE-ENDIAN tag-length
@@ -130,6 +131,14 @@ authorizes deployed 9C reuse nor introduces a signer, verifier or protocol chang
 Owner ruling (2026-10-03): the join-archive signer is a SEPARATE key; it is never the node's 9C key. The
 synthetic 9C-role key above exists only so the cross-domain test can show that, even if the two were ever
 confused, neither signature verifies in the other domain.
+
+`wrfcoin_station_archive_consent_v1` marks a station owner's yes or no to the permanent public weather archive. The
+owner's wallet key signs it on their device and only the backend checks it. The chain never reads it. The preimage is
+the raw label, then each text field with a four-byte LITTLE-ENDIAN length (chain id, network id, station id, owner
+address, answer, notice kind, notice version, notice SHA-256), then the counter and expiry as eight-byte LITTLE-ENDIAN
+numbers. This is the framing of `wrfcoin_station_ownership_v1`, which the same key signs, so the two are told apart by
+the label: they differ at offset 16 (`a` versus `o`). A native registered preimage starts with a tag length below 256,
+followed by zero bytes, and cannot start with `wrfcoin_`. This reservation adds no signer, verifier or protocol change.
 
 ## Findings from this audit
 

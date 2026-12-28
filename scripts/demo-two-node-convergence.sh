@@ -206,7 +206,7 @@ log "4. block 2 — station registration ($CLASS)"
 SA=$(( $(date +%s) - 5 ))
 "$WRF" station build-registration --station-id "$STATION_ID" --owner-address "$CONTRIBUTOR" \
     --owner-key "$RUN/owner/validator-1.key" --governance-key "$RUN/gov/validator-1.key" \
-    --chain-id "$CHAIN_ID" --network-id "$NETWORK_ID" --latitude 46.7867 --longitude -92.1005 \
+    --chain-id "$CHAIN_ID" --network-id "$NETWORK_ID" --latitude 46.8 --longitude -92.1 \
     --provenance-class "$CLASS" --submitted-at "$SA" --out "$RUN/station-artifact.json" || fail "station build"
 jq -c '{chain_id, network_id, transactions}' "$RUN/station-artifact.json" > "$RUN/s-submit.json"
 echo "station registration -> HTTP $(post /transactions/station/registrations "$RUN/s-submit.json" "$RUN/r-s.json")"

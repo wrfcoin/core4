@@ -45,15 +45,6 @@ async function globalSetup(config: FullConfig) {
     }
   }
 
-  // Seed test data
-  console.log('🌱 Seeding test data...');
-  try {
-    await execAsync('npm run seed:test');
-    console.log('✅ Test data seeded');
-  } catch (error) {
-    console.warn('⚠️ Test data seeding failed, continuing...');
-  }
-
   console.log('✅ WRFCoin E2E Test Environment Setup Complete!');
 }
 

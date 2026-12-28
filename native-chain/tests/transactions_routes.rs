@@ -1557,9 +1557,16 @@ async fn operator_bearer_with_a_wallet_keys_the_sybil_identity_on_the_contributo
 
 
 fn observation_tx(station: &str, tag: &str) -> wrfcoin_native_chain::blockchain::transaction::Transaction {
+    observation_tx_with(station, tag, serde_json::json!({"temperature_c": 20.5, "humidity_percent": 45.0,
+        "ownerAddress": "must-not-leak", "totalRewards": "must-not-leak", "MAC": "must-not-leak"}))
+}
+
+fn observation_tx_with(
+    station: &str,
+    tag: &str,
+    data: serde_json::Value,
+) -> wrfcoin_native_chain::blockchain::transaction::Transaction {
     use wrfcoin_native_chain::blockchain::transaction::{Transaction, TransactionType};
-    let data = serde_json::json!({"temperature_c": 20.5, "humidity_percent": 45.0,
-        "ownerAddress": "must-not-leak", "totalRewards": "must-not-leak", "MAC": "must-not-leak"});
     let commit = Transaction::compute_commit_id(&data, tag, station, 1700000000, "contribution");
     let mut tx = Transaction::new(vec![], vec![]);
     tx.tx_type = TransactionType::ContributionReveal;
@@ -1660,6 +1667,89 @@ async fn observations_read_persisted_history_and_bound_pages_and_sparse_scans() 
     assert_eq!(body["data"]["items"], serde_json::json!([]));
     assert_eq!(body["data"]["next_after"], 64);
     assert_eq!(body["data"]["has_more"], true);
+}
+
+/// The live collectors commit `humidity_pct` and `dew_point_c`, which the shared
+/// parser does not know, so `values` has null for both. They are returned beside it in
+/// `display_values`; `values`, which the forecast scorers read, does not change.
+/// Payloads have the exact keys the collector and the phone app send; all values
+/// are invented.
+#[actix_web::test]
+async fn observations_show_humidity_and_dew_point_under_the_collector_field_names() {
+    use wrfcoin_native_chain::blockchain::block::Block;
+    // tests/security/ambient-weather-comparison.cjs normalizeMetricReading, keys sorted.
+    let collector = |over: serde_json::Value| {
+        let mut data = serde_json::json!({
+            "absolute_pressure_hpa": 992.6, "comparison_pressure_hpa": 1018.9, "dew_point_c": -10.8,
+            "elevation_m": 220, "humidity_pct": 61, "indoor_humidity_pct": 33, "indoor_temperature_c": 20.4,
+            "latitude": 0.1, "location": "must-not-leak", "longitude": 0.2, "precipitation_mm": 0,
+            "pressure_comparison_method": "elevation_corrected_station_pressure", "pressure_hpa": 992.6,
+            "pressure_kind": "station", "pressure_sea_level_hpa": 1019.2,
+            "recorded_at": 1_773_299_100_000_i64, "relative_pressure_hpa": 992.6, "solar_radiation_wm2": 0,
+            "source": "ambient_weather_network", "source_device": "WS-5000", "source_id": "must-not-leak",
+            "temperature_c": -4.4, "upstream_device_id_hash": "must-not-leak", "uv_index": 0,
+            "wind_direction_deg": 270, "wind_gust_ms": 1.4, "wind_speed_ms": 0.6
+        });
+        for (key, value) in over.as_object().unwrap() {
+            data[key] = value.clone();
+        }
+        data
+    };
+    let null = serde_json::Value::Null;
+    // (label, payload, display humidity_percent, display dewpoint_c)
+    let cases = vec![
+        ("collector", collector(serde_json::json!({})), serde_json::json!(61.0), serde_json::json!(-10.8)),
+        ("sensor missing", collector(serde_json::json!({"humidity_pct": null, "dew_point_c": null})), null.clone(), null.clone()),
+        // mobile lib/services/crypto/commit_id.dart: only the pressure is measured, the rest is a literal 0.
+        ("phone filler", serde_json::json!({"humidity_pct": 0, "pressure_hpa": 1013.2, "rainfall_mm": 0,
+            "temperature_c": 0, "wind_mps": 0}), null.clone(), null.clone()),
+        // Both spellings, different values: the shared parser's value wins, whichever variable it is.
+        ("both spellings", collector(serde_json::json!({"humidity": 40.0, "dewpoint_c": -15.0})), serde_json::json!(40.0), serde_json::json!(-15.0)),
+        // A known spelling that is present but null means "no value": the other spelling still counts.
+        ("known spelling null", collector(serde_json::json!({"humidity": null})), serde_json::json!(61.0), serde_json::json!(-10.8)),
+        ("saturated, dew point rounded up", collector(serde_json::json!({"humidity_pct": 100, "dew_point_c": -4.3})), serde_json::json!(100.0), serde_json::json!(-4.3)),
+        ("humidity out of range", collector(serde_json::json!({"humidity_pct": 100.5})), null.clone(), serde_json::json!(-10.8)),
+        ("negative humidity", collector(serde_json::json!({"humidity_pct": -1})), null.clone(), serde_json::json!(-10.8)),
+        ("dew point above temperature, passed through", collector(serde_json::json!({"dew_point_c": 3.0})), serde_json::json!(61.0), serde_json::json!(3.0)),
+        ("not numbers", collector(serde_json::json!({"humidity_pct": "61", "dew_point_c": [1]})), null.clone(), null.clone()),
+        ("dew point without a temperature", collector(serde_json::json!({"temperature_c": null})), serde_json::json!(61.0), serde_json::json!(-10.8)),
+    ];
+    let state = test_state(None);
+    {
+        let mut chain = state.blockchain.write().await;
+        let txs = cases.iter().map(|(label, data, _, _)| observation_tx_with("station-read", label, data.clone())).collect();
+        let mut block = Block::new(1, chain.tip, txs, 1, 1);
+        block.set_hash(block.calculate_hash());
+        chain.add_block(block).unwrap();
+    }
+    let app = test::init_service(test_app_status(state)).await;
+    let resp = test::call_service(&app, test::TestRequest::get()
+        .uri("/transactions/contributions/station-read/observations")
+        .insert_header(bearer(TEST_READER_TOKEN)).to_request()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    let items = body["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), cases.len());
+    for (item, (label, data, humidity, dewpoint)) in items.iter().zip(&cases) {
+        assert_eq!(
+            item["display_values"],
+            serde_json::json!({"humidity_percent": humidity, "dewpoint_c": dewpoint}),
+            "{label}: display values"
+        );
+        // `values` is exactly what the shared parser gave: null under the collector's names.
+        let parsed = wrfcoin_shared_protocol::weather::schema::parse_weather_payload(data)
+            .unwrap().unwrap().observation;
+        assert_eq!(item["values"]["humidity_percent"].as_f64(), parsed.humidity_percent, "{label}: scored humidity");
+        assert_eq!(item["values"]["dewpoint_c"].as_f64(), parsed.dewpoint_c, "{label}: scored dew point");
+        assert_eq!(parsed.humidity_percent.is_some(), *label == "both spellings", "{label}");
+        for key in ["temperature_c", "pressure_hpa", "wind_speed_ms", "precipitation_mm"] {
+            assert_eq!(item["values"][key].as_f64(), data.get(key).and_then(serde_json::Value::as_f64), "{label}: {key}");
+        }
+        assert_eq!(item["values"].as_object().unwrap().len(), 6, "{label}: the allowlist did not grow");
+    }
+    for forbidden in ["must-not-leak", "latitude", "indoor", "recorded_at"] {
+        assert!(!body.to_string().contains(forbidden), "{forbidden}");
+    }
 }
 
 #[actix_web::test]
@@ -1763,6 +1853,85 @@ async fn forecast_wallet_quotas_preserve_bodies_and_return_clear_429s() {
         assert!(error.to_string().contains("FORECAST_QUOTA_EXCEEDED"));
     }
     assert_eq!(state.mempool.read().await.get_all_transactions().len(), 2);
+}
+
+/// A phone's temperature, humidity, wind and rain are filler only when all four are 0. Weather
+/// stations are never affected.
+#[actix_web::test]
+async fn phone_filler_is_not_a_temperature_and_a_measuring_phone_is() {
+    use wrfcoin_native_chain::blockchain::block::Block;
+    use wrfcoin_shared_protocol::station_registry::{
+        ContributionProvenanceClass, DataQualityTier, StationLocation, WeatherStation,
+    };
+    const PHONE: &str = "mob-example0000000000000001";
+    const WEATHER: &str = "PWS-EXAMPLE-01";
+    let data = |temperature: f64, humidity: f64, wind: f64, rain: f64| serde_json::json!({
+        "temperature_c": temperature, "humidity_pct": humidity, "pressure_hpa": 1001.2,
+        "wind_mps": wind, "rainfall_mm": rain,
+    });
+    // (station, reading, is it filler)
+    let mut no_humidity = data(0.0, 0.0, 0.0, 0.0);
+    no_humidity.as_object_mut().unwrap().remove("humidity_pct");
+    let cases = [
+        (PHONE, data(0.0, 0.0, 0.0, 0.0), true),
+        (PHONE, data(12.3, 0.0, 0.0, 0.0), false),
+        (PHONE, data(0.0, 71.0, 0.0, 0.0), false),
+        (PHONE, data(0.0, 0.0, 0.4, 0.0), false),
+        (PHONE, data(0.0, 0.0, 0.0, 0.2), false),
+        (PHONE, no_humidity, false),
+        (WEATHER, data(0.0, 0.0, 0.0, 0.0), false),
+    ];
+    let state = test_state(None);
+    {
+        let mut chain = state.blockchain.write().await;
+        for id in [PHONE, WEATHER] {
+            chain.state.station_registry.register(WeatherStation {
+                station_id: id.to_string(),
+                owner_address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                location: StationLocation { latitude: 10.0, longitude: -140.1, elevation_meters: None },
+                hardware_model: "example".to_string(),
+                calibration_date: None,
+                is_active: true,
+                reputation_score: 100,
+                data_quality_tier: DataQualityTier::Gold,
+                provenance_class: ContributionProvenanceClass::Real,
+                ring_public_key: None,
+            }).unwrap();
+        }
+        let txs = cases.iter().enumerate()
+            .map(|(i, (station, data, _))| observation_tx_with(station, &i.to_string(), data.clone()))
+            .collect();
+        let mut block = Block::new(1, chain.tip, txs, 1, 1);
+        block.set_hash(block.calculate_hash());
+        chain.add_block(block.clone()).unwrap();
+        drop(chain);
+        state.storage.write().await.persist_block(block, vec![], None).await.unwrap();
+    }
+    let app = test::init_service(App::new().app_data(state.clone())
+        .configure(routes::configure_launch_routes)).await;
+    let mut answers = Vec::new();
+    for path in ["observations?finalized_only=false".to_string(), format!("{PHONE}/observations"), format!("{WEATHER}/observations")] {
+        let resp = test::call_service(&app, test::TestRequest::get()
+            .uri(&format!("/transactions/contributions/{path}"))
+            .insert_header(bearer(TEST_READER_TOKEN)).to_request()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["data"]["next_after"], 1, "the scan moves past filler");
+        answers.push(body["data"]["items"].as_array().unwrap().clone());
+    }
+    // The all-stations feed has every temperature that was measured, and says it applied the rule.
+    let temperatures: Vec<_> = answers[0].iter().map(|i| i["temperature_c"].as_f64().unwrap()).collect();
+    assert_eq!(temperatures, [12.3, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    assert!(answers[0].iter().all(|i| i["phone_filler"] == false));
+    // One station's own feed keeps the reading and its pressure, and marks the filler.
+    let own: Vec<_> = answers[1].iter().chain(answers[2].iter()).collect();
+    assert_eq!(own.len(), cases.len());
+    for (item, (_, data, filler)) in own.iter().zip(&cases) {
+        assert_eq!(item["phone_filler"], *filler, "{data}");
+        assert_eq!(item["values"]["pressure_hpa"], 1001.2);
+        let expected = if *filler { serde_json::Value::Null } else { data["temperature_c"].clone() };
+        assert_eq!(item["values"]["temperature_c"], expected, "{data}");
+    }
 }
 
 #[actix_web::test]
@@ -1988,4 +2157,181 @@ async fn all_observations_cursor_scans_multiple_stations_with_tenth_degree_and_f
     let body3: serde_json::Value = test::read_body_json(resp3).await;
     assert_eq!(body3["data"]["items"].as_array().unwrap().len(), 1);
     assert_eq!(body3["data"]["items"][0]["height"], 2);
+}
+
+#[actix_web::test]
+async fn permissionless_whitespace_variant_is_rejected_as_replay() {
+    let state = test_state(None);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .route(
+                "/transactions/permissionless/submit",
+                web::post().to(transactions::submit_permissionless_transaction),
+            ),
+    )
+    .await;
+
+    let mut rng = StdRng::seed_from_u64(4242);
+    let sk = PrivateKey::generate(&mut rng);
+    let pk = PublicKey::from_private_key(&sk).to_hex();
+    let nonce = "nonce-ws-1";
+    let ts = chrono::Utc::now().timestamp();
+    let payload = serde_json::json!({
+        "from": "0x1111111111111111111111111111111111111111",
+        "to": "0x2222222222222222222222222222222222222222",
+        "amount": 10
+    });
+    let canonical_payload = serde_json::to_string(&payload).unwrap();
+    let msg = format!("permissionless-v1|{pk}|{nonce}|{ts}|data_analysis|{canonical_payload}");
+    let sig = sk.sign(msg.as_bytes()).to_hex();
+
+    let first = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/transactions/permissionless/submit")
+            .set_json(serde_json::json!({
+                "signer_public_key": pk,
+                "signature": sig,
+                "nonce": nonce,
+                "timestamp": ts,
+                "tx_type": "data_analysis",
+                "payload": payload,
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+
+    // Same valid signature replayed with surrounding whitespace on signer_public_key and nonce
+    // must hit the exact same replay key and return 409 CONFLICT.
+    let replay = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/transactions/permissionless/submit")
+            .set_json(serde_json::json!({
+                "signer_public_key": format!("  {pk}  "),
+                "signature": sig,
+                "nonce": format!(" {nonce}\t"),
+                "timestamp": ts,
+                "tx_type": "data_analysis",
+                "payload": payload,
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+    let body: serde_json::Value = test::read_body_json(replay).await;
+    assert_eq!(body["error"]["code"], "REPLAY_REJECTED");
+}
+
+#[actix_web::test]
+async fn contribution_commit_rate_limit_normalizes_contributor_variants() {
+    let state = test_state(None);
+    let req = test::TestRequest::post().uri("/transactions/contribution/commit").to_http_request();
+    let max = helpers::contribution_commit_max_requests();
+    let lower = "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd";
+    let upper = "0xABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD";
+    let padded = "  0xAbCdEfAbCdEfAbCdEfAbCdEfAbCdEfAbCdEfAbCd  ";
+
+    for i in 0..max {
+        let variant = match i % 3 {
+            0 => lower,
+            1 => upper,
+            _ => padded,
+        };
+        assert!(
+            helpers::enforce_contribution_commit_rate_limit(&req, &state, variant)
+                .await
+                .is_ok(),
+            "request {i} should fit in shared bucket"
+        );
+    }
+    let blocked = helpers::enforce_contribution_commit_rate_limit(&req, &state, upper).await;
+    assert_eq!(blocked.unwrap_err().status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[actix_web::test]
+async fn permissionless_distinct_nonces_share_normalized_rate_limit_bucket() {
+    let app_state = test_state(None);
+    let app = test::init_service(
+        App::new()
+            .app_data(app_state.clone())
+            .route(
+                "/transactions/permissionless/submit",
+                web::post().to(transactions::submit_permissionless_transaction),
+            ),
+    )
+    .await;
+
+    let mut rng = StdRng::seed_from_u64(4243);
+    let sk = PrivateKey::generate(&mut rng);
+    let pk = PublicKey::from_private_key(&sk).to_hex();
+    let ts = chrono::Utc::now().timestamp();
+    let payload = serde_json::json!({
+        "from": "0x1111111111111111111111111111111111111111",
+        "to": "0x2222222222222222222222222222222222222222",
+        "amount": 10
+    });
+    let canonical_payload = serde_json::to_string(&payload).unwrap();
+    let max = state::PERMISSIONLESS_SUBMIT_MAX_REQUESTS;
+
+    for i in 0..max {
+        let nonce = format!("nonce-rl-{i}");
+        let msg = format!("permissionless-v1|{pk}|{nonce}|{ts}|data_analysis|{canonical_payload}");
+        let sig = sk.sign(msg.as_bytes()).to_hex();
+        let signer_variant = if i % 2 == 0 {
+            pk.clone()
+        } else {
+            format!("  {pk}  ")
+        };
+        let nonce_variant = if i % 2 == 0 {
+            nonce
+        } else {
+            format!(" {nonce}\t")
+        };
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/transactions/permissionless/submit")
+                .set_json(serde_json::json!({
+                    "signer_public_key": signer_variant,
+                    "signature": sig,
+                    "nonce": nonce_variant,
+                    "timestamp": ts,
+                    "tx_type": "data_analysis",
+                    "payload": payload,
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::CREATED,
+            "distinct nonce {i} should fit in normalized signer bucket"
+        );
+    }
+
+    let overflow_nonce = format!("nonce-rl-{max}");
+    let overflow_msg =
+        format!("permissionless-v1|{pk}|{overflow_nonce}|{ts}|data_analysis|{canonical_payload}");
+    let overflow_sig = sk.sign(overflow_msg.as_bytes()).to_hex();
+    let throttled = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/transactions/permissionless/submit")
+            .set_json(serde_json::json!({
+                "signer_public_key": format!("\t{pk} "),
+                "signature": overflow_sig,
+                "nonce": overflow_nonce,
+                "timestamp": ts,
+                "tx_type": "data_analysis",
+                "payload": payload,
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body: serde_json::Value = test::read_body_json(throttled).await;
+    assert_eq!(body["error"]["code"], "RATE_LIMITED");
 }

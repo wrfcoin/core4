@@ -115,11 +115,10 @@ wrfcoin compute provider-capacity     # Capacity checking
 ### Storage Management
 
 ```bash
-wrfcoin storage list-providers        # Storage networks
-wrfcoin storage store                 # File storage
-wrfcoin storage retrieve              # File retrieval
-wrfcoin storage check-storage         # Storage verification
-wrfcoin storage storage-capacity      # Capacity overview
+wrfcoin storage list                         # Networks the storage node knows
+wrfcoin storage store --file data.bin ipfs   # Store a file
+wrfcoin storage retrieve ipfs:<cid> -o copy  # Get it back
+wrfcoin storage capacity ipfs                # Use recorded by the node
 ```
 
 ### AI/ML Operations

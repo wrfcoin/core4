@@ -13,7 +13,7 @@ checkout, away from a running testnet node.
 git clone https://github.com/wrfcoin/core4.git
 cd core4
 cargo check --workspace
-cargo clippy --workspace -- -D warnings
+cargo clippy --workspace --all-targets --all-features
 cargo test --workspace
 ```
 
@@ -25,6 +25,14 @@ and any skipped coverage. Add regression tests for changed behavior, particularl
 consensus, serialization, persistence, and security boundaries. Workflow definitions
 in [.github/workflows](.github/workflows) describe CI coverage; a parked workflow
 or an unexecuted job is not validation evidence.
+
+Before you open a pull request, commit and run the quick repository checks. They take about a minute and build
+nothing:
+
+```sh
+pip install pyyaml detect-secrets==1.5.0
+python3 scripts/fast_checks.py
+```
 
 ## Branch and pull request flow
 

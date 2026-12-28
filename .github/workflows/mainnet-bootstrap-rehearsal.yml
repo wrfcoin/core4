@@ -1,0 +1,124 @@
+name: Mainnet bootstrap rehearsal (manual pre-release gate)
+# NO-AUTOMATIC-TRIGGER: manual — pre-release rehearsal workflow for the Mainnet
+# bootstrap suite and long-duration station settlement tests (360- and
+# 3,002-height runs). It runs only on explicit `workflow_dispatch` so normal PR
+# budgets are unaffected, and it gates no automatic merge or deployment until
+# triggered for a release candidate. Synthetic data and fixture keys only.
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  mainnet-bootstrap-rehearsal:
+    name: Mainnet bootstrap & long settlement rehearsal
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Refs #3621: reclaim hosted disk before cache restore or compilation.
+      - name: Free unused preinstalled toolchains (GitHub-hosted only)
+        if: runner.environment == 'github-hosted'
+        run: |
+          set -euo pipefail
+          echo "before:"; df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /usr/lib/jvm
+          sudo docker image prune --all --force > /dev/null
+          echo "after:"; df -h /
+          echo "WRFCOIN_HEAVY_BUILD_MIN_FREE_GIB=10" >> "$GITHUB_ENV"
+          python3 -c "import shutil; print(f'free for the heavy-build guard: {shutil.disk_usage(\".\").free / 1024**3:.1f} GiB (hosted floor 10)')"
+
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - name: Shared-protocol Mainnet genesis suite (9 tests)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/cargo_test_nonvacuous.py --min-executed 9 --min-summaries 1 -- \
+            test --locked -p wrfcoin-shared-protocol --test mainnet_genesis -- --nocapture
+
+      - name: Offline CLI Mainnet public-input suite (8 tests)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/cargo_test_nonvacuous.py --min-executed 8 --min-summaries 1 -- \
+            test --locked -p wrfcoin_cli --bin wrfcoin -- mainnet_ --nocapture
+
+      - name: launch_api Mainnet settlement sibling checks (4 tests, short mode)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/cargo_test_nonvacuous.py --min-executed 4 --min-summaries 1 -- \
+            test --locked -p wrfcoin-native-chain --bin launch_api -- \
+            tests::mainnet_station_settlement:: \
+            --skip station_earnings_drive_both_settlements \
+            --skip mainnet_physical_station_owner_replay \
+            --nocapture
+
+      # Runs both fees=off and fees=on child processes at 360 blocks, including
+      # follower replay, native transition extraction, WAL replay, and reopened
+      # storage verification at the first paying block.
+      - name: Long station settlement (360 heights, WRFCOIN_LONG_STATION_TEST=1)
+        shell: bash
+        env:
+          WRFCOIN_LONG_STATION_TEST: '1'
+        run: |
+          set -euo pipefail
+          report="$(mktemp)"
+          trap 'rm -f "$report"' EXIT
+          if ! python3 scripts/cargo_test_nonvacuous.py --min-executed 1 --min-summaries 1 -- \
+            test --locked -p wrfcoin-native-chain --bin launch_api -- \
+            --exact tests::mainnet_station_settlement::station_earnings_drive_both_settlements \
+            --nocapture 2>&1 | tee "$report"; then
+            echo "::error::Long station settlement test failed"
+            exit 1
+          fi
+          grep -Fq "MAINNET_LONG_HEIGHT_VERIFIED variant=station_fees_off height=360" "$report" \
+            || { echo "::error::Missing terminal height=360 marker for fees=off"; exit 1; }
+          grep -Fq "MAINNET_LONG_HEIGHT_VERIFIED variant=station_fees_on height=360" "$report" \
+            || { echo "::error::Missing terminal height=360 marker for fees=on"; exit 1; }
+
+      # Runs both WRFCOIN_MIN_WORK_FACTOR=0 and =1000 child processes at 3,002
+      # blocks, including follower replay, WAL replay, and reopened storage.
+      - name: Long physical station settlement (3,002 heights, WRFCOIN_LONG_PHYSICAL_TEST=1)
+        shell: bash
+        env:
+          WRFCOIN_LONG_PHYSICAL_TEST: '1'
+        run: |
+          set -euo pipefail
+          report="$(mktemp)"
+          trap 'rm -f "$report"' EXIT
+          if ! python3 scripts/cargo_test_nonvacuous.py --min-executed 1 --min-summaries 1 -- \
+            test --locked -p wrfcoin-native-chain --bin launch_api -- \
+            --exact tests::mainnet_station_settlement::mainnet_physical_station_owner_replay \
+            --nocapture 2>&1 | tee "$report"; then
+            echo "::error::Long physical station settlement test failed"
+            exit 1
+          fi
+          grep -Fq "MAINNET_LONG_HEIGHT_VERIFIED variant=physical_work_factor_0 height=3002" "$report" \
+            || { echo "::error::Missing terminal height=3002 marker for work_factor=0"; exit 1; }
+          grep -Fq "MAINNET_LONG_HEIGHT_VERIFIED variant=physical_work_factor_1000 height=3002" "$report" \
+            || { echo "::error::Missing terminal height=3002 marker for work_factor=1000"; exit 1; }

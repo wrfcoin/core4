@@ -224,5 +224,4 @@ The governance system itself will evolve through:
 - [Governance Portal](https://governance.wrfcoin.org)
 - [Governance Forum](https://forum.wrfcoin.org)
 - [Governance Documentation](https://docs.wrfcoin.org/governance)
-- [Telegram Governance Channel](https://t.me/wrfcoin_governance)
 - [Governance Calls Calendar](https://calendar.wrfcoin.org)

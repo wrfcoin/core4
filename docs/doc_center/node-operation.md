@@ -210,7 +210,6 @@ For validator-specific issues:
 
 If you need additional help:
 
-- Join our Discord community: [discord.gg/wrfcoin](https://discord.gg/wrfcoin)
 - File an issue on GitHub:
   [github.com/wrfcoin/wrfcoin-core/issues](https://github.com/wrfcoin/wrfcoin-core/issues)
 - Email support: support@wrfcoin.org

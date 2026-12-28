@@ -7,7 +7,7 @@ use crate::blockchain::transaction::{
 };
 use crate::common::constants::{
     DEFAULT_ORACLE_QUORUM, GOVERNANCE_DEFAULT_DEPOSIT, GOVERNANCE_DEFAULT_QUORUM_PERCENT,
-    GOVERNANCE_DEFAULT_VOTING_PERIOD_BLOCKS,
+    GOVERNANCE_DEFAULT_VOTING_PERIOD_BLOCKS, MAX_ORACLE_SET_SIZE,
 };
 use crate::common::types::{Address, Balance, Hash, NFTId, NFTMetadata};
 use crate::consensus::capability::ContributorCapabilityEvidence;
@@ -5692,11 +5692,7 @@ impl State {
                 oracle_set,
                 oracle_quorum,
             } => {
-                let normalized_set: FxHashSet<String> = oracle_set
-                    .into_iter()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
+                let normalized_set = Self::oracle_set_from_block(oracle_set);
                 self.set_oracle_config(normalized_set, oracle_quorum)?;
                 self.governance.params.oracle_set = self.oracle_set.clone();
                 self.governance.params.oracle_quorum = self.oracle_quorum;
@@ -5744,19 +5740,15 @@ impl State {
                 // so every peer converges. Delegates to the identical primitives
                 // (`set_oracle_config`, `register_key_epoch`) the discrete
                 // transitions use, so state_root parity holds.
-                let normalized_set: FxHashSet<String> = oracle_set
-                    .into_iter()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                self.set_oracle_config(normalized_set, oracle_quorum)?;
-                self.governance.params.oracle_set = self.oracle_set.clone();
-                self.governance.params.oracle_quorum = self.oracle_quorum;
-                if !self.oracle_set.contains(&identity) {
+                let normalized_set = Self::oracle_set_from_block(oracle_set);
+                if !normalized_set.contains(&identity) {
                     return Err(StateError::SigningKey(format!(
                         "oracle identity {identity} is not in the registered oracle_set"
                     )));
                 }
+                self.set_oracle_config(normalized_set, oracle_quorum)?;
+                self.governance.params.oracle_set = self.oracle_set.clone();
+                self.governance.params.oracle_quorum = self.oracle_quorum;
                 self.signing_keys
                     .register_key_epoch(
                         &identity,
@@ -7473,11 +7465,7 @@ impl State {
         activated_at: i64,
         payout_bond: Option<String>,
     ) -> Result<(), StateError> {
-        let normalized_set: FxHashSet<String> = oracle_set
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let normalized_set = Self::oracle_set_from_block(oracle_set);
         let bond = payout_bond
             .as_deref()
             .map(|bond| self.checked_attester_payout_bond(&identity, bond, &normalized_set))
@@ -8253,11 +8241,7 @@ impl State {
     ) -> Result<(), StateError> {
         match update {
             GovernanceParameterUpdate::OracleSet(oracles) => {
-                let updated_set = oracles
-                    .into_iter()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect::<FxHashSet<_>>();
+                let updated_set = Self::oracle_set_from_block(oracles);
                 Self::validate_oracle_config(&updated_set, self.oracle_quorum)?;
                 self.oracle_set = updated_set;
                 self.governance.params.oracle_set = self.oracle_set.clone();
@@ -8862,6 +8846,38 @@ impl State {
                 | "quality.low_slash_amount"
                 | "quality.event_hot_retention_limit"
         )
+    }
+
+    /// The attester list as a block carries it: trimmed, blank entries dropped.
+    /// This is how every existing block was read, so it stays as it is; the
+    /// strict rules for new lists are [`Self::check_new_oracle_set`].
+    fn oracle_set_from_block(oracle_set: Vec<String>) -> FxHashSet<String> {
+        oracle_set.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() // determinism-ok: a Vec from the block, read in its order into a set
+    }
+
+    /// Whether a NEW attester list may be submitted: at most
+    /// [`MAX_ORACLE_SET_SIZE`] entries, none blank, each an ed25519 public key,
+    /// and no key twice in any spelling. Admission policy only: the submit
+    /// routes ask it, block validity never does.
+    pub fn check_new_oracle_set(oracle_set: &[String]) -> Result<(), StateError> {
+        let refused = |why: String| Err(StateError::Governance(why));
+        if oracle_set.len() > MAX_ORACLE_SET_SIZE {
+            return refused(format!("oracle_set cannot exceed {MAX_ORACLE_SET_SIZE} entries"));
+        }
+        let mut seen_keys = BTreeSet::new();
+        for entry in oracle_set { // determinism-ok: a slice in the caller's order; admission only
+            let entry = entry.trim();
+            if entry.is_empty() {
+                return refused("oracle_set must not contain empty entries".to_string());
+            }
+            let Ok(key) = PublicKey::from_hex(entry) else {
+                return refused("oracle_set entries must be ed25519 public key hex strings".to_string());
+            };
+            if !seen_keys.insert(key.to_hex()) {
+                return refused("oracle_set must not contain duplicate oracle public keys".to_string());
+            }
+        }
+        Ok(())
     }
 
     fn validate_oracle_config(
@@ -17122,6 +17138,133 @@ mod tests {
             })
             .expect_err("invalid oracle id format must be rejected");
         assert!(err_invalid_key.to_string().contains("ed25519"));
+    }
+
+    /// A new list is refused when an entry is blank, a key comes twice in any
+    /// spelling, an entry is no key, or there are too many.
+    #[test]
+    fn a_new_oracle_set_is_checked_strictly() {
+        let id = |seed: u64| oracle_identity(seed).1;
+        let refusal = |set: &[String]| State::check_new_oracle_set(set).unwrap_err().to_string();
+        let valid = id(510);
+        for blank in ["", "   "] {
+            assert!(refusal(&[valid.clone(), blank.to_string()]).contains("empty"));
+        }
+        assert!(refusal(&[valid.clone(), valid.to_ascii_uppercase()]).contains("duplicate"));
+        assert!(refusal(&[valid.clone(), format!(" {valid} ")]).contains("duplicate"));
+        assert!(refusal(&[valid.clone(), "zz".to_string()]).contains("ed25519"));
+        let many: Vec<String> = (0..=MAX_ORACLE_SET_SIZE as u64).map(|i| id(10_000 + i)).collect();
+        assert!(refusal(&many).contains("exceed"));
+        State::check_new_oracle_set(&many[1..]).expect("exactly the maximum");
+        State::check_new_oracle_set(&[valid, id(511)]).expect("two different keys");
+    }
+
+    /// Blocks are read as they always were: the strict rules above must never
+    /// decide whether a block is valid, or nodes of different versions part ways.
+    #[test]
+    fn a_block_with_a_loose_oracle_set_is_read_as_before() {
+        let (_sk, id) = oracle_identity(512);
+        let loose = vec![format!(" {id} "), String::new(), id.to_ascii_uppercase()];
+        assert!(State::check_new_oracle_set(&loose).is_err());
+        let mut state = State::new();
+        state
+            .apply_transition(StateTransition::SetOracleConfig { oracle_set: loose.clone(), oracle_quorum: 2 })
+            .expect("read as before");
+        assert_eq!(state.oracle_set.len(), 2);
+        let mut state = State::new();
+        state
+            .apply_transition(StateTransition::ApplyOracleRegistration {
+                oracle_set: loose,
+                oracle_quorum: 2,
+                identity: id.clone(),
+                public_key: id.clone(),
+                epoch: 1,
+                activated_at: 1_700_000_000,
+            })
+            .expect("read as before");
+        assert!(state.oracle_set.contains(&id));
+    }
+
+    #[test]
+    fn apply_oracle_registration_rejects_absent_identity_without_mutating_state() {
+        let mut state = State::new();
+        let (_sk_a, oracle_a) = oracle_identity(520);
+        let (_sk_b, oracle_b) = oracle_identity(521);
+        let (_sk_c, oracle_c) = oracle_identity(522);
+        state
+            .apply_transition(StateTransition::SetOracleConfig {
+                oracle_set: vec![oracle_a.clone()],
+                oracle_quorum: 1,
+            })
+            .unwrap();
+        let before_set = state.oracle_set.clone();
+        let before_quorum = state.oracle_quorum;
+
+        let err = state
+            .apply_transition(StateTransition::ApplyOracleRegistration {
+                oracle_set: vec![oracle_b.clone(), oracle_c.clone()],
+                oracle_quorum: 2,
+                identity: oracle_a.clone(),
+                public_key: oracle_a,
+                epoch: 1,
+                activated_at: 1_700_000_000,
+            })
+            .expect_err("identity outside oracle_set must fail");
+        assert!(err.to_string().contains("not in the registered oracle_set"), "got: {err}");
+        assert_eq!(state.oracle_set, before_set);
+        assert_eq!(state.oracle_quorum, before_quorum);
+    }
+
+    #[test]
+    fn apply_oracle_registration_preserves_legacy_uppercase_replay_state_root() {
+        let (_sk, lower) = oracle_identity(525);
+        let upper = lower.to_ascii_uppercase();
+
+        // Replay path: ApplyOracleRegistration with uppercase hex in both
+        // oracle_set and identity (previously accepted pre-hardening).
+        let mut replayed = State::new();
+        replayed
+            .apply_transition(StateTransition::ApplyOracleRegistration {
+                oracle_set: vec![upper.clone()],
+                oracle_quorum: 1,
+                identity: upper.clone(),
+                public_key: upper.clone(),
+                epoch: 1,
+                activated_at: 1_700_000_000,
+            })
+            .expect("legacy uppercase registration must still replay cleanly");
+
+        // Expected pre-hardening state: exact uppercase string in oracle_set,
+        // governance params, and signing-key registry.
+        let mut expected = State::new();
+        let mut raw_set = FxHashSet::default();
+        raw_set.insert(upper.clone());
+        expected.set_oracle_config(raw_set, 1).unwrap();
+        expected.governance.params.oracle_set = expected.oracle_set.clone();
+        expected.governance.params.oracle_quorum = expected.oracle_quorum;
+        expected
+            .signing_keys
+            .register_key_epoch(&upper, SigningRole::Oracle, 1, upper.clone(), 1_700_000_000)
+            .unwrap();
+
+        assert!(replayed.oracle_set.contains(&upper));
+        replayed.recalculate_state_root();
+        expected.recalculate_state_root();
+        assert_eq!(replayed.state_root, expected.state_root);
+        // set_oracle_config registers epoch 0 for the legacy identity key and
+        // ApplyOracleRegistration adds epoch 1 under the same uppercase hex.
+        assert_eq!( // secret-leak-ok: test assertion on non-secret fixture hex
+            replayed
+                .signing_keys
+                .active_keys_at(&upper, SigningRole::Oracle, 1_700_000_000),
+            vec![(0, upper.clone()), (1, upper.clone())]
+        );
+        assert!(replayed // secret-leak-ok: test assertion on non-secret fixture hex
+            .signing_keys
+            .has_identity_role(&upper, SigningRole::Oracle));
+        assert!(!replayed // secret-leak-ok: test assertion on non-secret fixture hex
+            .signing_keys
+            .has_identity_role(&lower, SigningRole::Oracle));
     }
 
     #[test]
@@ -26794,3 +26937,7 @@ mod feature_schedule_extension_state_tests_3277 {
         assert_eq!(back, state.feature_schedule_extensions);
     }
 }
+
+#[cfg(test)]
+#[path = "forecast_expiry_test.rs"]
+mod forecast_expiry_test;

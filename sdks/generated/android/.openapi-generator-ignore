@@ -21,3 +21,9 @@
 #docs/*.md
 # Then explicitly reverse the ignore rule for a single file:
 #!docs/README.md
+
+# The kit has Android and Kotlin parts, so only Gradle can build it.
+pom.xml
+build.sbt
+.travis.yml
+.github/**

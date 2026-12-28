@@ -312,7 +312,6 @@ tests/e2e/test-results/
 tests/e2e/*-results/
 tests/reports/
 tests/results/
-tests/integration-automation/tests/results/
 tests/fuzz/fuzz-testing/reports/
 tests/fuzz/reporting/
 

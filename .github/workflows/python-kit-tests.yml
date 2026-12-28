@@ -50,6 +50,8 @@ jobs:
         run: |
           node --test scripts/check-package-commands.test.mjs
           node scripts/check-package-commands.mjs
+      - name: npm scripts name files that exist
+        run: node --test scripts/package-scripts.test.mjs
 
       - name: Select kit paths
         id: select

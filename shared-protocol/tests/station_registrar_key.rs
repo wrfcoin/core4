@@ -785,7 +785,8 @@ async fn production_path_mines_one_registrar_registration_per_block_and_holds_th
 
 /// Nothing but the registration step, its scheduling guards and the
 /// registrar module reads the registrar table, so no other action can come to
-/// trust a registrar key.
+/// trust a registrar key. The CLI file is `station registrar-keys`, which only
+/// shows the keys and compares them with the governance keys.
 #[test]
 fn only_the_registration_path_and_the_scheduling_guards_read_the_pins() {
     fn scan(dir: &std::path::Path, hits: &mut Vec<String>, root: &std::path::Path) {
@@ -822,6 +823,7 @@ fn only_the_registration_path_and_the_scheduling_guards_read_the_pins() {
             "shared-protocol/src/consensus/station_registrar.rs",
             "shared-protocol/src/crypto/chain_binding.rs",
             "shared-protocol/src/governance/schedule_extension.rs",
+            "tools/cli/WrfcoinCLI/src/commands/station_registrar.rs",
         ]
     );
 }

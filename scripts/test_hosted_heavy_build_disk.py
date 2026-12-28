@@ -25,7 +25,7 @@ JOBS = {
     'launch-api-bin-tests': ['launch-api-bin-tests'],
     'named-test-targets': ['named-test-targets'],
     'native-chain-package-gate': ['native-chain-baseline'],
-    'public-pr-admission': ['rust'],
+    'public-pr-admission': ['rust', 'clippy-errors'],
     'sbom-generate': ['generate-sbom'],
     'secret-scanning': ['secret-leak-scan'],
     'supply-chain-security': ['cargo-audit', 'cargo-vet'],

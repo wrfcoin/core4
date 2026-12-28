@@ -41,14 +41,14 @@ function test(name, fn) {
         });
 }
 
-const ENTRY = { mac: 'D4:8C:49:30:33:60', model: 'WS-2902' };
+const ENTRY = { mac: '02:00:00:00:00:02', model: 'WS-2902' };
 
 // The measured shape from #2736: MAC matches, but the device carries no model
 // under any candidate path — info has only coords/name, lastData has no
 // stationtype.
 const MODELLESS_DEVICE = {
-    macAddress: 'D4:8C:49:30:33:60',
-    info: { coords: { lat: 41.5, lon: -77.4 }, name: 'Tioga Backyard' },
+    macAddress: '02:00:00:00:00:02',
+    info: { coords: { lat: 40.0, lon: -100.0 }, name: 'Example Backyard' },
     lastData: { tempf: 80.1, humidity: 55, dateutc: Date.now() },
 };
 
@@ -114,7 +114,7 @@ test('a stationtype the provider DID return is surfaced for diagnosis, not compa
 const STATION = {
     stationId: 'PWS-EXAMPLE-AMBIENT-01',
     ownerAddress: '0xSTEVEN',
-    mac: 'D4:8C:49:30:33:60',
+    mac: '02:00:00:00:00:02',
     model: 'WS-2902',
     apiKey: 'test-api-key', // pragma: allowlist secret -- placeholder in a unit-test fixture
     appKey: 'test-app-key', // pragma: allowlist secret -- placeholder in a unit-test fixture
@@ -175,7 +175,7 @@ test('a contradicting provider model still refuses through the pipeline, with de
 test('legacy callers that never set a binding render as unspecified, never as verified (#2736)', () => {
     // The single-station script and any older caller do not set model_binding
     // on stationMeta. They must not silently claim provider verification.
-    const reading = normalizeReading(ONE_READING[0], { mac: 'D4:8C:49:30:33:60' });
+    const reading = normalizeReading(ONE_READING[0], { mac: '02:00:00:00:00:02' });
 
     assert.strictEqual(reading.source_verification.device_model_binding, 'unspecified');
 });

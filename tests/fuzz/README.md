@@ -52,13 +52,13 @@ fuzz-testing/
 ### Installation
 
 ```bash
-cd fuzz-testing
+cd tests/fuzz
 npm install
 ```
 
 ### Basic Usage
 
-Run all fuzzing types:
+From `tests/fuzz`, run all fuzzing types:
 
 ```bash
 npm run fuzz:all
@@ -366,17 +366,17 @@ jobs:
           node-version: '18'
       - name: Install dependencies
         run: |
-          cd fuzz-testing
+          cd tests/fuzz
           npm install
       - name: Run fuzzing tests
         run: |
-          cd fuzz-testing
+          cd tests/fuzz
           npm run fuzz:all
       - name: Upload reports
         uses: actions/upload-artifact@v3
         with:
           name: fuzz-reports
-          path: fuzz-testing/reports/
+          path: tests/fuzz/fuzz-testing/reports/
 ```
 
 ### Jenkins Pipeline
@@ -390,7 +390,7 @@ pipeline {
   stages {
     stage('Fuzz Testing') {
       steps {
-        dir('fuzz-testing') {
+        dir('tests/fuzz') {
           sh 'npm install'
           sh 'npm run fuzz:all'
         }

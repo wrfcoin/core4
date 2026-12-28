@@ -5,6 +5,8 @@
 //! committed atomically in one redb transaction.
 #![allow(clippy::result_large_err)]
 
+mod bft_high_water;
+
 use crate::blockchain::block::Block;
 use crate::blockchain::chain::{Blockchain, MAX_REORG_DEPTH, configured_max_in_memory_blocks};
 use crate::blockchain::state::{State, StateTransition};
@@ -653,6 +655,7 @@ struct WalEntryV2 {
 #[derive(Clone)]
 pub struct Storage {
     db: Arc<Database>,
+    bft_record: Option<std::path::PathBuf>,
     encryption: Option<StorageEncryption>,
     wal_sequence: u64,
     checkpoint_interval: u64,
@@ -1000,6 +1003,7 @@ impl Storage {
 
         Ok(Self {
             db: Arc::new(db),
+            bft_record: Some(bft_high_water::path_for(path)?),
             encryption,
             wal_sequence,
             checkpoint_interval,
@@ -1039,6 +1043,7 @@ impl Storage {
         };
         Ok(Self {
             db: Arc::new(db),
+            bft_record: None,
             encryption: None,
             wal_sequence,
             checkpoint_interval: 0,
@@ -1554,7 +1559,8 @@ impl Storage {
     /// Load the persisted crash-safe `(height, block_hash)` last voted on by
     /// this node's BFT finality voter (`bft_finality_v1`), if any.
     pub fn load_bft_last_voted(&self) -> Result<Option<(u64, [u8; 32])>, StorageError> {
-        load_bft_last_voted_sync(&self.db, self.encryption.as_ref())
+        let (local, external) = self.vote_records()?;
+        Ok(local.max(external))
     }
 
     /// Durably persist `(height, block_hash)` BEFORE broadcasting a BFT vote
@@ -1568,8 +1574,11 @@ impl Storage {
     ) -> Result<(), StorageError> {
         let db = Arc::clone(&self.db);
         let encryption = self.encryption.clone();
+        let path = self.bft_record.clone().ok_or_else(|| {
+            StorageError::BftVoteRegressionOrConflict("read-only archive cannot reserve a vote".into())
+        })?;
         tokio::task::spawn_blocking(move || {
-            persist_bft_last_voted_sync(&db, encryption.as_ref(), height, block_hash)
+            persist_bft_last_voted_sync(&db, encryption.as_ref(), &path, height, block_hash)
         })
         .await
         .map_err(|e| StorageError::SpawnBlocking(e.to_string()))?
@@ -2190,6 +2199,7 @@ fn decode_bft_last_voted(raw: &[u8]) -> Result<(u64, [u8; 32]), StorageError> {
     Ok((u64::from_le_bytes(h_bytes), hash))
 }
 
+#[cfg(test)]
 fn load_bft_last_voted_sync(
     db: &Database,
     encryption: Option<&StorageEncryption>,
@@ -2206,29 +2216,49 @@ fn load_bft_last_voted_sync(
 fn persist_bft_last_voted_sync(
     db: &Database,
     encryption: Option<&StorageEncryption>,
+    path: &Path,
     height: u64,
     block_hash: [u8; 32],
 ) -> Result<(), StorageError> {
+    use StorageError::BftVoteRegressionOrConflict as Refused;
+    if height == 0 {
+        return Err(Refused("cannot reserve a height-zero vote".into()));
+    }
     let write_txn = db.begin_write()?;
     {
         let mut meta = write_txn.open_table(META_TABLE)?;
-        if let Some(existing_raw) = meta.get(META_BFT_LAST_VOTED)?.map(|g| g.value().to_vec()) {
-            let plaintext = decrypt_value(encryption, &existing_raw)?;
-            let (prev_height, prev_hash) = decode_bft_last_voted(&plaintext)?;
-            if height < prev_height {
-                return Err(StorageError::BftVoteRegressionOrConflict(format!(
-                    "non-monotonic BFT vote regression: height {height} < persisted {prev_height}"
-                )));
+        let local = match meta.get(META_BFT_LAST_VOTED)? {
+            Some(v) => Some(decode_bft_last_voted(&decrypt_value(encryption, v.value())?)?),
+            None => None,
+        };
+        let enrolled = meta.get(bft_high_water::ENROLLED)?.is_some();
+        let external = bft_high_water::read(path, enrolled)?;
+        if let Some(previous) = bft_high_water::reconcile(local, external)? {
+            if height < previous.0 || (height == previous.0 && block_hash != previous.1) {
+                return Err(Refused(format!("vote conflicts with reservation at height {}", previous.0)));
             }
-            if height == prev_height && block_hash != prev_hash {
-                return Err(StorageError::BftVoteRegressionOrConflict(format!(
-                    "BFT self-equivocation at height {height}: block hash differs from persisted vote"
-                )));
+            if local != Some(previous) {
+                let tip = match meta.get(META_HEIGHT)? {
+                    Some(raw) => decode_u64_meta(&decrypt_value(encryption, raw.value())?, META_HEIGHT)?,
+                    None => 0,
+                };
+                if height == previous.0 || tip <= previous.0 {
+                    return Err(Refused("restored store must advance past the external reservation".into()));
+                }
+                let blocks = write_txn.open_table(BLOCKS_TABLE)?;
+                let raw = blocks.get(previous.0)?.ok_or_else(|| Refused("missing voted block".into()))?;
+                let block: Block = bincode::deserialize(&decrypt_value(encryption, raw.value())?)
+                    .map_err(|_| Refused("invalid voted block".into()))?;
+                if !bft_high_water::matches_block(&block, previous) {
+                    return Err(Refused("recovered branch disagrees with prior vote".into()));
+                }
             }
-            if height == prev_height && block_hash == prev_hash {
+            if height == previous.0 && enrolled && external == local {
                 return Ok(());
             }
         }
+        bft_high_water::publish(path, (height, block_hash))?;
+        meta.insert(bft_high_water::ENROLLED, &[1u8][..])?;
         let mut payload = [0u8; 40];
         payload[..8].copy_from_slice(&height.to_le_bytes());
         payload[8..40].copy_from_slice(&block_hash);
@@ -7300,6 +7330,56 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn bft_high_water_survives_native_store_restore() {
+        use crate::db::backup::{create_backup, restore_native_store_from_backup};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wrfcoin.redb");
+        let backup = dir.path().join("height-10.redb");
+        let mut db = Storage::open(&path, 100).unwrap();
+        let mut parent = Hash::default();
+        for height in 1..=15 {
+            let mut block = Block::new(1, parent, Vec::new(), 1, height);
+            parent = block.calculate_hash();
+            block.set_hash(parent);
+            db.persist_block(block, vec![], None).await.unwrap();
+            if height == 10 {
+                db.persist_bft_last_voted(height, parent.into()).await.unwrap();
+                drop(db);
+                create_backup(&path, &backup).unwrap();
+                db = Storage::open(&path, 100).unwrap();
+            }
+        }
+        // The reservation precedes any signature. This fixture uses no signer.
+        let hash_a: [u8; 32] = parent.into();
+        db.persist_bft_last_voted(15, hash_a).await.unwrap();
+        let catch_up = db.load_blocks_range(11, 15).unwrap();
+        drop(db);
+        restore_native_store_from_backup(&backup, &path).unwrap();
+        let mut restored = Storage::open(&path, 100).unwrap();
+        assert_eq!(load_bft_last_voted_sync(&restored.db, None).unwrap().unwrap().0, 10);
+        let mut hash_b = hash_a;
+        hash_b[0] ^= 1;
+        assert!(restored.persist_bft_last_voted(15, hash_b).await.is_err(),
+            "restoring height 10 must not authorize a second vote at height 15");
+        assert_eq!(restored.load_bft_last_voted().unwrap(), Some((15, hash_a)));
+        assert!(restored.persist_bft_last_voted(14, hash_b).await.is_err());
+        assert!(restored.persist_bft_last_voted(15, hash_a).await.is_err());
+        assert!(restored.bft_recovery_fenced(10).unwrap());
+        assert!(restored.persist_bft_last_voted(16, hash_b).await.is_err());
+        for block in catch_up {
+            restored.persist_block(block, vec![], None).await.unwrap();
+        }
+        assert!(restored.bft_recovery_fenced(15).unwrap());
+        let mut next = Block::new(1, parent, Vec::new(), 1, 16);
+        let hash = next.calculate_hash();
+        next.set_hash(hash);
+        restored.persist_block(next, vec![], None).await.unwrap();
+        assert!(!restored.bft_recovery_fenced(16).unwrap());
+        restored.persist_bft_last_voted(16, hash.into()).await.unwrap();
     }
 
     #[tokio::test]

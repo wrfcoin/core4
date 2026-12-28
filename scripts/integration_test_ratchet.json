@@ -902,6 +902,10 @@
     },
     {
       "package": "wrfcoin-shared-protocol",
+      "target": "registration_id_explicit_domain"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
       "target": "remote_ceremony_kit_3096"
     },
     {
@@ -1011,6 +1015,10 @@
     },
     {
       "package": "wrfcoin_cli",
+      "target": "governance_key_list"
+    },
+    {
+      "package": "wrfcoin_cli",
       "target": "mainnet_hsm_signer_roundtrip"
     },
     {
@@ -1020,6 +1028,14 @@
     {
       "package": "wrfcoin_cli",
       "target": "service_target_integration"
+    },
+    {
+      "package": "wrfcoin_cli",
+      "target": "storage_node_contract"
+    },
+    {
+      "package": "wrfcoin_cli",
+      "target": "defi_quote_contract"
     },
     {
       "package": "wrfcoin_cli",

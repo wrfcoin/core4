@@ -43,13 +43,7 @@ mkdocs --version
 ### Option 1: Using npm scripts (Recommended)
 
 ```bash
-# Build the architecture handbook
-npm run docs:handbook
-
-# Build and serve with live reload
-npm run docs:handbook:serve
-
-# Watch for changes during development
+# Serve it with live reload
 npm run docs:handbook:watch
 ```
 
@@ -61,16 +55,6 @@ mkdocs build --site-dir docs/generated/handbook --clean
 
 # Serve with live reload during development
 mkdocs serve --dev-addr=127.0.0.1:8001
-```
-
-### Option 3: Using the build script
-
-```bash
-# Build only
-bash scripts/build-mkdocs.sh
-
-# Build and serve
-bash scripts/build-mkdocs.sh --serve
 ```
 
 ## Configuration
@@ -109,18 +93,6 @@ The generated documentation will be available at:
 
 - **Local Development**: `http://127.0.0.1:8001`
 - **Built Files**: `docs/generated/handbook/index.html`
-
-## Integration with CI/CD
-
-The MkDocs build is integrated into the main documentation pipeline:
-
-```bash
-# Build all documentation (includes MkDocs handbook)
-npm run docs:build
-
-# Deploy all documentation
-npm run docs:deploy
-```
 
 ## Customization
 

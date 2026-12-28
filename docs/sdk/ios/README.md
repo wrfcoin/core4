@@ -1263,7 +1263,6 @@ Task {
 - **GitHub Issues**:
   [https://github.com/wrfcoin/ios-sdk/issues](https://github.com/wrfcoin/ios-sdk/issues)
 - **Stack Overflow**: Tag your questions with `wrfcoin-ios`
-- **Discord**: [WRFCoin Developer Community](https://discord.gg/wrfcoin)
 - **Email**: ios-sdk@wrfcoin.com
 
 ## License

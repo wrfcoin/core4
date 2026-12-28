@@ -19,34 +19,8 @@ lifecycle:
 
 ## 🚀 Quick Start
 
-### Installation
-
-```bash
-# Install security tools dependencies
-npm run security:tools:install
-
-# Install external tools (optional but recommended)
-pip3 install semgrep
-npm install -g snyk
-```
-
-### Basic Usage
-
-```bash
-# Run all security tools
-npm run security:tools:all
-
-# Run specific tool categories
-npm run security:tools:sast    # Static analysis
-npm run security:tools:dast    # Dynamic analysis
-npm run security:tools:sca     # Dependency scanning
-
-# Quick baseline security scan
-npm run security:tools:baseline
-
-# Comprehensive security assessment
-npm run security:comprehensive
-```
+This folder cannot be installed at the moment: `npm install` asks for a `json2csv` version that does not
+exist.
 
 ## 🛠️ Tool Categories
 
@@ -208,39 +182,6 @@ Each tool has detailed configuration options:
 - **Trivy**: Vulnerability types and ignore policies
 
 ## 🔄 CI/CD Integration
-
-### GitHub Actions Example
-
-```yaml
-name: Security Testing
-on: [push, pull_request]
-
-jobs:
-  security:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v3
-      - name: Setup Node.js
-        uses: actions/setup-node@v3
-        with:
-          node-version: '18'
-
-      - name: Install dependencies
-        run: npm run security:tools:install
-
-      - name: Run SAST
-        run: npm run security:tools:sast
-
-      - name: Run dependency scan
-        run: npm run security:tools:sca
-        env:
-          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
-
-      - name: Upload SARIF
-        uses: github/codeql-action/upload-sarif@v2
-        with:
-          sarif_file: fuzz-testing/reports/security/sast/
-```
 
 ### Automated Thresholds
 

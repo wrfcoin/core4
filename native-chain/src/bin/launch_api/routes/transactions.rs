@@ -186,6 +186,15 @@ pub struct ContributionStatusQuery {
 // Handlers
 // ---------------------------------------------------------------------------
 
+/// Whether the mempool refused a transfer because it already holds one from the
+/// same account with the same nonce. That one can still reach a block, so this
+/// is no refusal of the payment. Developer kits also match these two texts.
+fn already_pending(refusal: &str) -> bool {
+    ["Launch protocol replay detected", "Transaction already in mempool"]
+        .iter()
+        .any(|text| refusal.ends_with(text))
+}
+
 pub async fn submit_transaction_compat(
     req: HttpRequest,
     state: web::Data<AppState>,
@@ -698,7 +707,11 @@ pub async fn submit_transaction_compat(
     // the mempool refuses the transfer. A rate-limited or refused transfer
     // never entered the mempool and stays retryable at the same nonce, and a
     // 429 costs no storage write.
-    let replay_key = format!("legacy:{from}:{nonce_u64}");
+    let from_canonical = from
+        .parse::<Address>()
+        .map(|addr| addr.to_hex())
+        .unwrap_or_else(|_| from.to_ascii_lowercase());
+    let replay_key = format!("legacy:{from_canonical}:{nonce_u64}");
     if let Err(resp) = refuse_seen_permissionless_replay_key(&req, &state, &replay_key).await {
         return resp;
     }
@@ -731,6 +744,14 @@ pub async fn submit_transaction_compat(
         Ok(accepted) => accepted,
         Err(err) => {
             release_permissionless_replay_key(&state, &replay_key, reserved_at).await;
+            if already_pending(&err) {
+                return envelope_error(
+                    &req,
+                    StatusCode::CONFLICT,
+                    "TRANSACTION_ALREADY_PENDING",
+                    err,
+                );
+            }
             return envelope_error(
                 &req,
                 StatusCode::BAD_REQUEST,
@@ -858,13 +879,19 @@ pub async fn submit_permissionless_transaction(
     // submission that is throttled, malformed or refused never entered the
     // mempool and stays retryable at the same nonce, and a throttled retry
     // loop writes no storage.
-    let replay_key = hash_bytes(format!("{}|{}", body.signer_public_key, body.nonce).as_bytes())
+    // The replay key and rate-limit bucket use the canonical trimmed signer
+    // key and trimmed nonce (matching `build_permissionless_signing_message`)
+    // so whitespace variants of the same signed request cannot bypass replay
+    // protection or throttling.
+    let signer_canonical = signer_key.to_hex();
+    let nonce_canonical = body.nonce.trim();
+    let replay_key = hash_bytes(format!("{}|{}", signer_canonical, nonce_canonical).as_bytes())
         .to_string();
     if let Err(resp) = refuse_seen_permissionless_replay_key(&req, &state, &replay_key).await {
         return resp;
     }
 
-    let signer_fingerprint = hash_bytes(body.signer_public_key.as_bytes()).to_string();
+    let signer_fingerprint = hash_bytes(signer_canonical.as_bytes()).to_string();
     if let Err(resp) =
         enforce_permissionless_submit_rate_limit(&req, &state, &signer_fingerprint).await
     {
@@ -930,10 +957,10 @@ pub async fn submit_permissionless_transaction(
         "from": from,
         "to": to,
         "amount": amount,
-        "nonce": body.nonce,
+        "nonce": nonce_canonical,
         "timestamp": body.timestamp,
         "tx_type": "data_analysis",
-        "signer_public_key": body.signer_public_key,
+        "signer_public_key": signer_canonical,
         "admission_policy": "behavior-risk-signature-v1"
     });
 
@@ -1308,7 +1335,7 @@ pub async fn submit_forecast_commit(
     let forecaster = submitter.forecaster.clone();
     // A relayed authorization may be resent by anyone who has seen it; refuse
     // a commit id this node already holds before spending any budget on it.
-    if submitter.relayed && forecast_commit_already_known(&state, &request.commit_hash).await {
+    if submitter.relayed && forecast_commit_already_known(&state, request.commit_hash.trim()).await {
         return envelope_error(&req, StatusCode::CONFLICT, "FORECAST_COMMIT_DUPLICATE",
             "this commit_hash is already pending or on chain");
     }
@@ -1402,7 +1429,7 @@ pub async fn submit_forecast_reveal(
             return envelope_error(&req, StatusCode::UNPROCESSABLE_ENTITY, "UNPROCESSABLE_ENTITY",
                 "Reveal payload does not match commit_hash");
         }
-        if forecast_reveal_already_known(&state, &request.commit_hash).await {
+        if forecast_reveal_already_known(&state, request.commit_hash.trim()).await {
             return envelope_error(&req, StatusCode::CONFLICT, "FORECAST_REVEAL_DUPLICATE",
                 "this commit_hash is already revealed");
         }
@@ -2054,6 +2081,44 @@ mod tests {
     }
 }
 
+/// Humidity and dew point of one reveal as the station recorded them, for display only.
+///
+/// The live collectors commit `humidity_pct` and `dew_point_c`, names the shared weather
+/// parser does not know, so `values` carries null for both. `values` stays as it is: the
+/// forecast scorers take their truth from it, and scoring on humidity is a separate,
+/// dated decision. This goes out beside it, as `display_values`.
+///
+/// The parser's value wins when there is one. Humidity must be above 0 and at most 100: the
+/// phone app commits exactly 0 as filler beside the pressure it measured. The dew point is
+/// the recorded number, unchecked, so a station owner can be told when it is impossible.
+fn display_values(
+    data: &serde_json::Value,
+    parsed: &wrfcoin_shared_protocol::weather::validation::WeatherObservation,
+) -> serde_json::Value {
+    let recorded = |key: &str| data.get(key).and_then(serde_json::Value::as_f64);
+    let humidity = parsed.humidity_percent.or_else(|| {
+        // determinism-ok: range check in a read-only API projection; never consensus arithmetic
+        recorded("humidity_pct").filter(|value| *value > 0.0 && *value <= 100.0)
+    });
+    serde_json::json!({
+        "humidity_percent": humidity,
+        "dewpoint_c": parsed.dewpoint_c.or_else(|| recorded("dew_point_c")),
+    })
+}
+
+/// Whether a phone station's temperature, humidity, wind and rain are filler, for read-only answers.
+///
+/// A phone with only a barometer still signs five fields, so the other four arrive as 0. When all
+/// four are 0 they were not measured. If any is not 0, or missing, the reading counts as it is. The
+/// `mob-` ids are reserved for phones: a weather station's 0 C is always a reading.
+fn phone_filler(station_id: &str, data: &serde_json::Value) -> bool {
+    station_id.trim().to_ascii_lowercase().starts_with("mob-")
+        && ["temperature_c", "humidity_pct", "wind_mps", "rainfall_mm"].iter().all(|key| {
+            // determinism-ok: zero test in a read-only API projection; never consensus arithmetic
+            data.get(key).and_then(serde_json::Value::as_f64) == Some(0.0)
+        })
+}
+
 /// `after` is the last fully scanned height; `offset` resumes within after+1.
 /// Copy both returned cursor fields. Work is bounded even for sparse stations.
 #[derive(Debug, Deserialize)]
@@ -2105,7 +2170,12 @@ pub async fn get_station_observations(
             if reveal.station_id != *station || reveal.contribution_type != "contribution" { continue; }
             let Ok(Some(parsed)) = wrfcoin_shared_protocol::weather::schema::parse_weather_payload(&reveal.data)
                 else { continue; };
-            let observation = parsed.observation;
+            let mut observation = parsed.observation;
+            let phone_filler = phone_filler(&reveal.station_id, &reveal.data);
+            if phone_filler {
+                observation.temperature_c = None;
+            }
+            let display_values = display_values(&reveal.data, &observation);
             // Explicit numeric allowlist: never echo arbitrary payload keys,
             // provenance blobs, radio/MAC metadata, owners or account balances.
             let values = serde_json::json!({
@@ -2127,6 +2197,7 @@ pub async fn get_station_observations(
             items.push(serde_json::json!({
                 "commit_id": reveal.commit_id, "station_id": reveal.station_id,
                 "height": height, "observed_at": reveal.timestamp, "values": values,
+                "display_values": display_values, "phone_filler": phone_filler,
                 "provenance_class": provenance, "attestation": attestation,
             }));
         }
@@ -2250,6 +2321,10 @@ pub async fn get_all_contribution_observations(
             let Some(temperature_c) = parsed.observation.temperature_c else {
                 continue;
             };
+            // This feed carries temperatures only, so a phone that measured none has no item.
+            if phone_filler(&reveal.station_id, &reveal.data) {
+                continue;
+            }
             if !temperature_c.is_finite() {
                 continue;
             }
@@ -2299,6 +2374,8 @@ pub async fn get_all_contribution_observations(
                 "block_timestamp": block_timestamp,
                 "observed_at": reveal.timestamp,
                 "temperature_c": temperature_c,
+                // Never true here; tells the reader this node applied the phone filler rule.
+                "phone_filler": false,
                 "provenance_class": provenance.map(|p| p.as_str()),
                 "has_quorum": has_quorum,
             }));

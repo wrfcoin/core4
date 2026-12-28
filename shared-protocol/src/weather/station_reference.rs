@@ -118,10 +118,13 @@ pub fn pair_station_reference(
     references: &[StationReferenceObservation],
     max_pair_delta_secs: i64,
 ) -> Option<ReferenceComparison> {
+    if max_pair_delta_secs < 0 {
+        return None;
+    }
     let nearest = references
         .iter()
-        .min_by_key(|obs| (obs.timestamp - reading_timestamp).abs())?;
-    if (nearest.timestamp - reading_timestamp).abs() > max_pair_delta_secs {
+        .min_by_key(|obs| obs.timestamp.abs_diff(reading_timestamp))?;
+    if nearest.timestamp.abs_diff(reading_timestamp) > max_pair_delta_secs as u64 {
         return None;
     }
 
@@ -129,6 +132,11 @@ pub fn pair_station_reference(
     // determinism-ok: attester-side residual arithmetic (observed − reference); runs only in the attester process, never in block production/application/replay, and reaches the chain solely inside the signed attestation whose bytes every node parses identically
     let mut push = |variable: &str, observed: Option<f64>, reference: Option<f64>| {
         if let (Some(observed), Some(reference)) = (observed, reference) {
+            // Treat non-finite reference values as missing data rather than
+            // penalizing an honest station for an upstream fetch bug.
+            if !reference.is_finite() {
+                return;
+            }
             residuals.push(ReferenceResidual {
                 source: NWS_STATION_SOURCE.to_string(),
                 variable: variable.to_string(),
@@ -771,18 +779,18 @@ mod tests {
     /// the reference station’s replayed pair (09-24): raw WS-5000 station pressure 1001.2 hPa
     /// at 227.7 m against KDLH's 1027.8 hPa altimeter setting,
     /// with the other variables agreeing.
-    const JON_RAW_HPA: f64 = 1001.2;
-    const JON_ELEVATION_M: f64 = 227.7;
+    const SITE_RAW_HPA: f64 = 1001.2;
+    const SITE_ELEVATION_M: f64 = 227.7;
     /// USGS 3DEP DEM ground elevation at the reference station's site: its
     /// true elevation is 20.2 m below it (#3299).
-    const JON_DEM_M: f64 = 247.9;
+    const SITE_DEM_M: f64 = 247.9;
     const KDLH_ALTIMETER_HPA: f64 = 1027.8;
 
-    fn jon_reading() -> WeatherObservation {
+    fn site_reading() -> WeatherObservation {
         WeatherObservation {
             temperature_c: Some(10.2),
             humidity_percent: Some(97.0),
-            pressure_hpa: Some(JON_RAW_HPA),
+            pressure_hpa: Some(SITE_RAW_HPA),
             wind_speed_ms: Some(1.0),
             precipitation_mm: Some(0.0),
             dewpoint_c: None,
@@ -800,8 +808,8 @@ mod tests {
         }]
     }
 
-    fn jon_claim() -> f64 {
-        altimeter_setting_hpa(JON_RAW_HPA, JON_ELEVATION_M).unwrap()
+    fn site_claim() -> f64 {
+        altimeter_setting_hpa(SITE_RAW_HPA, SITE_ELEVATION_M).unwrap()
     }
 
     fn pressure_residual(comparison: &ReferenceComparison) -> f64 {
@@ -869,7 +877,7 @@ mod tests {
         claim: SeaLevelPressureClaim,
         elevation: Option<f64>,
     ) -> (Option<ReferenceComparison>, SeaLevelPressureDecision) {
-        pair_station_reference_sea_level(reading, claim, elevation, Some(JON_DEM_M), true, NOW, &kdlh(), 1_800)
+        pair_station_reference_sea_level(reading, claim, elevation, Some(SITE_DEM_M), true, NOW, &kdlh(), 1_800)
     }
 
     fn has_pressure(comparison: &Option<ReferenceComparison>) -> bool {
@@ -888,19 +896,19 @@ mod tests {
     /// with or without a registered elevation.
     #[test]
     fn inactive_is_todays_pairing_byte_for_byte() {
-        let today = pair_station_reference(&jon_reading(), NOW, &kdlh(), 1_800);
+        let today = pair_station_reference(&site_reading(), NOW, &kdlh(), 1_800);
         for (claim, elevation) in [
-            (station(jon_claim()), Some(JON_ELEVATION_M)),
-            (station(9999.0), Some(JON_ELEVATION_M)),
-            (relative(JON_RAW_HPA), None),
+            (station(site_claim()), Some(SITE_ELEVATION_M)),
+            (station(9999.0), Some(SITE_ELEVATION_M)),
+            (relative(SITE_RAW_HPA), None),
             (SeaLevelPressureClaim::default(), None),
-            (SeaLevelPressureClaim::default(), Some(JON_ELEVATION_M)),
+            (SeaLevelPressureClaim::default(), Some(SITE_ELEVATION_M)),
         ] {
             // #3299: whatever DEM the attester holds (none, in band, or one
             // that puts the registered elevation far out of band).
-            for dem in [None, Some(JON_DEM_M), Some(JON_DEM_M + 500.0)] {
+            for dem in [None, Some(SITE_DEM_M), Some(SITE_DEM_M + 500.0)] {
                 let (comparison, decision) = pair_station_reference_sea_level(
-                    &jon_reading(),
+                    &site_reading(),
                     claim,
                     elevation,
                     dem,
@@ -915,26 +923,26 @@ mod tests {
                 assert_eq!(decision.audit_reason(), None);
             }
         }
-        // Today Jon is a pressure Outlier and so tiers Degraded (#3285 body).
+        // Today the station is a pressure Outlier and so tiers Degraded (#3285 body).
         let today = today.unwrap();
-        assert!((pressure_residual(&today) - (JON_RAW_HPA - KDLH_ALTIMETER_HPA)).abs() < 1e-9);
+        assert!((pressure_residual(&today) - (SITE_RAW_HPA - KDLH_ALTIMETER_HPA)).abs() < 1e-9);
         assert_eq!(today.tier(&ReferenceBands::builtin()), ReadingQualityTier::Degraded);
     }
 
     /// Active + a station-kind claim that recomputes ⇒ the sea-level value is
-    /// paired and Jon tiers Good; the other residuals are unchanged.
+    /// paired and the station tiers Good; the other residuals are unchanged.
     #[test]
     fn active_with_a_verified_claim_pairs_sea_level_pressure() {
-        let (comparison, decision) = run(&jon_reading(), station(jon_claim()), Some(JON_ELEVATION_M));
+        let (comparison, decision) = run(&site_reading(), station(site_claim()), Some(SITE_ELEVATION_M));
         let comparison = comparison.unwrap();
         assert!(matches!(decision.outcome, SeaLevelPressureOutcome::Verified { .. }), "{decision:?}");
         assert_eq!(decision.pairing, PressurePairing::SeaLevel);
         assert_eq!(decision.audit_reason(), None);
-        assert!((pressure_residual(&comparison) - (jon_claim() - KDLH_ALTIMETER_HPA)).abs() < 1e-9);
+        assert!((pressure_residual(&comparison) - (site_claim() - KDLH_ALTIMETER_HPA)).abs() < 1e-9);
         assert!(pressure_residual(&comparison).abs() < 1.0);
         assert_eq!(comparison.tier(&ReferenceBands::builtin()), ReadingQualityTier::Good);
 
-        let today = pair_station_reference(&jon_reading(), NOW, &kdlh(), 1_800).unwrap();
+        let today = pair_station_reference(&site_reading(), NOW, &kdlh(), 1_800).unwrap();
         let others = |c: &ReferenceComparison| -> Vec<ReferenceResidual> {
             c.residuals.iter().filter(|r| r.variable != "pressure_hpa").cloned().collect()
         };
@@ -944,8 +952,8 @@ mod tests {
     /// A claim a collector rounded to 0.1 hPa still verifies.
     #[test]
     fn a_rounded_claim_within_tolerance_verifies() {
-        let rounded = (jon_claim() * 10.0).round() / 10.0 + 0.5;
-        let (_, decision) = run(&jon_reading(), station(rounded), Some(JON_ELEVATION_M));
+        let rounded = (site_claim() * 10.0).round() / 10.0 + 0.5;
+        let (_, decision) = run(&site_reading(), station(rounded), Some(SITE_ELEVATION_M));
         assert!(matches!(decision.outcome, SeaLevelPressureOutcome::Verified { .. }), "{decision:?}");
     }
 
@@ -956,18 +964,18 @@ mod tests {
     #[test]
     fn active_with_elevation_and_no_claim_scores_pressure_unverified() {
         let (comparison, decision) =
-            run(&jon_reading(), SeaLevelPressureClaim::default(), Some(JON_ELEVATION_M));
+            run(&site_reading(), SeaLevelPressureClaim::default(), Some(SITE_ELEVATION_M));
         assert_eq!(decision.outcome, SeaLevelPressureOutcome::NotClaimed);
         assert_eq!(decision.pairing, PressurePairing::Unverified);
         assert!(!has_pressure(&comparison), "{comparison:?}");
-        assert_eq!(comparison, without_pressure(&jon_reading()));
+        assert_eq!(comparison, without_pressure(&site_reading()));
         assert_eq!(comparison.as_ref().unwrap().residuals.len(), 3, "temperature, humidity, wind");
         assert_eq!(scored_tier(&comparison, &decision, false), ReadingQualityTier::Degraded);
         assert!(decision.audit_reason().unwrap().contains("scored Outlier as unverified"));
 
         // A claim with no known kind is the same case.
-        let no_kind = SeaLevelPressureClaim { sea_level_hpa: Some(jon_claim()), kind: None };
-        let (comparison, decision) = run(&jon_reading(), no_kind, Some(JON_ELEVATION_M));
+        let no_kind = SeaLevelPressureClaim { sea_level_hpa: Some(site_claim()), kind: None };
+        let (comparison, decision) = run(&site_reading(), no_kind, Some(SITE_ELEVATION_M));
         assert_eq!(decision.outcome, SeaLevelPressureOutcome::NoPressureKind);
         assert_eq!(decision.pairing, PressurePairing::Unverified);
         assert!(!has_pressure(&comparison));
@@ -978,10 +986,10 @@ mod tests {
         let mut no_ref_pressure = kdlh();
         no_ref_pressure[0].pressure_hpa = None;
         let (comparison, decision) = pair_station_reference_sea_level(
-            &jon_reading(),
+            &site_reading(),
             SeaLevelPressureClaim::default(),
-            Some(JON_ELEVATION_M),
-            Some(JON_DEM_M),
+            Some(SITE_ELEVATION_M),
+            Some(SITE_DEM_M),
             true,
             NOW,
             &no_ref_pressure,
@@ -998,9 +1006,9 @@ mod tests {
     /// not pass.
     #[test]
     fn active_with_a_mismatched_claim_scores_pressure_unverified_and_records_it() {
-        for fabricated in [KDLH_ALTIMETER_HPA, jon_claim() + 1.01, jon_claim() - 3.0] {
+        for fabricated in [KDLH_ALTIMETER_HPA, site_claim() + 1.01, site_claim() - 3.0] {
             let (comparison, decision) =
-                run(&jon_reading(), station(fabricated), Some(JON_ELEVATION_M + 20.0));
+                run(&site_reading(), station(fabricated), Some(SITE_ELEVATION_M + 20.0));
             // 20 m of wrong elevation moves the recompute ~2.4 hPa: the
             // correctly reduced claim no longer matches either.
             assert!(matches!(decision.outcome, SeaLevelPressureOutcome::Mismatch { .. }), "{decision:?}");
@@ -1012,7 +1020,7 @@ mod tests {
         // 1027.8 vs the 1028.29 recompute is inside 1 hPa: honest rounding
         // noise, not fabrication, so this one verifies.
         let (comparison, decision) =
-            run(&jon_reading(), station(KDLH_ALTIMETER_HPA), Some(JON_ELEVATION_M));
+            run(&site_reading(), station(KDLH_ALTIMETER_HPA), Some(SITE_ELEVATION_M));
         assert!(matches!(decision.outcome, SeaLevelPressureOutcome::Verified { .. }), "{decision:?}");
         assert!(has_pressure(&comparison));
     }
@@ -1021,44 +1029,44 @@ mod tests {
     /// claim says (there is nothing to recompute against).
     #[test]
     fn active_without_elevation_pairs_raw() {
-        let today = pair_station_reference(&jon_reading(), NOW, &kdlh(), 1_800);
+        let today = pair_station_reference(&site_reading(), NOW, &kdlh(), 1_800);
 
-        let (comparison, decision) = run(&jon_reading(), SeaLevelPressureClaim::default(), None);
+        let (comparison, decision) = run(&site_reading(), SeaLevelPressureClaim::default(), None);
         assert_eq!(comparison, today);
         assert_eq!(decision.outcome, SeaLevelPressureOutcome::NotClaimed);
         assert_eq!(decision.pairing, PressurePairing::Raw);
         assert_eq!(decision.audit_reason(), None, "no claim + no elevation is routine");
 
-        let (comparison, decision) = run(&jon_reading(), station(jon_claim()), None);
+        let (comparison, decision) = run(&site_reading(), station(site_claim()), None);
         assert_eq!(comparison, today);
         assert_eq!(decision.outcome, SeaLevelPressureOutcome::NoElevation);
         assert_eq!(decision.pairing, PressurePairing::Raw);
         assert!(decision.audit_reason().unwrap().contains("paired raw"));
 
-        let no_kind = SeaLevelPressureClaim { sea_level_hpa: Some(jon_claim()), kind: None };
-        let (comparison, decision) = run(&jon_reading(), no_kind, None);
+        let no_kind = SeaLevelPressureClaim { sea_level_hpa: Some(site_claim()), kind: None };
+        let (comparison, decision) = run(&site_reading(), no_kind, None);
         assert_eq!(comparison, today);
         assert_eq!(decision.pairing, PressurePairing::Raw);
 
-        let mut no_raw = jon_reading();
+        let mut no_raw = site_reading();
         no_raw.pressure_hpa = None;
-        let (comparison, decision) = run(&no_raw, station(jon_claim()), Some(JON_ELEVATION_M));
+        let (comparison, decision) = run(&no_raw, station(site_claim()), Some(SITE_ELEVATION_M));
         assert_eq!(decision.outcome, SeaLevelPressureOutcome::NoRawPressure);
         assert!(!has_pressure(&comparison));
     }
 
-    /// Steven's collector submits Ambient's relative (owner-offset) pressure
+    /// A collector submits Ambient's relative (owner-offset) pressure
     /// as `pressure_hpa`, with `pressure_kind: "relative"` and the same value
-    /// as the claim. It is never reduced from elevation (that would add his
+    /// as the claim. It is never reduced from elevation (that would add the
     /// whole elevation a second time): it pairs raw — the same number — with
-    /// no audit noise, whatever his registered elevation.
+    /// no audit noise, whatever the registered elevation.
     #[test]
     fn a_relative_claim_is_never_reduced_again() {
-        let mut steven = jon_reading();
-        steven.pressure_hpa = Some(1020.1);
-        let today = pair_station_reference(&steven, NOW, &kdlh(), 1_800);
+        let mut offset = site_reading();
+        offset.pressure_hpa = Some(1020.1);
+        let today = pair_station_reference(&offset, NOW, &kdlh(), 1_800);
         for elevation in [None, Some(242.5)] {
-            let (comparison, decision) = run(&steven, relative(1020.1), elevation);
+            let (comparison, decision) = run(&offset, relative(1020.1), elevation);
             assert_eq!(comparison, today);
             assert_eq!(decision.outcome, SeaLevelPressureOutcome::RelativeRaw);
             assert_eq!(decision.pairing, PressurePairing::Raw);
@@ -1068,7 +1076,7 @@ mod tests {
         // even when it equals what a (wrong) elevation reduction would give;
         // with a registered elevation it is scored unverified.
         let double_reduced = altimeter_setting_hpa(1020.1, 242.5).unwrap();
-        let (comparison, decision) = run(&steven, relative(double_reduced), Some(242.5));
+        let (comparison, decision) = run(&offset, relative(double_reduced), Some(242.5));
         assert_eq!(
             decision.outcome,
             SeaLevelPressureOutcome::Mismatch { claimed_hpa: double_reduced, expected_hpa: 1020.1 }
@@ -1076,7 +1084,7 @@ mod tests {
         assert_eq!(decision.pairing, PressurePairing::Unverified);
         assert!(!has_pressure(&comparison));
         // The same relative value mislabelled "station" does not verify.
-        let (_, decision) = run(&steven, station(1020.1), Some(242.5));
+        let (_, decision) = run(&offset, station(1020.1), Some(242.5));
         assert!(matches!(decision.outcome, SeaLevelPressureOutcome::Mismatch { .. }), "{decision:?}");
     }
 
@@ -1104,7 +1112,7 @@ mod tests {
     }
 
     /// review-trio's Delta review 3 probe (review-3285-core4.md), encoded:
-    /// Jon at 227.7 m with a biased barometer and/or hygrometer, active. The
+    /// The station at 227.7 m with a biased barometer and/or hygrometer, active. The
     /// honest claim is the altimeter value correctly recomputed from the
     /// BIASED raw pressure. For every row, every way of withholding or
     /// corrupting the claim (no claim, no kind, +50 hPa garbage, a claim off
@@ -1127,11 +1135,11 @@ mod tests {
             (0.0, -35.0, Degraded, Outlier),
         ];
         for (bias, hyg, honest_want, withheld_want) in rows {
-            let mut reading = jon_reading();
-            reading.pressure_hpa = Some(JON_RAW_HPA + bias);
+            let mut reading = site_reading();
+            reading.pressure_hpa = Some(SITE_RAW_HPA + bias);
             reading.humidity_percent = Some(97.0 + hyg);
             let honest_claim =
-                station(altimeter_setting_hpa(JON_RAW_HPA + bias, JON_ELEVATION_M).unwrap());
+                station(altimeter_setting_hpa(SITE_RAW_HPA + bias, SITE_ELEVATION_M).unwrap());
             let withheld = [
                 SeaLevelPressureClaim::default(),
                 SeaLevelPressureClaim { sea_level_hpa: honest_claim.sea_level_hpa, kind: None },
@@ -1139,12 +1147,12 @@ mod tests {
                 station(honest_claim.sea_level_hpa.unwrap() - 3.0),
             ];
             for gross_guard in [false, true] {
-                let (hc, hd) = run(&reading, honest_claim, Some(JON_ELEVATION_M));
+                let (hc, hd) = run(&reading, honest_claim, Some(SITE_ELEVATION_M));
                 assert_eq!(hd.pairing, PressurePairing::SeaLevel, "row {bias}/{hyg}");
                 let honest = scored_tier(&hc, &hd, gross_guard);
                 assert_eq!(honest, honest_want, "honest, row {bias}/{hyg}, guard {gross_guard}");
                 for claim in withheld {
-                    let (c, d) = run(&reading, claim, Some(JON_ELEVATION_M));
+                    let (c, d) = run(&reading, claim, Some(SITE_ELEVATION_M));
                     assert_eq!(d.pairing, PressurePairing::Unverified, "{claim:?}");
                     let got = scored_tier(&c, &d, gross_guard);
                     assert!(
@@ -1162,11 +1170,11 @@ mod tests {
     /// as unverified-Outlier: the same tier as sending no claim at all.
     #[test]
     fn a_deliberately_wrong_claim_is_unverified_outlier() {
-        let (c, d) = run(&jon_reading(), station(jon_claim() + 50.0), Some(JON_ELEVATION_M));
+        let (c, d) = run(&site_reading(), station(site_claim() + 50.0), Some(SITE_ELEVATION_M));
         assert!(matches!(d.outcome, SeaLevelPressureOutcome::Mismatch { .. }), "{d:?}");
         assert_eq!(d.pairing, PressurePairing::Unverified);
         assert!(!has_pressure(&c));
-        let (nc, nd) = run(&jon_reading(), SeaLevelPressureClaim::default(), Some(JON_ELEVATION_M));
+        let (nc, nd) = run(&site_reading(), SeaLevelPressureClaim::default(), Some(SITE_ELEVATION_M));
         assert_eq!(scored_tier(&c, &d, false), scored_tier(&nc, &nd, false));
         assert_eq!(scored_tier(&c, &d, false), ReadingQualityTier::Degraded);
     }
@@ -1175,7 +1183,7 @@ mod tests {
     #[test]
     fn zero_unverified_is_exactly_tier_under() {
         let bands = ReferenceBands::builtin();
-        let comparison = pair_station_reference(&jon_reading(), NOW, &kdlh(), 1_800).unwrap();
+        let comparison = pair_station_reference(&site_reading(), NOW, &kdlh(), 1_800).unwrap();
         for guard in [false, true] {
             assert_eq!(
                 comparison.tier_under_with_unverified(&bands, guard, 0),
@@ -1192,7 +1200,7 @@ mod tests {
     /// into Degraded.
     #[test]
     fn f1_unverified_scoring_never_leaks_into_raw_pairings() {
-        let mut good = jon_reading();
+        let mut good = site_reading();
         good.pressure_hpa = Some(1027.5);
         let today = pair_station_reference(&good, NOW, &kdlh(), 1_800);
         assert_eq!(today.as_ref().unwrap().tier(&ReferenceBands::builtin()), ReadingQualityTier::Good);
@@ -1202,8 +1210,8 @@ mod tests {
             pair_station_reference_sea_level(
                 &good,
                 SeaLevelPressureClaim::default(),
-                Some(JON_ELEVATION_M),
-                Some(JON_DEM_M),
+                Some(SITE_ELEVATION_M),
+                Some(SITE_DEM_M),
                 false,
                 NOW,
                 &kdlh(),
@@ -1269,13 +1277,13 @@ mod tests {
     /// The reference station's honest 227.7 m (20.2 m below the DEM) is inside.
     #[test]
     fn dem_band_edges_are_minus_50_and_plus_60_3299() {
-        assert!(elevation_within_dem_band(JON_DEM_M - DEM_BAND_BELOW_M, JON_DEM_M));
-        assert!(elevation_within_dem_band(JON_DEM_M + DEM_BAND_ABOVE_M, JON_DEM_M));
-        assert!(!elevation_within_dem_band(JON_DEM_M - DEM_BAND_BELOW_M - 0.1, JON_DEM_M));
-        assert!(!elevation_within_dem_band(JON_DEM_M + DEM_BAND_ABOVE_M + 0.1, JON_DEM_M));
-        assert!(elevation_within_dem_band(JON_ELEVATION_M, JON_DEM_M));
-        assert!(!elevation_within_dem_band(f64::NAN, JON_DEM_M));
-        assert!(!elevation_within_dem_band(JON_ELEVATION_M, f64::INFINITY));
+        assert!(elevation_within_dem_band(SITE_DEM_M - DEM_BAND_BELOW_M, SITE_DEM_M));
+        assert!(elevation_within_dem_band(SITE_DEM_M + DEM_BAND_ABOVE_M, SITE_DEM_M));
+        assert!(!elevation_within_dem_band(SITE_DEM_M - DEM_BAND_BELOW_M - 0.1, SITE_DEM_M));
+        assert!(!elevation_within_dem_band(SITE_DEM_M + DEM_BAND_ABOVE_M + 0.1, SITE_DEM_M));
+        assert!(elevation_within_dem_band(SITE_ELEVATION_M, SITE_DEM_M));
+        assert!(!elevation_within_dem_band(f64::NAN, SITE_DEM_M));
+        assert!(!elevation_within_dem_band(SITE_ELEVATION_M, f64::INFINITY));
     }
 
     /// Active pairing at and just past each band edge: an honest claim at an
@@ -1284,13 +1292,13 @@ mod tests {
     #[test]
     fn active_pairing_respects_the_dem_band_edges_3299() {
         for (elevation, inside) in [
-            (JON_DEM_M - DEM_BAND_BELOW_M, true),
-            (JON_DEM_M + DEM_BAND_ABOVE_M, true),
-            (JON_DEM_M - DEM_BAND_BELOW_M - 0.1, false),
-            (JON_DEM_M + DEM_BAND_ABOVE_M + 0.1, false),
+            (SITE_DEM_M - DEM_BAND_BELOW_M, true),
+            (SITE_DEM_M + DEM_BAND_ABOVE_M, true),
+            (SITE_DEM_M - DEM_BAND_BELOW_M - 0.1, false),
+            (SITE_DEM_M + DEM_BAND_ABOVE_M + 0.1, false),
         ] {
-            let claim = altimeter_setting_hpa(JON_RAW_HPA, elevation).unwrap();
-            let (_, decision) = run(&jon_reading(), station(claim), Some(elevation));
+            let claim = altimeter_setting_hpa(SITE_RAW_HPA, elevation).unwrap();
+            let (_, decision) = run(&site_reading(), station(claim), Some(elevation));
             if inside {
                 assert!(matches!(decision.outcome, SeaLevelPressureOutcome::Verified { .. }), "{elevation}: {decision:?}");
                 assert_eq!(decision.pairing, PressurePairing::SeaLevel);
@@ -1311,9 +1319,9 @@ mod tests {
     #[test]
     fn missing_dem_fails_closed_only_where_the_elevation_is_used_3299() {
         let (_, decision) = pair_station_reference_sea_level(
-            &jon_reading(),
-            station(jon_claim()),
-            Some(JON_ELEVATION_M),
+            &site_reading(),
+            station(site_claim()),
+            Some(SITE_ELEVATION_M),
             None,
             true,
             NOW,
@@ -1323,7 +1331,7 @@ mod tests {
         assert_eq!(decision.outcome, SeaLevelPressureOutcome::NoDemElevation);
         assert_eq!(decision.pairing, PressurePairing::Unverified);
 
-        let mut relative_station = jon_reading();
+        let mut relative_station = site_reading();
         relative_station.pressure_hpa = Some(1020.1);
         let (_, decision) = pair_station_reference_sea_level(
             &relative_station,
@@ -1338,8 +1346,8 @@ mod tests {
         assert_eq!(decision.outcome, SeaLevelPressureOutcome::RelativeRaw);
 
         let (_, decision) = pair_station_reference_sea_level(
-            &jon_reading(),
-            station(jon_claim()),
+            &site_reading(),
+            station(site_claim()),
             None,
             None,
             true,
@@ -1349,5 +1357,48 @@ mod tests {
         );
         assert_eq!(decision.outcome, SeaLevelPressureOutcome::NoElevation);
         assert_eq!(decision.pairing, PressurePairing::Raw);
+    }
+
+    #[test]
+    fn extreme_timestamp_diff_does_not_overflow_or_wrap() {
+        let refs = vec![reference(i64::MIN, 20.0), reference(i64::MAX, 20.0)];
+        assert_eq!(pair_station_reference(&reading(20.0), 1, &refs, 1_800), None);
+        assert_eq!(pair_station_reference(&reading(20.0), -1, &refs, 1_800), None);
+        // Negative pairing window always returns None without panicking.
+        assert_eq!(
+            pair_station_reference(&reading(20.0), NOW, &[reference(NOW, 20.0)], -1),
+            None
+        );
+        // Exact inclusive boundary still pairs.
+        assert!(pair_station_reference(&reading(20.0), NOW, &[reference(NOW - 1_800, 20.0)], 1_800).is_some());
+        assert!(pair_station_reference(&reading(20.0), NOW, &[reference(NOW - 1_801, 20.0)], 1_800).is_none());
+    }
+
+    #[test]
+    fn non_finite_reference_value_is_skipped_not_penalized_as_outlier() {
+        let mut corrupt = reference(NOW, 21.0);
+        corrupt.temperature_c = Some(f64::NAN);
+        corrupt.pressure_hpa = Some(f64::INFINITY);
+        let comparison = pair_station_reference(&reading(21.0), NOW, &[corrupt], 1_800).unwrap();
+        let vars: Vec<&str> = comparison.residuals.iter().map(|r| r.variable.as_str()).collect();
+        assert_eq!(vars, ["humidity_pct", "wind_speed_ms"]);
+
+        // All non-finite reference values behave identically to no reference data.
+        let all_bad = StationReferenceObservation {
+            timestamp: NOW,
+            temperature_c: Some(f64::NAN),
+            pressure_hpa: Some(f64::INFINITY),
+            humidity_pct: Some(f64::NEG_INFINITY),
+            wind_speed_ms: None,
+        };
+        assert_eq!(pair_station_reference(&reading(21.0), NOW, &[all_bad], 1_800), None);
+
+        // Non-finite observed value is still emitted so it tiers Outlier.
+        let mut bad_obs = reading(f64::NAN);
+        bad_obs.pressure_hpa = None;
+        bad_obs.humidity_percent = None;
+        bad_obs.wind_speed_ms = None;
+        let cmp = pair_station_reference(&bad_obs, NOW, &[reference(NOW, 21.0)], 1_800).unwrap();
+        assert_eq!(cmp.tier(&ReferenceBands::builtin()), ReadingQualityTier::Outlier);
     }
 }

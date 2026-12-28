@@ -237,7 +237,6 @@ Download our [Postman collection](./postman-collection.json) for easy API testin
 ## Support
 
 - **Documentation Issues**: [GitHub Issues](https://github.com/wrfcoin/platform/issues)
-- **API Support**: [Discord #api-support](https://discord.gg/wrfcoin)
 - **Status Page**: [status.wrfcoin.com](https://status.wrfcoin.com)
 
 ---

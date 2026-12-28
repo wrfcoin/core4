@@ -868,11 +868,6 @@ npm run test:security -- --grep "message attacks"
 
 ### Performance Tests
 
-```bash
-# Benchmark authentication performance
-npm run test:performance -- message-auth
-```
-
 **Benchmarks**:
 
 - Authentication throughput (msg/sec)

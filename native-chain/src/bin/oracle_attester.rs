@@ -2499,9 +2499,9 @@ mod tests {
     /// other variables agree with KDLH.
     /// USGS 3DEP DEM ground elevation at the reference station's site; its
     /// barometer-confirmed 227.7 m is 20.2 m below it (#3299).
-    const JON_DEM_M: f64 = 247.9;
+    const SITE_DEM_M: f64 = 247.9;
 
-    const JON_PENDING: &str = r#"{
+    const SITE_PENDING: &str = r#"{
         "chain_id": "777", "network_id": "testnet", "height": 21400,
         "oracle_set": [], "oracle_quorum": 2, "effective_quorum": 2,
         "observations": [{
@@ -2519,10 +2519,10 @@ mod tests {
         "active_features": ACTIVE
     }"#;
 
-    fn jon_verdict(active_features: &str) -> (MechanicalVerdict, SeaLevelPressureDecision) {
+    fn site_verdict(active_features: &str) -> (MechanicalVerdict, SeaLevelPressureDecision) {
         use wrfcoin_shared_protocol::weather::station_reference::StationReferenceObservation;
         let pending: PendingResponse =
-            serde_json::from_str(&JON_PENDING.replace("ACTIVE", active_features))
+            serde_json::from_str(&SITE_PENDING.replace("ACTIVE", active_features))
                 .expect("the replay fixture must deserialize");
         let entry = &pending.observations[0];
         let kdlh = vec![StationReferenceObservation {
@@ -2541,7 +2541,7 @@ mod tests {
             &kdlh,
             DEFAULT_MAX_PAIR_DELTA_SECS,
             entry.timestamp + 60,
-            Some(JON_DEM_M),
+            Some(SITE_DEM_M),
         );
         assert!(eval.comparison.is_some(), "KDLH is inside the pair window");
         assert!(eval.verdict.approved);
@@ -2557,21 +2557,21 @@ mod tests {
         use wrfcoin_shared_protocol::weather::quality_tier::ReadingQualityTier;
 
         for inactive in [r#"[]"#, r#"["reward_gross_outlier_guard"]"#] {
-            let (verdict, outcome) = jon_verdict(inactive);
+            let (verdict, outcome) = site_verdict(inactive);
             assert_eq!(verdict.tier, ReadingQualityTier::Degraded, "{inactive}");
             assert_eq!(outcome.outcome, SeaLevelPressureOutcome::Inactive);
         }
 
         let (verdict, outcome) =
-            jon_verdict(r#"["reward_gross_outlier_guard","reference_sea_level_pressure"]"#);
+            site_verdict(r#"["reward_gross_outlier_guard","reference_sea_level_pressure"]"#);
         assert_eq!(verdict.tier, ReadingQualityTier::Good);
         assert!(matches!(outcome.outcome, SeaLevelPressureOutcome::Verified { .. }), "{outcome:?}");
         assert!(verdict.reasons.iter().all(|r| !r.contains("sea-level")));
     }
 
-    fn jon_eval_with(data_edit: impl Fn(String) -> String, active: &str) -> EntryEvaluation {
+    fn site_eval_with(data_edit: impl Fn(String) -> String, active: &str) -> EntryEvaluation {
         let pending: PendingResponse =
-            serde_json::from_str(&data_edit(JON_PENDING.to_string()).replace("ACTIVE", active))
+            serde_json::from_str(&data_edit(SITE_PENDING.to_string()).replace("ACTIVE", active))
                 .unwrap();
         let entry = &pending.observations[0];
         let kdlh = vec![StationReferenceObservation {
@@ -2584,7 +2584,7 @@ mod tests {
         let base = MechanicalPolicy::default();
         let cycle = cycle_policy_override(&base, &pending.active_features);
         let policy = cycle.as_ref().unwrap_or(&base);
-        evaluate_entry(entry, policy, &kdlh, DEFAULT_MAX_PAIR_DELTA_SECS, entry.timestamp, Some(JON_DEM_M))
+        evaluate_entry(entry, policy, &kdlh, DEFAULT_MAX_PAIR_DELTA_SECS, entry.timestamp, Some(SITE_DEM_M))
     }
 
     fn has_pressure_residual(eval: &EntryEvaluation) -> bool {
@@ -2602,7 +2602,7 @@ mod tests {
         use wrfcoin_shared_protocol::weather::station_reference::altimeter_setting_hpa;
         let raw = 1001.2 + bias_hpa;
         let claim = altimeter_setting_hpa(raw, registered_m).unwrap();
-        jon_eval_with(
+        site_eval_with(
             |s| {
                 s.replace(r#""elevation_meters": 227.7,"#, &format!(r#""elevation_meters": {registered_m},"#))
                     .replace(
@@ -2649,10 +2649,10 @@ mod tests {
         // that elevation implies for the same sea-level value, so only the
         // band decides.
         for (elevation, inside) in [
-            (JON_DEM_M - 50.0, true),
-            (JON_DEM_M + 60.0, true),
-            (JON_DEM_M - 50.1, false),
-            (JON_DEM_M + 60.1, false),
+            (SITE_DEM_M - 50.0, true),
+            (SITE_DEM_M + 60.0, true),
+            (SITE_DEM_M - 50.1, false),
+            (SITE_DEM_M + 60.1, false),
         ] {
             let bias = (elevation - 227.7) * -0.1185;
             let eval = laundered_eval(bias, elevation);
@@ -2684,7 +2684,7 @@ mod tests {
                     )
             };
             let pending: PendingResponse = serde_json::from_str(
-                &edit(JON_PENDING.to_string()).replace("ACTIVE", r#"["reference_sea_level_pressure"]"#),
+                &edit(SITE_PENDING.to_string()).replace("ACTIVE", r#"["reference_sea_level_pressure"]"#),
             )
             .unwrap();
             let entry = &pending.observations[0];
@@ -2836,7 +2836,7 @@ mod tests {
                 .replace(r#""pressure_kind": "station","#, "")
         };
 
-        let active = jon_eval_with(strip, r#"["reference_sea_level_pressure"]"#);
+        let active = site_eval_with(strip, r#"["reference_sea_level_pressure"]"#);
         assert_eq!(active.sea_level.outcome, SeaLevelPressureOutcome::NotClaimed);
         assert_eq!(active.sea_level.pairing, PressurePairing::Unverified);
         assert!(!has_pressure_residual(&active));
@@ -2844,12 +2844,12 @@ mod tests {
         assert!(active.verdict.reasons.iter().any(|r| r.contains("scored Outlier as unverified")));
         assert!(active.verdict.reasons.iter().any(|r| r.contains("unverified variable(s)")));
 
-        let verified = jon_eval_with(|s| s, r#"["reference_sea_level_pressure"]"#);
+        let verified = site_eval_with(|s| s, r#"["reference_sea_level_pressure"]"#);
         assert_eq!(verified.sea_level.pairing, PressurePairing::SeaLevel);
         assert_eq!(verified.verdict.tier, ReadingQualityTier::Good);
         assert!(verified.verdict.confidence > active.verdict.confidence);
 
-        let inactive = jon_eval_with(strip, "[]");
+        let inactive = site_eval_with(strip, "[]");
         assert_eq!(inactive.sea_level.pairing, PressurePairing::Raw);
         assert!(has_pressure_residual(&inactive));
         assert_eq!(inactive.verdict.tier, ReadingQualityTier::Degraded);
@@ -2870,7 +2870,7 @@ mod tests {
     #[test]
     fn a_claim_without_pressure_kind_scores_pressure_unverified_3285() {
         use wrfcoin_shared_protocol::weather::quality_tier::ReadingQualityTier;
-        let eval = jon_eval_with(
+        let eval = site_eval_with(
             |s| s.replace(r#""pressure_kind": "station","#, ""),
             r#"["reference_sea_level_pressure"]"#,
         );
@@ -2888,7 +2888,7 @@ mod tests {
     #[test]
     fn a_deliberately_wrong_claim_is_unverified_outlier_in_the_attester_3285() {
         use wrfcoin_shared_protocol::weather::quality_tier::ReadingQualityTier;
-        let eval = jon_eval_with(
+        let eval = site_eval_with(
             |s| s.replace(r#""pressure_sea_level_hpa": 1028.29,"#, r#""pressure_sea_level_hpa": 1078.29,"#),
             r#"["reference_sea_level_pressure"]"#,
         );
@@ -2907,7 +2907,7 @@ mod tests {
         edit: impl Fn(String) -> String,
         active: &str,
     ) -> EntryEvaluation {
-        jon_eval_with(
+        site_eval_with(
             |s| {
                 edit(
                     s.replace(
@@ -2956,7 +2956,7 @@ mod tests {
         }
     }
 
-    /// F1 (b): active + a consistent `relative` claim (Steven's shape) with a
+    /// F1 (b): active + a consistent `relative` claim (an owner-set offset) with a
     /// registered elevation ⇒ Raw pairing, Good, no unverified scoring and no
     /// audit reason.
     #[test]
@@ -3003,7 +3003,7 @@ mod tests {
         use wrfcoin_shared_protocol::weather::quality_tier::ReadingQualityTier;
 
         let pending: PendingResponse = serde_json::from_str(
-            &JON_PENDING
+            &SITE_PENDING
                 .replace(r#""elevation_meters": 227.7,"#, "")
                 .replace("ACTIVE", r#"["reference_sea_level_pressure"]"#),
         )
@@ -3020,7 +3020,7 @@ mod tests {
         let policy = cycle_policy_override(&MechanicalPolicy::default(), &pending.active_features)
             .unwrap();
         let eval =
-            evaluate_entry(entry, &policy, &kdlh, DEFAULT_MAX_PAIR_DELTA_SECS, entry.timestamp, Some(JON_DEM_M));
+            evaluate_entry(entry, &policy, &kdlh, DEFAULT_MAX_PAIR_DELTA_SECS, entry.timestamp, Some(SITE_DEM_M));
         assert_eq!(eval.sea_level.outcome, SeaLevelPressureOutcome::NoElevation);
         assert_eq!(eval.verdict.tier, ReadingQualityTier::Degraded);
         assert!(eval.verdict.reasons.iter().any(|r| r.contains("no registered elevation")));

@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use wrfcoin_cli::forecast_late_score::{
     CommitBlock, RelayStep, ScoredState, SubmitAnswer, TypedSample, attest_observation, build_score_payload,
     build_score_transaction, classify_submit, default_oracle_identity, relay_step, score_window,
-    sign_observation, weather_readings_only,
+    sign_observation, weather_readings_only, without_phone_filler,
 };
 use wrfcoin_cli::forecast_submission::read_signer;
 use wrfcoin_cli::{ApiClient, ApiConfig};
@@ -40,9 +40,10 @@ pub enum ForecastScoreCommands {
     /// station, variable and lead committed in one block.
     Attest {
         /// JSON array of the station's readings of this variable:
-        /// `[{id, observed_at, value, height, block_time, has_quorum, provenance, contribution_type}]`,
+        /// `[{id, observed_at, value, height, block_time, has_quorum, provenance, contribution_type, phone_filler}]`,
         /// quorum as of the closing block (target + 35 min). `contribution_type` is the
-        /// reveal's type as the chain holds it; forecast-type reveals are left out.
+        /// reveal's type as the chain holds it; forecast-type reveals are left out. `phone_filler` is
+        /// the node's answer for a phone station's reading; a phone's 0 °C needs it.
         #[clap(long)]
         samples: PathBuf,
         /// Accept samples without a `contribution_type` (they cannot be told apart
@@ -322,11 +323,13 @@ pub async fn handle_forecast_score_command(command: &ForecastScoreCommands) -> R
             network_id,
         } => {
             let samples: Vec<TypedSample> = read_json(samples, "a JSON array of chain samples")?;
+            let variable = parse_variable(variable)?;
+            // Forecast reveals go first: only a reading can be filler.
             let filtered = weather_readings_only(samples, *allow_untyped)?;
-            let samples = filtered.kept;
+            let samples = without_phone_filler(filtered.kept, station_id, variable)?;
             let block = CommitBlock {
                 station_id: station_id.trim().to_string(),
-                variable: parse_variable(variable)?,
+                variable,
                 lead_hours: *lead_hours,
                 commit_height: *commit_height,
                 commit_time: *commit_time,
@@ -479,6 +482,87 @@ mod tests {
     fn ids_are_percent_encoded_as_one_path_segment() {
         assert_eq!(path_segment("0000000069f1-ab12"), "0000000069f1-ab12");
         assert_eq!(path_segment("../x?y=1 z"), "..%2Fx%3Fy%3D1%20z");
+    }
+
+    /// `forecast-score attest` for a phone station's temperature, from the samples file on.
+    async fn attest_phone(rows: &[Value]) -> Result<(Value, Value)> {
+        static RUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("wrfcoin-attest-phone-{}-{run}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (samples, out) = (dir.join("samples.json"), dir.join("attestation.json"));
+        std::fs::write(&samples, serde_json::to_vec(rows).unwrap()).unwrap();
+        let result = handle_forecast_score_command(&ForecastScoreCommands::Attest {
+            samples,
+            allow_untyped: false,
+            station_id: "mob-example0000000000000001".into(),
+            variable: "temperature_c".into(),
+            lead_hours: 6,
+            commit_height: 5_000,
+            commit_time: PHONE_COMMIT_TIME,
+            out: out.clone(),
+            key: None,
+            forecasts: vec![],
+            oracle: None,
+            chain_id: None,
+            network_id: None,
+        })
+        .await;
+        let attestation = std::fs::read(out);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut result = result?;
+        result.as_object_mut().unwrap().remove("attestation_file");
+        Ok((result, serde_json::from_slice(&attestation.unwrap()).unwrap()))
+    }
+    const PHONE_COMMIT_TIME: i64 = 1_800_000_000;
+
+    /// Two days of hourly readings before the commit and a truth 6 h after it.
+    fn phone_rows() -> Vec<Value> {
+        let row = |id: String, observed_at: i64, value: i64, height: u64| {
+            json!({"id": id, "observed_at": observed_at, "value": value, "height": height,
+                "block_time": observed_at + 60, "has_quorum": true, "provenance": null,
+                "contribution_type": "contribution"})
+        };
+        let mut rows: Vec<Value> = (0..48)
+            .map(|slot| {
+                let observed_at = PHONE_COMMIT_TIME - (48 - slot) * 3_600 + 600;
+                row(format!("w{slot:02}"), observed_at, 2_000 + slot * 10, 4_900 + slot as u64)
+            })
+            .collect();
+        rows.push(row("t".into(), PHONE_COMMIT_TIME + 6 * 3_600, 2_600, 6_200));
+        rows
+    }
+
+    #[tokio::test]
+    async fn a_zero_forecast_row_does_not_stop_the_job_and_a_zero_reading_does() {
+        let rows = phone_rows();
+        let (mut expected, attestation) = attest_phone(&rows).await.unwrap();
+        assert_eq!(expected["dropped_forecast_type"], json!([]));
+
+        // A forecast of 0 C is not a reading: no phone_filler is needed, and nothing else changes.
+        let mut forecast = rows[40].clone();
+        forecast["id"] = json!("f-zero");
+        forecast["value"] = json!(0);
+        forecast["contribution_type"] = json!("forecast");
+        let with_forecast = [&[forecast.clone()], rows.as_slice()].concat();
+        let (result, same) = attest_phone(&with_forecast).await.unwrap();
+        expected["dropped_forecast_type"] = json!(["f-zero"]);
+        assert_eq!(result, expected);
+        assert_eq!(same, attestation);
+
+        // The same row as a reading still stops it.
+        let mut reading = forecast;
+        reading["contribution_type"] = json!("contribution");
+        let error = attest_phone(&[&[reading.clone()], rows.as_slice()].concat()).await.unwrap_err();
+        assert!(error.to_string().contains("no phone_filler"), "{error}");
+
+        // Judged as filler it is left out; judged as measured it is cited.
+        reading["phone_filler"] = json!(true);
+        let (_, left_out) = attest_phone(&[&[reading.clone()], rows.as_slice()].concat()).await.unwrap();
+        assert_eq!(left_out, attestation);
+        reading["phone_filler"] = json!(false);
+        let (_, cited) = attest_phone(&[&[reading], rows.as_slice()].concat()).await.unwrap();
+        assert!(cited["window_commit_ids"].as_array().unwrap().contains(&json!("f-zero")));
     }
 
     #[test]
