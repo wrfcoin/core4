@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wrfcoin.com/schemas/wrfcoin-job-v1.schema.json",
+  "title": "WRFCoin Forecast Mining v3 Work-Unit Envelope (wrfcoin-job-v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "job_id",
+    "class",
+    "workload",
+    "input_dataset_sha256",
+    "region_bounds",
+    "variables",
+    "lead_hours",
+    "commit_cutoff_utc",
+    "reveal_open_utc",
+    "reveal_close_utc",
+    "valid_window_utc"
+  ],
+  "properties": {
+    "schema": { "const": "wrfcoin-job-v1" },
+    "job_id": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9._-]+$" },
+    "class": { "enum": ["live", "hindcast"] },
+    "workload": { "enum": ["regional_ensemble", "wrf_downscale", "ai_surrogate", "analog_hindcast"] },
+    "input_dataset_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "holdout_seed_round": { "type": "integer", "minimum": 1 },
+    "region_bounds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lat_min", "lat_max", "lon_min", "lon_max", "grid_step_deg"],
+      "properties": {
+        "lat_min": { "type": "number", "minimum": -90, "maximum": 90, "multipleOf": 0.1 },
+        "lat_max": { "type": "number", "minimum": -90, "maximum": 90, "multipleOf": 0.1 },
+        "lon_min": { "type": "number", "minimum": -180, "maximum": 180, "multipleOf": 0.1 },
+        "lon_max": { "type": "number", "minimum": -180, "maximum": 180, "multipleOf": 0.1 },
+        "grid_step_deg": { "type": "number", "exclusiveMinimum": 0, "maximum": 10, "multipleOf": 0.1 }
+      }
+    },
+    "variables": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "enum": ["wind_speed_10m", "temp_2m", "mslp"] }
+    },
+    "lead_hours": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "integer", "minimum": 1, "maximum": 336 }
+    },
+    "commit_cutoff_utc": { "type": "string", "format": "date-time" },
+    "reveal_open_utc": { "type": "string", "format": "date-time" },
+    "reveal_close_utc": { "type": "string", "format": "date-time" },
+    "valid_window_utc": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "type": "string", "format": "date-time" }
+    },
+    "scarcity_multiplier_bps": { "type": "integer", "minimum": 10000, "maximum": 30000 },
+    "max_multiplier_bps": { "type": "integer", "minimum": 10000, "maximum": 30000 }
+  }
+}

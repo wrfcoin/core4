@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wrfcoin.com/schemas/wrfcoin-artifact-v1.schema.json",
+  "title": "WRFCoin Quantized Forecast Artifact (wrfcoin-artifact-v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "job_id",
+    "input_dataset_sha256",
+    "backend",
+    "ensemble_members",
+    "entries"
+  ],
+  "properties": {
+    "schema": { "const": "wrfcoin-artifact-v1" },
+    "job_id": { "type": "string", "minLength": 4, "maxLength": 128 },
+    "input_dataset_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "backend": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "ensemble_members": { "type": "integer", "minimum": 3, "maximum": 10000 },
+    "entries": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "tile", "lead_h", "variable", "unit", "ensemble_members", "p10", "p50", "p90"],
+        "properties": {
+          "key": { "type": "string", "minLength": 3 },
+          "tile": { "type": "string", "pattern": "^-?[0-9]+\\.[0-9],-?[0-9]+\\.[0-9]$" },
+          "lead_h": { "type": "integer", "minimum": 1, "maximum": 336 },
+          "variable": { "enum": ["wind_speed_10m", "temp_2m", "mslp"] },
+          "unit": { "enum": ["0.01 m/s", "0.01 C", "0.01 hPa"] },
+          "ensemble_members": { "type": "integer", "minimum": 3 },
+          "p10": { "type": "integer" },
+          "p50": { "type": "integer" },
+          "p90": { "type": "integer" }
+        }
+      }
+    }
+  }
+}

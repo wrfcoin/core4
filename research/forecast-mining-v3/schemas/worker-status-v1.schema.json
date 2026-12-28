@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wrfcoin.com/schemas/wrfcoin-worker-status-v1.schema.json",
+  "title": "WRFCoin Desktop <-> Compute Worker Loopback Status (worker-status-v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "worker_id",
+    "state",
+    "backend",
+    "updated_at_utc",
+    "caps",
+    "queue",
+    "recent_commits"
+  ],
+  "properties": {
+    "schema": { "const": "wrfcoin-worker-status-v1" },
+    "worker_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "state": { "enum": ["idle", "running", "paused", "degraded", "error"] },
+    "backend": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "adapter_label": { "type": "string", "maxLength": 128 },
+    "updated_at_utc": { "type": "string", "format": "date-time" },
+    "caps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_vram_gb", "max_workers", "max_gpu_util_pct"],
+      "properties": {
+        "max_vram_gb": { "type": "number", "exclusiveMinimum": 0 },
+        "max_workers": { "type": "integer", "minimum": 1 },
+        "max_gpu_util_pct": { "type": "integer", "minimum": 1, "maximum": 100 }
+      }
+    },
+    "active_job": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["job_id", "class", "completed_chunks", "total_chunks", "chunks_per_sec", "members_per_sec"],
+      "properties": {
+        "job_id": { "type": "string" },
+        "class": { "enum": ["live", "hindcast"] },
+        "completed_chunks": { "type": "integer", "minimum": 0 },
+        "total_chunks": { "type": "integer", "minimum": 1 },
+        "chunks_per_sec": { "type": "number", "minimum": 0 },
+        "members_per_sec": { "type": "number", "minimum": 0 },
+        "lease_expires_at_utc": { "type": ["string", "null"] }
+      }
+    },
+    "queue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["live_queued", "hindcast_queued", "leased", "paused", "completed_today"],
+      "properties": {
+        "live_queued": { "type": "integer", "minimum": 0 },
+        "hindcast_queued": { "type": "integer", "minimum": 0 },
+        "leased": { "type": "integer", "minimum": 0 },
+        "paused": { "type": "integer", "minimum": 0 },
+        "completed_today": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "recent_commits": {
+      "type": "array",
+      "maxItems": 25,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["job_id", "commit_hash", "artifact_sha256", "signature_alg", "committed_at_utc"],
+        "properties": {
+          "job_id": { "type": "string" },
+          "commit_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "artifact_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "signature_alg": { "enum": ["ed25519", "hmac-sha256-offline-sim", "unsigned"] },
+          "committed_at_utc": { "type": "string" }
+        }
+      }
+    }
+  }
+}
