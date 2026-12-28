@@ -18,8 +18,9 @@
 //!
 //! # Production notes
 //!
-//! - The backup file is a complete, self-contained redb database file.
-//!   It can be transferred off-host and restored on a fresh node.
+//! - The backup contains only the database. It excludes the BFT vote
+//!   high-water file and cannot authorize validator recovery. Restore for
+//!   observation with signing disabled. See docs/security/DISASTER_RECOVERY.md.
 //! - Encryption: if the source database uses storage encryption, the backup
 //!   retains the same ciphertext.  The same `WRFCOIN_STORAGE_ENCRYPTION_KEY`
 //!   must be available on the restore host.
@@ -317,8 +318,8 @@ pub fn create_backup(src: &Path, dest: &Path) -> Result<BackupMeta, BackupError>
 ///   over a running database file will cause data corruption.
 /// - `dest` will be **overwritten** if it already exists.
 ///
-/// On success the caller can open a `redb::Database` on `dest` and resume
-/// normal operation.
+/// Success verifies the database file only. It grants no signing authority
+/// and does not restore a producer's separate BFT reservation record.
 pub fn restore_from_backup(src: &Path, dest: &Path) -> Result<RestoreMeta, BackupError> {
     restore_with_checks(src, dest, VerifyMode::GenericRedb)
 }

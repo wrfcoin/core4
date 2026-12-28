@@ -177,7 +177,7 @@ def release_node_profile_violations(text: str) -> list[str]:
         if '--features "${RELEASE_NODE_FEATURES}"' not in line:
             violations.append(f"networkless official build: {line}")
     required_contracts = {
-        "exact feature constant": "RELEASE_NODE_FEATURES: 'full-mining,p2p'",
+        "exact feature constant": "RELEASE_NODE_FEATURES: 'full-mining,p2p,hsm,upgrade-notice-fetch'",
         "signed build manifest": ".build-manifest.env",
         "feature provenance": "CARGO_FEATURES=${RELEASE_NODE_FEATURES}",
         "artifact P2P smoke": "scripts/verify-release-p2p-artifact.sh",
