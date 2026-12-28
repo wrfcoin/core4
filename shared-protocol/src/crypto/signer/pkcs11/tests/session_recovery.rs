@@ -326,7 +326,35 @@ fn startup_driver_failure_does_not_enter_recovery_or_disclose_context() {
     assert!(!detail.contains("delayed recovery"));
 }
 
-// Thread-local subscriber so parallel tests cannot contribute unrelated events.
+// The subscriber is thread-local, but tracing caches callsite interest across
+// the process. Isolate each capture from concurrent signer tests and other
+// subscriber registrations. A successful empty test selection must never pass.
+fn isolated_capture(case: &str, check: fn()) {
+    const CHILD: &str = "WRFCOIN_SIGNER_CAPTURE_CHILD";
+    let name = format!("crypto::signer::pkcs11::tests::session_recovery::{case}");
+    let marker = format!("SIGNER_CAPTURE_PASSED {case}");
+    // determinism-ok: child-process test isolation only, never a signing input.
+    if std::env::var(CHILD).ok().as_deref() == Some(name.as_str()) {
+        check();
+        eprintln!("{marker}");
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name.as_str(), "--nocapture", "--test-threads=1"])
+        .env(CHILD, &name)
+        .output()
+        .expect("start isolated signer event test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success()
+            && stdout.contains("1 passed")
+            && stderr.lines().filter(|line| *line == marker.as_str()).count() == 1,
+        "isolated capture failed for {name}: {stdout}\n{stderr}"
+    );
+}
+
 #[derive(Clone, Default)]
 struct SessionEvents(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
@@ -358,6 +386,13 @@ impl tracing::Subscriber for SessionEvents {
 
 #[test]
 fn recovery_events_report_waiting_and_exhaustion_once() {
+    isolated_capture(
+        "recovery_events_report_waiting_and_exhaustion_once",
+        check_recovery_events,
+    );
+}
+
+fn check_recovery_events() {
     let events = SessionEvents::default();
     tracing::subscriber::with_default(events.clone(), || {
         let mut state = SessionGuard::Ready(());
@@ -386,6 +421,13 @@ fn recovery_events_report_waiting_and_exhaustion_once() {
 
 #[test]
 fn terminal_events_exclude_error_context_and_do_not_repeat() {
+    isolated_capture(
+        "terminal_events_exclude_error_context_and_do_not_repeat",
+        check_terminal_events,
+    );
+}
+
+fn check_terminal_events() {
     let events = SessionEvents::default();
     tracing::subscriber::with_default(events.clone(), || {
         for step in 0..3 {
