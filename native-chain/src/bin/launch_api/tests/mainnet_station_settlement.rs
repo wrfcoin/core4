@@ -579,6 +579,9 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
         // A fresh verifier must recover block one's policy before the
         // collector commitments and before their mixed-type reveals.
         10
+    } else if practice == Some(Work::Receipt) && std::env::var_os("WRFCOIN_RECEIPT_REPLAY_CHILD").is_some() {
+        // Place both the commit and the reveal after the last checkpoint.
+        18
     } else if practice.is_some() {
         // Reload the reveal from the persisted WAL before the next checkpoint.
         21
@@ -1054,16 +1057,24 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
         }
     }
     if practice == Some(Work::Receipt) && std::env::var_os("WRFCOIN_RECEIPT_REPLAY_CHILD").is_some() {
-        // No in-memory transition fallback. Reopen only after all six later blocks have landed.
+        // No in-memory transition fallback. Reopen only after all nine later blocks have landed.
         drop(storage);
         let disk = Storage::open(&db, interval).unwrap();
-        assert_eq!((interval, last_height), (21, 27));
-        let mut recovered = disk.load_checkpoint_at(21).unwrap().expect("height 21 checkpoint");
-        let blocks = disk.load_blocks_range(22, 27).unwrap();
-        assert_eq!(blocks.len(), 6);
-        for (height, block) in (22..=27).zip(blocks) {
+        assert_eq!((interval, last_height), (18, 27));
+        let mut recovered = disk.load_checkpoint_at(18).unwrap().expect("height 18 checkpoint");
+        let blocks = disk.load_blocks_range(19, 27).unwrap();
+        assert_eq!(blocks.len(), 9);
+        for (height, block) in (19..=27).zip(blocks) {
             let rows = disk.load_wal_transitions_range(height, height).unwrap();
             assert!(!rows.is_empty() && rows.iter().all(|(h, _)| *h == height));
+            if height == 20 {
+                use wrfcoin_shared_protocol::blockchain::state::StateTransition;
+                let receipts = rows.iter().filter(|(_, step)| matches!(step,
+                    StateTransition::ApplyReveal { payload, block_height: 20, .. }
+                        if payload.contribution_type == "forecast"
+                            && payload.verification_receipt.is_some())).count();
+                assert_eq!(receipts, 1, "missing or repeated persisted forecast receipt");
+            }
             let batch = rows.into_iter().map(|(_, transition)| transition).collect::<Vec<_>>();
             recovered.apply_transitions_batch_at_height(height, batch).unwrap();
             recovered.apply_block_finalization_checked(&block).unwrap();
@@ -1071,6 +1082,14 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
         assert_eq!(recovered.state_root, follower.state.state_root);
         assert_eq!(recovered.state_root, wal.state_root);
         practice_forecast::check_replay(&wal, &follower.state, &recovered, &accounts);
+        let (_, boot) = wrfcoin_native_chain::storage::gate_then_load_state(&disk, |db| {
+            wrfcoin_native_chain::upgrade::arm_block1_protocol_at_boot(
+                db, Some(SigningProtocolVersion::V2), &ChainIdentity::new("111", "mainnet"),
+            )
+        }).expect("recover the durable schedule before loading state");
+        let boot = boot.expect("load a persisted chain");
+        assert_eq!(boot.height, last_height);
+        assert_eq!(boot.state.state_root, follower.state.state_root);
         println!("COLD_RECEIPT_OK");
     }
     if extended {
