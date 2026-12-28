@@ -455,6 +455,24 @@ async fn practice_forecast_issuance() {
     practice_forecast::compare().await;
 }
 
+/// An unpayable forecast must stay unpayable after a cold checkpoint + WAL restart.
+#[tokio::test]
+async fn forecast_receipt_cold_replay() {
+    const CHILD: &str = "WRFCOIN_RECEIPT_REPLAY_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        run_chain(Some(Work::Receipt), false).await;
+        return;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::mainnet_station_settlement::forecast_receipt_cold_replay", "--nocapture"])
+        .env(CHILD, "1")
+        .env("WRFCOIN_CHAIN_ID", CHAIN_ID)
+        .env("WRFCOIN_NETWORK_ID", NETWORK_ID)
+        .output().unwrap();
+    assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("COLD_RECEIPT_OK"),
+        "{}", String::from_utf8_lossy(&result.stderr));
+}
+
 #[cfg(test)]
 async fn run_chain(practice: Option<Work>, fees: bool) {
     use std::sync::Arc;
@@ -1034,6 +1052,26 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
         if practice.is_some() && h >= 19 {
             practice_forecast::check_replay(state, &follower.state, &wal, &accounts);
         }
+    }
+    if practice == Some(Work::Receipt) && std::env::var_os("WRFCOIN_RECEIPT_REPLAY_CHILD").is_some() {
+        // No in-memory transition fallback. Reopen only after all six later blocks have landed.
+        drop(storage);
+        let disk = Storage::open(&db, interval).unwrap();
+        assert_eq!((interval, last_height), (21, 27));
+        let mut recovered = disk.load_checkpoint_at(21).unwrap().expect("height 21 checkpoint");
+        let blocks = disk.load_blocks_range(22, 27).unwrap();
+        assert_eq!(blocks.len(), 6);
+        for (height, block) in (22..=27).zip(blocks) {
+            let rows = disk.load_wal_transitions_range(height, height).unwrap();
+            assert!(!rows.is_empty() && rows.iter().all(|(h, _)| *h == height));
+            let batch = rows.into_iter().map(|(_, transition)| transition).collect::<Vec<_>>();
+            recovered.apply_transitions_batch_at_height(height, batch).unwrap();
+            recovered.apply_block_finalization_checked(&block).unwrap();
+        }
+        assert_eq!(recovered.state_root, follower.state.state_root);
+        assert_eq!(recovered.state_root, wal.state_root);
+        practice_forecast::check_replay(&wal, &follower.state, &recovered, &accounts);
+        println!("COLD_RECEIPT_OK");
     }
     if extended {
         let floor = std::env::var("WRFCOIN_PHYSICAL_OWNER_CHILD").unwrap_or_default();
