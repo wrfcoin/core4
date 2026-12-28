@@ -12,6 +12,8 @@ pub mod crypto;
 /// (core4#2316) — the module is a bare `pub use` and cannot outlive its source.
 #[cfg(feature = "data-hub")]
 pub mod data_hub;
+#[cfg(feature = "forecast-settlement-preview")]
+pub mod forecast_settlement;
 pub mod governance;
 pub mod identity;
 pub mod invariants;
