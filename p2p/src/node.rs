@@ -2577,6 +2577,7 @@ async fn event_loop(
                         // The application can advance while the request waits.
                         // Never roll the advertised tip back to a stale sample.
                         if advertised_status.height != accepted_height || advertised_status.tip_hash != accepted_tip_hash {
+                            warn!("Sync restart refused: accepted tip changed while the request was queued");
                             let _ = reply.send(false);
                             continue;
                         }

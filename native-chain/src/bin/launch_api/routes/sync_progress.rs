@@ -27,6 +27,8 @@ const MAX_CLOCK_DISAGREEMENT: Duration = Duration::from_secs(60);
 /// A slow PC can drop every peer for moments while it applies a block. That only
 /// pauses the clock; longer than this, the node is offline and it starts again.
 const MAX_OFFLINE: Duration = Duration::from_secs(300);
+/// Allow the network loop a few samples to start or resume before warning.
+const PUBLISHER_GRACE: Duration = Duration::from_secs(30);
 /// The Windows launcher's per-user folder. Unset on every other node.
 const LAUNCHER_DIR_ENV: &str = "WRFCOIN_LAUNCHER_STATE_DIR";
 const MAX_LAUNCHER_FILE_BYTES: u64 = 16 * 1024;
@@ -70,6 +72,8 @@ struct Progress {
     refused: Option<(u64, ImportRefusal)>,
     /// What [`SyncRecovery`] last did, for the status route.
     resets: Option<SyncReset>,
+    publisher_stalled: bool,
+    peer_ahead: bool,
 }
 
 impl Progress {
@@ -78,6 +82,8 @@ impl Progress {
             clock: None,
             refused: None,
             resets: None,
+            publisher_stalled: false,
+            peer_ahead: false,
         }
     }
 
@@ -442,7 +448,7 @@ impl SyncRecovery {
 #[derive(Debug, Clone, Copy)]
 pub struct NodeView<'a> {
     /// Highest recent direct advertisement from a connected non-banned peer.
-    pub recent_peer_height: u64,
+    pub recent_peer_height: Option<u64>,
     /// `None` while a block is being applied: the watch never waits for it.
     pub height: Option<u64>,
     pub target: u64,
@@ -477,6 +483,9 @@ pub struct SyncWatch {
     /// `None` on a producing node, whose download is never restarted.
     recovery: Option<SyncRecovery>,
     last_decision: ResetDecision,
+    /// The restart allowance requires stronger evidence than the dashboard.
+    eligible: Progress,
+    publisher_missing_since: Option<Instant>,
 }
 
 impl SyncWatch {
@@ -489,6 +498,8 @@ impl SyncWatch {
             progress,
             recovery,
             last_decision: ResetDecision::None,
+            eligible: Progress::new(),
+            publisher_missing_since: None,
         }
     }
 
@@ -512,20 +523,20 @@ impl SyncWatch {
             .progress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A remembered sync target is useful for speculative retries, but
-        // never enough to disconnect peers. Pause on a brief loss of evidence
-        // exactly as on a brief connection loss, including when applying a block.
+        // Preserve the observed stall when the task stops updating its
+        // peer list. Only count verified ahead time toward disconnection.
         let applied = node.height.or_else(|| progress.clock.map(|clock| clock.height));
-        let peers = if applied.is_some_and(|height| node.recent_peer_height > height) {
-            peers
+        progress.peer_ahead = peers > 0 && node.recent_peer_height.zip(applied)
+            .is_some_and(|(peer, local)| peer > local);
+        progress.publisher_stalled = if node.recent_peer_height.is_some() {
+            self.publisher_missing_since = None;
+            false
         } else {
-            0
+            let since = self.publisher_missing_since.get_or_insert(clocks.monotonic);
+            clocks.monotonic.saturating_duration_since(*since) >= PUBLISHER_GRACE
         };
-        let look = Sample {
-            height: node.height,
-            target,
-            peers,
-        };
+        let look = Sample { height: node.height, target, peers };
+        let eligible_peers = if progress.peer_ahead { peers } else { 0 };
         let unix = clocks.wall.duration_since(SystemTime::UNIX_EPOCH);
         let unix = unix.map_or(0, |since| {
             i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
@@ -533,6 +544,7 @@ impl SyncWatch {
         if let Some(recovery) = &mut self.recovery {
             if recovery.poll(unix, clocks.monotonic) {
                 progress.clock = None;
+                self.eligible.clock = None;
             }
             if recovery.retry_at.is_some_and(|at| clocks.monotonic >= at) {
                 recovery.retry_at = None;
@@ -540,16 +552,21 @@ impl SyncWatch {
             progress.resets = recovery.view();
         }
         progress.sample(look, clocks.monotonic, clocks.wall);
+        self.eligible.sample(
+            Sample { peers: eligible_peers, ..look },
+            clocks.monotonic,
+            clocks.wall,
+        );
         // While a block is being applied there is nothing to decide.
         let Some(height) = node.height else { return };
         let Some(recovery) = &mut self.recovery else {
             return;
         };
         // Without a peer a restart cannot help and would use up a try: wait for one.
-        let still = if peers == 0 {
+        let still = if eligible_peers == 0 {
             0
         } else {
-            progress.no_progress_secs(height, clocks.monotonic)
+            self.eligible.no_progress_secs(height, clocks.monotonic)
         };
         let hold = hold(
             node.sync_state,
@@ -575,6 +592,7 @@ impl SyncWatch {
             let mut progress = self.progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if applied {
                 progress.clock = None;
+                self.eligible.clock = None;
             }
             progress.resets = recovery.view();
             return;
@@ -670,6 +688,9 @@ fn read_small_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
 pub struct ProgressReport {
     /// Seconds spent behind and connected with no block applied; 0 otherwise.
     pub no_progress_secs: u64,
+    /// A watchdog warning independent of the last published peer count.
+    pub publisher_stalled: bool,
+    pub peer_ahead: bool,
     /// Set while this node refuses the very block it needs next.
     pub import_refused: Option<ImportRefusal>,
     pub sync_reset: Option<SyncReset>,
@@ -687,6 +708,8 @@ pub fn report(height: u64) -> ProgressReport {
     let no_progress_secs = progress.no_progress_secs(height, Instant::now());
     ProgressReport {
         no_progress_secs,
+        publisher_stalled: progress.publisher_stalled,
+        peer_ahead: progress.peer_ahead,
         import_refused: progress.refusal_at(height),
         sync_reset: progress.resets.clone(),
         auto_restart,
@@ -1002,7 +1025,7 @@ mod tests {
     const BEHIND: NodeView<'static> = NodeView {
         height: Some(HEIGHT),
         target: 66_900,
-        recent_peer_height: 66_900,
+        recent_peer_height: Some(66_900),
         peers: 3,
         sync_state: "downloading",
         state_diverged: false,
@@ -1132,6 +1155,29 @@ mod tests {
         assert_eq!(saved.history.unwrap().resets, vec![T0 + 1890]);
     }
 
+    #[::core::prelude::v1::test]
+    fn publisher_stops_while_behind_and_the_stall_remains_visible() {
+        let mut watch = SyncWatch::isolated(true);
+        let start = Instant::now();
+        assert!(restarts(&mut watch, start, 0, 1200, |_| BEHIND).is_empty());
+        let stale = |_| NodeView { recent_peer_height: None, ..BEHIND };
+        assert!(restarts(&mut watch, start, 1200, 30, stale).is_empty());
+        assert!(!watch.progress.lock().unwrap().publisher_stalled);
+        assert!(restarts(&mut watch, start, 1230, 10, stale).is_empty());
+        assert!(watch.progress.lock().unwrap().publisher_stalled);
+        assert!(restarts(&mut watch, start, 1240, 2360, stale).is_empty());
+        let progress = watch.progress.lock().unwrap();
+        assert_eq!(progress.no_progress_secs(HEIGHT, start + Duration::from_secs(3590)), 3590);
+        assert!(progress.publisher_stalled);
+        assert!(!progress.peer_ahead);
+        assert!(progress.resets.as_ref().unwrap().last_reset_unix.is_none());
+        drop(progress);
+        let idle = |_| NodeView { recent_peer_height: Some(0), ..BEHIND };
+        assert!(restarts(&mut watch, start, 3600, 60, idle).is_empty());
+        assert!(!watch.progress.lock().unwrap().publisher_stalled);
+        assert_eq!(restarts(&mut watch, start, 3660, 1810, |_| BEHIND), [5460]);
+    }
+
     #[cfg(feature = "p2p")]
     #[::core::prelude::v1::test]
     fn level_peer_with_remembered_target_cannot_spend_restart_budget() {
@@ -1153,7 +1199,7 @@ mod tests {
             let view = NodeView {
                 height: Some(100),
                 target: sync.target_height(),
-                recent_peer_height: sync.recent_peer_height(now),
+                recent_peer_height: Some(sync.recent_peer_height(now)),
                 peers: 1,
                 sync_state: "idle",
                 state_diverged: false,

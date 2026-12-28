@@ -1193,15 +1193,15 @@ impl SyncManager {
     }
 
     /// A restart disconnects peers, so a historical target or an inferred
-    /// range is insufficient. Use the same five-minute freshness boundary
-    /// as the stale-advertisement surface. Busy peers still count.
+    /// range is insufficient. Allow two broadcasts at the slowest cadence,
+    /// so losing a single update does not reset the recovery clock.
     pub fn recent_peer_height(&self, now: Instant) -> u64 {
         self.peer_chains
             .values()
             .filter(|info| !info.health.score.is_banned())
             .filter_map(|info| {
                 let (height, seen) = info.direct_status;
-                (now.saturating_duration_since(seen) < Duration::from_secs(300)).then_some(height)
+                (now.saturating_duration_since(seen) < Duration::from_secs(600)).then_some(height)
             })
             .max()
             .unwrap_or(0)
@@ -4830,8 +4830,8 @@ mod tests {
         mgr.record_peer_status_at(peer, 108, start);
         mgr.note_observed_height(150);
         assert_eq!(mgr.target_height(), 150);
-        assert_eq!(mgr.recent_peer_height(start + Duration::from_secs(299)), 108);
-        assert_eq!(mgr.recent_peer_height(start + Duration::from_secs(300)), 0);
+        assert_eq!(mgr.recent_peer_height(start + Duration::from_secs(599)), 108);
+        assert_eq!(mgr.recent_peer_height(start + Duration::from_secs(600)), 0);
         mgr.record_peer_status_at(peer, 105, start);
         while !mgr.peer_metrics(&peer).unwrap().banned {
             mgr.penalize_peer(&peer);
@@ -4857,20 +4857,20 @@ mod tests {
             mgr.handle_response(id, range_order_reply(&blocks, &plan.request), now, chain).unwrap()
         };
         assert_eq!(serve_next(&mut mgr, start, &mut chain).len(), 100);
-        let mut seed = [BootstrapPeerRedial::new(
+        let mut bootstrap = [BootstrapPeerRedial::new(
             "/ip4/127.0.0.1/tcp/9000".parse().unwrap(), Some(peer), start, Duration::from_secs(300),
         )];
         let mut wake = WakeRetry::default();
-        wake.tick(&mut seed, false, Duration::from_secs(120), start);
-        assert!(seed[0].next_attempt > start);
+        wake.tick(&mut bootstrap, false, Duration::from_secs(120), start);
+        assert!(bootstrap[0].next_attempt > start);
         let closed = start + Duration::from_secs(1);
         mgr.remove_peer_at(&peer, closed);
-        seed[0].schedule_after_disconnect(closed, Duration::from_secs(300));
+        bootstrap[0].schedule_after_disconnect(closed, Duration::from_secs(300));
         assert!(mgr.plan_requests(closed).is_empty());
         let retry = start + Duration::from_secs(5);
-        wake.tick(&mut seed, true, Duration::from_secs(5), retry);
-        assert_eq!(seed[0].next_attempt, retry);
-        seed[0].mark_connected();
+        wake.tick(&mut bootstrap, true, Duration::from_secs(5), retry);
+        assert_eq!(bootstrap[0].next_attempt, retry);
+        bootstrap[0].mark_connected();
         mgr.record_peer_status_at(peer, 108, retry);
         let resumed = serve_next(&mut mgr, retry, &mut chain);
         assert_eq!(resumed.iter().map(|b| b.height).collect::<Vec<_>>(), (101..=108).collect::<Vec<_>>());

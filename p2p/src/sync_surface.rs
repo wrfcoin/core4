@@ -69,14 +69,15 @@ impl SyncPeersSurface {
     }
 
     /// Published every 250 ms. A stopped publisher cannot keep a watch
-    /// eligible using an old sample. The event loop rechecks before acting.
-    pub fn recovery_height(&self, now: Instant) -> u64 {
+    /// eligible using an old sample. None means the network loop is silent,
+    /// while Some(0) means it is alive with no recent peer advertisement.
+    pub fn recovery_height(&self, now: Instant) -> Option<u64> {
         self.recovery_height
             .read()
             .ok()
             .and_then(|slot| *slot)
             .filter(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(5))
-            .map_or(0, |(height, _)| height)
+            .map(|(height, _)| height)
     }
 
     pub(crate) fn set_bootstrap_retry(&self, deadline: Option<std::time::Instant>) {
@@ -123,12 +124,14 @@ mod sync_surface_tests {
     fn recovery_height_does_not_outlive_the_publisher() {
         let surface = SyncPeersSurface::new();
         let now = Instant::now();
-        assert_eq!(surface.recovery_height(now), 0);
+        assert_eq!(surface.recovery_height(now), None);
+        surface.set_recovery_height(0, now);
+        assert_eq!(surface.recovery_height(now), Some(0));
         surface.set_recovery_height(108, now);
-        assert_eq!(surface.recovery_height(now), 108);
-        assert_eq!(surface.recovery_height(now + Duration::from_secs(5)), 0);
+        assert_eq!(surface.recovery_height(now), Some(108));
+        assert_eq!(surface.recovery_height(now + Duration::from_secs(5)), None);
         surface.set_recovery_height(100, now);
-        assert_eq!(surface.recovery_height(now), 100);
+        assert_eq!(surface.recovery_height(now), Some(100));
     }
 
     fn synth_entry(label: &str, age: Option<u64>) -> SyncPeerSurfaceEntry {

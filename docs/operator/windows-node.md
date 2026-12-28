@@ -584,9 +584,14 @@ in a block produced after the catch-up.
 
 ## If the node crashes or gets stuck
 
-**Stuck** (it is connected to other nodes that are ahead of it, but has not added a
-block): the status page says **Stuck at block X for N minutes** from 10 minutes on.
-After 30 minutes the node restarts its own download: it forgets what it had asked
+**Stuck** means the node is connected and behind its last known target but has
+not added a block for at least ten minutes. The status page shows how long it has
+waited, even if the peer that reported the higher block has left. If the network
+task stops reporting status, the page warns you to stop the node and start it
+again. It hides stale peer counts.
+
+Only time with a peer recently reporting a higher block counts toward an automatic
+restart. After 30 such minutes the node restarts its own download: it forgets what it had asked
 for, reconnects, and asks again from its last block. The program keeps running. A
 slow PC adds a block every 8 to 12 seconds, so slow is not stuck, and time asleep
 or without a connection does not count. The decisions are in `logs\node.log`, marked `[sync-recovery]`.
