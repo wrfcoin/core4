@@ -143,6 +143,21 @@ fn loss_and_result_ids_survive_reopen_and_cannot_be_relabelled() {
         intent.cutoff += 3000;
         intent.target += 3000;
     }
+    // Changing both IDs and clocks cannot reopen a lost round. Replaying
+    // the journal must have restored both the owner and round indexes.
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(
+        restored
+            .append(Event::Seal(next.clone()))
+            .unwrap_err()
+            .to_string(),
+        "inconsistent round timing"
+    );
+    assert_eq!(restored.anchor(), loss.anchor);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    for (idx, intent) in next.intents.iter_mut().enumerate() {
+        intent.round = [130 + idx as u8; 32];
+    }
     let mut repeat = win;
     repeat.at += 3000;
     repeat.height += 1;
@@ -372,4 +387,106 @@ fn invalid_policy_and_oversubscribed_headroom_are_refused() {
     engine.apply(Event::Seal(seal)).unwrap();
     close.recycled = 1;
     assert!(engine.apply(Event::Close(close)).is_err());
+}
+
+#[test]
+fn one_round_has_one_cutoff_and_target_within_a_cohort() {
+    let p = policy();
+    let (seal, _) = pair(&p);
+    for original in &seal.intents {
+        for same_owner in [false, true] {
+            for change_target in [false, true] {
+                let mut review = Review::new(p).unwrap();
+                let mut changed = original.clone();
+                changed.id = [155; 32];
+                if !same_owner {
+                    changed.owner = [156; 32];
+                }
+                if change_target {
+                    changed.target += 1;
+                } else {
+                    changed.cutoff += 1;
+                }
+                let mut conflict = seal.clone();
+                conflict.intents.push(changed);
+                let initial = review.anchor();
+                assert_eq!(
+                    review.apply(Event::Seal(conflict)).unwrap_err().to_string(),
+                    "inconsistent round timing"
+                );
+                assert_eq!(review.anchor(), initial);
+                review.apply(Event::Seal(seal.clone())).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn later_cohort_cannot_shift_a_round_even_for_another_owner() {
+    let p = policy();
+    let (seal, _) = pair(&p);
+    let mut review = Review::new(p).unwrap();
+    let first = review.apply(Event::Seal(seal.clone())).unwrap();
+    let mut second = seal;
+    second.at += 1;
+    second.batch = [160; 32];
+    for i in &mut second.intents {
+        i.id[0] += 1;
+        i.owner[0] += 1;
+    }
+    for index in 0..second.intents.len() {
+        for target in [true, false] {
+            let mut changed = second.clone();
+            if target {
+                changed.intents[index].target += 1;
+            } else {
+                changed.intents[index].cutoff += 1;
+            }
+            assert_eq!(
+                review.apply(Event::Seal(changed)).unwrap_err().to_string(),
+                "inconsistent round timing"
+            );
+            assert_eq!(review.anchor(), first.anchor);
+        }
+    }
+    // Independent owners may enter the same round on the original clock.
+    review.apply(Event::Seal(second)).unwrap();
+}
+
+#[test]
+fn round_clock_is_scoped_to_product() {
+    let p = policy();
+    let (mut seal, _) = pair(&p);
+    seal.intents[1].round = seal.intents[0].round;
+    seal.intents[1].owner = seal.intents[0].owner;
+    seal.intents[1].payee = seal.intents[0].payee;
+    seal.intents[1].controller = seal.intents[0].controller;
+    seal.intents[1].cutoff += 1;
+    seal.intents[1].target += 1;
+    Review::new(p).unwrap().apply(Event::Seal(seal)).unwrap();
+}
+
+#[test]
+fn uncapped_preview_budgets_match_both_mainnet_sources_at_every_tier() {
+    use wrfcoin_shared_protocol::{
+        common::constants::BLOCK_TIME_PROGRESSION, consensus::mainnet_supply,
+    };
+    for &(start, _) in BLOCK_TIME_PROGRESSION {
+        for height in [start.saturating_sub(1).max(1), start.max(1), start + 1] {
+            let divisor = 378_000_000 / u128::from(compute_target_block_time(height));
+            for (fresh, recycled) in [
+                (MAX_SUPPLY, 0),
+                (0, MAX_SUPPLY),
+                (divisor - 1, divisor - 1),
+                (divisor, divisor + 1),
+                (MAX_SUPPLY / 3, MAX_SUPPLY / 5),
+            ] {
+                assert_eq!(
+                    projected_budgets(height, u64::MAX, fresh, recycled),
+                    mainnet_supply::budgets(height, fresh, recycled),
+                    "height={height}, fresh={fresh}, recycled={recycled}"
+                );
+            }
+        }
+    }
 }

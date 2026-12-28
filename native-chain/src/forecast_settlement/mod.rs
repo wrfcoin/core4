@@ -18,7 +18,7 @@ use wrfcoin_shared_protocol::consensus::proof_of_publishing::{
 pub type Id = [u8; 32];
 pub type Payee = [u8; 20];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Product {
     Station,
     Airports,
@@ -151,24 +151,10 @@ pub struct Receipt {
     pub contribution_remaining: u128,
 }
 
-#[derive(Debug, PartialOrd, Ord, PartialEq, Eq)]
-struct Opportunity {
-    airports: bool,
-    round: Id,
-    owner: Id,
-    target: u64,
-}
-
-impl From<&Intent> for Opportunity {
-    fn from(i: &Intent) -> Self {
-        Self {
-            airports: i.product == Product::Airports,
-            round: i.round,
-            owner: i.owner,
-            target: i.target,
-        }
-    }
-}
+// Changing the clock cannot create a second opportunity. The first seal
+// fixes the clock for every owner participating in this product and round.
+type Round = (Product, Id);
+type Opportunity = (Round, Id);
 
 /// Deterministic replay engine. Use Journal for durable single-writer operation.
 pub struct Review {
@@ -180,6 +166,7 @@ pub struct Review {
     pending: BTreeMap<Id, Seal>,
     used: BTreeSet<Id>,
     opportunities: BTreeSet<Opportunity>,
+    round_times: BTreeMap<Round, (u64, u64)>,
 }
 
 struct Prepared {
@@ -203,6 +190,7 @@ impl Review {
             pending: BTreeMap::new(),
             used: BTreeSet::new(),
             opportunities: BTreeSet::new(),
+            round_times: BTreeMap::new(),
         })
     }
 
@@ -268,6 +256,7 @@ impl Review {
         ensure!(!self.used.contains(&batch.batch), "batch already used");
         let mut ids = BTreeSet::from([batch.batch]);
         let mut slots = BTreeSet::new();
+        let mut times = BTreeMap::new();
         let mut owners = BTreeMap::new();
         let mut payees = BTreeMap::new();
         for i in &batch.intents {
@@ -286,7 +275,14 @@ impl Review {
                 ids.insert(i.id) && !self.used.contains(&i.id),
                 "reused intent"
             );
-            let slot = Opportunity::from(i);
+            let round = (i.product, i.round);
+            let clock = (i.cutoff, i.target);
+            ensure!(
+                self.round_times.get(&round).is_none_or(|old| *old == clock)
+                    && times.insert(round, clock).is_none_or(|old| old == clock),
+                "inconsistent round timing"
+            );
+            let slot = (round, i.owner);
             ensure!(
                 !self.opportunities.contains(&slot) && slots.insert(slot),
                 "repeated opportunity"
@@ -364,9 +360,13 @@ impl Review {
                 .is_some_and(|n| n <= MAX_SUPPLY),
             "invalid headroom"
         );
-        let seconds = compute_target_block_time(batch.height).min(self.policy.heartbeat_seconds);
-        let rate = |n: u128| n * u128::from(seconds) / 378_000_000;
-        let capacity = rate(batch.fresh) + rate(batch.recycled);
+        let (first, tail) = projected_budgets(
+            batch.height,
+            self.policy.heartbeat_seconds,
+            batch.fresh,
+            batch.recycled,
+        );
+        let capacity = first + tail;
         let contribution =
             EmissionPartition::from_emission(capacity, None).slice(EmissionRole::Contribution);
         let available = contribution
@@ -398,7 +398,11 @@ impl Review {
                 self.used.insert(batch.batch);
                 for i in &batch.intents {
                     self.used.insert(i.id);
-                    self.opportunities.insert(Opportunity::from(i));
+                    let round = (i.product, i.round);
+                    self.round_times
+                        .entry(round)
+                        .or_insert((i.cutoff, i.target));
+                    self.opportunities.insert((round, i.owner));
                 }
                 self.pending.insert(batch.batch, batch);
             },
@@ -412,6 +416,13 @@ impl Review {
         self.anchor = prepared.receipt.anchor;
         prepared.receipt
     }
+}
+
+// The caller has checked that both sources fit in the supply ceiling.
+fn projected_budgets(height: u64, heartbeat: u64, fresh: u128, recycled: u128) -> (u128, u128) {
+    let seconds = compute_target_block_time(height).min(heartbeat);
+    let rate = |n: u128| n * u128::from(seconds) / 378_000_000;
+    (rate(fresh), rate(recycled))
 }
 
 fn add(total: &mut u128, amount: u128) -> Result<()> {
