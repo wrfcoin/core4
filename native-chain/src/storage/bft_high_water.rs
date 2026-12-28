@@ -97,7 +97,9 @@ pub(super) fn reconcile(
 /// remains a conservative reservation even though no signature was issued.
 pub(super) fn publish(path: &Path, vote: Vote) -> Result<(), StorageError> {
     let data = serde_json::to_vec(&Record::new(vote)).map_err(refusal)?;
-    let pending = path.with_extension("json.pending");
+    // Never reuse or remove a previous attempt. A crash or failed sync
+    // can leave a partial file, but only the final pathname is authoritative.
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -105,7 +107,18 @@ pub(super) fn publish(path: &Path, vote: Vote) -> Result<(), StorageError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&pending).map_err(refusal)?;
+    let mut collisions = 0;
+    let (pending, mut file) = loop {
+        let seq = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pending = path.with_extension(format!("json.pending-{}-{seq}", std::process::id()));
+        match options.open(&pending) {
+            Ok(file) => break (pending, file),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && collisions < 32 => {
+                collisions += 1;
+            },
+            Err(error) => return Err(refusal(error)),
+        }
+    };
     file.write_all(&data).map_err(refusal)?;
     file.sync_all().map_err(refusal)?;
     drop(file);
@@ -258,14 +271,19 @@ mod tests {
     }
 
     #[test]
-    fn legacy_enrollment_write_failure_blocks_producer_eligibility() {
+    fn legacy_enrollment_preserves_interrupted_staging_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wrfcoin.redb");
         let db = Storage::open(&path, 100).unwrap();
         legacy_vote(&db, 15, [15; 32]);
         let pending = path_for(&path).unwrap().with_extension("json.pending");
-        fs::write(pending, b"interrupted").unwrap();
-        assert!(db.bft_recovery_fenced(15).is_err());
+        fs::write(&pending, b"interrupted").unwrap();
+        assert!(!db.bft_recovery_fenced(15).unwrap());
+        assert_eq!(fs::read(pending).unwrap(), b"interrupted");
+        assert_eq!(
+            read(&path_for(&path).unwrap(), true).unwrap(),
+            Some((15, [15; 32]))
+        );
     }
 
     #[tokio::test]
@@ -291,18 +309,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publication_failure_and_read_only_handles_never_advance() {
+    async fn interrupted_publication_retries_without_discarding_evidence() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("chain.redb");
         let db = Storage::open(&path, 100).unwrap();
         let file = path_for(&path).unwrap();
-        fs::write(file.with_extension("json.pending"), b"incomplete").unwrap();
-        assert!(db.persist_bft_last_voted(1, [1; 32]).await.is_err());
-        assert_eq!(db.load_bft_last_voted().unwrap(), None);
+        let old_pending = file.with_extension("json.pending");
+        fs::write(&old_pending, b"incomplete").unwrap();
+        db.persist_bft_last_voted(1, [1; 32]).await.unwrap();
+        assert_eq!(fs::read(&old_pending).unwrap(), b"incomplete");
         drop(db);
         let archive = Storage::open_read_only(&path).unwrap();
-        assert!(archive.persist_bft_last_voted(1, [1; 32]).await.is_err());
-        assert!(!file.exists());
+        assert!(archive.persist_bft_last_voted(2, [2; 32]).await.is_err());
+        assert_eq!(read(&file, true).unwrap(), Some((1, [1; 32])));
+    }
+
+    #[test]
+    fn failed_rename_leaves_unique_evidence_and_next_publish_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bft_high_water.json");
+        // A directory in place of the destination forces rename to fail
+        // after writing and syncing the staging record.
+        fs::create_dir(&file).unwrap();
+        assert!(publish(&file, (10, [10; 32])).is_err());
+        let pending = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_file())
+            .unwrap();
+        fs::remove_dir(&file).unwrap();
+        publish(&file, (11, [11; 32])).unwrap();
+        assert_eq!(read(&file, true).unwrap(), Some((11, [11; 32])));
+        assert_eq!(read(&pending, true).unwrap(), Some((10, [10; 32])));
     }
 
     #[tokio::test]
