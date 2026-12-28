@@ -175,3 +175,68 @@ test('a stuck page says what happens next', () => {
   assert.match(next('{gave_up:true}'), /stopped trying. Stop the node and start it again/);
   assert.match(next('null'), /Stop the node and start it again/);
 });
+
+test('delivery failures and pending requests never claim a download restart', () => {
+  const { run, render, get } = dashboard();
+  render(66203, 3, 66900, 'downloading');
+  for (const delivery of ['pending', 'refused']) {
+    run(`last.sync.progress={no_progress_secs:1850,import_refused:null,
+      sync_reset:{delivery:'${delivery}',gave_up:false,last_reset_unix:null}}; renderHero()`);
+    const note = get('recovery-note').textContent;
+    assert.match(note, delivery === 'pending' ? /waiting for confirmation/i : /not applied/i);
+    assert.doesNotMatch(note, /last restarted/);
+    assert.doesNotMatch(get('sync-detail').textContent, /restarts its download by itself/);
+  }
+  assert.match(run("recoveryNote({sync_reset:{delivery:'applied',last_reset_unix:1}})"), /last restarted/);
+});
+
+for (const delivery of ['refused', 'pending']) {
+  test('manual action after bounded ' + delivery + ' delivery without an applied restart', () => {
+    const { run, render, get } = dashboard();
+    render(100, 2, 108, 'downloading');
+    run(`last.sync.progress={no_progress_secs:2000,import_refused:null,
+      sync_reset:{delivery:'${delivery}',manual_restart:true,gave_up:false,last_reset_unix:null}}; renderHero()`);
+    for (const id of ['sync-detail', 'recovery-note']) {
+      const message = get(id).textContent;
+      assert.match(message, /Stop the node and start it again/);
+      assert.doesNotMatch(message, /last restarted|3 times|will retry|waiting for confirmation/i);
+    }
+  });
+}
+test('a reservation surviving restart has no live reply', () => {
+  const { run, render, get } = dashboard();
+  render(100, 2, 108, 'downloading');
+  run("last.sync.progress={no_progress_secs:1900,sync_reset:{delivery:'unknown',gave_up:false}}; renderHero()");
+  for (const id of ['sync-detail', 'recovery-note']) {
+    assert.match(get(id).textContent, /outcome (is )?unknown/i);
+    assert.doesNotMatch(get(id).textContent, /waiting for confirmation|last restarted/i);
+  }
+});
+
+test('silent network publisher never looks healthy or promises a download restart', () => {
+  const { run, render, get } = dashboard();
+  for (const [peers, target] of [[2, 108], [0, 108], [1, 100]]) {
+    render(100, peers, target, 'idle', 'synced');
+    run('last.sync.progress={publisher_stalled:true,no_progress_secs:2100}; renderHero(); renderChain()');
+    assert.equal(get('chain-pill').textContent, 'stuck');
+    assert.match(get('sync-text').textContent, /Network task stopped responding/);
+    assert.match(get('sync-detail').textContent, /Stop the node and start it again/);
+    assert.doesNotMatch(get('sync-detail').textContent, /connected to|by itself|Up to date/);
+    assert.equal(get('fact-peers').textContent, '—');
+    assert.equal(get('st-peers-hint').textContent, 'no recent update');
+  }
+  render(100, 2, 108, 'validation_halted');
+  run('last.sync.progress={publisher_stalled:true}; renderHero(); renderChain()');
+  assert.equal(get('chain-pill').textContent, 'halted');
+  assert.doesNotMatch(get('sync-detail').textContent, /start it again/);
+});
+
+test('a level peer and remembered target keep the observed stall visible', () => {
+  const { run, render, get } = dashboard();
+  render(100, 1, 108, 'idle');
+  run('last.sync.progress={no_progress_secs:2400,peer_ahead:false,publisher_stalled:false,sync_reset:{gave_up:false}}; renderHero()');
+  assert.match(get('sync-text').textContent, /Stuck at block 100 for 40 minutes/);
+  assert.match(get('sync-detail').textContent, /No connected peer has recently reported/);
+  assert.doesNotMatch(get('sync-detail').textContent, /by itself/);
+  assert.match(render(108, 1, 108, 'complete', 'synced'), /Up to date/);
+});

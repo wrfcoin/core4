@@ -584,12 +584,26 @@ in a block produced after the catch-up.
 
 ## If the node crashes or gets stuck
 
-**Stuck** (it is connected to other nodes that are ahead of it, but has not added a
-block): the status page says **Stuck at block X for N minutes** from 10 minutes on.
-After 30 minutes the node restarts its own download: it forgets what it had asked
+**Stuck** means the node is connected and behind its last known target but has
+not added a block for at least ten minutes. The status page shows how long it has
+waited, even if the peer that reported the higher block has left. During a large
+download, the network task can wait while the node applies blocks. Each new
+block resets the missing-status timer. Time spent applying a block pauses it.
+If the network task stays silent for three minutes at the same readable height,
+the page hides stale peer counts and asks you to stop the node and start it again.
+
+Only time with a peer recently reporting a higher block counts toward an automatic
+restart. After 30 such minutes the node restarts its own download: it forgets what it had asked
 for, reconnects, and asks again from its last block. The program keeps running. A
 slow PC adds a block every 8 to 12 seconds, so slow is not stuck, and time asleep
 or without a connection does not count. The decisions are in `logs\node.log`, marked `[sync-recovery]`.
+
+A request counts as a download restart only after the downloader confirms it.
+After three refused requests at one height or two minutes without an answer,
+the page asks you to stop the node and start it again. An unanswered request
+is never duplicated. If the process ends before confirmation, the outcome
+is unknown. Automatic download restarts then wait up to 24 hours from the
+request or until you start the node yourself.
 
 **Crashed:** if you switch on **crash recovery**, a background check starts the node
 again. You choose it with a checkbox during setup, or later with Start menu →
@@ -598,7 +612,9 @@ choice as it is now. While it is on there is one
 Windows task, **WRFCoin Background Check** (in Task Scheduler, under `WRFCoin`), that
 runs every 5 minutes while you are signed in, without administrator rights. The
 attester's auto-start uses the same task. The status page says whether it is on,
-what it does and when it last ran. Its decisions are in `logs\recovery.log`.
+what it does and when it last ran. Crash Recovery Off waits for any start already
+under way to finish. To stop a node that started during that wait, use Stop.
+Its decisions are in `logs\recovery.log`.
 
 Neither acts on a node you stopped, nor on one that stopped or refuses blocks for a
 reason of its own: a block that fails its checks, a state that differs from its

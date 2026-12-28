@@ -58,6 +58,15 @@ function Get-SafeLauncher([string]$Launcher, [string]$Harness, [string[]]$LeaveR
     $functions = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false))
     $text = ($functions | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 
+    # Include the dispatch in the same rewrite and allowlist pass. A
+    # harness may call the checked function, never compile the raw switch.
+    $dispatch = @($ast.FindAll({
+        param($n)
+        $n -is [System.Management.Automation.Language.SwitchStatementAst] -and $n.Condition.Extent.Text -eq '$Action'
+    }, $true))
+    if ($dispatch.Count -ne 1) { throw 'launcher test guard: expected one action dispatch' }
+    $text += "`n`n" + 'function Invoke-GuardedDispatch([string]$Action) {' + "`n" + $dispatch[0].Extent.Text + "`n}"
+
     # 1. Replace, from the end so that earlier positions stay valid.
     $edits = @()
     $parsed = Read-GuardAst $text 'the launcher functions'

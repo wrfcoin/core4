@@ -3950,18 +3950,21 @@ async fn main() -> std::io::Result<()> {
                     .ok()
                     .map(|chain| (chain.height, chain.tip, chain.state.state_root.0));
                 let stats = client.stats();
+                let clocks = Clocks::now();
                 let node = NodeView {
+                    recent_peer_height: client.sync_peers.recovery_height(clocks.monotonic),
                     height: accepted.map(|(height, ..)| height),
                     target: stats.sync_target_height,
                     peers: stats.connected_peers,
                     sync_state: &stats.sync_state,
                     state_diverged: state_diverged.load(std::sync::atomic::Ordering::SeqCst),
                 };
-                watch.step(node, Clocks::now(), || {
+                watch.step(node, clocks, |reply| {
                     let Some((height, tip, state_root)) = accepted else { return };
                     // Never waits: a network task that does not read its commands
                     // must not stop this clock too.
                     let command = wrfcoin_p2p::P2pCommand::RestartSync {
+                        reply,
                         accepted_height: height,
                         accepted_tip_hash: tip.into(),
                         accepted_state_root: state_root,

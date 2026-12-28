@@ -83,6 +83,13 @@ impl GossipWatchdog {
         !self.silence_timeout.is_zero()
     }
 
+    /// A fast reconnect can happen between ticks. Do not let a probe
+    /// from the old connection force the new one to disconnect.
+    pub(crate) fn on_last_disconnect(&mut self) {
+        self.had_peers = false;
+        self.probe = None;
+    }
+
     /// Feed the running count of chain gossip messages received. Any change
     /// means gossip is alive: the silence window restarts and an open probe is
     /// dropped.
@@ -103,8 +110,7 @@ impl GossipWatchdog {
         if proven_peers.is_empty() {
             // Nothing to hear from. Bootstrap redial owns this case; restart
             // the window when a peer is proven again.
-            self.had_peers = false;
-            self.probe = None;
+            self.on_last_disconnect();
             return WatchdogAction::None;
         }
         if !self.had_peers {
@@ -232,6 +238,20 @@ mod tests {
         assert_eq!(w.tick(t1 + PROBE, &[a, b]), WatchdogAction::Reconnect(vec![b]));
         // A fresh window follows, so it does not reconnect again at once.
         assert_eq!(w.tick(t1 + PROBE + Duration::from_secs(1), &[a, b]), WatchdogAction::None);
+    }
+
+    #[test]
+    fn wake_reconnect_between_ticks_cancels_the_previous_probe() {
+        let peer = PeerId::random();
+        let (mut watch, start) = armed(&[peer]);
+        let wake = start + SILENCE;
+        assert!(matches!(watch.tick(wake, &[peer]), WatchdogAction::Probe(_)));
+        watch.on_last_disconnect();
+        let reconnected = wake + Duration::from_secs(1);
+        assert_eq!(watch.tick(reconnected, &[peer]), WatchdogAction::None);
+        assert!(!watch.on_probe_answer(peer, ProbeAnswer::Failed, reconnected));
+        assert_eq!(watch.tick(wake + PROBE, &[peer]), WatchdogAction::None);
+        assert!(matches!(watch.tick(reconnected + SILENCE, &[peer]), WatchdogAction::Probe(_)));
     }
 
     #[test]
