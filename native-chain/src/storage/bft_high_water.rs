@@ -142,29 +142,131 @@ impl Storage {
         Ok((local, external))
     }
 
-    /// A stale store can follow the network, but must not load a producer
-    /// signer on this boot. Re-entry requires a restart beyond the fence and
-    /// the same archived block at the reserved height.
+    /// Producer startup only. Enroll the last legacy vote before resolving
+    /// a signer, even if the voter never gets a chance to cast another vote.
+    /// This uses the same redb writer lock as persist_bft_last_voted_sync.
+    /// A stale store follows without signing until a supervised restart past
+    /// the reserved height with matching archived history.
     pub fn bft_recovery_fenced(&self, tip: u64) -> Result<bool, StorageError> {
-        let (local, external) = self.vote_records()?;
-        let Some(highest) = local.max(external) else {
-            return Ok(false);
+        let path = self
+            .bft_record
+            .as_deref()
+            .ok_or_else(|| refusal("read-only archive"))?;
+        let txn = self.db.begin_write()?;
+        let fence = {
+            let mut meta = txn.open_table(META_TABLE)?;
+            let local = match meta.get(super::META_BFT_LAST_VOTED)? {
+                Some(v) => Some(super::decode_bft_last_voted(
+                    &self.decrypt_value(v.value())?,
+                )?),
+                None => None,
+            };
+            let enrolled = meta.get(ENROLLED)?.is_some();
+            let external = read(path, enrolled)?;
+            let Some(highest) = reconcile(local, external)? else {
+                // Fresh store with no previous reservation.
+                return Ok(false);
+            };
+            let height = highest.0;
+            if height == 0 {
+                return Err(refusal("invalid legacy vote height"));
+            }
+            if external != Some(highest) {
+                publish(path, highest)?;
+            }
+            // Also mark a restored pre-enrollment database when an external
+            // reservation survives. Never copy that reservation into the old
+            // vote slot: doing so would erase evidence that this is a restore.
+            if !enrolled {
+                meta.insert(ENROLLED, &[1u8][..])?;
+            }
+            if local == Some(highest) {
+                tip < height
+            } else if tip <= height {
+                true
+            } else {
+                let blocks = txn.open_table(super::BLOCKS_TABLE)?;
+                let matches = match blocks.get(height)? {
+                    None => false,
+                    Some(raw) => {
+                        let block: super::Block =
+                            bincode::deserialize(&self.decrypt_value(raw.value())?)
+                                .map_err(|_| refusal("invalid archived block"))?;
+                        matches_block(&block, highest)
+                    },
+                };
+                !matches
+            }
         };
-        let height = highest.0;
-        if local == Some(highest) {
-            return Ok(tip < height);
-        }
-        if tip <= height {
-            return Ok(true);
-        }
-        let blocks = self.load_blocks_range(height, height)?;
-        Ok(!matches!(blocks.as_slice(), [block] if matches_block(block, highest)))
+        txn.commit()?;
+        Ok(fence)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn legacy_vote(db: &Storage, height: u64, hash: [u8; 32]) {
+        let txn = db.db.begin_write().unwrap();
+        {
+            let mut meta = txn.open_table(META_TABLE).unwrap();
+            let mut bytes = height.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&hash);
+            meta.insert(super::super::META_BFT_LAST_VOTED, bytes.as_slice())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_vote_is_protected_before_any_new_vote() {
+        use crate::db::backup::{create_backup, restore_native_store_from_backup};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wrfcoin.redb");
+        let backup = dir.path().join("old.redb");
+        let db = Storage::open(&path, 100).unwrap();
+        legacy_vote(&db, 10, [10; 32]);
+        drop(db);
+        create_backup(&path, &backup).unwrap();
+        let db = Storage::open(&path, 100).unwrap();
+        legacy_vote(&db, 15, [15; 32]);
+        drop(db);
+        let file = path_for(&path).unwrap();
+        let db = Storage::open(&path, 100).unwrap();
+        assert!(!file.exists());
+        assert!(!db.bft_recovery_fenced(15).unwrap());
+        drop(db);
+
+        // No vote is cast between upgrade and restore.
+        restore_native_store_from_backup(&backup, &path).unwrap();
+        let recovered = Storage::open(&path, 100).unwrap();
+        assert!(recovered.bft_recovery_fenced(10).unwrap());
+        assert_eq!(
+            recovered.load_bft_last_voted().unwrap(),
+            Some((15, [15; 32]))
+        );
+        assert!(
+            recovered
+                .persist_bft_last_voted(15, [16; 32])
+                .await
+                .is_err()
+        );
+        fs::remove_file(file).unwrap();
+        assert!(recovered.bft_recovery_fenced(15).is_err());
+    }
+
+    #[test]
+    fn legacy_enrollment_write_failure_blocks_producer_eligibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wrfcoin.redb");
+        let db = Storage::open(&path, 100).unwrap();
+        legacy_vote(&db, 15, [15; 32]);
+        let pending = path_for(&path).unwrap().with_extension("json.pending");
+        fs::write(pending, b"interrupted").unwrap();
+        assert!(db.bft_recovery_fenced(15).is_err());
+    }
 
     #[tokio::test]
     async fn enrolled_store_refuses_missing_corrupt_and_conflicting_records() {
