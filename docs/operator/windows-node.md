@@ -586,9 +586,11 @@ in a block produced after the catch-up.
 
 **Stuck** means the node is connected and behind its last known target but has
 not added a block for at least ten minutes. The status page shows how long it has
-waited, even if the peer that reported the higher block has left. If the network
-task stops reporting status, the page warns you to stop the node and start it
-again. It hides stale peer counts.
+waited, even if the peer that reported the higher block has left. During a large
+download, the network task can wait while the node applies blocks. Each new
+block resets the missing-status timer. Time spent applying a block pauses it.
+If the network task stays silent for three minutes at the same readable height,
+the page hides stale peer counts and asks you to stop the node and start it again.
 
 Only time with a peer recently reporting a higher block counts toward an automatic
 restart. After 30 such minutes the node restarts its own download: it forgets what it had asked

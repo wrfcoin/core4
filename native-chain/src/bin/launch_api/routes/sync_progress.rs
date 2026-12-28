@@ -27,8 +27,9 @@ const MAX_CLOCK_DISAGREEMENT: Duration = Duration::from_secs(60);
 /// A slow PC can drop every peer for moments while it applies a block. That only
 /// pauses the clock; longer than this, the node is offline and it starts again.
 const MAX_OFFLINE: Duration = Duration::from_secs(300);
-/// Allow the network loop a few samples to start or resume before warning.
-const PUBLISHER_GRACE: Duration = Duration::from_secs(30);
+/// A full event queue can hold the network loop behind a slow block applier.
+/// Only sustained silence at an unchanged readable tip warrants intervention.
+const PUBLISHER_GRACE: Duration = Duration::from_secs(180);
 /// The Windows launcher's per-user folder. Unset on every other node.
 const LAUNCHER_DIR_ENV: &str = "WRFCOIN_LAUNCHER_STATE_DIR";
 const MAX_LAUNCHER_FILE_BYTES: u64 = 16 * 1024;
@@ -72,7 +73,7 @@ struct Progress {
     refused: Option<(u64, ImportRefusal)>,
     /// What [`SyncRecovery`] last did, for the status route.
     resets: Option<SyncReset>,
-    publisher_stalled: bool,
+    publisher: PublisherClock,
     peer_ahead: bool,
 }
 
@@ -82,7 +83,7 @@ impl Progress {
             clock: None,
             refused: None,
             resets: None,
-            publisher_stalled: false,
+            publisher: PublisherClock::new(),
             peer_ahead: false,
         }
     }
@@ -476,6 +477,52 @@ impl Clocks {
     }
 }
 
+/// The network loop awaits space in the application queue. During catch-up
+/// it can stop publishing status while the application continues to advance.
+#[derive(Debug, Default)]
+struct PublisherClock {
+    height: Option<u64>,
+    last_read: Option<Clocks>,
+    quiet: Duration,
+}
+
+impl PublisherClock {
+    const fn new() -> Self {
+        Self { height: None, last_read: None, quiet: Duration::ZERO }
+    }
+
+    fn sample(&mut self, node: NodeView<'_>, clocks: Clocks) {
+        if node.recent_peer_height.is_some() {
+            *self = Self::new();
+            return;
+        }
+        let Some(height) = node.height else {
+            // Neither edge of a chain write lock proves a lack of progress.
+            // Retain previously observed quiet time, excluding the busy gap.
+            self.last_read = None;
+            return;
+        };
+        if self.height != Some(height) {
+            self.height = Some(height);
+            self.quiet = Duration::ZERO;
+        } else if let Some(previous) = self.last_read {
+            let elapsed = clocks.monotonic.saturating_duration_since(previous.monotonic);
+            let wall = clocks.wall.duration_since(previous.wall).unwrap_or(elapsed);
+            if elapsed > MAX_SAMPLE_GAP || wall.saturating_sub(elapsed) > MAX_CLOCK_DISAGREEMENT {
+                self.quiet = Duration::ZERO;
+            } else {
+                self.quiet += elapsed;
+            }
+        }
+        self.last_read = Some(clocks);
+    }
+
+    fn stalled_at(&self, height: u64) -> bool {
+        // The API can observe a new tip before the next scheduled sample.
+        self.height == Some(height) && self.last_read.is_some() && self.quiet >= PUBLISHER_GRACE
+    }
+}
+
 /// Looks at the node every [`SAMPLE_INTERVAL`]: keeps the clock the status route
 /// reads and, on a node that only follows the chain, restarts a stuck download.
 pub struct SyncWatch {
@@ -485,7 +532,6 @@ pub struct SyncWatch {
     last_decision: ResetDecision,
     /// The restart allowance requires stronger evidence than the dashboard.
     eligible: Progress,
-    publisher_missing_since: Option<Instant>,
 }
 
 impl SyncWatch {
@@ -499,7 +545,6 @@ impl SyncWatch {
             recovery,
             last_decision: ResetDecision::None,
             eligible: Progress::new(),
-            publisher_missing_since: None,
         }
     }
 
@@ -528,13 +573,7 @@ impl SyncWatch {
         let applied = node.height.or_else(|| progress.clock.map(|clock| clock.height));
         progress.peer_ahead = peers > 0 && node.recent_peer_height.zip(applied)
             .is_some_and(|(peer, local)| peer > local);
-        progress.publisher_stalled = if node.recent_peer_height.is_some() {
-            self.publisher_missing_since = None;
-            false
-        } else {
-            let since = self.publisher_missing_since.get_or_insert(clocks.monotonic);
-            clocks.monotonic.saturating_duration_since(*since) >= PUBLISHER_GRACE
-        };
+        progress.publisher.sample(node, clocks);
         let look = Sample { height: node.height, target, peers };
         let eligible_peers = if progress.peer_ahead { peers } else { 0 };
         let unix = clocks.wall.duration_since(SystemTime::UNIX_EPOCH);
@@ -708,7 +747,7 @@ pub fn report(height: u64) -> ProgressReport {
     let no_progress_secs = progress.no_progress_secs(height, Instant::now());
     ProgressReport {
         no_progress_secs,
-        publisher_stalled: progress.publisher_stalled,
+        publisher_stalled: progress.publisher.stalled_at(height),
         peer_ahead: progress.peer_ahead,
         import_refused: progress.refusal_at(height),
         sync_reset: progress.resets.clone(),
@@ -1156,25 +1195,63 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn silent_publisher_while_applying_a_backlog_is_not_a_stall() {
+        let mut watch = SyncWatch::isolated(true);
+        let start = Instant::now();
+        // A full handoff queue can stop network ticks for an entire range.
+        // Check every sample, including periods between slow block applies.
+        for at in (0_i64..=2400).step_by(10) {
+            let advancing = |_| NodeView {
+                height: Some(HEIGHT + at.unsigned_abs() / 80),
+                recent_peer_height: None,
+                ..BEHIND
+            };
+            assert!(restarts(&mut watch, start, at, 10, advancing).is_empty());
+            assert!(!watch.progress.lock().unwrap().publisher.stalled_at(HEIGHT + at.unsigned_abs() / 80), "false alarm at {at}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn silent_publisher_timer_pauses_during_apply_then_resumes_at_same_height() {
+        let mut watch = SyncWatch::isolated(true);
+        let start = Instant::now();
+        let quiet = |_| NodeView { recent_peer_height: None, ..BEHIND };
+        let busy = |_| NodeView { height: None, recent_peer_height: None, ..BEHIND };
+        // 100 seconds without progress, then five minutes applying a block.
+        assert!(restarts(&mut watch, start, 0, 110, quiet).is_empty());
+        assert!(restarts(&mut watch, start, 110, 300, busy).is_empty());
+        assert!(!watch.progress.lock().unwrap().publisher.stalled_at(HEIGHT));
+        // The apply did not advance height. Only the next 80 readable seconds count.
+        assert!(restarts(&mut watch, start, 410, 80, quiet).is_empty());
+        assert!(!watch.progress.lock().unwrap().publisher.stalled_at(HEIGHT));
+        assert!(restarts(&mut watch, start, 490, 10, quiet).is_empty());
+        assert!(watch.progress.lock().unwrap().publisher.stalled_at(HEIGHT));
+        assert!(!watch.progress.lock().unwrap().publisher.stalled_at(HEIGHT + 1));
+        let advanced = |_| NodeView { height: Some(HEIGHT + 1), recent_peer_height: None, ..BEHIND };
+        assert!(restarts(&mut watch, start, 500, 10, advanced).is_empty());
+        assert!(!watch.progress.lock().unwrap().publisher.stalled_at(HEIGHT + 1));
+    }
+
+    #[::core::prelude::v1::test]
     fn publisher_stops_while_behind_and_the_stall_remains_visible() {
         let mut watch = SyncWatch::isolated(true);
         let start = Instant::now();
         assert!(restarts(&mut watch, start, 0, 1200, |_| BEHIND).is_empty());
         let stale = |_| NodeView { recent_peer_height: None, ..BEHIND };
-        assert!(restarts(&mut watch, start, 1200, 30, stale).is_empty());
-        assert!(!watch.progress.lock().unwrap().publisher_stalled);
-        assert!(restarts(&mut watch, start, 1230, 10, stale).is_empty());
-        assert!(watch.progress.lock().unwrap().publisher_stalled);
-        assert!(restarts(&mut watch, start, 1240, 2360, stale).is_empty());
+        assert!(restarts(&mut watch, start, 1200, 180, stale).is_empty());
+        assert!(!watch.progress.lock().unwrap().publisher.stalled_at(HEIGHT));
+        assert!(restarts(&mut watch, start, 1380, 10, stale).is_empty());
+        assert!(watch.progress.lock().unwrap().publisher.stalled_at(HEIGHT));
+        assert!(restarts(&mut watch, start, 1390, 2210, stale).is_empty());
         let progress = watch.progress.lock().unwrap();
         assert_eq!(progress.no_progress_secs(HEIGHT, start + Duration::from_secs(3590)), 3590);
-        assert!(progress.publisher_stalled);
+        assert!(progress.publisher.stalled_at(HEIGHT));
         assert!(!progress.peer_ahead);
         assert!(progress.resets.as_ref().unwrap().last_reset_unix.is_none());
         drop(progress);
         let idle = |_| NodeView { recent_peer_height: Some(0), ..BEHIND };
         assert!(restarts(&mut watch, start, 3600, 60, idle).is_empty());
-        assert!(!watch.progress.lock().unwrap().publisher_stalled);
+        assert!(!watch.progress.lock().unwrap().publisher.stalled_at(HEIGHT));
         assert_eq!(restarts(&mut watch, start, 3660, 1810, |_| BEHIND), [5460]);
     }
 
