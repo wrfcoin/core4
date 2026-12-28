@@ -10548,7 +10548,7 @@ mod tests {
             &app,
             test::TestRequest::get()
                 .uri("/readyz")
-                .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}")))
+                .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}"))) // secret-leak-ok: fixed test bearer, never a deployed credential.
                 .to_request(),
         ).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
