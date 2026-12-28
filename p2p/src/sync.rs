@@ -545,6 +545,9 @@ impl AuthoritativeSyncRejectionAttribution {
 #[derive(Debug, Clone)]
 struct PeerChainInfo {
     height: u64,
+    /// The peer's own ChainStatus, independent of speculative gossip bumps.
+    /// Removed with the connection, never restored from retained health.
+    direct_status: (u64, Instant),
     health: PeerSyncHealth,
     /// When `height` was last refreshed (ChainStatus advert or observed-block
     /// bump). Drives the advertisement-age surface (#2820).
@@ -807,6 +810,29 @@ impl SyncManager {
         if attribution.penalizes_peer() {
             self.penalize_peer(peer_id);
         }
+        self.replan_from(accepted_height);
+    }
+
+    /// Start the download over from `accepted_height`: forget every queued,
+    /// held and running request, the orphans, and any open backtrack, then plan
+    /// again from the peers' advertisements. Peer health and bans are kept.
+    ///
+    /// For a node that has stood still for a long time. Refused (`false`) while
+    /// a halt is latched: downloading again cannot cure either halt, and the
+    /// halt must stay visible.
+    pub fn restart_downloads(&mut self, accepted_height: u64) -> bool {
+        if self.validation_halt.is_some() || self.missing_genesis_parent.is_some() {
+            return false;
+        }
+        self.fork_backtrack = None;
+        self.fork_passes.clear();
+        self.refresh_after = None;
+        self.idle_probe = None;
+        self.replan_from(accepted_height);
+        true
+    }
+
+    fn replan_from(&mut self, accepted_height: u64) {
         self.local_height = accepted_height;
         self.target_height = accepted_height;
         self.pending_ranges.clear();
@@ -1166,6 +1192,21 @@ impl SyncManager {
         }
     }
 
+    /// A restart disconnects peers, so a historical target or an inferred
+    /// range is insufficient. Allow two broadcasts at the slowest cadence,
+    /// so losing a single update does not reset the recovery clock.
+    pub fn recent_peer_height(&self, now: Instant) -> u64 {
+        self.peer_chains
+            .values()
+            .filter(|info| !info.health.score.is_banned())
+            .filter_map(|info| {
+                let (height, seen) = info.direct_status;
+                (now.saturating_duration_since(seen) < Duration::from_secs(600)).then_some(height)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn peers_ahead(&self) -> Vec<PeerId> {
         self.peer_chains
             .iter()
@@ -1206,6 +1247,7 @@ impl SyncManager {
                 peer_id,
                 PeerChainInfo {
                     height,
+                    direct_status: (height, now),
                     health,
                     last_status_at: Some(now),
                 },
@@ -3265,6 +3307,58 @@ mod tests {
         assert_eq!(replies, 8, "each range is downloaded once");
     }
 
+    /// A queue that can never reach the next block, as a wedged downloader
+    /// leaves it: a restart must bring back exactly the missing blocks.
+    #[test]
+    fn restarting_downloads_frees_a_wedged_queue() {
+        let mut mgr = SyncManager::new(0);
+        let now = Instant::now();
+        let peer = fake_peer();
+        mgr.record_peer_status_at(peer, 800, now);
+        mgr.pending_ranges.clear();
+        mgr.pending_ranges.push_back(HeightRange { start: 201, end: 800 });
+        let far = now + Duration::from_secs(86_400);
+        mgr.deferred_ranges.push((HeightRange { start: 1, end: 200 }, far, None));
+        let wedged = mgr.plan_requests(now);
+        assert!(wedged.iter().all(|plan| plan.request.start_height > 1), "{wedged:?}");
+
+        assert!(mgr.restart_downloads(0));
+        let plan = mgr.plan_requests(now);
+        assert_eq!(plan[0].request.start_height, 1);
+        assert_eq!((mgr.local_height(), mgr.target_height()), (0, 800));
+        assert!(mgr.deferred_ranges.is_empty());
+    }
+
+    #[test]
+    fn restarting_downloads_never_clears_a_halt_or_a_ban() {
+        let now = Instant::now();
+        let mut halted = SyncManager::new(10);
+        let peers = [fake_peer(), fake_peer()];
+        for peer in peers {
+            halted.record_peer_status_at(peer, 20, now);
+        }
+        for peer in peers {
+            halted.note_rule_rejection_at(&peer, 11, [7; 32], now);
+        }
+        assert!(halted.validation_halt().is_some(), "control: the halt latched");
+        assert!(!halted.restart_downloads(10));
+        assert!(halted.validation_halt().is_some());
+        assert!(halted.plan_requests(now).is_empty());
+
+        let mut stalled = SyncManager::new(0);
+        stalled.missing_genesis_parent = Some(hash_bytes(b"parent"));
+        assert!(!stalled.restart_downloads(0));
+        assert!(stalled.missing_genesis_parent().is_some());
+
+        let mut banned = SyncManager::new(0);
+        banned.record_peer_status_at(peers[0], 20, now);
+        while !banned.peer_metrics(&peers[0]).unwrap().banned {
+            banned.penalize_peer(&peers[0]);
+        }
+        assert!(banned.restart_downloads(0));
+        assert!(banned.peer_metrics(&peers[0]).unwrap().banned);
+    }
+
     /// Whatever pattern of timeouts and batch splits came before, once peers
     /// answer again the node must catch up, and the queue must stay ordered.
     #[test]
@@ -4729,6 +4823,62 @@ mod tests {
     }
 
     #[test]
+    fn restart_evidence_expires_and_gossip_cannot_refresh_it() {
+        let mut mgr = SyncManager::new(100);
+        let peer = fake_peer();
+        let start = Instant::now();
+        mgr.record_peer_status_at(peer, 108, start);
+        mgr.note_observed_height(150);
+        assert_eq!(mgr.target_height(), 150);
+        assert_eq!(mgr.recent_peer_height(start + Duration::from_secs(599)), 108);
+        assert_eq!(mgr.recent_peer_height(start + Duration::from_secs(600)), 0);
+        mgr.record_peer_status_at(peer, 105, start);
+        while !mgr.peer_metrics(&peer).unwrap().banned {
+            mgr.penalize_peer(&peer);
+        }
+        assert_eq!(mgr.recent_peer_height(start), 0);
+    }
+
+    #[test]
+    fn wake_after_stale_connection_resumes_at_first_missing_block() {
+        use crate::bootstrap_redial::{BootstrapPeerRedial, WakeRetry};
+        let blocks = range_order_blocks(108);
+        let mut chain = Blockchain::default();
+        let peer = fake_peer();
+        let mut mgr = SyncManager::new(0);
+        let mut behaviour = range_order_behaviour();
+        let start = Instant::now();
+        mgr.record_peer_status_at(peer, 108, start);
+        let mut serve_next = |mgr: &mut SyncManager, now, chain: &mut Blockchain| {
+            let plan = mgr.plan_requests(now).remove(0);
+            assert_eq!(plan.request.start_height, chain.height + 1);
+            let id = behaviour.send_request(&plan.peer_id, plan.request.clone());
+            mgr.register_request(id, plan.peer_id, &plan.request, now);
+            mgr.handle_response(id, range_order_reply(&blocks, &plan.request), now, chain).unwrap()
+        };
+        assert_eq!(serve_next(&mut mgr, start, &mut chain).len(), 100);
+        let mut bootstrap = [BootstrapPeerRedial::new(
+            "/ip4/127.0.0.1/tcp/9000".parse().unwrap(), Some(peer), start, Duration::from_secs(300),
+        )];
+        let mut wake = WakeRetry::default();
+        wake.tick(&mut bootstrap, false, Duration::from_secs(120), start);
+        assert!(bootstrap[0].next_attempt > start);
+        let closed = start + Duration::from_secs(1);
+        mgr.remove_peer_at(&peer, closed);
+        bootstrap[0].schedule_after_disconnect(closed, Duration::from_secs(300));
+        assert!(mgr.plan_requests(closed).is_empty());
+        let retry = start + Duration::from_secs(5);
+        wake.tick(&mut bootstrap, true, Duration::from_secs(5), retry);
+        assert_eq!(bootstrap[0].next_attempt, retry);
+        bootstrap[0].mark_connected();
+        mgr.record_peer_status_at(peer, 108, retry);
+        let resumed = serve_next(&mut mgr, retry, &mut chain);
+        assert_eq!(resumed.iter().map(|b| b.height).collect::<Vec<_>>(), (101..=108).collect::<Vec<_>>());
+        assert_eq!(chain.height, 108);
+        assert_eq!(mgr.state(), &SyncState::Complete);
+    }
+
+    #[test]
     fn disconnected_ahead_peer_retains_failed_range_for_stale_alternate_rotation() {
         let mut mgr = SyncManager::new(100);
         let advertised_ahead = fake_peer();
@@ -4756,6 +4906,8 @@ mod tests {
         mgr.remove_peer_at(&advertised_ahead, now + Duration::from_millis(1));
         assert!(mgr.peer_metrics(&advertised_ahead).is_none());
         assert_eq!(mgr.retained_peer_health_count(), 1);
+        assert_eq!(mgr.target_height(), 108);
+        assert_eq!(mgr.recent_peer_height(now + Duration::from_millis(1)), 100);
 
         let retry = mgr.plan_requests(now + Duration::from_millis(2));
         assert_eq!(retry.len(), 1);

@@ -22,6 +22,7 @@ SIGNED = "full-mining,p2p,hsm,upgrade-notice-fetch"
 CLIENT = "full-mining,p2p,hsm"
 FORBIDDEN = ("dev-endpoints", "panic-drill", "privacy-server-keys", "zk")
 TARGET = "x86_64-unknown-linux-gnu"
+COMMIT = "a" * 40
 
 
 class Profiles(unittest.TestCase):
@@ -33,6 +34,12 @@ class Profiles(unittest.TestCase):
         for name in ("build-binaries", "build-binaries-macos"):
             job = text.split(f"\n  {name}:\n", 1)[1].split("\n  #", 1)[0]
             self.assertEqual(job.count("scripts/check_release_features.py"), 1)
+            self.assertIn('export WRFCOIN_BUILD_COMMIT="$(git rev-parse HEAD)"', job)
+            self.assertIn("SOURCE_COMMIT=$(git rev-parse HEAD)", job)
+            if name == "build-binaries":
+                self.assertIn('env_prefix="$env_prefix WRFCOIN_BUILD_COMMIT=$WRFCOIN_BUILD_COMMIT"', job)
+            else:
+                self.assertIn("RUSTFLAGS=%q WRFCOIN_BUILD_COMMIT=%s %s", job)
             self.assertLess(job.index("scripts/write_build_info.py"), job.index("scripts/check_release_features.py"))
             self.assertLess(job.index("scripts/check_release_features.py"), job.index("actions/upload-artifact"))
             for flag in ("--manifest", "--command-file", "--build-info", "--target"):
@@ -41,6 +48,8 @@ class Profiles(unittest.TestCase):
     def test_fixture_workflow_runs_on_both_events(self):
         text = (ROOT / ".github/workflows/release-gate-fixtures.yml").read_text()
         self.assertIn("run: python3 -m unittest scripts/test_release_features.py -v", text)
+        self.assertIn("run: python3 scripts/test_release_records.py", text)
+        self.assertIn("run: python3 scripts/test_release_gates.py", text)
         for event in ("pull_request", "push"):
             paths = text.split(f"\n  {event}:\n", 1)[1].split("paths:\n", 1)[1]
             entries = []
@@ -48,7 +57,9 @@ class Profiles(unittest.TestCase):
                 if not line.startswith("      - "):
                     break
                 entries.append(line.strip()[2:].strip("'"))
-            for path in ("scripts/check_release_features.py", "scripts/test_release_features.py",
+            for path in ("scripts/test_release_records.py", "scripts/release_candidate.py",
+                         "scripts/release_intake.py", "scripts/release_stage_check.py",
+                         ".github/workflows/sbom-generate.yml", "scripts/check_release_features.py", "scripts/test_release_features.py",
                          "scripts/write_build_info.py", ".github/workflows/release-signing.yml",
                          ".github/workflows/windows-node-build.yml", ".github/workflows/release-gate-fixtures.yml"):
                 self.assertIn(path, entries)
@@ -180,12 +191,13 @@ class Evidence(unittest.TestCase):
                 f"AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_INCLUDE_DIR={root}/include",
                 f"AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR={root}/lib/aarch64-linux-gnu",
             ]) + " "
+        prefix += f"WRFCOIN_BUILD_COMMIT={COMMIT} "
         cmd = (prefix + "cargo build --release --locked --bin launch_api --target "
                + target + " --features " + features.replace(",", "\\,") + "\n")
         self.command.write_text(cmd)
         self.info.write_text(json.dumps(build_info(cmd, "rustc 1.98.0\nrelease: 1.98.0", "1.98.0")))
         self.manifest.write_text(
-            f"BUILD_TARGET={target}\nCARGO_PACKAGE=wrfcoin-native-chain\n"
+            f"SOURCE_COMMIT={COMMIT}\nBUILD_TARGET={target}\nCARGO_PACKAGE=wrfcoin-native-chain\n"
             f"CARGO_BIN=launch_api\nCARGO_FEATURES={features}\n"
         )
 
@@ -198,6 +210,29 @@ class Evidence(unittest.TestCase):
             with self.subTest(target=target):
                 self.write(target=target)
                 self.verify(target)
+
+    def test_source_commit_is_required_and_bound_to_the_command(self):
+        assignment = f"WRFCOIN_BUILD_COMMIT={COMMIT} "
+        original = self.command.read_text()
+        without = original.replace(assignment, "")
+        for command in (without, assignment + without, assignment + original,
+                        original.replace(COMMIT, "b" * 40)):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                self.command.write_text(command)
+                self.info.write_text(json.dumps(build_info(command, "rustc 1.98.0\nrelease: 1.98.0", "1.98.0")))
+                self.verify()
+        self.write()
+        self.manifest.write_text(self.manifest.read_text().replace(f"SOURCE_COMMIT={COMMIT}\n", ""))
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_matching_invalid_commits_are_not_release_revisions(self):
+        for bad in ("", "0" * 40, "a" * 8, "g" * 40):
+            with self.subTest(commit=bad), self.assertRaises(ValueError):
+                self.write()
+                for file in (self.command, self.info, self.manifest):
+                    file.write_text(file.read_text().replace(COMMIT, bad))
+                self.verify()
 
     def test_consistent_but_wrong_features(self):
         for features in ["full-mining,p2p", CLIENT, SIGNED.replace(",hsm", ""),

@@ -2206,7 +2206,7 @@ fn parse_args(args: &[String]) -> CliAction {
 /// names the required variables rather than flags.
 fn usage() -> String {
     format!(
-        "oracle_attester {version}\n\
+        "oracle_attester {version} (build {build})\n\
          Polls a node's pending oracle surface, checks each reading mechanically, signs and\n\
          submits attestations. Configured entirely through the environment.\n\
          \n\
@@ -2219,7 +2219,8 @@ fn usage() -> String {
          \x20 oracle_attester                       run (reads the environment)\n\
          \x20 oracle_attester --sea-level-preview   offline sea-level pressure preview\n\
          \x20 oracle_attester --help | --version    this text\n",
-        version = env!("CARGO_PKG_VERSION")
+        version = env!("CARGO_PKG_VERSION"),
+        build = option_env!("WRFCOIN_BUILD_COMMIT").unwrap_or("unknown")
     )
 }
 

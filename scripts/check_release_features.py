@@ -84,6 +84,9 @@ def check_evidence(manifest: Path, command_file: Path, build_info: Path, target:
     }.items():
         require(fields.get(key) == value, f"manifest {key} must be {value}")
 
+    commit = fields.get("SOURCE_COMMIT", "")
+    require(re.fullmatch(r"[0-9a-f]{40}", commit) is not None and commit != "0" * 40,
+            "manifest SOURCE_COMMIT must be a full nonzero Git revision")
     command = command_file.read_text(encoding="utf-8").strip()
     info = json.loads(build_info.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
     require(isinstance(info, dict) and info.get("buildCommand") == command,
@@ -101,6 +104,9 @@ def check_evidence(manifest: Path, command_file: Path, build_info: Path, target:
             f"{target_env}_OPENSSL_INCLUDE_DIR={root}/include",
             f"{target_env}_OPENSSL_LIB_DIR={root}/lib/aarch64-linux-gnu",
         ])
+    # Both build jobs record the embedded source revision after any cross
+    # compiler settings. It must agree with the independent manifest field.
+    prefix.append(f"WRFCOIN_BUILD_COMMIT={commit}")
     expected = prefix + ["cargo", "build", "--release", "--locked", "--bin", "launch_api",
                          "--target", target, "--features", GENERAL]
     require(len(command.splitlines()) == 1 and shlex.split(command) == expected,

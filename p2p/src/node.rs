@@ -13,6 +13,7 @@ use libp2p::{
     identity::Keypair,
     kad, noise, quic, relay, request_response,
     swarm::{
+        ConnectionError,
         ConnectionId,
         dial_opts::{DialOpts, PeerCondition},
     },
@@ -712,6 +713,15 @@ pub enum P2pCommand {
     KickSync {
         observed_height: Option<u64>,
     },
+    /// Start block download over from the application's accepted tip and
+    /// reconnect every peer. For a node that has stood still for a long time
+    /// although peers are ahead. Ignored while sync is halted on purpose.
+    RestartSync {
+        reply: tokio::sync::oneshot::Sender<bool>,
+        accepted_height: u64,
+        accepted_tip_hash: [u8; 32],
+        accepted_state_root: [u8; 32],
+    },
     /// Drop and de-route a misbehaving peer (#1406). Issued by the launch_api
     /// P2P event consumer when accumulated `PeerPenalized` outcomes graylist a
     /// peer. The node event loop removes it from the kademlia routing table
@@ -980,6 +990,103 @@ fn apply_authoritative_chain_state(
     if next_chain_status_interval != *chain_status_interval {
         *chain_status_interval = next_chain_status_interval;
         *chain_status_tick = new_chain_status_tick(height);
+    }
+}
+
+/// Return the acknowledgement only when the downloader accepted the
+/// restart. A halt can latch after the watch sampled its last status.
+fn accept_restart(
+    sync: &mut SyncManager,
+    height: u64,
+    reply: tokio::sync::oneshot::Sender<bool>,
+) -> Option<tokio::sync::oneshot::Sender<bool>> {
+    if reply.is_closed()
+        || sync.recent_peer_height(Instant::now()) <= height
+        || !sync.restart_downloads(height)
+    {
+        let _ = reply.send(false);
+        return None;
+    }
+    Some(reply)
+}
+
+#[cfg(test)]
+#[test]
+fn lost_ahead_peer_refuses_restart_delivery() {
+    let mut sync = SyncManager::new(100);
+    let now = Instant::now();
+    let ahead = PeerId::random();
+    let level = PeerId::random();
+    sync.record_peer_status_at(ahead, 108, now);
+    sync.record_peer_status_at(level, 100, now);
+    sync.remove_peer_at(&ahead, now);
+    assert_eq!(sync.target_height(), 108);
+    let (reply, mut received) = tokio::sync::oneshot::channel();
+    assert!(accept_restart(&mut sync, 100, reply).is_none());
+    assert!(!received.try_recv().expect("explicit refusal"));
+    assert_eq!(sync.target_height(), 108, "keep speculative retry target");
+    sync.note_observed_height(109);
+    let (reply, mut received) = tokio::sync::oneshot::channel();
+    assert!(accept_restart(&mut sync, 100, reply).is_none());
+    assert!(!received.try_recv().expect("a gossip hint is not a peer status"));
+    sync.record_peer_status_at(level, 109, now);
+    let (reply, _received) = tokio::sync::oneshot::channel();
+    assert!(accept_restart(&mut sync, 100, reply).is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn late_halt_refuses_restart_delivery() {
+    let mut sync = SyncManager::new(10);
+    let now = Instant::now();
+    let peers = [PeerId::random(), PeerId::random()];
+    for peer in peers {
+        sync.record_peer_status_at(peer, 20, now);
+    }
+    let (reply, mut received) = tokio::sync::oneshot::channel();
+    for peer in peers {
+        sync.note_rule_rejection_at(&peer, 11, [7; 32], now);
+    }
+    assert!(sync.validation_halt().is_some());
+    assert!(accept_restart(&mut sync, 10, reply).is_none());
+    assert!(!received.try_recv().expect("explicit refusal"));
+    assert!(sync.validation_halt().is_some());
+}
+
+/// The line logged when a peer's last connection closes, with libp2p's reason.
+/// Without the reason a reset, a multiplexer fault and an idle timeout all read
+/// as the same "disconnected".
+fn connection_closed_line(peer_id: &PeerId, cause: Option<&ConnectionError>) -> String {
+    let reason = match cause {
+        None => "closed without an error".to_string(),
+        Some(ConnectionError::IO(error)) => format!("I/O error ({:?}): {error}", error.kind()),
+        Some(ConnectionError::KeepAliveTimeout) => "idle keep-alive timeout".to_string(),
+    };
+    format!("Connection closed with {peer_id}: {reason}")
+}
+
+#[cfg(test)]
+mod connection_closed_line_tests {
+    use super::{ConnectionError, PeerId, connection_closed_line};
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn each_close_reason_is_told_apart() {
+        let peer = PeerId::random();
+        let reset = ConnectionError::IO(Error::new(
+            ErrorKind::ConnectionReset,
+            "reset by the far end",
+        ));
+        let muxer = ConnectionError::IO(Error::new(ErrorKind::Other, "stream limit reached"));
+        let line = |cause: Option<&ConnectionError>| connection_closed_line(&peer, cause);
+
+        assert!(line(Some(&reset)).ends_with("I/O error (ConnectionReset): reset by the far end"));
+        assert!(line(Some(&muxer)).ends_with("I/O error (Other): stream limit reached"));
+        assert!(
+            line(Some(&ConnectionError::KeepAliveTimeout)).ends_with("idle keep-alive timeout")
+        );
+        assert!(line(None).ends_with("closed without an error"));
+        assert!(line(None).contains(&peer.to_string()));
     }
 }
 
@@ -1643,6 +1750,7 @@ async fn event_loop(
     let bootstrap_redial_check_interval = Duration::from_secs(5);
     // determinism-ok: wall time is used only to detect a paused network loop.
     let mut last_redial_check = std::time::SystemTime::now();
+    let mut wake_retry = crate::bootstrap_redial::WakeRetry::default();
     let mut bootstrap_redial_tick =
         tokio::time::interval(bootstrap_redial_check_interval);
     bootstrap_redial_tick
@@ -1895,6 +2003,7 @@ async fn event_loop(
                     SwarmEvent::ConnectionClosed {
                         peer_id,
                         connection_id,
+                        cause,
                         ..
                     } => {
                         if peer_manager.peer_connection_closed(&peer_id, connection_id) {
@@ -1907,7 +2016,12 @@ async fn event_loop(
                             metrics.set_unproven_peers(unproven_peers.len());
                             handshake_redelivery.peer_disconnected(&peer_id);
                             sync_manager.remove_peer(&peer_id);
+                            let now = Instant::now();
+                            sync_peers_surface.set_recovery_height(sync_manager.recent_peer_height(now), now);
                             status_announced_peers.remove(&peer_id);
+                            if status_announced_peers.is_empty() {
+                                gossip_watchdog.on_last_disconnect();
+                            }
                             pre_proof_statuses.remove(&peer_id);
                             peer_inbound_bytes.remove(&peer_id);
                             // Retain active inbound rate and verify-budget windows
@@ -1933,7 +2047,7 @@ async fn event_loop(
                                     }
                                 }
                             }
-                            debug!("Connection closed with {peer_id}");
+                            info!("{}", connection_closed_line(&peer_id, cause.as_ref()));
                         }
                     }
                     SwarmEvent::OutgoingConnectionError {
@@ -2068,7 +2182,7 @@ async fn event_loop(
             _ = bootstrap_redial_tick.tick() => {
                 // determinism-ok: wall time affects peer retry timing only.
                 let wall = std::time::SystemTime::now();
-                crate::bootstrap_redial::resume_disconnected(
+                wake_retry.tick(
                     &mut bootstrap_redial_states,
                     peer_manager.connected_count() == 0,
                     wall.duration_since(last_redial_check).unwrap_or_default(),
@@ -2543,6 +2657,47 @@ async fn event_loop(
                             &mut outbound_sync_requests,
                             Instant::now(),
                         );
+                    }
+                    Some(P2pCommand::RestartSync {
+                        reply,
+                        accepted_height,
+                        accepted_tip_hash,
+                        accepted_state_root,
+                    }) => {
+                        // The application can advance while the request waits.
+                        // Never roll the advertised tip back to a stale sample.
+                        if advertised_status.height != accepted_height || advertised_status.tip_hash != accepted_tip_hash {
+                            warn!("Sync restart refused: accepted tip changed while the request was queued");
+                            let _ = reply.send(false);
+                            continue;
+                        }
+                        let Some(reply) = accept_restart(&mut sync_manager, accepted_height, reply) else {
+                            warn!("Sync restart refused: no recent peer ahead, halted or requester gone");
+                            continue;
+                        };
+                        // As after an authoritative rejection: the shadow goes back to the accepted tip.
+                        sync_chain = Blockchain::default();
+                        apply_authoritative_chain_state(
+                            &mut sync_chain,
+                            &mut advertised_status,
+                            &mut chain_status_interval,
+                            &mut chain_status_tick,
+                            accepted_height,
+                            accepted_tip_hash,
+                            accepted_state_root,
+                        );
+                        outbound_sync_requests.clear();
+                        ensure_gossip_subscriptions(&mut swarm, &tm);
+                        let peers: Vec<PeerId> = swarm.connected_peers().copied().collect();
+                        warn!(
+                            "Sync restarted from height {accepted_height}; reconnecting {} peer(s)",
+                            peers.len()
+                        );
+                        // Bootstrap redial brings them back, each with a fresh ChainStatus.
+                        for peer in peers {
+                            let _ = swarm.disconnect_peer_id(peer);
+                        }
+                        let _ = reply.send(true);
                     }
                     Some(P2pCommand::DisconnectPeer { peer_id, reason }) => {
                         // #1406: evict a graylisted peer. Log first (Display
@@ -6840,6 +6995,7 @@ fn publish_sync_peer_surface(
         .values()
         .map(|request| request.peer_id)
         .collect();
+    surface.set_recovery_height(sync_manager.recent_peer_height(now), now);
     let entries = sync_manager
         .peer_sync_statuses(&busy_peers, now)
         .into_iter()

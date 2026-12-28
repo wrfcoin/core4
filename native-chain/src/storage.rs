@@ -3611,6 +3611,54 @@ mod tests {
         }
     }
 
+    /// Resume from a populated checkpoint plus WAL, append the next block,
+    /// and verify the original history survives a second reopen.
+    #[tokio::test]
+    async fn sync_restart_retains_prior_blocks_and_applies_the_next() {
+        async fn append(storage: &mut Storage, chain: &mut Blockchain) {
+            let transition = StateTransition::ApplyReward {
+                address: addr(2),
+                amount: Balance(10),
+                reason: "block".to_string(),
+            };
+            chain.apply_state_transition(transition.clone()).unwrap();
+            let mut block = Block::new(3, chain.tip, vec![], 1, chain.height + 1);
+            block.set_hash(block.calculate_hash());
+            chain.add_block(block.clone()).unwrap();
+            let checkpoint = storage.checkpoint_state_bytes(block.height, &chain.state).unwrap();
+            storage.persist_block(block, vec![transition], checkpoint).await.unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wrfcoin.redb");
+        let old_tip = {
+            let mut storage = Storage::open(&path, 2).unwrap();
+            let mut chain = Blockchain::default();
+            chain.state.create_account(addr(2), Balance(0));
+            for _ in 0..3 {
+                append(&mut storage, &mut chain).await;
+            }
+            chain.tip
+        };
+        let new_tip = {
+            let mut storage = Storage::open(&path, 2).unwrap();
+            let mut chain = storage.load_state().unwrap().expect("checkpoint plus WAL");
+            assert_eq!((chain.height, chain.tip), (3, old_tip));
+            assert_eq!(chain.state.get_account(&addr(2)).unwrap().balance, Balance(30));
+            append(&mut storage, &mut chain).await;
+            chain.tip
+        };
+        let storage = Storage::open(&path, 2).unwrap();
+        let chain = storage.load_state().unwrap().expect("next checkpoint");
+        assert_eq!((chain.height, chain.tip), (4, new_tip));
+        assert_eq!(chain.state.get_account(&addr(2)).unwrap().balance, Balance(40));
+        let pair = storage.load_blocks_range(3, 4).unwrap();
+        assert_eq!(pair.len(), 2);
+        assert_eq!(pair[0].hash, Some(old_tip));
+        assert_eq!(pair[1].prev_block_hash, old_tip);
+        assert_eq!(pair[1].hash, Some(new_tip));
+    }
+
     #[tokio::test]
     async fn persist_and_reload_single_block() {
         let path = temp_db_path();

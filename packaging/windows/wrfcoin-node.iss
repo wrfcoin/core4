@@ -83,6 +83,8 @@ Source: "{#SourceAttester}"; DestDir: "{app}"; DestName: "oracle_attester.exe"; 
 Source: "chain-888.conf"; DestDir: "{app}"; Flags: ignoreversion
 Source: "attester-888.conf"; DestDir: "{app}"; Flags: ignoreversion
 Source: "wrfcoin-node.ps1"; DestDir: "{app}"; Flags: ignoreversion
+; Not installed: setup runs it from its temporary folder before it replaces anything.
+Source: "wrfcoin-setup-check.ps1"; Flags: dontcopy
 
 [InstallDelete]
 ; Earlier versions wrote a fixed http://127.0.0.1:8556 shortcut; the Status entry now asks the
@@ -91,6 +93,7 @@ Type: files; Name: "{app}\WRFCoin Node Status.url"
 
 [Tasks]
 Name: "startup"; Description: "Start the WRFCoin node when I sign in to Windows"; Flags: unchecked
+Name: "recovery"; Description: "Restart the node after a crash. This adds a background check, a Windows task that runs every 5 minutes. Turn it off at any time: Start menu, WRFCoin Node, Crash Recovery Off."
 
 [Icons]
 Name: "{group}\WRFCoin Node"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Start"; WorkingDir: "{app}"; IconFilename: "{app}\launch_api.exe"; Comment: "Start the WRFCoin sync node (chain 888) and open its status page"
@@ -100,6 +103,8 @@ Name: "{group}\Start WRFCoin Attester"; Filename: "{#Launcher}"; Parameters: "{#
 Name: "{group}\Stop WRFCoin Attester"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action StopAttester"; WorkingDir: "{app}"; IconFilename: "{app}\oracle_attester.exe"; Comment: "Stop the oracle attester cleanly"
 Name: "{group}\Attester Auto-Start On"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action AttesterTimer"; WorkingDir: "{app}"; IconFilename: "{app}\oracle_attester.exe"; Comment: "Start the attester by itself once your oracle key is seated"
 Name: "{group}\Attester Auto-Start Off"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action AttesterAutoStartOff"; WorkingDir: "{app}"; IconFilename: "{app}\oracle_attester.exe"; Comment: "Never start the attester by itself"
+Name: "{group}\Crash Recovery On"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action RecoveryTimer"; WorkingDir: "{app}"; IconFilename: "{app}\launch_api.exe"; Comment: "Start the node again if it crashes (a background check every 5 minutes)"
+Name: "{group}\Crash Recovery Off"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action RecoveryOff"; WorkingDir: "{app}"; IconFilename: "{app}\launch_api.exe"; Comment: "Never start the node by itself"
 Name: "{group}\WRFCoin Node Status"; Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Status"; WorkingDir: "{app}"; IconFilename: "{app}\launch_api.exe"; Comment: "Open the node's status page in your browser"
 Name: "{group}\WRFCoin Node Data Folder"; Filename: "{localappdata}\WRFCoin"; Comment: "Chain data, identity key and logs"
 Name: "{group}\Uninstall WRFCoin Node"; Filename: "{uninstallexe}"
@@ -108,35 +113,138 @@ Name: "{userstartup}\WRFCoin Node"; Filename: "{#Launcher}"; Parameters: "{#Laun
 [Run]
 ; Create %LOCALAPPDATA%\WRFCoin, lock it to this user and create the operator token.
 Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Setup -Quiet"; Flags: runhidden waituntilterminated; StatusMsg: "Preparing the node data folder..."
+; The checkbox above, if the user decided it: in the window, or with /TASKS on the command line. Any other
+; silent setup shows none, so it changes no choice.
+Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action RecoveryTimer -Quiet"; Flags: runhidden waituntilterminated; Tasks: recovery; Check: RecoveryDecided
+Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action RecoveryOff -Quiet"; Flags: runhidden waituntilterminated; Tasks: not recovery; Check: RecoveryDecided
 Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Start"; WorkingDir: "{app}"; Description: "Start the WRFCoin node now"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
+; Remove the background check first, and wait for a pass that is under way, so nothing starts the node again.
+Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action StopBackgroundCheck -Quiet"; Flags: runhidden waituntilterminated; RunOnceId: "StopBackgroundCheck"
 ; Stop a running node cleanly (Ctrl+C on its hidden console) before its files go.
 Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action Stop -Quiet"; Flags: runhidden waituntilterminated; RunOnceId: "StopNode"
 ; Remove the receipt Scheduled Task if this user set one up (-Action ReceiptTimer).
 Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action StopReceiptTimer -Quiet"; Flags: runhidden waituntilterminated; RunOnceId: "StopReceiptTimer"
 ; Remove the address Scheduled Task if this user set one up (-Action AddressTimer).
 Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action StopAddressTimer -Quiet"; Flags: runhidden waituntilterminated; RunOnceId: "StopAddressTimer"
-; Remove the attester auto-start Scheduled Task if one was registered (-Action AttesterTimer).
-Filename: "{#Launcher}"; Parameters: "{#LauncherArgs} -Action StopAttesterTimer -Quiet"; Flags: runhidden waituntilterminated; RunOnceId: "StopAttesterTimer"
 
 [UninstallDelete]
 Type: files; Name: "{app}\WRFCoin Node Status.url"
 
 [Code]
-// Upgrading over a running node: stop it cleanly first, so its files can be
-// replaced without killing it mid-checkpoint.
-function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Script: String;
+  RecoveryPreset: Boolean;
+
+function TasksOnCommandLine: Boolean;
+begin
+  Result := ExpandConstant('{param:TASKS|-}') <> '-';
+end;
+
+function RecoveryDecided: Boolean;
+begin
+  Result := (not WizardSilent) or TasksOnCommandLine;
+end;
+
+// Setup remembers this box from the last setup, but the Start menu may have changed the choice since. Show
+// what is chosen now (background.json, written by the launcher). No file: a first install, ticked.
+procedure PresetRecovery;
+var
+  Choices: AnsiString;
+  Text: String;
+begin
+  if not LoadStringFromFile(ExpandConstant('{localappdata}\WRFCoin\background.json'), Choices) then
+    WizardSelectTasks('recovery')
+  else
+  begin
+    Text := String(Choices);
+    StringChangeEx(Text, ' ', '', True);
+    if Pos('"recovery":true', Text) > 0 then
+      WizardSelectTasks('recovery')
+    else
+      WizardSelectTasks('!recovery');
+  end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  // Once, when the page first shows: going back and forth keeps what the user ticked.
+  if (CurPageID = wpSelectTasks) and not RecoveryPreset and not TasksOnCommandLine then
+  begin
+    RecoveryPreset := True;
+    PresetRecovery;
+  end;
+end;
+
+// Upgrading over a running node: stop it cleanly first, so its files can be
+// replaced without killing it mid-checkpoint. Setup continues only when its own
+// check answers that nothing of this install is running. An error, or any other
+// answer, stops setup with nothing changed.
+function RunPowerShell(Arguments: String): Integer;
+var
   ResultCode: Integer;
 begin
+  Result := -1;
+  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+       '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass ' + Arguments,
+       '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Result := ResultCode;
+end;
+
+// 10: nothing of this install is running. 11: something is.
+function CheckRunning: Integer;
+begin
+  Result := RunPowerShell('-File "' + ExpandConstant('{tmp}\wrfcoin-setup-check.ps1') + '" -InstallDir "' + ExpandConstant('{app}') + '"');
+  Log('Running-node check: ' + IntToStr(Result));
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  State: Integer;
+  Installed: String;
+begin
   Result := '';
-  Script := ExpandConstant('{app}\wrfcoin-node.ps1');
-  if FileExists(Script) then
-    Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-         '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + Script + '" -Action Stop -Quiet',
-         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  ExtractTemporaryFile('wrfcoin-setup-check.ps1');
+  ExtractTemporaryFile('wrfcoin-node.ps1');
+  State := CheckRunning;
+  if State = 11 then
+  begin
+    Installed := ExpandConstant('{app}\wrfcoin-node.ps1');
+    if FileExists(Installed) then
+      RunPowerShell('-File "' + Installed + '" -Action Stop -Quiet');
+    State := CheckRunning;
+  end;
+  // The installed launcher could not do it (damaged install). The copy this setup
+  // carries stops the node the same clean way. Ask first; a silent setup refuses.
+  if State = 11 then
+    if not WizardSilent then
+      if SuppressibleMsgBox('WRFCoin is still running and the installed Stop did not work.' + #13#10#13#10 +
+           'Setup can stop it cleanly with the copy it carries. Stop it now and continue?',
+           mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
+      begin
+        RunPowerShell('-File "' + ExpandConstant('{tmp}\wrfcoin-node.ps1') + '" -Action Stop -Quiet -InstallDir "' + ExpandConstant('{app}') + '"');
+        State := CheckRunning;
+      end;
+  // Nothing runs now. Before any file changes, make sure nothing starts either: remove the background
+  // check (the next node start sets it up again), which waits for a pass that is under way, and
+  // look again, as that pass may have started the node.
+  if State = 10 then
+  begin
+    Log('Background check removal: ' + IntToStr(RunPowerShell('-File "' + ExpandConstant('{tmp}\wrfcoin-node.ps1') + '" -Action StopBackgroundCheck -Quiet')));
+    State := CheckRunning;
+    if State = 11 then
+    begin
+      RunPowerShell('-File "' + ExpandConstant('{tmp}\wrfcoin-node.ps1') + '" -Action Stop -Quiet -InstallDir "' + ExpandConstant('{app}') + '"');
+      State := CheckRunning;
+    end;
+  end;
+  if State = 11 then
+    Result := 'WRFCoin is still running, so nothing was changed. Run setup again with its normal window and answer Yes when it asks to stop the node. ' +
+      'If that does not work: press Ctrl+Shift+Esc, open the Details tab, select launch_api.exe and oracle_attester.exe, choose End task, then run setup again. ' +
+      'If they belong to another Windows user, have that user sign out first.'
+  else if State <> 10 then
+    Result := 'Setup could not check whether WRFCoin is running (code ' + IntToStr(State) + '), so nothing was changed. ' +
+      'Restart Windows without starting WRFCoin Node, then run setup again.';
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

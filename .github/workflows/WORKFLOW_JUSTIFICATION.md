@@ -281,10 +281,11 @@ production-deploy workflow exists, and the real deploy path is local builds via 
 #### 12. `release-signing.yml` - Secure Release Signing
 - **Triggers**: Release created, workflow_dispatch
 - **Purpose**: Builds release binaries for 5 platforms, signs the binaries and combined checksum
-  manifest with GPG, attaches them to GitHub releases, and verifies the detached signatures.
+  manifest with GPG, verifies the detached signatures, attaches the sealed set to GitHub releases, and
+  compares the published assets with it.
 - **Jobs**: build-binaries (matrix: 5 platforms; since #2139 each build also runs
   `scripts/check_release_endpoints.py --binary` on the artifact so a release cannot ship the dev
-  endpoints), sign-binaries, attach-to-release, verify-signatures
+  endpoints), sign-binaries, verify-signatures, attach-to-release, verify-published
 - **Justification**: Cryptographic signing is essential for a blockchain platform. Users need to
   verify binary authenticity. Zero CI noise (only on releases).
 - **Assurance boundary** *(updated 2026-07-23 for #2263)*: the workflow authenticates binaries and

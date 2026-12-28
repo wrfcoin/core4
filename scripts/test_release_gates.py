@@ -299,6 +299,7 @@ def make_artifacts(d: Path, binaries: list[str], checksums: bool = True) -> Path
         (art / b).write_text(f"fake binary {b}\n", encoding="utf-8")
     if checksums:
         (art / "CHECKSUMS.txt").write_text("# checksums\n", encoding="utf-8")
+    (art / "SHA256SUMS").write_text("# sums\n", encoding="utf-8")
     return art
 
 
@@ -481,7 +482,7 @@ def test_2300() -> None:
         art = make_artifacts(
             d / "good", ["wrfcoin-node-linux-x86_64", "wrfcoin-node-linux-aarch64"]
         )
-        for f in ("wrfcoin-node-linux-x86_64", "wrfcoin-node-linux-aarch64", "CHECKSUMS.txt"):
+        for f in ("wrfcoin-node-linux-x86_64", "wrfcoin-node-linux-aarch64", "CHECKSUMS.txt", "SHA256SUMS"):
             gpg.sign(art / f)
         r = run(["bash", str(VERIFY), str(art)], REPO, gpg.env)
         check(

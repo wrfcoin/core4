@@ -276,6 +276,8 @@ footer { margin-top: var(--s-xl); color: var(--muted); font-size: 0.8125rem; dis
     </div>
     <div class="bar big" id="sync-bar" role="progressbar" aria-label="Sync progress" aria-valuemin="0" aria-valuemax="100"><i id="sync-fill"></i></div>
     <p class="sync-detail" id="sync-detail">Waiting for the first answer from the node.</p>
+    <p class="sync-detail" id="recovery-note" hidden></p>
+    <p class="sync-detail" id="background-note" hidden></p>
     <dl class="facts">
       <div class="fact"><dt>Other nodes</dt><dd id="fact-peers">—</dd></div>
       <div class="fact"><dt>Chain</dt><dd id="fact-chain">—</dd></div>
@@ -693,8 +695,10 @@ function renderChain() {
     ? (sync && sync.p2p_sync && typeof sync.p2p_sync.target_height === 'number' && sync.p2p_sync.target_height > height
         ? 'target ' + fmtInt(sync.p2p_sync.target_height) : 'local tip')
     : 'no sample yet';
-  setStat($('st-peers'), typeof peers === 'number' ? peers : null);
-  $('st-peers-hint').textContent = stats ? 'connected (p2p)' : (failed.stats === 503 ? 'p2p not enabled' : 'connected');
+  const silent = sync?.progress?.publisher_stalled === true;
+  if (silent) $('st-height-hint').textContent = 'target unavailable';
+  setStat($('st-peers'), !silent && typeof peers === 'number' ? peers : null);
+  $('st-peers-hint').textContent = silent ? 'no recent update' : stats ? 'connected (p2p)' : (failed.stats === 503 ? 'p2p not enabled' : 'connected');
 
   const bpm = blocksPerMinute();
   if (bpm === null) {
@@ -711,7 +715,9 @@ function renderChain() {
 
   if (unreachable || 'sync' in failed || 'stats' in failed) setPill($('chain-pill'), 'unavailable', 'warn');
   else if (sync?.p2p_sync?.state === 'validation_halted') setPill($('chain-pill'), 'halted', 'bad');
+  else if (silent) setPill($('chain-pill'), 'stuck', 'bad');
   else if (peers === 0) setPill($('chain-pill'), 'offline', 'warn');
+  else if (sync?.p2p_sync?.target_height > height && stuckMinutes(sync) !== null) setPill($('chain-pill'), 'stuck', 'bad');
   else if (sync?.p2p_sync?.target_height > height) setPill($('chain-pill'), 'catching up', 'warn');
   else if (status === 'synced') setPill($('chain-pill'), 'synced', 'ok');
   else if (status === 'syncing') setPill($('chain-pill'), 'syncing', 'warn');
@@ -1016,6 +1022,48 @@ function setSyncBar(pct, cls) {
   bar.setAttribute('aria-valuenow', String(Math.floor(p)));
   $('sync-pct').textContent = (p >= 100 ? '100' : p.toFixed(1)) + '%';
 }
+// Connected, behind, and no block applied for this long: stuck, not slow. A slow
+// laptop needs 8-12 s per block. The node keeps the clock (progress.no_progress_secs).
+const STUCK_SECS = 600;
+function stuckMinutes(sync) {
+  const secs = sync?.progress?.no_progress_secs;
+  return Number.isFinite(secs) && secs >= STUCK_SECS ? Math.floor(secs / 60) : null;
+}
+const agoText = (unix) => compactDuration(Math.max(0, Date.now() / 1000 - unix)) + ' ago';
+// What the node and the Windows launcher did by themselves; empty elsewhere.
+function recoveryNote(progress) {
+  const reset = progress?.sync_reset, start = progress?.auto_restart, notes = [];
+  if (reset?.manual_restart) {
+    notes.push((reset.delivery === 'pending' ? 'The downloader has not answered.' : 'Download restart requests keep failing.')
+      + ' Stop the node and start it again.');
+  } else if (reset?.delivery === 'unknown') {
+    notes.push('The previous download restart outcome is unknown. Its safety hold lasts up to 24 hours.');
+  } else if (reset?.delivery === 'pending') {
+    notes.push('Waiting for confirmation of a download restart.');
+  } else if (reset?.delivery === 'refused') {
+    notes.push('The requested download restart was not applied.');
+  }
+  if (Number.isFinite(reset?.last_reset_unix)) {
+    notes.push('The node last restarted its download ' + agoText(reset.last_reset_unix) + ', because it was stuck'
+      + (Number.isFinite(reset.last_height) ? ' at block ' + fmtInt(reset.last_height) : '') + '.');
+  }
+  if (Number.isFinite(start?.last_restart_unix)) {
+    notes.push('Crash recovery last started the node ' + agoText(start.last_restart_unix) + ', because it had crashed.');
+  }
+  return notes.join(' ');
+}
+// The Windows background task: what it does, by the user's choice, and its last run.
+function backgroundNote(check) {
+  if (!check) return '';
+  const jobs = [];
+  if (check.recovery === true) jobs.push('starts the node again if it crashed');
+  if (check.attester === true) jobs.push('starts the attester once its key is seated');
+  if (!jobs.length) return 'Background check: off. Nothing starts the node again if it crashes. To turn it on: Start menu \u2192 Crash Recovery On.';
+  const off = [check.recovery === true ? 'Crash Recovery Off' : '', check.attester === true ? 'Attester Auto-Start Off' : ''].filter(Boolean);
+  return 'Background check: on. Every 5 minutes, the Windows task \u201cWRFCoin Background Check\u201d ' + jobs.join(' and ') + '. '
+    + (Number.isFinite(check.last_check_unix) ? 'Last check ' + agoText(check.last_check_unix) + '. ' : 'It has not run yet. ')
+    + 'To turn it off: Start menu \u2192 ' + off.join(' and ') + '.';
+}
 function renderHero() {
   const info = last.info, sync = last.sync, stats = last.stats;
   const hero = $('hero');
@@ -1050,6 +1098,10 @@ function renderHero() {
     detail = 'A block received from the network failed this node\'s checks, so it stopped syncing to stay safe. The node\'s log says which block.';
     cls = 'bad';
     pct = target ? height / target * 100 : null;
+  } else if (sync?.progress?.publisher_stalled) {
+    text = 'Network task stopped responding at block ' + fmtInt(height);
+    detail = 'Peer and download information may be stale. Stop the node and start it again.';
+    cls = 'bad';
   } else if (peers === 0) {
     text = 'Reconnecting at block ' + fmtInt(height);
     cls = 'warn';
@@ -1062,6 +1114,22 @@ function renderHero() {
     text = 'Waiting for a missing block';
     detail = 'The node is retrying the missing data before it can continue.';
     cls = 'warn';
+  } else if (target > height && stuckMinutes(sync) !== null) {
+    const reset = sync.progress.sync_reset;
+    text = 'Stuck at block ' + fmtInt(height) + ' for ' + fmtInt(stuckMinutes(sync)) + ' minutes';
+    cls = 'bad';
+    pct = height / target * 100;
+    detail = 'This node is connected to ' + fmtInt(peers) + ' other node' + (peers === 1 ? '' : 's')
+      + ' and knows of blocks up to ' + fmtInt(target) + ', but it has not added a block in that time.'
+      + (sync.progress.import_refused ? ' It is refusing the next block, so a restart will not help. The node\'s log says why.'
+        : reset?.manual_restart ? ' The downloader could not confirm a restart. Stop the node and start it again.'
+        : reset?.delivery === 'unknown' ? ' The previous restart outcome is unknown. Automatic restarts are on hold.'
+        : reset?.delivery === 'pending' ? ' Waiting for confirmation of the download restart.'
+        : reset?.delivery === 'refused' ? ' The restart was not applied. The node will retry if it stays stuck.'
+        : sync.progress.peer_ahead === false ? ' No connected peer has recently reported a higher block. The node will keep looking.'
+        : reset && !reset.gave_up ? ' After 30 minutes with a peer ahead the node restarts its download by itself.'
+        : reset ? ' It restarted its download 3 times and has stopped trying. Stop the node and start it again.'
+        : ' Stop the node and start it again.');
   } else if (target && target > height) {
     const gap = target - height;
     const applying = p2p.local_height > height;
@@ -1107,16 +1175,22 @@ function renderHero() {
     }
   }
   if (!unreachable && !('stats' in failed) && !('sync' in failed) && stopState === null
-      && peers > 0 && stats?.sync_stale_advertisements > 0) {
+      && !sync?.progress?.publisher_stalled && peers > 0 && stats?.sync_stale_advertisements > 0) {
     const stale = stats.sync_stale_advertisements;
     detail += ' ' + fmtInt(stale) + (stale === 1 ? ' peer has' : ' peers have')
       + ' not updated their height in five minutes.';
   }
   $('sync-text').textContent = text;
   $('sync-detail').textContent = detail.trim();
+  const progress = 'sync' in failed || unreachable ? null : sync?.progress;
+  const note = recoveryNote(progress), background = backgroundNote(progress?.background_check);
+  $('background-note').textContent = background;
+  $('background-note').hidden = background === '';
+  $('recovery-note').textContent = note;
+  $('recovery-note').hidden = note === '';
   setSyncBar(unreachable ? null : pct, cls);
 
-  $('fact-peers').textContent = typeof peers === 'number' ? fmtInt(peers) : '—';
+  $('fact-peers').textContent = !sync?.progress?.publisher_stalled && typeof peers === 'number' ? fmtInt(peers) : '—';
   $('fact-chain').textContent = info && info.chain_id ? String(info.chain_id) : '—';
   $('fact-chain').title = info && info.network_id && info.network_id !== 'unknown' ? info.network_id : '';
   const genesis = info && typeof info.genesis_hash === 'string' && info.genesis_hash !== 'unknown' ? info.genesis_hash : null;
@@ -1226,7 +1300,7 @@ function attesterView(a) {
   const sync = last.sync;
   const current = !unreachable && !('sync' in failed) && !('stats' in failed)
     && !('attester' in failed) && sync?.sync_status === 'synced'
-    && last.stats?.connected_peers > 0 && sync.p2p_sync
+    && !sync.progress?.publisher_stalled && last.stats?.connected_peers > 0 && sync.p2p_sync
     && sync.p2p_sync.target_height <= sync.chain_height
     && !['validation_halted', 'stalled'].includes(sync.p2p_sync.state);
   v.title = !current ? 'Waiting for sync or fresh status'
