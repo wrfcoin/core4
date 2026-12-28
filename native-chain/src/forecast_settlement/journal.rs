@@ -1,0 +1,114 @@
+//! Optional, standalone review journal. Never open a node database here.
+use super::{Anchor, Event, Policy, Receipt, Review};
+use anyhow::{Context, Result, ensure};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::Path;
+
+const MAGIC: &[u8] = b"FORECAST-REVIEW\x01";
+pub(super) const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// One local file and exclusive writer per review. Records are never truncated
+/// or automatically repaired. Keep the expected anchor outside the journal.
+pub struct Journal {
+    file: File,
+    review: Review,
+    uncertain: bool,
+}
+
+impl Journal {
+    /// Never overwrite an existing journal, including an incomplete one.
+    pub fn create(path: &Path, policy: Policy) -> Result<Self> {
+        let review = Review::new(policy)?;
+        let mut options = OpenOptions::new();
+        options.create_new(true).read(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        file.try_lock()?;
+        file.write_all(MAGIC)?;
+        file.write_all(&review.scope)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        File::open(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new(".")),
+        )?
+        .sync_all()?;
+        Ok(Self {
+            file,
+            review,
+            uncertain: false,
+        })
+    }
+
+    /// Replay exactly the independently anchored prefix. Even a valid extra
+    /// event requires reconciliation if the caller lost the last receipt.
+    pub fn open(path: &Path, policy: Policy, expected: Anchor) -> Result<Self> {
+        let mut review = Review::new(policy)?;
+        ensure!(
+            path.symlink_metadata()?.is_file(),
+            "expected a regular journal"
+        );
+        let mut options = OpenOptions::new();
+        options.read(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(path)?;
+        file.try_lock()?;
+        let mut header = [0; MAGIC.len()];
+        file.read_exact(&mut header)?;
+        let mut scope = [0; 32];
+        file.read_exact(&mut scope)?;
+        ensure!(
+            header.as_slice() == MAGIC && scope == review.scope,
+            "wrong journal version or policy"
+        );
+        for _ in 0..expected.events {
+            let mut length = [0; 4];
+            file.read_exact(&mut length)
+                .context("missing journal event")?;
+            let n = u32::from_be_bytes(length) as usize;
+            ensure!(n > 0 && n <= MAX_EVENT_BYTES, "bad journal frame length");
+            let mut bytes = vec![0; n];
+            file.read_exact(&mut bytes)?;
+            let prepared = review.prepare(serde_json::from_slice(&bytes)?)?;
+            ensure!(prepared.bytes == bytes, "noncanonical journal event");
+            review.commit(prepared);
+        }
+        ensure!(
+            file.read(&mut [0])? == 0 && review.anchor() == expected,
+            "journal anchor mismatch"
+        );
+        Ok(Self {
+            file,
+            review,
+            uncertain: false,
+        })
+    }
+
+    pub fn anchor(&self) -> Anchor {
+        self.review.anchor()
+    }
+
+    /// Reject invalid input before writing. After any uncertain write or sync,
+    /// refuse further appends on this handle instead of retrying blindly.
+    pub fn append(&mut self, event: Event) -> Result<Receipt> {
+        ensure!(!self.uncertain, "journal requires reconciliation");
+        let prepared = self.review.prepare(event)?;
+        let size = u32::try_from(prepared.bytes.len())?;
+        self.uncertain = true;
+        self.file.write_all(&size.to_be_bytes())?;
+        self.file.write_all(&prepared.bytes)?;
+        self.file.sync_all()?;
+        self.uncertain = false;
+        Ok(self.review.commit(prepared))
+    }
+}
