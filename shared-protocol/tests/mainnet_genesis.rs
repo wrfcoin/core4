@@ -295,8 +295,9 @@ fn mainnet_station_commit_admission_and_transition_replay() {
                 payload,
                 block_height: height,
             };
+            // The native WAL stores each transition as JSON inside the record envelope.
             let restored: StateTransition =
-                bincode::deserialize(&bincode::serialize(&step).unwrap()).unwrap();
+                serde_json::from_slice(&serde_json::to_vec(&step).unwrap()).unwrap();
             let mut direct = initial.clone();
             let mut follower = initial.clone();
             let direct_result = direct.apply_transitions_batch_at_height(height, [step]);
