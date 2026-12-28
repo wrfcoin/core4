@@ -109,6 +109,7 @@ pub struct BftFinalityRuntime {
     /// the same epoch with different members.
     active_set_hash: Option<[u8; 32]>,
     last_voted: Option<(u64, [u8; 32])>,
+    recovery_fenced: bool,
     last_signed_vote: Option<(TaggedFinalityVote, std::time::Instant)>,
     signer: Option<Arc<dyn BlockSigner>>,
     hybrid_signer: Option<Arc<HybridCompositeSigner>>,
@@ -133,6 +134,7 @@ impl BftFinalityRuntime {
             gadget: None,
             active_set_hash: None,
             last_voted,
+            recovery_fenced: false,
             last_signed_vote: None,
             signer,
             hybrid_signer: None,
@@ -140,6 +142,12 @@ impl BftFinalityRuntime {
             #[cfg(test)]
             feature_active_override: None,
         }
+    }
+
+    /// A restored producer stays non-signing for this process lifetime.
+    pub fn with_recovery_fence(mut self, fenced: bool) -> Self {
+        self.recovery_fenced = fenced;
+        self
     }
 
     /// Attach an optional hardware-sealed hybrid PQ composite signer
@@ -305,6 +313,12 @@ impl BftFinalityRuntime {
         genesis_hex: Option<&str>,
         finality_signal_tx: Option<&FinalitySignalSender>,
     ) -> VoteCastOutcome {
+        if self.recovery_fenced {
+            return VoteCastOutcome::RefusedEquivocationGuard {
+                tip_height: blockchain.read().await.height,
+                last_voted_height: self.last_voted.map_or(0, |(height, _)| height),
+            };
+        }
         if self.signer.is_none() && self.hybrid_signer.is_none() {
             return VoteCastOutcome::NotEligible;
         }
@@ -976,6 +990,24 @@ mod tests {
         let v = vote_for(committee_b, &b3, 7, hash7);
         let out = rt.handle_inbound_vote("peer-b", &v.to_wire().unwrap(), &chain, None, Some(&tx)).await;
         assert_eq!(out, InboundVoteOutcome::Accepted { certificate: None });
+    }
+
+    #[tokio::test]
+    async fn bft_high_water_catch_up_cannot_enable_voting_in_process() {
+        let (storage, path) = temp_storage();
+        let mut runtime = BftFinalityRuntime::new(
+            "888", "testnet", None, Some((15, [0x11; 32])), None, Arc::new(AtomicU64::new(0)),
+        ).with_recovery_fence(true);
+        for tip_height in [10, 15, 16] {
+            let chain = Arc::new(RwLock::new(make_chain_with_blocks(tip_height)));
+            assert_eq!(
+                runtime.maybe_cast_vote(&chain, &storage, None, None).await,
+                VoteCastOutcome::RefusedEquivocationGuard { tip_height, last_voted_height: 15 }
+            );
+        }
+        assert_eq!(storage.read().await.load_bft_last_voted().unwrap(), None);
+        drop(storage);
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
