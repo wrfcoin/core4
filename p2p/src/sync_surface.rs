@@ -7,6 +7,7 @@
 //! [`crate::discovered::DiscoveredPeers`] pattern (#1407).
 
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 /// One peer's rotation-relevant sync state, flattened to plain data so the
 /// API layer needs no access to `SyncManager` internals or `Instant`s.
@@ -44,6 +45,7 @@ pub struct SyncPeerSurfaceEntry {
 pub struct SyncPeersSurface {
     inner: Arc<RwLock<Vec<SyncPeerSurfaceEntry>>>,
     bootstrap_retry: Arc<RwLock<Option<std::time::Instant>>>,
+    recovery_height: Arc<RwLock<Option<(u64, Instant)>>>,
 }
 
 impl SyncPeersSurface {
@@ -58,6 +60,23 @@ impl SyncPeersSurface {
         if let Ok(mut guard) = self.inner.write() {
             *guard = entries;
         }
+    }
+
+    pub(crate) fn set_recovery_height(&self, height: u64, now: Instant) {
+        if let Ok(mut slot) = self.recovery_height.write() {
+            *slot = Some((height, now));
+        }
+    }
+
+    /// Published every 250 ms. A stopped publisher cannot keep a watch
+    /// eligible using an old sample. The event loop rechecks before acting.
+    pub fn recovery_height(&self, now: Instant) -> u64 {
+        self.recovery_height
+            .read()
+            .ok()
+            .and_then(|slot| *slot)
+            .filter(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(5))
+            .map_or(0, |(height, _)| height)
     }
 
     pub(crate) fn set_bootstrap_retry(&self, deadline: Option<std::time::Instant>) {
@@ -99,6 +118,18 @@ impl SyncPeersSurface {
 mod sync_surface_tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn recovery_height_does_not_outlive_the_publisher() {
+        let surface = SyncPeersSurface::new();
+        let now = Instant::now();
+        assert_eq!(surface.recovery_height(now), 0);
+        surface.set_recovery_height(108, now);
+        assert_eq!(surface.recovery_height(now), 108);
+        assert_eq!(surface.recovery_height(now + Duration::from_secs(5)), 0);
+        surface.set_recovery_height(100, now);
+        assert_eq!(surface.recovery_height(now), 100);
+    }
 
     fn synth_entry(label: &str, age: Option<u64>) -> SyncPeerSurfaceEntry {
         SyncPeerSurfaceEntry {

@@ -21,3 +21,37 @@ Keep the setup log (`setup.exe /LOG=setup.log`) and `%LOCALAPPDATA%\WRFCoin\logs
 
 In the same run, check the "Build installer" log: four digest lines, each equal to the file in the downloaded setup
 and in the installed folder.
+
+## Sleep, upgrade and catch-up trial
+
+Use the disposable test machine above, synthetic identities and a populated test chain.
+Before an upgrade record the applied height, block hash there, and the node and attester
+file comparison results. After upgrade, verify the same block and balances, the same
+peer and attester identities, and application of a new block extending that tip.
+Stop explicitly and confirm a later background check leaves it stopped. Never attach
+keys, tokens, raw state or station data to a test report.
+
+For a separate wake trial, sleep for at least two minutes while a peer is connected.
+Arrange for the stale connection to close just after wake. Record seed retry eligibility,
+reconnection and the first newly applied block separately. A level peer with a remembered
+higher target may still receive a speculative request. It must not authorize a download
+restart. Test zero peers, delayed replies and a validation halt separately. Only an
+acknowledged restart after 30 minutes of eligible time counts against the allowance.
+
+For each trial start a new CSV at wake or restart with a known target above the node.
+Sample every ten seconds including the time spent reconnecting. Use no header. Record
+elapsed seconds, applied chain height, target height and connected peer count, in that
+order. Use the applied height from the node, never the downloader's speculative height.
+For example, from the repository root in PowerShell:
+
+```powershell
+Get-Content -LiteralPath .\trial.csv | python packaging/windows/measure_sync.py
+```
+
+The rate is the net height gain per elapsed minute over the entire sample window.
+First advancement and first catch-up are elapsed seconds to the first qualifying sample,
+so their precision is the sampling interval. Catch-up requires a connection, a known
+target and an applied height reaching the highest target seen so far. A later target
+can place the node behind again. A null time means the event was never observed.
+A height rewind invalidates this simple measurement. Record it separately and start
+another trial. These measurements do not establish finality or attester inclusion.

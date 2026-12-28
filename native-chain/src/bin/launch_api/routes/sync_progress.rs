@@ -397,6 +397,8 @@ impl SyncRecovery {
 /// What one look at the node sees.
 #[derive(Debug, Clone, Copy)]
 pub struct NodeView<'a> {
+    /// Highest recent direct advertisement from a connected non-banned peer.
+    pub recent_peer_height: u64,
     /// `None` while a block is being applied: the watch never waits for it.
     pub height: Option<u64>,
     pub target: u64,
@@ -466,6 +468,15 @@ impl SyncWatch {
             .progress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A remembered sync target is useful for speculative retries, but
+        // never enough to disconnect peers. Pause on a brief loss of evidence
+        // exactly as on a brief connection loss, including when applying a block.
+        let applied = node.height.or_else(|| progress.clock.map(|clock| clock.height));
+        let peers = if applied.is_some_and(|height| node.recent_peer_height > height) {
+            peers
+        } else {
+            0
+        };
         let look = Sample {
             height: node.height,
             target,
@@ -941,6 +952,7 @@ mod tests {
     const BEHIND: NodeView<'static> = NodeView {
         height: Some(HEIGHT),
         target: 66_900,
+        recent_peer_height: 66_900,
         peers: 3,
         sync_state: "downloading",
         state_diverged: false,
@@ -1026,6 +1038,45 @@ mod tests {
         let saved = SyncRecovery::load(path);
         assert_eq!(saved.view().unwrap().last_height, Some(HEIGHT));
         assert_eq!(saved.history.unwrap().resets, vec![T0 + 1890]);
+    }
+
+    #[cfg(feature = "p2p")]
+    #[::core::prelude::v1::test]
+    fn level_peer_with_remembered_target_cannot_spend_restart_budget() {
+        use wrfcoin_p2p::sync::SyncManager;
+        let start = Instant::now();
+        let mut sync = SyncManager::new(100);
+        let ahead = libp2p::PeerId::random();
+        let level = libp2p::PeerId::random();
+        sync.record_peer_status_at(ahead, 108, start);
+        sync.record_peer_status_at(level, 100, start);
+        sync.remove_peer_at(&ahead, start);
+        let mut watch = SyncWatch::isolated(true);
+        let mut fired = Vec::new();
+        for at in (0_u64..=5400).step_by(10) {
+            let now = start + Duration::from_secs(at);
+            if at % 120 == 0 {
+                sync.record_peer_status_at(level, if at < 3600 { 100 } else { 108 }, now);
+            }
+            let view = NodeView {
+                height: Some(100),
+                target: sync.target_height(),
+                recent_peer_height: sync.recent_peer_height(now),
+                peers: 1,
+                sync_state: "idle",
+                state_diverged: false,
+            };
+            let clocks = Clocks {
+                monotonic: now,
+                wall: SystemTime::UNIX_EPOCH + Duration::from_secs(T0 as u64 + at),
+            };
+            watch.step(view, clocks, |reply| {
+                fired.push(at);
+                reply.send(true).unwrap();
+            });
+        }
+        assert_eq!(sync.target_height(), 108);
+        assert_eq!(fired, [5400], "only the half hour with a peer ahead counts");
     }
 
     /// Looks every 10 s for `secs`, `view` saying what each look sees, and
