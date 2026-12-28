@@ -591,6 +591,13 @@ for, reconnects, and asks again from its last block. The program keeps running. 
 slow PC adds a block every 8 to 12 seconds, so slow is not stuck, and time asleep
 or without a connection does not count. The decisions are in `logs\node.log`, marked `[sync-recovery]`.
 
+A request counts as a download restart only after the downloader confirms it.
+After three refused requests at one height or two minutes without an answer,
+the page asks you to stop the node and start it again. An unanswered request
+is never duplicated. If the process ends before confirmation, the outcome
+is unknown. Automatic download restarts then wait up to 24 hours from the
+request or until you start the node yourself.
+
 **Crashed:** if you switch on **crash recovery**, a background check starts the node
 again. You choose it with a checkbox during setup, or later with Start menu →
 **Crash Recovery On** and **Crash Recovery Off**. Running setup again shows the
@@ -598,7 +605,9 @@ choice as it is now. While it is on there is one
 Windows task, **WRFCoin Background Check** (in Task Scheduler, under `WRFCoin`), that
 runs every 5 minutes while you are signed in, without administrator rights. The
 attester's auto-start uses the same task. The status page says whether it is on,
-what it does and when it last ran. Its decisions are in `logs\recovery.log`.
+what it does and when it last ran. Crash Recovery Off waits for any start already
+under way to finish. To stop a node that started during that wait, use Stop.
+Its decisions are in `logs\recovery.log`.
 
 Neither acts on a node you stopped, nor on one that stopped or refuses blocks for a
 reason of its own: a block that fails its checks, a state that differs from its

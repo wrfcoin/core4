@@ -189,3 +189,26 @@ test('delivery failures and pending requests never claim a download restart', ()
   }
   assert.match(run("recoveryNote({sync_reset:{delivery:'applied',last_reset_unix:1}})"), /last restarted/);
 });
+
+for (const delivery of ['refused', 'pending']) {
+  test('manual action after bounded ' + delivery + ' delivery without an applied restart', () => {
+    const { run, render, get } = dashboard();
+    render(100, 2, 108, 'downloading');
+    run(`last.sync.progress={no_progress_secs:2000,import_refused:null,
+      sync_reset:{delivery:'${delivery}',manual_restart:true,gave_up:false,last_reset_unix:null}}; renderHero()`);
+    for (const id of ['sync-detail', 'recovery-note']) {
+      const message = get(id).textContent;
+      assert.match(message, /Stop the node and start it again/);
+      assert.doesNotMatch(message, /last restarted|3 times|will retry|waiting for confirmation/i);
+    }
+  });
+}
+test('a reservation surviving restart has no live reply', () => {
+  const { run, render, get } = dashboard();
+  render(100, 2, 108, 'downloading');
+  run("last.sync.progress={no_progress_secs:1900,sync_reset:{delivery:'unknown',gave_up:false}}; renderHero()");
+  for (const id of ['sync-detail', 'recovery-note']) {
+    assert.match(get(id).textContent, /outcome (is )?unknown/i);
+    assert.doesNotMatch(get(id).textContent, /waiting for confirmation|last restarted/i);
+  }
+});

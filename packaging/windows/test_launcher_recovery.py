@@ -748,14 +748,6 @@ $NodeLockName = "Local\WRFCoinDispatchTest$PID"
 $NodeLockWaitMs = 1000
 trap { [System.IO.File]::WriteAllText("$OutFile.error", "$_ $($_.InvocationInfo.PositionMessage)"); exit 1 }
 
-# Find the real switch ($Action) dispatch statement inside wrfcoin-node.ps1.
-$switchAst = $ast.Find({
-    param($n)
-    $n -is [System.Management.Automation.Language.SwitchStatementAst] -and $n.Condition.Extent.Text -eq '$Action'
-}, $true)
-if ($null -eq $switchAst) { throw 'could not find switch ($Action) in wrfcoin-node.ps1' }
-$dispatch = [scriptblock]::Create($switchAst.Extent.Text)
-
 # Track ACL mutations without modifying real ACLs on synthetic fixtures.
 $script:AclCalls = @()
 function Protect-UserOnly([string]$Path) { $script:AclCalls += $Path }
@@ -807,9 +799,8 @@ function Run-Dispatch([string]$Name, [string]$ActionName) {
     $script:Launched = @()
     $script:NodeLock = $null
     $script:FailThrows = $false
-    $Action = $ActionName
     $err = ''
-    try { & $dispatch } catch { $err = "$($_.Exception.Message)" }
+    try { Invoke-GuardedDispatch $ActionName } catch { $err = "$($_.Exception.Message)" }
     $state = Read-JsonFile $RecoveryStateFile
     $results[$Name] = [ordered]@{
         error = $err
