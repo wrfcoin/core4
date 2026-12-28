@@ -123,7 +123,7 @@ fn make_quorum() -> AttestationSet {
         set.add(AttestationRecord {
             oracle_id: oracle_id.to_string(),
             approved: true,
-            confidence: 1.0,
+            confidence: 1_u8.into(),
             timestamp: T_OBS_AIRPORT as i64,
         });
     }
@@ -1460,9 +1460,9 @@ fn expiry_loss_consumes_intent_and_result() {
         stdout.contains("B1_EXPIRY_CHILD_OK"),
         "missing child completion marker: stdout={stdout}\nstderr={stderr}"
     );
-    assert_eq!(
-        SigningProtocolVersion::try_active(),
-        before,
+    let parent_unchanged = SigningProtocolVersion::try_active() == before;
+    assert!(
+        parent_unchanged,
         "spawning the child must not install any protocol global in the parent process"
     );
 }
