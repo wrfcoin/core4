@@ -15,3 +15,5 @@ pub mod session_keys;
 /// On-chain account post-quantum upgrade (`TransactionType::TaggedKeyUpgrade`)
 /// and hybrid spend proofs (`tagged_key_auth`, Stage 2B).
 pub mod tagged_key;
+/// Station-owner verification for hybrid PQ (`AuthorizationRule::TaggedKey`) accounts.
+pub mod tagged_key_station;

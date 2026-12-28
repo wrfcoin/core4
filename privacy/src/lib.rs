@@ -14,6 +14,8 @@
 //! - **P-256 ECDSA** -- secp256r1 verification for WebAuthn passkeys (#2169).
 
 pub mod error;
+/// Domain-separated hybrid KEM (`X25519 + ML-KEM-768`) envelope framing.
+pub mod hybrid_kem;
 pub mod key_image_registry;
 pub mod ml_dsa;
 pub mod mlsag_budget;
@@ -22,6 +24,8 @@ pub mod payload_encryption;
 pub mod pedersen;
 pub mod range_proof;
 pub mod ring_signatures;
+/// FIPS 205 SLH-DSA-SHA2-192s hash-based fallback signatures (Draft PR #374).
+pub mod slh_dsa;
 pub mod stealth_addresses;
 pub mod stealth_indexed;
 pub mod types;

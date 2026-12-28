@@ -65,6 +65,10 @@ ed25519-dalek = "3.0"
 # version pin with SIMD features disabled so x86_64, aarch64, Windows, WASM
 # and Android execute the identical formally-verified portable implementation.
 libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65", "mldsa87"] }
+# FIPS 203 ML-KEM-768 portable KEM (exact pin matching libcrux-ml-dsa, SIMD disabled).
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"] }
+# FIPS 205 SLH-DSA-SHA2-192s stateless hash-based fallback (pure Rust, zeroize enabled).
+slh-dsa = { version = "=0.2.0", features = ["zeroize"] }
 rustc-hash = "2.0"
 wrf-primitives = { path = "primitives" }
 ark-bn254     = "=0.6.0"
