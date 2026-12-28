@@ -1,11 +1,13 @@
 //! Opt-in, offline projection of externally graded forecast settlements.
 //!
-//! No chain state, signatures, scheduling, or on-chain payment authority. Callers
+//! No chain mutation, signatures, scheduling, or on-chain payment authority. Callers
 //! authenticate the cohort, clocks, control mapping, accounting inputs and grades.
 //! See docs/FORECAST_SETTLEMENT_PREVIEW.md for the trust boundary.
 
 mod journal;
+mod native;
 pub use journal::Journal;
+pub use native::NativeGrades;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
