@@ -9,10 +9,40 @@ use wrfcoin_shared_protocol::blockchain::chain::Blockchain;
 const MAGIC: &[u8] = b"FORECAST-REVIEW\x01";
 pub(super) const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
+// On Unix a fork can retain the locked open file description until exec,
+// even with CLOEXEC. Release explicitly at the end of the writer's lifetime,
+// including early returns during initialization or replay.
+struct LockedFile {
+    file: File,
+    #[cfg(unix)]
+    owner: u32,
+}
+
+impl LockedFile {
+    fn acquire(file: File) -> Result<Self> {
+        file.try_lock()?;
+        Ok(Self {
+            file,
+            #[cfg(unix)]
+            owner: std::process::id(),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // An inherited copy must never unlock the parent's active writer.
+        if self.owner == std::process::id() {
+            let _ = self.file.unlock(); // Close remains the fallback on error.
+        }
+    }
+}
+
 /// One local file and exclusive writer per review. Records are never truncated
 /// or automatically repaired. Keep the expected anchor outside the journal.
 pub struct Journal {
-    file: File,
+    locked: LockedFile,
     review: Review,
     uncertain: bool,
 }
@@ -28,8 +58,8 @@ impl Journal {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(path)?;
-        file.try_lock()?;
+        let locked = LockedFile::acquire(options.open(path)?)?;
+        let mut file = &locked.file;
         file.write_all(MAGIC)?;
         file.write_all(&review.scope)?;
         file.sync_all()?;
@@ -41,7 +71,7 @@ impl Journal {
         )?
         .sync_all()?;
         Ok(Self {
-            file,
+            locked,
             review,
             uncertain: false,
         })
@@ -62,8 +92,8 @@ impl Journal {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW);
         }
-        let mut file = options.open(path)?;
-        file.try_lock()?;
+        let locked = LockedFile::acquire(options.open(path)?)?;
+        let mut file = &locked.file;
         let mut header = [0; MAGIC.len()];
         file.read_exact(&mut header)?;
         let mut scope = [0; 32];
@@ -89,10 +119,15 @@ impl Journal {
             "journal anchor mismatch"
         );
         Ok(Self {
-            file,
+            locked,
             review,
             uncertain: false,
         })
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn duplicate_for_test(&self) -> std::io::Result<File> {
+        self.locked.file.try_clone()
     }
 
     pub fn anchor(&self) -> Anchor {
@@ -118,9 +153,9 @@ impl Journal {
         let prepared = self.review.prepare(event)?;
         let size = u32::try_from(prepared.bytes.len())?;
         self.uncertain = true;
-        self.file.write_all(&size.to_be_bytes())?;
-        self.file.write_all(&prepared.bytes)?;
-        self.file.sync_all()?;
+        self.locked.file.write_all(&size.to_be_bytes())?;
+        self.locked.file.write_all(&prepared.bytes)?;
+        self.locked.file.sync_all()?;
         self.uncertain = false;
         Ok(self.review.commit(prepared))
     }

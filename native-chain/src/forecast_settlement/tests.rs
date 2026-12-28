@@ -188,6 +188,57 @@ fn loss_and_result_ids_survive_reopen_and_cannot_be_relabelled() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn journal_lock_control_duplicate_retains_lock() {
+    use std::fs::{File, TryLockError};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control");
+    let owner = File::create_new(&path).unwrap();
+    owner.try_lock().unwrap();
+    let duplicate = owner.try_clone().unwrap();
+    drop(owner);
+    let contender = File::options().read(true).write(true).open(&path).unwrap();
+    assert!(matches!(
+        contender.try_lock(),
+        Err(TryLockError::WouldBlock)
+    ));
+    duplicate.unlock().unwrap();
+    contender.try_lock().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn journal_lock_released_while_duplicate_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("grade");
+    let p = policy();
+    let (seal, close) = pair(&p);
+    let mut log = Journal::create(&path, p).unwrap();
+    let anchor = log.append(Event::Seal(seal)).unwrap().anchor;
+    let bytes = std::fs::read(&path).unwrap();
+    // Same open file description as a pre-exec child, without a timing race.
+    let inherited = log.duplicate_for_test().unwrap();
+    assert!(Journal::open(&path, p, anchor).is_err());
+    drop(log);
+    let reopened = Journal::open(&path, p, anchor).unwrap();
+    assert_eq!(reopened.anchor(), anchor);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    drop(inherited);
+    let second = reopened.duplicate_for_test().unwrap();
+    assert!(Journal::open(&path, p, anchor).is_err());
+    drop(reopened);
+    let mut replay = Journal::open(&path, p, anchor).unwrap();
+    drop(second);
+    assert!(Journal::open(&path, p, anchor).is_err());
+    let receipt = replay.append(Event::Close(close)).unwrap();
+    assert_eq!(receipt.projected_units, 2_000_000);
+    drop(replay);
+    let restored = Journal::open(&path, p, receipt.anchor).unwrap();
+    assert_eq!(restored.anchor(), receipt.anchor);
+}
+
 #[test]
 fn rejected_last_grade_does_not_consume_the_batch_or_modify_file() {
     let tmp = tempfile::tempdir().unwrap();
