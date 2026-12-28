@@ -1577,7 +1577,15 @@ fn mixed_expiry_checkpoint_replay() {
         return;
     }
     install_mainnet_111_protocol();
-    let parent = ExpiryLedger::new(apply_observation_control(HEIGHT_BASE, 10_000_000));
+    // Checkpoints are block boundaries. The station credit counter is deliberately
+    // block-local and must be rebuilt by applying the observation on both paths.
+    let prior = ExpiryLedger::new(opening_state(HEIGHT_BASE - 1));
+    let begin = |mut base: ExpiryLedger| {
+        base.open_block(HEIGHT_BASE);
+        base.state = observe(base.state, HEIGHT_BASE, 10_000_000);
+        base
+    };
+    let parent = begin(prior.clone());
     let (station, loss) = station_grade_scores();
     let grades = vec![
         make_grade(Lane::Station, 110, "s-i", "s-r", Some("s-truth"), station, false, 100_000),
@@ -1590,7 +1598,7 @@ fn mixed_expiry_checkpoint_replay() {
     let (producer, expected) = settle(&parent, &grades).unwrap();
     let encoded = bincode::serialize(&grades).unwrap();
     let mut decoded: Vec<ExpiryGrade> = bincode::deserialize(&encoded).unwrap();
-    let (replay, actual) = settle(&parent.checkpoint_round_trip(), &decoded).unwrap();
+    let (replay, actual) = settle(&begin(prior.checkpoint_round_trip()), &decoded).unwrap();
     assert_eq!(actual, expected);
     assert_eq!(producer.used_ids, replay.used_ids);
     assert_eq!(producer.accepted_losses, replay.accepted_losses);
