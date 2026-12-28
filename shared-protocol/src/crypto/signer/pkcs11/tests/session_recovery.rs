@@ -236,3 +236,92 @@ fn reopening_does_not_retry_an_authentication_fault() {
         assert!(matches!(state, SessionGuard::Halted));
     }
 }
+
+#[test]
+fn delayed_and_terminal_errors_preserve_only_driver_status() {
+    let now = Instant::now();
+    let stop = AtomicBool::new(false);
+    let mut state = SessionGuard::Ready(());
+    let waiting = state.run(
+        now,
+        &stop,
+        |_| Err(fault(RvError::SessionHandleInvalid, Function::GetSessionInfo)
+            .context("synthetic identifier must stay private")),
+        || unreachable!(),
+        |_, _| -> Result<()> { panic!("unexpected dispatch") },
+    ).unwrap_err();
+    let detail = format!("{waiting:#}");
+    assert!(detail.contains("delayed recovery pending"));
+    assert!(detail.contains("GetSessionInfo"));
+    assert!(detail.contains("CKR_SESSION_HANDLE_INVALID"));
+    assert!(!detail.contains("synthetic identifier"));
+    let terminal = state.run(
+        now + Duration::from_secs(1),
+        &stop,
+        |_| unreachable!(),
+        || Err(fault(RvError::DeviceError, Function::OpenSession)
+            .context("synthetic identifier must stay private")),
+        |_, _| -> Result<()> { panic!("unexpected dispatch") },
+    ).unwrap_err();
+    let detail = format!("{terminal:#}");
+    assert!(detail.contains("operator review required"));
+    assert!(detail.contains("OpenSession"));
+    assert!(detail.contains("CKR_DEVICE_ERROR"));
+    assert!(!detail.contains("synthetic identifier"));
+    assert!(matches!(state, SessionGuard::Halted));
+}
+
+#[test]
+fn opaque_errors_cannot_forward_label_or_credential_text() {
+    let mut state = SessionGuard::Ready(());
+    let stop = AtomicBool::new(false);
+    let error = state.run(
+        Instant::now(),
+        &stop,
+        |_| Err(anyhow::anyhow!("synthetic identifier must stay private")),
+        || unreachable!(),
+        |_, _| -> Result<()> { panic!("unexpected dispatch") },
+    ).unwrap_err();
+    assert!(!format!("{error:#}").contains("synthetic identifier"));
+    assert!(!format!("{error:?}").contains("synthetic identifier"));
+    assert!(matches!(state, SessionGuard::Halted));
+}
+
+#[test]
+fn startup_inspects_once_and_rejects_incompatible_session_metadata() {
+    use super::super::validate_session;
+    use cryptoki::session::SessionState::{RoPublic, RoUser, RwUser};
+
+    for (same_slot, state, device_error, reason) in [
+        (false, RoUser, 0, "slot changed"),
+        (true, RoPublic, 0, "not authenticated"),
+        (true, RwUser, 0, "not authenticated"),
+        (true, RoUser, 7, "device fault"),
+    ] {
+        let calls = Cell::new(0);
+        let result = SessionGuard::checked((), |_| {
+            calls.set(calls.get() + 1);
+            validate_session(same_slot, state, device_error)
+        });
+        let error = result.err().expect("startup must refuse");
+        assert!(format!("{error:#}").contains(reason));
+        assert_eq!(calls.get(), 1);
+    }
+    let good = SessionGuard::checked((), |_| validate_session(true, RoUser, 0));
+    assert!(matches!(good, Ok(SessionGuard::Ready(()))));
+}
+
+#[test]
+fn startup_driver_failure_does_not_enter_recovery_or_disclose_context() {
+    let result = SessionGuard::checked((), |_| {
+        Err(fault(RvError::DeviceRemoved, Function::GetTokenInfo)
+            .context("synthetic identifier must stay private"))
+    });
+    let error = result.err().expect("startup must refuse");
+    let detail = format!("{error:#}");
+    assert!(detail.contains("startup session inspection failed"));
+    assert!(detail.contains("CKR_DEVICE_REMOVED"));
+    assert!(detail.contains("GetTokenInfo"));
+    assert!(!detail.contains("synthetic identifier"));
+    assert!(!detail.contains("delayed recovery"));
+}

@@ -26,7 +26,7 @@ use std::time::Instant;
 use zeroize::Zeroizing;
 
 mod recovery;
-use recovery::{SessionGuard, check_binding};
+use recovery::{SessionGuard, SessionIssue, check_binding};
 
 /// Config parsed from the `WRFCOIN_HSM_*` env vars.
 #[derive(Debug, Clone)]
@@ -768,13 +768,16 @@ impl Pkcs11Signer {
                  (#2405). Refusing to start rather than assume the key is usable.", // secret-leak-ok: fixed context string; the underlying error carries PKCS#11 status, not key bytes
             )?;
         super::assert_keypair_consistency(&probe, &public_key, &labels)?;
+        let checked = SessionGuard::checked(bound, |bound| {
+            Self::inspect(&ctx, slot, &device, &bound.session)
+        })?;
         log::info!(
             "[signer] keypair self-check PASSED — the resolved private and public keys \
              are the same pair (#2405)" // secret-leak-ok: fixed success text with no formatted signer or credential data
         );
 
         Ok(Self {
-            session: Mutex::new(SessionGuard::Ready(bound)),
+            session: Mutex::new(checked),
             stopped: AtomicBool::new(false),
             slot,
             device,
@@ -795,15 +798,11 @@ impl Pkcs11Signer {
         }
     }
 
-    fn inspect(&self, session: &Session) -> Result<()> {
+    fn inspect(ctx: &Pkcs11, slot: Slot, device: &DeviceIdentity, session: &Session) -> Result<()> {
         let info = session.get_session_info()?;
-        if info.slot_id() != self.slot || info.session_state() != SessionState::RoUser
-            || info.device_error() != 0
-        {
-            bail!("PKCS#11 session identity or authentication unavailable");
-        }
-        if DeviceIdentity::from(&self.ctx.get_token_info(self.slot)?) != self.device {
-            bail!("PKCS#11 device changed");
+        validate_session(info.slot_id() == slot, info.session_state(), info.device_error())?;
+        if DeviceIdentity::from(&ctx.get_token_info(slot)?) != *device {
+            return Err(SessionIssue::DeviceChanged.into());
         }
         Ok(())
     }
@@ -812,19 +811,25 @@ impl Pkcs11Signer {
         // Never reuse a PIN to reconstruct lost authentication. Some modules
         // keep the user authenticated via another session in this application.
         // A per-operation login would require another PIN for the pair probe.
-        if self.context_login.is_some() || self.device.serial.is_empty() {
-            bail!("PKCS#11 session requires supervised restart");
+        if self.context_login.is_some() {
+            return Err(SessionIssue::LoginRequired.into());
+        }
+        if self.device.serial.is_empty() {
+            return Err(SessionIssue::NoSerial.into());
         }
         let current = DeviceIdentity::from(&self.ctx.get_token_info(self.slot)?);
         if current != self.device {
-            bail!("PKCS#11 replacement device refused");
+            return Err(SessionIssue::DeviceChanged.into());
         }
         let session = self.ctx.open_ro_session(self.slot)?;
-        self.inspect(&session)?;
-        let public = find_key_object(&session, ObjectClass::PUBLIC_KEY, &self.labels.public_label)?;
-        let resolved = read_ed25519_public_key(&session, public)?;
-        let private = find_key_object(&session, ObjectClass::PRIVATE_KEY, &self.labels.private_label)?;
-        let requires_login = private_key_requires_context_login(&session, private)?;
+        Self::inspect(&self.ctx, self.slot, &self.device, &session)?;
+        let public = find_key_object(&session, ObjectClass::PUBLIC_KEY, &self.labels.public_label)
+            .context(SessionIssue::PublicLookup)?;
+        let resolved = read_ed25519_public_key(&session, public).context(SessionIssue::PublicRead)?;
+        let private = find_key_object(&session, ObjectClass::PRIVATE_KEY, &self.labels.private_label)
+            .context(SessionIssue::HandleLookup)?;
+        let requires_login = private_key_requires_context_login(&session, private)
+            .context(SessionIssue::PolicyRead)?;
         check_binding(
             (&self.device, &self.public_key),
             (&current, &resolved),
@@ -832,6 +837,19 @@ impl Pkcs11Signer {
         )?;
         Ok(BoundSession { session, private_key_handle: private })
     }
+}
+
+fn validate_session(same_slot: bool, state: SessionState, device_error: u64) -> Result<()> {
+    if !same_slot {
+        return Err(SessionIssue::SlotChanged.into());
+    }
+    if state != SessionState::RoUser {
+        return Err(SessionIssue::LoginLost.into());
+    }
+    if device_error != 0 {
+        return Err(SessionIssue::DeviceFault.into());
+    }
+    Ok(())
 }
 
 impl BlockSigner for Pkcs11Signer {
@@ -843,7 +861,7 @@ impl BlockSigner for Pkcs11Signer {
         guard.run(
             now,
             &self.stopped,
-            |bound| self.inspect(&bound.session),
+            |bound| Self::inspect(&self.ctx, self.slot, &self.device, &bound.session),
             || self.reopen(),
             |bound, reopened| {
                 if reopened {
@@ -851,7 +869,9 @@ impl BlockSigner for Pkcs11Signer {
                     // handle still belongs to it. Test only the fixed challenge
                     // before allowing any request bytes to reach that handle.
                     let proof = bound.issue(super::KEYPAIR_SELFCHECK_PAYLOAD, None)?;
-                    super::assert_keypair_consistency(&proof, &self.public_key, &self.labels)?;
+                    if !self.public_key.verify(super::KEYPAIR_SELFCHECK_PAYLOAD, &proof) {
+                        return Err(SessionIssue::KeyChanged.into());
+                    }
                     if self.stopped.load(Ordering::Acquire) {
                         bail!("PKCS#11 signer stopped");
                     }
