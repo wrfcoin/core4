@@ -733,6 +733,12 @@ enum NodeRole {
     ReceiptConsumer,
 }
 
+fn mark_bft_recovery_fence(status: &mut ProducerAuthorityBootStatus) {
+    status.status = "bft_recovery_fenced".into();
+    status.readiness_gate = true;
+    status.message = "Non-producing recovery: verify vote history and custody before restart".into();
+}
+
 const P2P_PROFILE_ENV: &str = "WRFCOIN_P2P_PROFILE";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3263,6 +3269,22 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
+    // A restored DB may precede a durable BFT vote. Resolve the effective
+    // role before loading any producer signer or enabling block production.
+    let recovery_fenced = node_role == NodeRole::Producing
+        && storage.bft_recovery_fenced(blockchain.height).map_err(|e| {
+            std::io::Error::other(format!("refusing producer startup: {e}"))
+        })?;
+    let node_role = if recovery_fenced {
+        log::error!(
+            "BFT recovery fence: sync-only until past the recorded vote on matching history. \
+             Verify custody and signing history before a supervised restart."
+        );
+        NodeRole::SyncOnly
+    } else {
+        node_role
+    };
+
     // Instantiate consensus engine (Proof-of-Publishing, static dispatch via TypedConsensusManager)
     let pop_config = ConsensusFactory::default_config(ConsensusType::ProofOfPublishing);
     let pop_adapter = ConsensusFactory::create_pop_adapter(&pop_config);
@@ -3281,7 +3303,7 @@ async fn main() -> std::io::Result<()> {
     // / pre-activation), unless producer auth is active. In sync-only mode this
     // call validates auth posture but deliberately skips credential resolution.
     let producer_signer = load_producer_signer(&blockchain.state, node_role);
-    let producer_authority_boot = check_next_producer_authority(
+    let mut producer_authority_boot = check_next_producer_authority(
         &blockchain,
         producer_signer.as_ref(),
         node_role,
@@ -3292,6 +3314,9 @@ async fn main() -> std::io::Result<()> {
             "PRODUCER_NOT_AUTHORIZED_FOR_NEXT_BLOCK — {message}"
         ))
     })?;
+    if recovery_fenced {
+        mark_bft_recovery_fence(&mut producer_authority_boot);
+    }
     // Retain a shared handle for `bft_finality_v1` vote signing so the BFT
     // overlay reuses the node's exact producer signer (YubiKey / HSM / keyfile).
     let producer_signer_for_bft = producer_signer.clone();
@@ -3321,7 +3346,7 @@ async fn main() -> std::io::Result<()> {
             },
         }
     // determinism-ok: startup configuration validation, never enters consensus verification or replay.
-    } else if std::env::var(protocol_signer::env_vars::PRODUCER_PQ_SEALED_ENVELOPE)
+    } else if !recovery_fenced && std::env::var(protocol_signer::env_vars::PRODUCER_PQ_SEALED_ENVELOPE)
         .ok()
         .is_some_and(|v| !v.trim().is_empty())
     {
@@ -3577,7 +3602,8 @@ async fn main() -> std::io::Result<()> {
             producer_signer_for_bft,
             bft_participation_bps.clone(),
         )
-        .with_hybrid_signer(producer_hybrid_signer),
+        .with_hybrid_signer(producer_hybrid_signer)
+        .with_recovery_fence(recovery_fenced),
     ));
 
     #[cfg(feature = "p2p")]
@@ -10430,6 +10456,30 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let resp = test::call_service(&app, test::TestRequest::get().uri("/chain/header/999").to_request()).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[actix_web::test]
+    async fn bft_high_water_fenced_producer_is_not_ready() {
+        let base = test_state(None);
+        let mut boot = ProducerAuthorityBootStatus::default();
+        mark_bft_recovery_fence(&mut boot);
+        let state = web::Data::new(AppState {
+            producer_authority_boot: Arc::new(boot),
+            ..(**base).clone()
+        });
+        let app = test::init_service(test_app(state)).await;
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/readyz")
+                .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}")))
+                .to_request(),
+        ).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        let check = &body["checks"]["next_block_producer_authority"];
+        assert_eq!(check["status"], "bft_recovery_fenced");
+        assert_eq!(check["readiness_gate"], true);
     }
 
     #[actix_web::test]
