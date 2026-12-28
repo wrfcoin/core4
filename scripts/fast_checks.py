@@ -93,6 +93,7 @@ python3 scripts/test_check_merge_admission.py
 python3 scripts/test_compare_state_roots.py
 python3 scripts/test_public_fixture_checkout.py
 python3 scripts/test_release_gates.py
+python3 scripts/test_release_records.py
 python3 scripts/adversarial_suite.py --self-test
 python3 scripts/adversarial_suite.py --check-corpus
 bash scripts/adversarial_pipefail_probe.sh
@@ -105,6 +106,7 @@ node tests/security/fetch-ambient-weather-multi.test.cjs
 # What a pull request can run in CI and is left out here, and why. A name alone
 # means every use of that script that is not in CHECKS.
 NOT_RUN = {
+    "scripts/release_intake.py": "The digests command needs the four real Windows outputs. test_release_records.py covers the intake fixtures.",
     "scripts/check_determinism.py --self-test": "takes almost a minute; run it when you change that script",
     "scripts/determinism_repair_probe.sh": "takes half a minute; run it when you change check_determinism.py",
     "scripts/check_named_test_targets.py": "starts a Rust build or test",
