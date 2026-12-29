@@ -2453,17 +2453,18 @@ async fn run_p2p_event_loop_inner(
                         Err(e) => note_payload_decode_failure("transaction", "live gossip", &e),
                     }
                 }
-                // Released before the pool lock, as every other ingress does.
-                let (signing_keys, height, admissible, chain_commits) = {
-                    let chain = blockchain.read().await;
-                    let admissible = admissible_gossip_txs(&chain.state, chain.height, decoded);
-                    let (admissible, chain_commits) = order_gossip_batch(&chain.state, admissible);
-                    (chain.state.signing_keys.clone(), chain.height, admissible, chain_commits)
+                // Keep the same canonical parent through insertion (chain then pool).
+                let chain = blockchain.read().await;
+                let admissible = admissible_gossip_txs(&chain.state, chain.height, decoded);
+                let (admissible, chain_commits) = order_gossip_batch(&chain.state, admissible);
+                let signing_keys = chain.state.signing_keys.clone();
+                let height = chain.height;
+                let Some(mut mp) = gossip_pool_for_batch(&mempool, &admissible).await else {
+                    continue;
                 };
-                let mut mp = mempool.write().await;
                 for tx in admissible {
                     // Mempool naturally rejects duplicates.
-                    let _ = ingest_gossiped_transaction_with_chain_commits(&mut mp, tx, &signing_keys, Some(height), &|id| chain_commits.contains(id));
+                    let _ = ingest_gossiped_transaction_with_chain_commits(&mut mp, tx, &signing_keys, Some(height), &|id| chain_commits.contains(id), Some(&chain));
                 }
             },
 
@@ -3325,6 +3326,15 @@ fn should_log_declined_registration(total: u64) -> bool {
     total <= DECLINED_LOG_FIRST || total.is_power_of_two()
 }
 
+/// Never queue an empty batch behind a writer while holding the parent.
+async fn gossip_pool_for_batch<'a>(
+    pool: &'a RwLock<Mempool>,
+    batch: &[Transaction],
+) -> Option<tokio::sync::RwLockWriteGuard<'a, Mempool>> {
+    if batch.is_empty() { return None; }
+    Some(pool.write().await)
+}
+
 /// State-checked half of gossip admission. The pool holds no chain state.
 pub(crate) fn admissible_gossip_txs(
     state: &wrfcoin_native_chain::blockchain::state::State,
@@ -3355,6 +3365,10 @@ pub(crate) fn admissible_gossip_txs(
             }
             ok
         })
+        // Early refusals only. Insertion still checks the same locked parent.
+        .filter(|tx| station_gossip_refusal(tx).is_none())
+        .filter(|tx| tx.tx_type != TransactionType::TaggedKeyUpgrade
+            || height.checked_add(1).is_some_and(|next| state.owner_upgrade_refusal(tx, next).is_none()))
         .collect()
 }
 
@@ -3466,6 +3480,8 @@ pub(crate) fn order_gossip_batch(
     state: &wrfcoin_native_chain::blockchain::state::State,
     mut admissible: Vec<Transaction>,
 ) -> (Vec<Transaction>, std::collections::HashSet<String>) {
+    // These two pool prerequisites need no access to queued transactions.
+    admissible.retain(|tx| tx.id.is_some() && tx.validate_structure());
     admissible.sort_by_key(|tx| tx.parse_reveal_payload().is_some());
     let chain_commits = reveal_commits_on_chain(state, &admissible);
     (admissible, chain_commits)
@@ -3494,7 +3510,7 @@ pub(crate) fn ingest_gossiped_transaction_at_height(
     signing_keys: &wrfcoin_native_chain::security::key_registry::SigningKeyRegistry,
     current_height: Option<u64>,
 ) -> GossipIngest {
-    ingest_gossiped_transaction_checked(mempool, tx, signing_keys, current_height, None)
+    ingest_gossiped_transaction_checked(mempool, tx, signing_keys, current_height, None, None)
 }
 
 /// As [`ingest_gossiped_transaction_at_height`], and a reveal is admitted only
@@ -3505,17 +3521,12 @@ pub(crate) fn ingest_gossiped_transaction_with_chain_commits(
     signing_keys: &wrfcoin_native_chain::security::key_registry::SigningKeyRegistry,
     current_height: Option<u64>,
     commit_on_chain: &dyn Fn(&str) -> bool,
+    parent: Option<&Blockchain>,
 ) -> GossipIngest {
-    ingest_gossiped_transaction_checked(mempool, tx, signing_keys, current_height, Some(commit_on_chain))
+    ingest_gossiped_transaction_checked(mempool, tx, signing_keys, current_height, Some(commit_on_chain), parent)
 }
 
-fn ingest_gossiped_transaction_checked(
-    mempool: &mut Mempool,
-    tx: Transaction,
-    signing_keys: &wrfcoin_native_chain::security::key_registry::SigningKeyRegistry,
-    current_height: Option<u64>,
-    commit_on_chain: Option<&dyn Fn(&str) -> bool>,
-) -> GossipIngest {
+fn station_gossip_refusal(tx: &Transaction) -> Option<GossipIngest> {
     // Node admission policy (no consensus effect): station registrations are
     // admitted only through the operator-only registrations route, which
     // checks the caller's role and the registration's authorization. They are
@@ -3534,7 +3545,7 @@ fn ingest_gossiped_transaction_checked(
                 "P2P station registration not admitted: registrations are accepted only through the operator route (declined so far: {total})"
             );
         }
-        return GossipIngest::RefusedByPolicy("station_registration_gossip");
+        return Some(GossipIngest::RefusedByPolicy("station_registration_gossip"));
     }
     // The owner-ledger transactions (transfer, owner action, recovery file /
     // cancel / execute) enter a producer only through the state-checked,
@@ -3548,16 +3559,31 @@ fn ingest_gossiped_transaction_checked(
                 "P2P station owner transaction not admitted: owner transactions are accepted only through the submit route (declined so far: {total})"
             );
         }
-        return GossipIngest::RefusedByPolicy("station_owner_tx_gossip");
+        return Some(GossipIngest::RefusedByPolicy("station_owner_tx_gossip"));
     }
-    let admitted = match commit_on_chain {
-        Some(commit_on_chain) => mempool.add_transaction_with_chain_commits(
+    None
+}
+
+fn ingest_gossiped_transaction_checked(
+    mempool: &mut Mempool,
+    tx: Transaction,
+    signing_keys: &wrfcoin_native_chain::security::key_registry::SigningKeyRegistry,
+    current_height: Option<u64>,
+    commit_on_chain: Option<&dyn Fn(&str) -> bool>,
+    parent: Option<&Blockchain>,
+) -> GossipIngest {
+    if let Some(refusal) = station_gossip_refusal(&tx) {
+        return refusal;
+    }
+    let admitted = match (tx.tx_type, parent, commit_on_chain) {
+        (TransactionType::TaggedKeyUpgrade, Some(chain), _) => mempool.add_owner_transaction(tx, chain),
+        (_, _, Some(commit_on_chain)) => mempool.add_transaction_with_chain_commits(
             tx,
             Some(signing_keys),
             current_height,
             commit_on_chain,
         ),
-        None => mempool.add_transaction_with_signing_keys_at_height(tx, Some(signing_keys), current_height),
+        (_, _, None) => mempool.add_transaction_with_signing_keys_at_height(tx, Some(signing_keys), current_height),
     };
     match admitted {
         Ok(()) => GossipIngest::Admitted,
@@ -3634,7 +3660,7 @@ mod reveal_commit_gossip_tests {
         admissible
             .into_iter()
             .map(|tx| {
-                ingest_gossiped_transaction_with_chain_commits(mp, tx, &keys, Some(1), &|id| chain_commits.contains(id))
+                ingest_gossiped_transaction_with_chain_commits(mp, tx, &keys, Some(1), &|id| chain_commits.contains(id), None)
             })
             .collect()
     }
@@ -9124,7 +9150,7 @@ mod tests {
         const CHILD: &str = "WRFCOIN_STREAK_REPLAY_3591_CHILD";
         const NAME: &str = "p2p_events::tests::streak_replay_node_service_3591";
         let Some(mode) = std::env::var_os(CHILD) else {
-            for mode in ["off", "on"] {
+            for mode in ["off", "on", "owner"] {
                 let out = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", NAME, "--nocapture"])
                     .env(CHILD, mode)
@@ -9141,7 +9167,13 @@ mod tests {
             }
             return;
         };
-        let feature_on = mode == "on";
+        let feature = match mode.to_str().unwrap() {
+            "off" => None,
+            "on" => Some("streak_replay_node_service"),
+            "owner" => Some("station_owner_upgrade_guard_v1"),
+            _ => panic!("unexpected streak fixture mode"),
+        };
+        let feature_on = feature.is_some();
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -9156,18 +9188,19 @@ mod tests {
                 // The block under test mixes a node-service tx and a reveal, as a
                 // producer without the separation guard still may.
                 wrfcoin_shared_protocol::consensus::proof_of_publishing::disable_node_service_guard_for_tests();
-                if feature_on {
-                    refresh_feature_schedule_extensions(vec![(
-                        "streak_replay_node_service".to_string(),
-                        f::A,
-                    )]);
+                if let Some(name) = feature {
+                    refresh_feature_schedule_extensions(vec![(name.to_string(), f::A)]);
                 }
                 assert_eq!(
                     feature_active(ConsensusFeature::StreakReplayNodeService, f::A + 1),
-                    feature_on
+                    feature == Some("streak_replay_node_service")
                 );
-                let with_deposit = mine_low_quality_block_3591(true, feature_on).await;
-                let without_deposit = mine_low_quality_block_3591(false, feature_on).await;
+                assert_eq!(
+                    feature_active(ConsensusFeature::StationOwnerUpgradeGuardV1, f::A + 1),
+                    feature == Some("station_owner_upgrade_guard_v1")
+                );
+                let with_deposit = mine_low_quality_block_3591(true, feature).await;
+                let without_deposit = mine_low_quality_block_3591(false, feature).await;
                 let streaks = |t: &[StateTransition3591]| -> Vec<(String, Option<u32>)> {
                     t.iter()
                         .filter_map(|t| match t {
@@ -9686,7 +9719,7 @@ mod tests {
 
     /// Producer at `A`, then block `A + 1` with a low-quality (0.20) attested
     /// reveal, optionally plus a signed node-bond Deposit.
-    async fn mine_low_quality_block_3591(with_deposit: bool, feature_on: bool) -> LowQualityBlock3591 {
+    async fn mine_low_quality_block_3591(with_deposit: bool, feature: Option<&str>) -> LowQualityBlock3591 {
         use node_bond_parity_fixture as f;
         use wrfcoin_native_chain::blockchain::transaction::{
             CommitPayload, OracleAttestationPayload, RevealPayload, TransactionInput,
@@ -9715,13 +9748,13 @@ mod tests {
         initial.node_receipt_registry = None;
         initial.node_settlement = None;
         initial.node_fraud = None;
-        if feature_on {
+        if let Some(name) = feature {
             // Scheduled the way an applied #3277 extension schedules it: the
             // node refreshes the process overlay from these state entries on
             // every applied block, so a test-only overlay would be wiped.
             initial.feature_schedule_extensions[0].entries.push(
                 wrfcoin_shared_protocol::governance::schedule_extension::ScheduleEntry::new(
-                    "streak_replay_node_service",
+                    name,
                     f::A,
                 ),
             );
@@ -17421,6 +17454,29 @@ mod station_registration_admission_tests {
         tx
     }
 
+    #[tokio::test]
+    async fn empty_gossip_batch_never_waits_for_the_pool() {
+        use futures::FutureExt;
+        let pool = tokio::sync::RwLock::new(Mempool::new(&Config::default()));
+        let _held = pool.write().await;
+        let state = wrfcoin_native_chain::blockchain::state::State::new();
+        let prepare = |input| super::order_gossip_batch(
+            &state, super::admissible_gossip_txs(&state, 1, input),
+        ).0;
+        let mut missing = plain_tx("missing");
+        missing.id = None;
+        for input in [vec![], vec![registration_tx("declined")], vec![missing]] {
+            let batch = prepare(input);
+            assert!(batch.is_empty());
+            assert!(matches!(super::gossip_pool_for_batch(&pool, &batch).now_or_never(), Some(None)));
+        }
+        let keep = plain_tx("keep");
+        let mixed = prepare(vec![registration_tx("skip"), keep.clone()]);
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].id, keep.id);
+        assert!(super::gossip_pool_for_batch(&pool, &mixed).now_or_never().is_none());
+    }
+
     #[test]
     fn station_registrations_are_admitted_only_through_the_operator_route() {
         let keys = SigningKeyRegistry::default();
@@ -17819,7 +17875,7 @@ mod station_registration_admission_tests {
             ingest_calls,
             vec![(
                 "p2p_events.rs".to_string(),
-                "let _ = ingest_gossiped_transaction_with_chain_commits(&mut mp, tx, &signing_keys, Some(height), &|id| chain_commits.contains(id));".to_string()
+                "let _ = ingest_gossiped_transaction_with_chain_commits(&mut mp, tx, &signing_keys, Some(height), &|id| chain_commits.contains(id), Some(&chain));".to_string()
             )],
             "the only non-test gossip ingest caller is the live NewTransactions arm"
         );
@@ -17828,9 +17884,10 @@ mod station_registration_admission_tests {
             let arm = &source[source.find("P2pEvent::NewTransactions(tx_bytes_vec) => {").unwrap()..];
             let arm = &arm[..arm.find("P2pEvent::PeerConnected(").unwrap()];
             let filtered = arm.find("let admissible = admissible_gossip_txs(&chain.state, chain.height, decoded);").unwrap();
+            let locked = arm.find("gossip_pool_for_batch(&mempool, &admissible).await").unwrap();
             let looped = arm.find("for tx in admissible {").unwrap();
             let ingested = arm.find("ingest_gossiped_transaction_with_chain_commits(").unwrap();
-            assert!(filtered < looped && looped < ingested, "the live arm ingests only what admissible_gossip_txs kept");
+            assert!(filtered < locked && locked < looped && looped < ingested, "the live arm ingests only what admissible_gossip_txs kept");
         }
         found.sort();
         for (file, keys_arg) in &found {

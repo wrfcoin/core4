@@ -216,7 +216,10 @@ pub async fn submit_station_registrations(
     // (tip + 1), so a registration that consensus would refuse post-activation
     // is rejected here with a diagnosis instead of being gossiped and
     // silently filtered by every producer/applier.
-    let admission_height = { state.blockchain.read().await.height + 1 };
+    let parent = state.blockchain.read().await;
+    let Some(admission_height) = parent.height.checked_add(1) else {
+        return envelope_error(&req, StatusCode::CONFLICT, "SP_OWNER_HEIGHT_OVERFLOW", "no next block");
+    };
 
     // Validate the whole batch before admitting any of it.
     for (index, tx) in request.transactions.iter().enumerate() {
@@ -273,6 +276,13 @@ pub async fn submit_station_registrations(
             return envelope_error(&req, StatusCode::UNPROCESSABLE_ENTITY, "UNPROCESSABLE_ENTITY", detail);
         }
 
+        if let Some(reason) = parent.state.owner_upgrade_refusal(tx, admission_height) {
+            return envelope_error(
+                &req, StatusCode::UNPROCESSABLE_ENTITY, "SP_STATION_UPGRADED_RECIPIENT",
+                format!("transactions[{index}] refused at height {admission_height}: {reason}"),
+            );
+        }
+
         // Registration format vs `StationRegistrationNonce`: v1 only before
         // activation, v2 (signed expected nonce, checked against the ledger)
         // only from it.
@@ -282,7 +292,7 @@ pub async fn submit_station_registrations(
                 admission_height,
             );
             if let Some(refusal) = registration_nonce_refusal(
-                &state.blockchain.read().await.state,
+                &parent.state,
                 &payload,
                 admission_height,
                 nonce_active,
@@ -306,7 +316,7 @@ pub async fn submit_station_registrations(
             admission_height,
         );
         if let Some(refusal) = registration_owner_change_refusal(
-            &state.blockchain.read().await.state,
+            &parent.state,
             &payload,
             consent_active,
             index,
@@ -383,7 +393,7 @@ pub async fn submit_station_registrations(
         // after 1..N-1 are already in, leaving a partially admitted artifact.
         let mut admitted: Vec<wrfcoin_native_chain::crypto::hash::Hash> = Vec::new();
         for (index, tx) in request.transactions.iter().enumerate() {
-            if let Err(err) = mempool.add_transaction(tx.clone()) {
+            if let Err(err) = mempool.add_owner_transaction(tx.clone(), &parent) {
                 for id in &admitted {
                     mempool.remove_transaction(id);
                 }
@@ -566,6 +576,12 @@ pub(crate) fn validate_owner_batch_with_pending(
                     "transactions[{index}] refused at height {admission_height}: {rejection:?}"
                 ),
             })?;
+        if let Some(reason) = state.owner_upgrade_refusal(tx, admission_height) {
+            return Err(OwnerBatchRefusal {
+                code: "SP_STATION_UPGRADED_RECIPIENT",
+                message: format!("transactions[{index}] refused at height {admission_height}: {reason}"),
+            });
+        }
         if tx.recovery_execute_station().is_some() && pending_executes.contains(&step.station_id) {
             return Err(OwnerBatchRefusal {
                 code: "OWNER_TX_EXECUTE_ALREADY_PENDING",
@@ -748,6 +764,7 @@ pub(crate) fn build_owner_batch_transactions(
 pub(crate) fn admit_owner_batch_into_mempool(
     mempool: &mut wrfcoin_native_chain::mempool::pool::Mempool,
     transactions: &[Transaction],
+    parent: &wrfcoin_native_chain::blockchain::chain::Blockchain,
 ) -> Result<(), OwnerBatchRefusal> {
     let mut admitted: Vec<wrfcoin_native_chain::crypto::hash::Hash> = Vec::new();
     for (index, tx) in transactions.iter().enumerate() {
@@ -765,7 +782,7 @@ pub(crate) fn admit_owner_batch_into_mempool(
                 });
             }
         }
-        if let Err(err) = mempool.add_transaction(tx.clone()) {
+        if let Err(err) = mempool.add_owner_transaction(tx.clone(), parent) {
             for id in &admitted {
                 mempool.remove_transaction(id);
             }
@@ -890,28 +907,24 @@ pub async fn submit_station_owner_transactions(
         },
     };
 
-    let (admission_height, outcome) = {
-        use wrfcoin_shared_protocol::crypto::chain_binding::{
-            ConsensusFeature as F, feature_active,
-        };
-        // Stations that already have a recovery_execute queued (read before
-        // the chain lock so the two locks are never held together).
-        let pending_executes = pending_execute_stations(&*state.mempool.read().await);
-        let blockchain = state.blockchain.read().await;
-        let admission_height = blockchain.height + 1;
-        (
+    // Hold one parent through validation and insertion, chain before pool.
+    let blockchain = state.blockchain.read().await;
+    let Some(admission_height) = blockchain.height.checked_add(1) else {
+        return envelope_error(&req, StatusCode::CONFLICT, "SP_OWNER_HEIGHT_OVERFLOW", "no next block");
+    };
+    let mut pool = state.mempool.write().await;
+    let outcome = {
+        use wrfcoin_shared_protocol::crypto::chain_binding::{ConsensusFeature as F, feature_active};
+        validate_owner_batch_with_pending(
+            &blockchain.state,
+            &transactions,
             admission_height,
-            validate_owner_batch_with_pending(
-                &blockchain.state,
-                &transactions,
-                admission_height,
-                &node_chain_id,
-                &node_network_id,
-                now_secs,
-                feature_active(F::StationOwnerConsent, admission_height),
-                feature_active(F::StationOwnerActions, admission_height),
-                &pending_executes,
-            ),
+            &node_chain_id,
+            &node_network_id,
+            now_secs,
+            feature_active(F::StationOwnerConsent, admission_height),
+            feature_active(F::StationOwnerActions, admission_height),
+            &pending_execute_stations(&pool),
         )
     };
     let (transaction_ids, steps) = match outcome {
@@ -926,7 +939,7 @@ pub async fn submit_station_owner_transactions(
         },
     };
 
-    if let Err(refusal) = admit_owner_batch_into_mempool(&mut *state.mempool.write().await, &transactions) {
+    if let Err(refusal) = admit_owner_batch_into_mempool(&mut pool, &transactions, &blockchain) {
         let status = if refusal.code == "MEMPOOL_REJECTED" {
             StatusCode::BAD_REQUEST
         } else {
@@ -1973,12 +1986,13 @@ mod owner_admission_tests {
 
         // Control: with nothing queued the batch is admitted, all of it.
         let mut empty = Mempool::new(&Config::default());
-        assert!(admit_owner_batch_into_mempool(&mut empty, &[first.clone()]).is_ok());
+        let parent = wrfcoin_native_chain::blockchain::chain::Blockchain::default();
+        assert!(admit_owner_batch_into_mempool(&mut empty, &[first.clone()], &parent).is_ok());
         assert_eq!(empty.size(), 1);
 
         // The race: `first` landed after `racing` was validated.
-        admit_owner_batch_into_mempool(&mut mempool, &[first.clone()]).expect("first admitted");
-        let refusal = admit_owner_batch_into_mempool(&mut mempool, &[racing.clone()])
+        admit_owner_batch_into_mempool(&mut mempool, &[first.clone()], &parent).expect("first admitted");
+        let refusal = admit_owner_batch_into_mempool(&mut mempool, &[racing.clone()], &parent)
             .expect_err("the second execute for the station must be refused");
         assert_eq!(refusal.code, "OWNER_TX_EXECUTE_ALREADY_PENDING");
         assert_eq!(mempool.size(), 1, "nothing was added");
@@ -1987,7 +2001,7 @@ mod owner_admission_tests {
 
         // All or nothing: an earlier item of the same batch is rolled back.
         let other_station = canon(0, "another-station");
-        let refusal = admit_owner_batch_into_mempool(&mut mempool, &[other_station.clone(), racing])
+        let refusal = admit_owner_batch_into_mempool(&mut mempool, &[other_station.clone(), racing], &parent)
             .expect_err("batch refused");
         assert_eq!(refusal.code, "OWNER_TX_EXECUTE_ALREADY_PENDING");
         assert_eq!(mempool.size(), 1, "the earlier item was rolled back");

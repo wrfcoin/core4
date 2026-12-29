@@ -1417,33 +1417,29 @@ pub async fn enqueue_protocol_transaction_with_nonce_and_fee(
     }
     tx.set_id();
 
-    let signing_keys = if tx_type
-        == wrfcoin_native_chain::blockchain::transaction::TransactionType::OracleAttestation
     {
-        let blockchain = state.blockchain.read().await;
-        Some(blockchain.state.signing_keys.clone())
-    } else {
-        None
-    };
-
-    {
-        // Read from the chain before the pool lock, as every other ingress does:
-        // the height, and for a reveal whether its commit is on chain.
-        let (canonical_height, reveal_commit_on_chain) = {
-            let chain = state.blockchain.read().await;
-            let on_chain = tx
-                .parse_reveal_payload()
-                .is_some_and(|reveal| chain.state.pending_commits.contains_key(&reveal.commit_id));
-            (chain.height, on_chain)
+        // Same lock order as block construction. Do not validate against a
+        // different parent from the one whose commits and registry we use.
+        let chain = state.blockchain.read().await;
+        let signing_keys = if tx_type
+            == wrfcoin_native_chain::blockchain::transaction::TransactionType::OracleAttestation
+        {
+            Some(chain.state.signing_keys.clone())
+        } else {
+            None
         };
         let mut mempool = state.mempool.write().await;
-        mempool
-            .add_transaction_with_chain_commits(
+        let admitted = if tx_type == wrfcoin_native_chain::blockchain::transaction::TransactionType::TaggedKeyUpgrade {
+            mempool.add_owner_transaction(tx.clone(), &chain)
+        } else {
+            mempool.add_transaction_with_chain_commits(
                 tx.clone(),
                 signing_keys.as_ref(),
-                Some(canonical_height),
-                &|_| reveal_commit_on_chain,
+                Some(chain.height),
+                &|id| chain.state.pending_commits.contains_key(id),
             )
+        };
+        admitted
             .map_err(|err| {
                 state
                     .failed_transactions_total
