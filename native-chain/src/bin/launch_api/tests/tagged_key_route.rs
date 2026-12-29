@@ -334,6 +334,48 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn owner_account_form_at_next_block() {
+        const NAME: &str = "tests::tagged_key_route::tests::owner_account_form_at_next_block";
+        if crate::helpers::test_env::isolated_chain_domain(
+            NAME, "777", "testnet", "0x2727272727272727272727272727272727272727", "none",
+        ) {
+            return;
+        }
+        use ConsensusFeature::*;
+        refresh_feature_schedule_extensions(vec![
+            (AccountAuthorizationDispatch.name().to_string(), 0),
+            (CryptoAgilityV1.name().to_string(), 1),
+            (PqHybridSigV1.name().to_string(), 1),
+            (StationOwnerUpgradeGuardV1.name().to_string(), 2),
+        ]);
+        let (payload, _, _) = classical_to_hybrid_upgrade(false);
+        for (tip, expected) in [(0, StatusCode::ACCEPTED), (1, StatusCode::CONFLICT)] {
+            let server = test_state(None);
+            {
+                let mut chain = server.blockchain.write().await;
+                chain.height = tip;
+                let alias = format!("0xwrf{}", hex::encode(owner_address().as_bytes()));
+                chain.state.register_weather_station(station(alias)).unwrap();
+            }
+            let app = test::init_service(test_app(server.clone())).await;
+            let request = test::TestRequest::post()
+                .uri("/accounts/tagged-key/upgrade")
+                .insert_header(bearer())
+                .set_json(&payload)
+                .to_request();
+            let response = test::call_service(&app, request).await;
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::CONFLICT {
+                let body: serde_json::Value = test::read_body_json(response).await;
+                assert!(body.to_string().contains("TAGGED_KEY_UPGRADE_STATION_OWNER"), "{body}");
+                assert!(server.mempool.read().await.get_all_transactions().is_empty());
+            } else {
+                assert_eq!(server.mempool.read().await.get_all_transactions().len(), 1);
+            }
+        }
+    }
+
+    #[actix_web::test]
     async fn registered_owner_refuses_first_upgrade_but_can_rotate_an_existing_key() {
         const NAME: &str = "tests::tagged_key_route::tests::registered_owner_refuses_first_upgrade_but_can_rotate_an_existing_key";
         if crate::helpers::test_env::isolated_chain_domain(

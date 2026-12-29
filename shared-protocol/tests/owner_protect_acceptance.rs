@@ -85,6 +85,7 @@ fn accepted_owner_spellings(addr: &Address) -> Vec<String> {
         format!("0x{}", bare.to_ascii_uppercase()),
         format!("wrf{bare}"),
         format!("0xwrf{bare}"),
+        format!("wrfwrf{bare}"),
         format!("0x0x{bare}"),
         bare.to_string(),
         bare.to_ascii_uppercase(),
@@ -260,6 +261,12 @@ fn step2_first_upgrade_refused_for_active_and_inactive_owners_across_all_spellin
 
             let (upg, _) = first_upgrade_tx(&alice, 0x21);
             assert_eq!(state.owner_upgrade_refusal(&upg, H - 1), None);
+            let mut earlier = state.clone();
+            earlier.apply_transition(StateTransition::ProcessGovernanceTransaction {
+                tx: upg.clone(),
+                current_block: H - 1,
+            }).expect("first upgrade before activation");
+            assert!(earlier.classical_signing_disabled(&alice_addr, H - 1));
             assert_eq!(
                 state.owner_upgrade_refusal(&upg, H),
                 Some(OwnerUpgradeRefusal::StationOwner)

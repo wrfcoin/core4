@@ -310,4 +310,84 @@ async fn admission_precheck_agrees_with_what_a_mined_tx_does() {
     let empty = fresh().station_owner_ledger_view(s);
     assert_eq!(empty.owner_nonce, 0);
     assert!(empty.pending_recovery.is_none());
+
+    compare_owner_accounts_at_activation();
+}
+
+fn compare_owner_accounts_at_activation() {
+    use wrfcoin_shared_protocol::blockchain::state::same_station_owner_at_height;
+    use wrfcoin_shared_protocol::blockchain::station_owner::StationSubmitterKeyPayload;
+    use wrfcoin_shared_protocol::crypto::chain_binding::refresh_feature_schedule_extensions;
+
+    const START: u64 = 40_000;
+    refresh_feature_schedule_extensions(vec![
+        (ConsensusFeature::StationSubmitterKey.name().into(), H),
+        (ConsensusFeature::StationOwnerUpgradeGuardV1.name().into(), START),
+    ]);
+    let (a, b, gov) = (key(0xA1), key(0xB2), key(0x60));
+    let (c, n) = chain();
+    let s = "ws-owner-form";
+    let plain = addr_of(&a);
+    let bare = plain.strip_prefix("wrf").unwrap();
+    let original = state_with_station(s, &a);
+    let expires = START + 10;
+    assert!(same_station_owner_at_height("legacy", "legacy", START));
+    assert!(!same_station_owner_at_height("legacy", "other", START));
+    assert!(!same_station_owner_at_height(&plain, &format!("wrf0x{bare}"), START));
+
+    for alias in [format!("0x{plain}"), format!("0x0x{bare}"), format!("wrf{plain}")] {
+        let mut registration = StationRegistrationPayload::new(
+            s, &alias, 46.7867, -92.1005, "test-real-station",
+            DataQualityTier::Gold, ContributionProvenanceClass::Real,
+        );
+        registration.sign_ownership(&a);
+        registration.sign(&gov);
+        let mut stored = State::new();
+        stored.apply_station_registration(Transaction::station_from_registration(&registration)).unwrap();
+
+        let mut transfer_self = StationOwnerTransferPayload::new(
+            s, &plain, pk_of(&a), &alias, pk_of(&a), 0, expires,
+        );
+        transfer_self.sign_as_owner_with_domain(&c, &n, &a);
+        transfer_self.countersign_with_domain(&c, &n, &a);
+        let signed_filing = |from: &str, to: &str, recipient: &PrivateKey| {
+            let mut p = StationOwnerRecoveryFilingPayload::new(s, from, to, pk_of(recipient), 0);
+            p.sign_as_governance_with_domain(&c, &n, &gov);
+            p.accept_with_domain(&c, &n, recipient);
+            p
+        };
+        let self_filing = signed_filing(&plain, &alias, &a);
+        assert!(self_filing.verify_stateless_with_domain(&c, &n).is_ok());
+        assert!(self_filing.verify_stateless_with_governance_keys(&c, &n, &[pk_of(&gov)]).is_ok());
+        let to_b = serde_json::to_string(&signed_filing(&alias, &addr_of(&b), &b)).unwrap();
+        let mut pending = stored.clone();
+        check(&stored, "file-stored", to_b.clone(), START - 2, s, None);
+        mine(&mut pending, "file-stored", to_b, START - 2);
+        let cancel_data = cancel(s, &a, 0);
+        let cancellation: StationOwnerRecoveryCancelPayload = serde_json::from_str(&cancel_data).unwrap();
+        let record = pending.station_owner_ledger.get(s).unwrap().pending_recovery.as_ref().unwrap();
+        let mut clear = StationSubmitterKeyPayload::new(s, &plain, pk_of(&a), None, 0, expires);
+        clear.sign_with_domain(&c, &n, &a);
+
+        for height in [START - 1, START] {
+            let active = height == START;
+            let same = active.then_some("OWNER_TX_SAME_OWNER");
+            let different = (!active).then_some("OWNER_TX_NOT_REGISTERED_OWNER");
+            check(&original, "same-transfer", serde_json::to_string(&transfer_self).unwrap(), height, s, same);
+            check(&original, "same-filing", serde_json::to_string(&self_filing).unwrap(), height, s, same);
+            check(&stored, "transfer", transfer(s, &a, &b, 0, expires, true), height, s, different);
+            check(&stored, "filing", filing(s, &a, &b, 0, &gov, true), height, s, different);
+            check(&pending, "cancel", cancel_data.clone(), height, s, different);
+            assert_eq!(record.is_cancelled_by(s, &cancellation, height), active);
+            check(&stored, "freeze", action(s, &a, StationOwnerActionKind::ReportStolen, 0, expires), height, s, different);
+            check(&stored, "clear", serde_json::to_string(&clear).unwrap(), height, s, different);
+            check(&stored, "other-key", action(s, &b, StationOwnerActionKind::ReportStolen, 0, expires),
+                height, s, Some("OWNER_TX_NOT_REGISTERED_OWNER"));
+        }
+
+        // A filing admitted under the new comparison remains executable after notice.
+        let mut filed = stored.clone();
+        mine(&mut filed, "file", filing(s, &a, &b, 0, &gov, true), START);
+        check(&filed, "execute", execute(s, 0), START + STATION_OWNER_RECOVERY_NOTICE_BLOCKS, s, None);
+    }
 }
