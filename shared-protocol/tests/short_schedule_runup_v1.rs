@@ -269,3 +269,27 @@ fn the_reported_deadline_matches_the_window() {
     assert_eq!(SHORT_RUNUP_BLOCKS, 300);
     assert_eq!(MIN_RUNUP_BLOCKS, 2_000);
 }
+
+#[test]
+fn signed_station_owner_guard_is_admitted_on_888_and_crosses_at_the_recorded_height() {
+    use wrfcoin_shared_protocol::crypto::chain_binding::FeatureSchedule;
+    let name = "station_owner_upgrade_guard_v1";
+    let feature = ConsensusFeature::StationOwnerUpgradeGuardV1;
+    assert_eq!(ConsensusFeature::parse(name), Some(feature));
+    assert!(feature.has_behaviour());
+    assert!(!feature.schedulable(None));
+    let genesis = SHORT_RUNUP_GENESIS_HASH;
+    let extension = signed("888", genesis, 0, &[(name, S)]);
+    check_admission_policy(&extension.extension, Some(genesis)).unwrap();
+    assert!(check_admission_policy(&extension.extension, Some(OTHER)).is_err());
+    let mut state = State::new();
+    let mut invalid = extension.clone();
+    invalid.extension.entries[0].activation_height += 1;
+    assert!(apply(&mut state, &invalid, S - MIN_RUNUP_BLOCKS, &gate()).is_err());
+    assert!(apply(&mut state, &extension, S - MIN_RUNUP_BLOCKS + 1, &gate()).is_err());
+    apply(&mut state, &extension, S - MIN_RUNUP_BLOCKS, &gate()).unwrap();
+    let schedule = FeatureSchedule::from_entries(state.feature_schedule_extension_entries()).unwrap();
+    assert!(!schedule.active(feature, S - 1));
+    assert!(schedule.active(feature, S));
+    assert!(!FeatureSchedule::default().active(feature, u64::MAX));
+}

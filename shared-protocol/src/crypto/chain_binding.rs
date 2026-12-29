@@ -1579,6 +1579,8 @@ pub enum ConsensusFeature {
     /// instead of 2,000. Schedulable on chain 888 only, and it changes nothing
     /// on any other chain. Wire ordinal 55. Ships UNSCHEDULED.
     ShortScheduleRunupV1,
+    /// Protect station owners from incompatible tagged-key upgrades. Wire ordinal 56.
+    StationOwnerUpgradeGuardV1,
 }
 
 /// The retirement feature for each slot of a `BOND_ADMISSION_KEY_PINS` row,
@@ -1631,12 +1633,10 @@ pub fn forecast_late_score_active(height: u64) -> bool {
 /// Whether a block at `height` applies its governance transitions BEFORE its
 /// launch batch on every path that orders a block's transitions: the
 /// producer (which always has), the assembly screen, the validation replay
-/// and the transition extractor. The one place this order is decided; true
-/// exactly while the forecast late score is in force, because a score reads
-/// what governance can change in the same block (the oracle set, the quorum,
-/// the signing keys) and a bucket close reads `stake_required`.
+/// and the transition extractor. Scores read the post-governance oracle
+/// policy. Station ownership checks read the post-governance key declarations.
 pub fn governance_before_launch(height: u64) -> bool {
-    forecast_late_score_active(height)
+    forecast_late_score_active(height) || station_owner_upgrade_guard_active(height)
 }
 
 /// [`forecast_late_score_active`] over an explicit activation predicate.
@@ -1748,6 +1748,11 @@ pub fn crypto_agility_v1_active(height: u64) -> bool {
 /// Whether `bft_finality_v1` (tagged BFT finality overlay) is in force at `height`.
 pub fn bft_finality_v1_active(height: u64) -> bool {
     feature_active(ConsensusFeature::BftFinalityV1, height)
+}
+
+/// Consult the effective schedule at the carrying height, including signed extensions.
+pub fn station_owner_upgrade_guard_active(height: u64) -> bool {
+    feature_active(ConsensusFeature::StationOwnerUpgradeGuardV1, height)
 }
 
 /// Whether `pq_hybrid_sig_v1` (FIPS 204 hybrid Ed25519 + ML-DSA-65/87
@@ -1870,6 +1875,7 @@ impl ConsensusFeature {
         Self::ProducerEquivocationV1,
         Self::AttesterEquivocationV1,
         Self::ShortScheduleRunupV1,
+        Self::StationOwnerUpgradeGuardV1,
     ];
 
     /// The stable name the genesis schedule carries.
@@ -1931,6 +1937,7 @@ impl ConsensusFeature {
             Self::ProducerEquivocationV1 => "producer_equivocation_v1",
             Self::AttesterEquivocationV1 => "attester_equivocation_v1",
             Self::ShortScheduleRunupV1 => "short_schedule_runup_v1",
+            Self::StationOwnerUpgradeGuardV1 => "station_owner_upgrade_guard_v1",
         }
     }
 
@@ -2046,7 +2053,8 @@ impl ConsensusFeature {
             // Registration only in this release (no behaviour).
             Self::AttesterEquivocationV1 => false,
             // Chain 888 only: the one chain the shorter run-up exists on.
-            Self::ShortScheduleRunupV1 => node_genesis_hash
+            // Signed rehearsal only on the pinned 888 genesis. Mainnet uses its cut list.
+            Self::ShortScheduleRunupV1 | Self::StationOwnerUpgradeGuardV1 => node_genesis_hash
                 == Some(crate::governance::schedule_extension::SHORT_RUNUP_GENESIS_HASH),
             Self::NodeShareSettlement => node_share_activation_ready(node_genesis_hash),
             Self::DomainSeparatedPreimages
@@ -2208,7 +2216,7 @@ impl ConsensusFeature {
             // bound to an offence's height (a later release).
             Self::AttesterEquivocationV1 => false,
             // `validate_extension_against_state` and the submit route read it.
-            Self::ShortScheduleRunupV1 => true,
+            Self::ShortScheduleRunupV1 | Self::StationOwnerUpgradeGuardV1 => true,
             // The contribution reward reads it (late-data reduction).
             Self::LateDataPay => true,
             // The owner-action extractor, admission, apply and the commit check read it.
@@ -2346,11 +2354,12 @@ mod forecast_skill_baseline_tests {
             (54, ConsensusFeature::AttesterEquivocationV1),
             // Shorter schedule run-up on chain 888, appended at 55.
             (55, ConsensusFeature::ShortScheduleRunupV1),
+            (56, ConsensusFeature::StationOwnerUpgradeGuardV1),
         ] {
             assert_eq!(ConsensusFeature::ALL[ordinal as usize], feature);
             assert_eq!(bincode::serialize(&feature).unwrap(), ordinal.to_le_bytes());
         }
-        assert_eq!(ConsensusFeature::ALL.len(), 56);
+        assert_eq!(ConsensusFeature::ALL.len(), 57);
         assert_eq!(
             ConsensusFeature::ALL[13],
             ConsensusFeature::ScheduleExtension

@@ -76,7 +76,7 @@ fn mainnet_inventory_accounts_for_every_registered_feature() {
     mainnet::validate_schedule(raw).unwrap();
     assert_eq!(schedule.entries().len(), 28); // 27 named features plus the derived signing version.
     assert_eq!(schedule.activation_height("signing_v2"), Some(0));
-    assert_eq!(ConsensusFeature::ALL.len(), 56);
+    assert_eq!(ConsensusFeature::ALL.len(), 57);
     let mut omitted = Vec::new();
     for &feature in ConsensusFeature::ALL {
         let name = feature.name();
@@ -130,6 +130,7 @@ fn mainnet_inventory_accounts_for_every_registered_feature() {
             "producer_equivocation_v1",
             "attester_equivocation_v1",
             "short_schedule_runup_v1",
+            "station_owner_upgrade_guard_v1",
         ]
     );
     mainnet::validate_schedule(&format!("{raw},2:paymaster,2:transfer_fee_burn")).unwrap();
