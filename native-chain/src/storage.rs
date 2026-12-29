@@ -657,6 +657,16 @@ struct WalEntryV2 {
 /// A clone is a read handle over the same redb database; it does not duplicate
 /// WAL sequencing ownership.  This lets async callers move read-only range
 /// loads to Tokio's blocking pool without holding an async lock there.
+/// Raw persisted identity fields returned by [`Storage::read_db_identity`].
+#[derive(Debug, Clone)]
+pub struct DbIdentityRaw {
+    pub height: u64,
+    pub tip: Hash,
+    pub finalized_height: Option<u64>,
+    pub block1: Block,
+    pub tip_block: Block,
+}
+
 #[derive(Clone)]
 pub struct Storage {
     db: Arc<Database>,
@@ -1025,21 +1035,78 @@ impl Storage {
     /// never created, and no table is created. Write methods on the returned
     /// handle change only the overlay; tools must not rely on them.
     pub fn open_read_only(path: &Path) -> Result<Self, StorageError> {
+        Self::open_read_only_with_encryption(path, None)
+    }
+
+    /// Read-only variant of [`Storage::open_read_only`] with optional value
+    /// decryption key. Refuses missing, non-regular, empty, or exclusively
+    /// locked database files (for example when a node is still running on it).
+    pub fn open_read_only_with_encryption(
+        path: &Path,
+        encryption_key: Option<&str>,
+    ) -> Result<Self, StorageError> {
         let file = std::fs::File::open(path).map_err(|e| {
             StorageError::Serialization(format!("open {} read-only: {e}", path.display()))
         })?;
-        if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        let meta = file.metadata().map_err(|e| {
+            StorageError::Serialization(format!("stat {}: {e}", path.display()))
+        })?;
+        if !meta.is_file() {
             return Err(StorageError::Serialization(format!(
                 "{} is not a database file",
                 path.display()
             )));
         }
+        if meta.len() == 0 {
+            return Err(StorageError::Serialization(format!(
+                "{} is empty (0 bytes)",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // redb holds LOCK_EX while a writer/node is open. A non-blocking
+            // shared lock fails immediately with EWOULDBLOCK/EAGAIN if live.
+            // SAFETY: `file` is a valid, open `std::fs::File` descriptor owned by
+            // this function and moved into `ReadOnlyOverlayBackend`, so the shared
+            // flock remains attached for the lifetime of the returned `Storage` and
+            // is released automatically on drop. `flock` takes only integers and
+            // dereferences no pointers.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                let raw = err.raw_os_error();
+                if raw == Some(libc::EWOULDBLOCK) || raw == Some(libc::EAGAIN) {
+                    return Err(StorageError::Serialization(format!(
+                        "{} is locked by another process (stop the node first)",
+                        path.display()
+                    )));
+                }
+                return Err(StorageError::Serialization(format!(
+                    "could not acquire shared lock on {}: {err}",
+                    path.display()
+                )));
+            }
+        }
+        // Fixed diagnostic: never propagate hex decode characters or positions from key material.
+        let encryption = encryption_key
+            .map(StorageEncryption::from_env_key)
+            .transpose()
+            .map_err(|_| {
+                StorageError::Encryption(
+                    "storage encryption key is invalid (expected 64-character hex / 32 bytes)"
+                        .to_string(),
+                )
+            })?;
         let db = Database::builder().create_with_backend(ReadOnlyOverlayBackend::new(file)?)?;
         let wal_sequence = {
             let read_txn = db.begin_read()?;
             match read_txn.open_table(META_TABLE) {
-                Ok(meta) => match meta.get(META_WAL_SEQ).ok().flatten() {
-                    Some(v) => decode_u64_meta(&decrypt_value(None, v.value())?, META_WAL_SEQ)?,
+                Ok(meta) => match meta.get(META_WAL_SEQ)? {
+                    Some(v) => {
+                        decode_u64_meta(&decrypt_value(encryption.as_ref(), v.value())?, META_WAL_SEQ)?
+                    },
                     None => 0,
                 },
                 Err(redb::TableError::TableDoesNotExist(_)) => 0,
@@ -1049,11 +1116,77 @@ impl Storage {
         Ok(Self {
             db: Arc::new(db),
             bft_record: None,
-            encryption: None,
+            encryption,
             wal_sequence,
             checkpoint_interval: 0,
             pending_migrations: Arc::new(std::sync::Mutex::new(Vec::new())),
             skipped_checkpoints: Arc::new(std::sync::Mutex::new(Default::default())),
+        })
+    }
+
+    /// Read stored chain identity facts in a single read transaction without
+    /// migrating checkpoints, creating tables, or writing anything.
+    pub fn read_db_identity(&self) -> Result<DbIdentityRaw, StorageError> {
+        let read_txn = self.db.begin_read()?;
+        let meta = read_txn.open_table(META_TABLE)?;
+        let height = match meta.get(META_HEIGHT)? {
+            Some(v) => decode_u64_meta(&self.decrypt_value(v.value())?, META_HEIGHT)?,
+            None => {
+                return Err(StorageError::Serialization(
+                    "database has no persisted height metadata".into(),
+                ));
+            },
+        };
+        if height == 0 {
+            return Err(StorageError::Serialization(
+                "inconsistent database: chain height is 0".into(),
+            ));
+        }
+        let tip_bytes = match meta.get(META_TIP)? {
+            Some(v) => self.decrypt_value(v.value())?,
+            None => {
+                return Err(StorageError::Serialization(
+                    "database has no persisted tip hash metadata".into(),
+                ));
+            },
+        };
+        let tip: Hash = bincode::deserialize(&tip_bytes)
+            .map_err(|e| StorageError::Serialization(format!("tip decode failed: {e}")))?;
+        // Propagate read errors; None only when META_FINALIZED_HEIGHT is genuinely absent.
+        let finalized_height = match meta.get(META_FINALIZED_HEIGHT)? {
+            Some(v) => {
+                let bytes = self.decrypt_value(v.value())?;
+                Some(decode_u64_meta(&bytes, META_FINALIZED_HEIGHT)?)
+            },
+            None => None,
+        };
+        if let Some(finalized) = finalized_height {
+            if finalized > height {
+                return Err(StorageError::Serialization(format!(
+                    "inconsistent database: finalized height {finalized} exceeds tip height {height}"
+                )));
+            }
+        }
+
+        let blocks = read_txn.open_table(BLOCKS_TABLE)?;
+        let block1_raw = blocks
+            .get(1u64)?
+            .ok_or_else(|| StorageError::Serialization("block 1 missing from database".into()))?;
+        let block1: Block = bincode::deserialize(&self.decrypt_value(block1_raw.value())?)
+            .map_err(|e| StorageError::Serialization(format!("block 1 decode failed: {e}")))?;
+        let tip_raw = blocks.get(height)?.ok_or_else(|| {
+            StorageError::Serialization(format!("tip block at height {height} missing from database"))
+        })?;
+        let tip_block: Block = bincode::deserialize(&self.decrypt_value(tip_raw.value())?)
+            .map_err(|e| {
+                StorageError::Serialization(format!("tip block decode failed at height {height}: {e}"))
+            })?;
+        Ok(DbIdentityRaw {
+            height,
+            tip,
+            finalized_height,
+            block1,
+            tip_block,
         })
     }
 
