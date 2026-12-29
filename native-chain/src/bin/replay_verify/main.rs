@@ -57,6 +57,7 @@ mod helpers {
 }
 
 mod canonical;
+mod identity;
 mod range;
 mod replay_core;
 
@@ -69,6 +70,9 @@ use wrfcoin_shared_protocol::consensus::proof_of_publishing::RECOMPUTED_METADATA
 fn main() {
     // r4.8 parallel range replay (`range.rs`): its own sub-commands.
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().is_some_and(|a| a == "--db-identity") {
+        std::process::exit(identity::main(&raw));
+    }
     if raw.first().is_some_and(|a| a.starts_with("--range-")) {
         std::process::exit(range::main(&raw));
     }

@@ -371,7 +371,10 @@ fn install_protocol_from(block1: &Block) -> Result<(), String> {
 /// alone decides; no block range or tip has to be known in advance.
 ///
 /// `db` is opened read-only ([`Storage::open_read_only`]) and must not lie
-/// inside `out`. Heights are listed from the table's keys, so a checkpoint
+/// inside `out`. On Unix, `open_read_only` acquires a non-blocking shared
+/// `flock` (`LOCK_SH | LOCK_NB`) and refuses exclusively locked live files:
+/// always pass a quiesced independent copy.
+/// Heights are listed from the table's keys, so a checkpoint
 /// that does not decode is named (`NODE_CHECKPOINT_UNREADABLE h=H`), the
 /// readable ones are still written, and the run fails. Prints one
 /// `NODE_CHECKPOINTS held=[..] written=[..] unreadable=[..]` line.
@@ -431,7 +434,9 @@ pub fn node_checkpoints(db: &Path, out: &Path, every: u64) -> Result<(Vec<u64>, 
 
 /// Write the archive's blocks, windows, block 1, the genesis anchor, and any
 /// checkpoint the node itself stored at a boundary. `db` is opened read-only
-/// ([`Storage::open_read_only`]): export never creates or changes it.
+/// ([`Storage::open_read_only`]): export never creates or changes it. On Unix,
+/// `open_read_only` acquires a non-blocking shared `flock` (`LOCK_SH | LOCK_NB`)
+/// and refuses exclusively locked live files: always pass a quiesced independent copy.
 ///
 /// Boundaries are every `every` blocks, `to`, and each height in `extra`
 /// (`1..=to`). Extra heights let a checkpoint the node stored at a height
