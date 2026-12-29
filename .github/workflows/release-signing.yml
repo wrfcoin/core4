@@ -14,7 +14,7 @@ env:
   RUST_VERSION: '1.98.0'
   # Signed nodes support producer, snapshot and sync roles, like the operator image.
   # The separate Windows client workflow intentionally omits peer notice fetching.
-  RELEASE_NODE_FEATURES: 'full-mining,p2p,hsm,upgrade-notice-fetch'
+  RELEASE_NODE_FEATURES: 'full-mining,p2p,hsm,upgrade-notice-fetch,local-proposal-reservation,pin-rejection-fence,share-block-slots'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -400,6 +400,42 @@ jobs:
           echo "Downloaded artifacts:"
           ls -la artifacts/
 
+      - name: Verify release feature manifests before signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          binaries=()
+          for f in artifacts/wrfcoin-node-*; do
+            [[ -f "$f" ]] || continue
+            case "$f" in
+              *.sha256|*.sha512|*.sig|*.asc|*.provenance.json|*.buildinfo.json|*.build-manifest.env) continue ;;
+            esac
+            binaries+=("$f")
+          done
+          if [[ "${#binaries[@]}" -eq 0 ]]; then
+            echo "::error::no release binaries found before signing"
+            exit 1
+          fi
+          for binary in "${binaries[@]}"; do
+            manifest="${binary}.build-manifest.env"
+            if [[ ! -f "$manifest" ]]; then
+              echo "::error::missing build manifest $manifest before signing"
+              exit 1
+            fi
+            feature_lines=$(grep -c '^CARGO_FEATURES=' "$manifest" || true)
+            if [[ "$feature_lines" -ne 1 ]]; then
+              echo "::error::$manifest must contain exactly 1 CARGO_FEATURES= line, found $feature_lines"
+              exit 1
+            fi
+            actual=$(grep '^CARGO_FEATURES=' "$manifest" | cut -d= -f2-)
+            if [[ "$actual" != "${RELEASE_NODE_FEATURES}" ]]; then
+              echo "::error::$manifest has CARGO_FEATURES='$actual', expected '${RELEASE_NODE_FEATURES}'"
+              exit 1
+            fi
+          done
+          echo "verified CARGO_FEATURES=${RELEASE_NODE_FEATURES} for ${#binaries[@]} binary manifest(s)"
+
       - name: Generate signed SHA256SUMS (#2151)
         # A separate, single-purpose file in the standard `sha256sum -c` format,
         # alongside the existing CHECKSUMS.txt (which stays for its sha512
@@ -517,6 +553,8 @@ jobs:
       # release used to print "All signatures verified successfully!" and exit 0
       # (#2300). Fixtures for that case are in scripts/test_release_gates.py.
       - name: Verify all signatures
+        env:
+          RELEASE_SIGNING_FINGERPRINTS: ${{ vars.RELEASE_SIGNING_FINGERPRINTS }}
         # #2151 tidy-up (cosmetic): this step used to be a plain (non-`|`) YAML
         # scalar, in which the two trailing `echo` lines folded into one
         # (`echo "" echo "All signatures verified..."`), printing a stray
@@ -544,6 +582,62 @@ jobs:
       - name: Verify SHA256SUMS (#2151)
         working-directory: artifacts
         run: sha256sum -c SHA256SUMS
+
+      - name: Verify binary digests, pinned signer, provenance, and features
+        shell: bash
+        env:
+          RELEASE_SIGNING_FINGERPRINTS: ${{ vars.RELEASE_SIGNING_FINGERPRINTS }}
+        run: |
+          set -euo pipefail
+          if [[ "$RELEASE_SIGNING_FINGERPRINTS" == *$'\n'* || "$RELEASE_SIGNING_FINGERPRINTS" == *$'\r'* ]]; then
+            echo "::error::RELEASE_SIGNING_FINGERPRINTS must be a single line of space-separated 40-hex primary fingerprints"
+            exit 1
+          fi
+          if [[ -z "${RELEASE_SIGNING_FINGERPRINTS// /}" ]]; then
+            echo "::error::RELEASE_SIGNING_FINGERPRINTS variable must pin at least one 40-hex signing key fingerprint"
+            exit 1
+          fi
+          keyring="$(mktemp)"
+          trap 'rm -f "$keyring"' EXIT
+          read -r -a fprs <<< "$RELEASE_SIGNING_FINGERPRINTS"
+          fpr_args=()
+          for fpr in "${fprs[@]}"; do
+            if [[ ! "$fpr" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+              echo "::error::RELEASE_SIGNING_FINGERPRINTS entry '$fpr' is not a 40-hex fingerprint"
+              exit 1
+            fi
+            fpr_args+=(--expected-fingerprint "$fpr")
+          done
+          if [[ "${#fprs[@]}" -eq 0 ]]; then
+            echo "::error::RELEASE_SIGNING_FINGERPRINTS contains no valid fingerprints"
+            exit 1
+          fi
+          gpg --batch --export "${fprs[@]}" > "$keyring"
+          test -s "$keyring" || { echo "::error::pinned GPG keyring export is empty"; exit 1; }
+          shopt -s nullglob
+          found=0
+          for artifact in artifacts/wrfcoin-node-*; do
+            [[ -f "$artifact" ]] || continue
+            case "$artifact" in
+              *.sha256|*.sha512|*.sig|*.asc|*.provenance.json|*.buildinfo.json|*.build-manifest.env) continue ;;
+            esac
+            python3 scripts/verify_release_digest_signer.py \
+              --artifact "$artifact" \
+              --sums artifacts/SHA256SUMS \
+              --sig artifacts/SHA256SUMS.asc \
+              --keyring "$keyring" \
+              "${fpr_args[@]}" \
+              --provenance "${artifact}.provenance.json" \
+              --require-provenance \
+              --manifest "${artifact}.build-manifest.env" \
+              --expected-features "${RELEASE_NODE_FEATURES}"
+            found=$((found + 1))
+          done
+          if [[ "$found" -eq 0 ]]; then
+            echo "::error::no wrfcoin-node-* binaries found for digest/signer verification"
+            exit 1
+          fi
+          echo "verified digest, pinned signer, provenance, and features for $found binary artifact(s)"
 
       # The platform list is stated here, not discovered from the files.
       - name: Seal the exact set to be uploaded

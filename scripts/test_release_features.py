@@ -18,7 +18,7 @@ import check_release_features as gate
 from write_build_info import build_info
 
 ROOT = Path(__file__).resolve().parents[1]
-SIGNED = "full-mining,p2p,hsm,upgrade-notice-fetch"
+SIGNED = "full-mining,p2p,hsm,upgrade-notice-fetch,local-proposal-reservation,pin-rejection-fence,share-block-slots"
 CLIENT = "full-mining,p2p,hsm"
 FORBIDDEN = ("dev-endpoints", "panic-drill", "privacy-server-keys", "zk")
 TARGET = "x86_64-unknown-linux-gnu"
@@ -48,6 +48,8 @@ class Profiles(unittest.TestCase):
     def test_fixture_workflow_runs_on_both_events(self):
         text = (ROOT / ".github/workflows/release-gate-fixtures.yml").read_text()
         self.assertIn("run: python3 -m unittest scripts/test_release_features.py -v", text)
+        self.assertIn("run: python3 -m unittest scripts.test_verify_release_digest_signer -v", text)
+        self.assertIn("run: python3 -m unittest scripts.test_release_signing_integration -v", text)
         self.assertIn("run: python3 scripts/test_release_records.py", text)
         self.assertIn("run: python3 scripts/test_release_gates.py", text)
         for event in ("pull_request", "push"):
@@ -60,6 +62,8 @@ class Profiles(unittest.TestCase):
             for path in ("scripts/test_release_records.py", "scripts/release_candidate.py",
                          "scripts/release_intake.py", "scripts/release_stage_check.py",
                          ".github/workflows/sbom-generate.yml", "scripts/check_release_features.py", "scripts/test_release_features.py",
+                         "scripts/verify_release_digest_signer.py", "scripts/test_verify_release_digest_signer.py",
+                         "scripts/test_release_signing_integration.py",
                          "scripts/write_build_info.py", ".github/workflows/release-signing.yml",
                          ".github/workflows/windows-node-build.yml", ".github/workflows/release-gate-fixtures.yml"):
                 self.assertIn(path, entries)
@@ -154,6 +158,17 @@ class Profiles(unittest.TestCase):
             text + "\n  RELEASE_NODE_FEATURES: 'full-mining,p2p'\n",
             text.replace('"${RELEASE_NODE_FEATURES}"', '"full-mining,p2p"', 1),
             text.replace("CARGO_FEATURES=${RELEASE_NODE_FEATURES}", "CARGO_FEATURES=p2p", 1),
+            text.replace(",local-proposal-reservation,pin-rejection-fence", ""),
+            text.replace(",pin-rejection-fence", ""),
+            text.replace(",share-block-slots", ""),
+            text.replace("Verify release feature manifests before signing", "Skip manifest check"),
+            text.replace("scripts/verify_release_digest_signer.py", "true"),
+            text.replace("--expected-fingerprint", "--ignored-fingerprint"),
+            text.replace("--require-provenance", ""),
+            text.replace('--expected-features "${RELEASE_NODE_FEATURES}"', ""),
+            text.replace('if [[ "$feature_lines" -ne 1 ]]; then', 'if false; then'),
+            text.replace('read -r -a fprs <<< "$RELEASE_SIGNING_FINGERPRINTS"', '# removed'),
+            text.replace('gpg --batch --export "${fprs[@]}"', 'gpg --batch --export $RELEASE_SIGNING_FINGERPRINTS'),
             *(text.replace(SIGNED, SIGNED + "," + f) for f in FORBIDDEN),
         ]:
             with self.assertRaises(ValueError):
