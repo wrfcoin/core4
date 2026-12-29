@@ -104,19 +104,21 @@ Preparing for quantum computing threats with post-quantum digital signatures:
 
 ```yaml
 Current Implementation:
-  Primary: ECDSA secp256k1 (production)
-  Secondary: CRYSTALS-Dilithium (testing)
+  Default: Ed25519 (classical signing across network roles)
+  Opt-in hybrid: Ed25519 + ML-DSA-65 (pq_hybrid_sig_v1) for eligible accounts once enabled on chain
+  Chain 888 at genesis: did not enable hybrid signing
 
-Migration Strategy:
-  Phase 1: Parallel signature generation
-  Phase 2: Quantum-safe signature verification
-  Phase 3: Full quantum-resistant deployment
+Eligibility (under the rollout rules):
+  - Eligible accounts can choose to upgrade once the chain enables hybrid signing.
+  - Withdraw any live node bond first.
+  - Registered station owners and proposed recipients of a pending station recovery cannot upgrade yet.
+  - Upgraded wallets cannot receive stations under those rules.
 ```
 
 ### Quantum Resistance Roadmap
 
 - Historical roadmap note: chain-wide post-quantum coverage and post-quantum key exchange/encryption are not shipped.
-- Current code: opt-in hybrid Ed25519 + ML-DSA-65 account signing (`pq_hybrid_sig_v1`) is implemented for wallets without a station once the chain switches it on. Station owners and accounts on a pending recovery are refused because station management does not support upgraded accounts yet; other roles continue using classical Ed25519. Not active on 888; not FIPS-validated or independently audited.
+- Current code: opt-in hybrid Ed25519 + ML-DSA-65 account signing (`pq_hybrid_sig_v1`) is implemented for the eligible accounts listed above once enabled on chain; other roles can still use Ed25519. Chain 888 did not enable hybrid signing at genesis; not FIPS-validated or independently audited.
 
 ## Advanced Key Management
 
