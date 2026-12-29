@@ -40,7 +40,11 @@ concurrency:
 # minimum supported rustc above the nightly the runner ships (the 8+ day red
 # streak in #2027 was cargo-platform@0.3.3 demanding rustc 1.91 while the plain
 # `cargo install` ran under the runner's pinned stable toolchain).
+# The compiler is pinned for the same reason: nightly 2026-12-29 no longer
+# builds a locked dependency (asn1-rs 0.7.1), which turned every pull request
+# red. Move the date forward together with a green run of this workflow.
 env:
+  FUZZ_TOOLCHAIN: "nightly-2026-12-28"
   CARGO_FUZZ_VERSION: "0.13.2"
   # How long each target fuzzes during the scheduled run. workflow_dispatch can
   # override via the max_total_time input.
@@ -111,14 +115,15 @@ jobs:
       - name: Install nightly toolchain
         uses: dtolnay/rust-toolchain@nightly
         with:
+          toolchain: ${{ env.FUZZ_TOOLCHAIN }}
           components: rust-src
 
       - name: Install cargo-fuzz
-        # `cargo +nightly install` forces the freshly installed nightly to build
+        # `cargo +<toolchain> install` forces the freshly installed nightly to build
         # cargo-fuzz. A bare `cargo install` here uses the runner's default
         # toolchain (stable 1.98.0), rather than nightly as required by cargo-fuzz's
         # deps and was the root cause of the all-red nightly (#2027).
-        run: cargo +nightly install cargo-fuzz --locked --version "${CARGO_FUZZ_VERSION}"
+        run: cargo "+${FUZZ_TOOLCHAIN}" install cargo-fuzz --locked --version "${CARGO_FUZZ_VERSION}"
 
       - name: Cache Cargo registry and build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -145,7 +150,7 @@ jobs:
         working-directory: fuzz
         run: |
           mkdir -p corpus/${{ matrix.target }}
-          cargo +nightly fuzz run ${{ matrix.target }} \
+          cargo "+${FUZZ_TOOLCHAIN}" fuzz run ${{ matrix.target }} \
             corpus/${{ matrix.target }} \
             -- -max_total_time="${FUZZ_MAX_TOTAL_TIME}" -timeout=25
 
@@ -233,9 +238,10 @@ jobs:
       - name: Install nightly toolchain
         uses: dtolnay/rust-toolchain@nightly
         with:
+          toolchain: ${{ env.FUZZ_TOOLCHAIN }}
           components: rust-src
       - name: Install cargo-fuzz
-        run: cargo +nightly install cargo-fuzz --locked --version "${CARGO_FUZZ_VERSION}"
+        run: cargo "+${FUZZ_TOOLCHAIN}" install cargo-fuzz --locked --version "${CARGO_FUZZ_VERSION}"
       - name: Cache Cargo registry and build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -265,10 +271,11 @@ jobs:
       - name: Install nightly toolchain
         uses: dtolnay/rust-toolchain@nightly
         with:
+          toolchain: ${{ env.FUZZ_TOOLCHAIN }}
           components: rust-src
 
       - name: Install cargo-fuzz
-        run: cargo +nightly install cargo-fuzz --locked --version "${CARGO_FUZZ_VERSION}"
+        run: cargo "+${FUZZ_TOOLCHAIN}" install cargo-fuzz --locked --version "${CARGO_FUZZ_VERSION}"
 
       - name: Cache Cargo registry and build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -283,7 +290,7 @@ jobs:
 
       - name: Build all fuzz targets (no run)
         working-directory: fuzz
-        run: cargo +nightly fuzz build
+        run: cargo "+${FUZZ_TOOLCHAIN}" fuzz build
 
   # Notification net so an all-red streak cannot recur unnoticed for 8 days
   # (the symptom in #2027). Opens/refreshes a tracking issue when any fuzzing
