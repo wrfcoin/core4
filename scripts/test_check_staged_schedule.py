@@ -45,7 +45,7 @@ class Schedule(unittest.TestCase):
             {"device_submission_limit": 2002, "late_data_pay": 4002},
         )
         self.assertEqual(self.heights["station_submitter_key"], 2)
-        self.assertEqual(len(self.heights), 27)
+        self.assertEqual(len(self.heights), 28)
 
     def test_effective_vs_scheduled(self):
         original = dict.fromkeys(self.source, 2)
