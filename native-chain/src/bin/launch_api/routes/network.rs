@@ -297,6 +297,9 @@ pub(crate) fn compiled_features() -> Vec<&'static str> {
     if cfg!(feature = "proposal-restore-fence") {
         features.push("proposal-restore-fence");
     }
+    if cfg!(feature = "share-block-slots") {
+        features.push("share-block-slots");
+    }
     if cfg!(feature = "upgrade-notice-fetch") {
         features.push("upgrade-notice-fetch");
     }
@@ -354,6 +357,10 @@ mod native_work_tests {
         assert_eq!(
             got.contains(&"proposal-restore-fence"),
             cfg!(feature = "proposal-restore-fence")
+        );
+        assert_eq!(
+            got.contains(&"share-block-slots"),
+            cfg!(feature = "share-block-slots")
         );
         assert_eq!(
             got.contains(&"upgrade-notice-fetch"),
