@@ -18336,7 +18336,7 @@ mod tests {
                     .unwrap();
             }
             let oracle_set = parent.state.oracle_set.clone();
-            let signing_keys = parent.state.signing_keys.clone();
+            let signing_keys = parent.state.signing_keys.clone(); // secret-copy-ok: registry of public keys
             if name == "removed" {
                 hold_after_first_prune_for_tests(vec![ids[0].1]);
             }
