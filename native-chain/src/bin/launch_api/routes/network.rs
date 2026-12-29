@@ -264,6 +264,7 @@ pub async fn get_network_info(state: web::Data<AppState>) -> impl Responder {
         // Short commit of the source, set at compile time by release builds (the Windows
         // installer workflow); null for local builds, so they stay reproducible.
         "node_build": option_env!("WRFCOIN_BUILD_COMMIT"),
+        "compiled_features": compiled_features(),
         "genesis_hash": genesis_hash,
         "peer_count": peer_count,
         "sync_status": sync_status,
@@ -273,6 +274,33 @@ pub async fn get_network_info(state: web::Data<AppState>) -> impl Responder {
     });
     include_native_policy(&mut response, height, supply);
     HttpResponse::Ok().json(response)
+}
+
+/// Sorted list of release-relevant Cargo features compiled into this binary.
+pub(crate) fn compiled_features() -> Vec<&'static str> {
+    let mut features = Vec::new();
+    if cfg!(feature = "full-mining") {
+        features.push("full-mining");
+    }
+    if cfg!(feature = "hsm") {
+        features.push("hsm");
+    }
+    if cfg!(feature = "local-proposal-reservation") {
+        features.push("local-proposal-reservation");
+    }
+    if cfg!(feature = "p2p") {
+        features.push("p2p");
+    }
+    if cfg!(feature = "pin-rejection-fence") {
+        features.push("pin-rejection-fence");
+    }
+    if cfg!(feature = "proposal-restore-fence") {
+        features.push("proposal-restore-fence");
+    }
+    if cfg!(feature = "upgrade-notice-fetch") {
+        features.push("upgrade-notice-fetch");
+    }
+    features
 }
 
 fn include_native_policy(
@@ -304,6 +332,34 @@ fn include_native_policy(
 mod native_work_tests {
     use super::include_native_policy;
     use serde_json::json;
+
+    #[test]
+    fn compiled_features_is_sorted_and_matches_cfg() {
+        let got = super::compiled_features();
+        let mut sorted = got.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(got, sorted, "compiled_features must be sorted and unique");
+        assert_eq!(got.contains(&"full-mining"), cfg!(feature = "full-mining"));
+        assert_eq!(got.contains(&"hsm"), cfg!(feature = "hsm"));
+        assert_eq!(
+            got.contains(&"local-proposal-reservation"),
+            cfg!(feature = "local-proposal-reservation")
+        );
+        assert_eq!(got.contains(&"p2p"), cfg!(feature = "p2p"));
+        assert_eq!(
+            got.contains(&"pin-rejection-fence"),
+            cfg!(feature = "pin-rejection-fence")
+        );
+        assert_eq!(
+            got.contains(&"proposal-restore-fence"),
+            cfg!(feature = "proposal-restore-fence")
+        );
+        assert_eq!(
+            got.contains(&"upgrade-notice-fetch"),
+            cfg!(feature = "upgrade-notice-fetch")
+        );
+    }
 
     #[test]
     fn native_terms_require_both_identity_and_genesis_supply() {
