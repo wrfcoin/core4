@@ -9,10 +9,40 @@ use wrfcoin_shared_protocol::blockchain::chain::Blockchain;
 const MAGIC: &[u8] = b"FORECAST-REVIEW\x01";
 pub(super) const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
+// On Unix a fork can retain the locked open file description until exec,
+// even with CLOEXEC. Release explicitly at the end of the writer's lifetime,
+// including early returns during initialization or replay.
+struct LockedFile {
+    file: File,
+    #[cfg(unix)]
+    owner: u32,
+}
+
+impl LockedFile {
+    fn acquire(file: File) -> Result<Self> {
+        file.try_lock()?;
+        Ok(Self {
+            file,
+            #[cfg(unix)]
+            owner: std::process::id(),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // An inherited copy must never unlock the parent's active writer.
+        if self.owner == std::process::id() {
+            let _ = self.file.unlock(); // Close remains the fallback on error.
+        }
+    }
+}
+
 /// One local file and exclusive writer per review. Records are never truncated
 /// or automatically repaired. Keep the expected anchor outside the journal.
 pub struct Journal {
-    file: File,
+    locked: LockedFile,
     review: Review,
     uncertain: bool,
 }
@@ -28,8 +58,8 @@ impl Journal {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(path)?;
-        file.try_lock()?;
+        let locked = LockedFile::acquire(options.open(path)?)?;
+        let mut file = &locked.file;
         file.write_all(MAGIC)?;
         file.write_all(&review.scope)?;
         file.sync_all()?;
@@ -41,7 +71,7 @@ impl Journal {
         )?
         .sync_all()?;
         Ok(Self {
-            file,
+            locked,
             review,
             uncertain: false,
         })
@@ -62,8 +92,8 @@ impl Journal {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW);
         }
-        let mut file = options.open(path)?;
-        file.try_lock()?;
+        let locked = LockedFile::acquire(options.open(path)?)?;
+        let mut file = &locked.file;
         let mut header = [0; MAGIC.len()];
         file.read_exact(&mut header)?;
         let mut scope = [0; 32];
@@ -89,10 +119,15 @@ impl Journal {
             "journal anchor mismatch"
         );
         Ok(Self {
-            file,
+            locked,
             review,
             uncertain: false,
         })
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn duplicate_for_test(&self) -> std::io::Result<File> {
+        self.locked.file.try_clone()
     }
 
     pub fn anchor(&self) -> Anchor {
@@ -118,10 +153,56 @@ impl Journal {
         let prepared = self.review.prepare(event)?;
         let size = u32::try_from(prepared.bytes.len())?;
         self.uncertain = true;
-        self.file.write_all(&size.to_be_bytes())?;
-        self.file.write_all(&prepared.bytes)?;
-        self.file.sync_all()?;
+        self.locked.file.write_all(&size.to_be_bytes())?;
+        self.locked.file.write_all(&prepared.bytes)?;
+        self.locked.file.sync_all()?;
         self.uncertain = false;
         Ok(self.review.commit(prepared))
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn journal_lock_child_drop_preserves_parent_lock() {
+    use std::fs::TryLockError;
+    use std::os::fd::AsFd;
+    use std::process::{Command, id};
+
+    const OWNER: &str = "WRF_TEST_FORECAST_LOCK_PARENT_PID";
+    const DONE: &str = "inherited guard dropped";
+    if let Ok(parent) = std::env::var(OWNER) {
+        // Exec preserves the shared open file description via stdin. Rebuild
+        // the inherited guard with its original owner, without reacquiring.
+        let owner = parent.parse::<u32>().unwrap();
+        assert_ne!(owner, id());
+        let file = File::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+        drop(LockedFile { file, owner });
+        println!("{DONE}");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("child-drop");
+    let parent = LockedFile::acquire(File::create_new(&path).unwrap()).unwrap();
+    let contender = File::options().read(true).write(true).open(&path).unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "forecast_settlement::journal::journal_lock_child_drop_preserves_parent_lock",
+            "--nocapture",
+        ])
+        .env(OWNER, parent.owner.to_string())
+        .stdin(parent.file.try_clone().unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success() && String::from_utf8_lossy(&child.stdout).contains(DONE),
+        "{child:?}"
+    );
+    assert!(matches!(
+        contender.try_lock(),
+        Err(TryLockError::WouldBlock)
+    ));
+    drop(parent);
+    contender.try_lock().unwrap();
 }
