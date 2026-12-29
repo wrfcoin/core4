@@ -22,7 +22,7 @@ use wrfcoin_shared_protocol::accounts::authorization::AuthorizationRule;
 use wrfcoin_shared_protocol::accounts::tagged_key::{
     TaggedKeyUpgradePayload, apply_upgrade, tagged_key_upgrade_active,
 };
-use wrfcoin_shared_protocol::blockchain::state::same_station_owner;
+use wrfcoin_shared_protocol::blockchain::state::same_station_owner_at_height;
 use wrfcoin_shared_protocol::crypto::chain_binding::ChainIdentity;
 
 use crate::helpers::{
@@ -157,35 +157,41 @@ pub async fn submit_tagged_key_upgrade(
             scratch.insert(account, existing.clone());
         }
         let identity = ChainIdentity::active();
-        let result = apply_upgrade(
+        let mut verify = || apply_upgrade(
             &mut scratch,
             &payload,
             next_height,
             &identity.chain_id,
             &identity.network_id,
         );
-        // HTTP compatibility check only. Station actions still require a
-        // classical owner signature. Scan current registrations only after
-        // verifying authority, and keep rotations of existing keys available.
-        if let Ok((_, suite)) = &result {
-            if suite.disables_classical_only_on_upgrade()
-                && !chain.state.classical_signing_disabled(&account, next_height)
-            {
-                let owner = account.to_string();
-                if chain
-                    .state
-                    .station_registry
-                    .entries()
-                    .any(|(_, station)| same_station_owner(&station.owner_address, &owner))
+        let (result, refused) = if wrfcoin_shared_protocol::crypto::chain_binding::station_owner_upgrade_guard_active(next_height) {
+            // The pool rechecks its own canonical parent at insertion. Do
+            // the expensive proof verification outside this chain read lock.
+            let refused = chain.state.first_owner_upgrade_refusal(&account, next_height).is_some();
+            drop(chain);
+            (verify(), refused)
+        } else {
+            // Preserve #490's signature-first, single-prefix policy below activation.
+            let result = verify();
+            let refused = result.as_ref().is_ok_and(|(_, suite)| {
+                if !suite.disables_classical_only_on_upgrade()
+                    || chain.state.classical_signing_disabled(&account, next_height)
                 {
-                    return envelope_error(
-                        &req,
-                        StatusCode::CONFLICT,
-                        "TAGGED_KEY_UPGRADE_STATION_OWNER",
-                        "this upgrade would disable signing for registered station owner actions",
-                    );
+                    return false;
                 }
-            }
+                let owner = account.to_string();
+                chain.state.station_registry.entries()
+                    .any(|(_, station)| same_station_owner_at_height(&station.owner_address, &owner, next_height))
+            });
+            (result, refused)
+        };
+        if refused && result.is_ok() {
+            return envelope_error(
+                &req,
+                StatusCode::CONFLICT,
+                "TAGGED_KEY_UPGRADE_STATION_OWNER",
+                "this upgrade would disable signing for registered station owner actions",
+            );
         }
         result
     };

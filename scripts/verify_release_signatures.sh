@@ -36,19 +36,92 @@
 # "the signature is invalid" are different failures and a release manager needs
 # to be told which. It also means the structural half is testable without keys.
 #
-# Usage:  verify_release_signatures.sh [artifacts-dir]
-# Exit:   0 all expected artifacts present and validly signed
-#         1 anything missing, orphaned, duplicated or cryptographically invalid
+# Usage:  RELEASE_SIGNING_FINGERPRINTS="<40-hex> [...]" verify_release_signatures.sh [artifacts-dir]
+#     or: verify_release_signatures.sh [artifacts-dir] --expected-fingerprint <40-hex> [...]
+# Exit:   0 all expected artifacts present and validly signed by a pinned primary key
+#         1 anything missing, orphaned, duplicated, unpinned or cryptographically invalid
 
 set -uo pipefail
 
-DIR="${1:-artifacts}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DIR="artifacts"
+DIR_SET=0
+CLI_FPRS=()
 FAILED=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --expected-fingerprint)
+            if [ $# -lt 2 ]; then
+                echo "::error::--expected-fingerprint requires a 40-hex primary fingerprint" >&2
+                exit 1
+            fi
+            CLI_FPRS+=("$2")
+            shift 2
+            ;;
+        *)
+            if [ "$DIR_SET" -ne 0 ]; then
+                echo "::error::unexpected argument '$1'" >&2
+                exit 1
+            fi
+            DIR="$1"
+            DIR_SET=1
+            shift
+            ;;
+    esac
+done
 
 fail() {
     echo "  ERROR: $*" >&2
     FAILED=1
 }
+
+# --- Pinned primary-key allowlist (required; fail closed when omitted) --------
+PINNED_FPRS=()
+if [ "${#CLI_FPRS[@]}" -gt 0 ]; then
+    for raw in "${CLI_FPRS[@]}"; do
+        if [[ "$raw" == *$'\n'* || "$raw" == *$'\r'* ]]; then
+            echo "::error::expected fingerprint must be a single line" >&2
+            exit 1
+        fi
+        norm="${raw// /}"
+        norm="${norm^^}"
+        if [[ ! "$norm" =~ ^[0-9A-F]{40}$ ]]; then
+            echo "::error::expected fingerprint '$raw' is not a 40-hex primary fingerprint" >&2
+            exit 1
+        fi
+        PINNED_FPRS+=("$norm")
+    done
+else
+    RAW_PINS="${RELEASE_SIGNING_FINGERPRINTS:-}"
+    if [[ "$RAW_PINS" == *$'\n'* || "$RAW_PINS" == *$'\r'* ]]; then
+        echo "::error::RELEASE_SIGNING_FINGERPRINTS must be a single line of space-separated 40-hex primary fingerprints" >&2
+        exit 1
+    fi
+    if [[ -z "${RAW_PINS// /}" ]]; then
+        echo "::error::RELEASE_SIGNING_FINGERPRINTS is required and must pin at least one 40-hex primary fingerprint" >&2
+        exit 1
+    fi
+    read -r -a RAW_LIST <<< "$RAW_PINS"
+    for raw in "${RAW_LIST[@]}"; do
+        norm="${raw^^}"
+        if [[ ! "$norm" =~ ^[0-9A-F]{40}$ ]]; then
+            echo "::error::RELEASE_SIGNING_FINGERPRINTS entry '$raw' is not a 40-hex primary fingerprint" >&2
+            exit 1
+        fi
+        PINNED_FPRS+=("$norm")
+    done
+fi
+
+if [ "${#PINNED_FPRS[@]}" -eq 0 ]; then
+    echo "::error::at least one pinned 40-hex primary fingerprint is required" >&2
+    exit 1
+fi
+
+PIN_ARGS=()
+for fpr in "${PINNED_FPRS[@]}"; do
+    PIN_ARGS+=(--expected-fingerprint "$fpr")
+done
 
 if [ ! -d "$DIR" ]; then
     echo "::error::artifact directory '$DIR' does not exist" >&2
@@ -164,14 +237,25 @@ if [ "$FAILED" -ne 0 ]; then
     exit 1
 fi
 
-# --- Cryptographic verification ----------------------------------------------
+# --- Cryptographic verification against pinned primary allowlist --------------
 echo ""
-echo "Verifying signatures with GPG..."
+echo "Verifying signatures with GPG against pinned primary key allowlist..."
+KEYRING="$(mktemp)"
+trap 'rm -f "$KEYRING"' EXIT
+if ! gpg --batch --export "${PINNED_FPRS[@]}" > "$KEYRING" || [ ! -s "$KEYRING" ]; then
+    echo "::error::pinned GPG keyring export is empty" >&2
+    exit 1
+fi
 for f in "${EXPECTED[@]}"; do
-    if gpg --verify -- "$f.asc" "$f" >/dev/null 2>&1; then
+    if err=$(python3 "$SCRIPT_DIR/verify_release_digest_signer.py" \
+        --verify-detached-only \
+        --data "$f" \
+        --sig "$f.asc" \
+        --keyring "$KEYRING" \
+        "${PIN_ARGS[@]}" 2>&1 >/dev/null); then
         echo "  OK    $f"
     else
-        fail "$f.asc is NOT a valid signature for $f"
+        fail "$f.asc failed pinned-signer verification: $err"
     fi
 done
 

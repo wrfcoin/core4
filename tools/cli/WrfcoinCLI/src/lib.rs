@@ -21,6 +21,7 @@ pub mod forecast_late_score;
 pub mod config;
 pub mod consensus;
 pub mod crypto;
+pub mod keystore;
 pub mod db;
 pub mod defi_quote;
 pub mod errors;

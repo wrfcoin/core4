@@ -50,6 +50,10 @@ pub enum WeatherCommands {
         /// Additional metadata in JSON format
         #[clap(long)]
         metadata: Option<String>,
+
+        /// Read wallet passphrase from an open file descriptor when the wallet key is encrypted
+        #[clap(long)]
+        passphrase_fd: Option<i32>,
     },
 
     /// Unavailable node-targeted batch submission
@@ -98,6 +102,10 @@ pub enum WeatherCommands {
         /// Elevation in meters
         #[clap(long)]
         elevation: Option<f64>,
+
+        /// Read wallet passphrase from an open file descriptor when the wallet key is encrypted
+        #[clap(long)]
+        passphrase_fd: Option<i32>,
     },
 
     /// Unavailable weather NFT creation
@@ -251,6 +259,7 @@ pub async fn handle_weather_command(command: &WeatherCommands) -> Result<Value> 
             source,
             elevation,
             metadata,
+            passphrase_fd,
         } => {
             info!("Submitting weather data: {} = {}{}", parameter, value, unit);
 
@@ -288,7 +297,7 @@ pub async fn handle_weather_command(command: &WeatherCommands) -> Result<Value> 
             // Sign observation + nonce together for replay safety
             let observation_json = serde_json::to_string(&observation)?;
             let sign_payload = format!("{}:{}", observation_json, nonce_str);
-            let signature = sign_with_wallet_key(sign_payload.as_bytes())
+            let signature = sign_with_wallet_key(sign_payload.as_bytes(), *passphrase_fd)?
                 .unwrap_or_else(|| "local-cli-signature".to_string());
 
             // Try online submission
@@ -373,6 +382,7 @@ pub async fn handle_weather_command(command: &WeatherCommands) -> Result<Value> 
             device_id,
             source,
             elevation,
+            passphrase_fd,
         } => {
             info!(
                 "Submitting wind data: speed = {}, direction = {}°",
@@ -399,7 +409,7 @@ pub async fn handle_weather_command(command: &WeatherCommands) -> Result<Value> 
                 observation["elevation"] = json!(elev);
             }
             let observation_bytes = serde_json::to_string(&observation)?;
-            let signature = sign_with_wallet_key(observation_bytes.as_bytes())
+            let signature = sign_with_wallet_key(observation_bytes.as_bytes(), *passphrase_fd)?
                 .unwrap_or_else(|| "local-cli-signature".to_string());
             let response = client
                 .submit_weather_observation(&resolved_station_id, observation, &signature)
@@ -631,15 +641,35 @@ pub fn resolve_wallet_station_id() -> Option<String> {
     pairs.first().map(|(addr, _)| addr.clone())
 }
 
-/// Try to sign data with the wallet's primary key. Returns None if no key is available.
-pub fn sign_with_wallet_key(data: &[u8]) -> Option<String> {
-    let home = dirs::home_dir()?;
+/// Try to sign data with the wallet's primary key. Returns `Ok(None)` when no
+/// wallet key exists, and propagates an error if an encrypted key cannot be unlocked.
+pub fn sign_with_wallet_key(data: &[u8], passphrase_fd: Option<i32>) -> Result<Option<String>> {
+    let Some(home) = dirs::home_dir() else {
+        return Ok(None);
+    };
     let base_dir = home.join(".wrfcoin");
-    let manager = KeyManager::new(&base_dir).ok()?;
-    let pairs = manager.list_key_pairs().ok()?;
-    let (addr, _) = pairs.first()?;
-    let key_pair = manager.load_key_pair(addr).ok()?;
-    key_pair.sign(data).ok()
+    let manager = match KeyManager::new(&base_dir) {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    let pairs = match manager.list_key_pairs() {
+        Ok(p) => p,
+        Err(_) => return Ok(None),
+    };
+    let Some((addr, path)) = pairs.first() else {
+        return Ok(None);
+    };
+    if wrfcoin_cli::keystore::is_file_encrypted(path).unwrap_or(false) {
+        let key_pair = manager
+            .load_key_pair_with_fd(addr, passphrase_fd)
+            .map_err(|err| anyhow::anyhow!("cannot unlock encrypted wallet key for weather signing: {err}"))?;
+        return Ok(Some(key_pair.sign(data)?));
+    }
+    let key_pair = match manager.load_key_pair(addr) {
+        Ok(k) => k,
+        Err(_) => return Ok(None),
+    };
+    Ok(Some(key_pair.sign(data)?))
 }
 
 /// Open the local SQLite database for offline queue operations.

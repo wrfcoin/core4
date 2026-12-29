@@ -5036,7 +5036,8 @@ impl Transaction {
     /// `ConsensusFeature::StationOwnerConsent`'s activation it is the legacy
     /// `ApplyStationRegistration` (byte-identical blocks, WAL and roots); from
     /// activation it is `ApplyStationRegistrationWithOwnerConsent`, which
-    /// refuses an owner change. One function, so producer and applier cannot
+    /// refuses an owner change. The upgrade guard also needs this height-bearing
+    /// encoding if activated independently of consent. One function, so producer and applier cannot
     /// pick different variants at the same height.
     pub fn station_registration_transition(
         payload: &StationRegistrationPayload,
@@ -5046,7 +5047,7 @@ impl Transaction {
         if crate::crypto::chain_binding::feature_active(
             crate::crypto::chain_binding::ConsensusFeature::StationOwnerConsent,
             block_height,
-        ) {
+        ) || crate::crypto::chain_binding::station_owner_upgrade_guard_active(block_height) {
             crate::blockchain::state::StateTransition::ApplyStationRegistrationWithOwnerConsent {
                 station,
                 block_height,

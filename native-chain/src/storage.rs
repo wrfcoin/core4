@@ -6,6 +6,7 @@
 #![allow(clippy::result_large_err)]
 
 mod bft_high_water;
+pub use bft_high_water::RecoveryFenceReason;
 
 use crate::blockchain::block::Block;
 use crate::blockchain::chain::{Blockchain, MAX_REORG_DEPTH, configured_max_in_memory_blocks};
@@ -220,6 +221,10 @@ pub enum StorageError {
     /// with the already-persisted `META_BFT_LAST_VOTED` watermark.
     #[error("BFT anti-equivocation vote guard refused: {0}")]
     BftVoteRegressionOrConflict(String),
+    /// `proposal-restore-fence`: refusing a proposal reservation or startup
+    /// because the proposal high-water record is missing, malformed, or ahead.
+    #[error("proposal anti-equivocation guard refused: {0}")]
+    ProposalGuardRefused(String),
     /// The state at a reorg fork point cannot be rebuilt from this database:
     /// the newest checkpoint at or below the fork is below the height above
     /// which the write-ahead log is complete. Rebuilding anyway would replay a
@@ -1586,7 +1591,11 @@ impl Storage {
 
     /// This database's durable producer signing watermark.
     pub fn producer_signing_guard(&self) -> StorageProducerSigningGuard {
-        StorageProducerSigningGuard { db: Arc::clone(&self.db), encryption: self.encryption.clone() }
+        StorageProducerSigningGuard {
+            db: Arc::clone(&self.db),
+            encryption: self.encryption.clone(),
+            record: self.bft_record.as_deref().map(bft_high_water::proposal_path),
+        }
     }
 
     pub fn needs_checkpoint(&self, height: u64) -> bool {
@@ -2109,43 +2118,47 @@ impl Storage {
         }
     }
 
-    /// Persist the permissionless replay-seen map to the meta table (#1845).
-    ///
-    /// Callers must prune TTL-expired entries before calling so the snapshot
-    /// stays bounded.
-    /// The protocol version recorded by the last binary that booted this
-    /// volume (#3093), or `None` on a volume no such binary has run.
+    /// Highest recorded version, or None on an unmarked volume (#3093).
     pub fn load_recorded_protocol_version(&self) -> Result<Option<u32>, StorageError> {
         let read_txn = self.db.begin_read()?;
         let meta = read_txn.open_table(META_TABLE)?;
-        match meta.get(META_PROTOCOL_VERSION).ok().flatten() {
-            None => Ok(None),
-            Some(raw) => {
-                let bytes = self.decrypt_value(raw.value())?;
-                let arr: [u8; 4] = bytes.as_slice().try_into().map_err(|_| {
-                    StorageError::Serialization(format!(
-                        "recorded protocol version has {} bytes, expected 4",
-                        bytes.len()
-                    ))
-                })?;
-                Ok(Some(u32::from_le_bytes(arr)))
-            },
-        }
+        let raw = meta.get(META_PROTOCOL_VERSION)?;
+        raw.map(|v| self.decode_protocol_version(v.value())).transpose()
     }
 
-    /// Record this binary's protocol version as the last to run this volume
-    /// (#3093). Called after the boot checks pass.
+    fn decode_protocol_version(&self, raw: &[u8]) -> Result<u32, StorageError> {
+        let bytes = self.decrypt_value(raw)?;
+        let arr: [u8; 4] = bytes.as_slice().try_into().map_err(|_| {
+            StorageError::Serialization(format!(
+                "recorded protocol version has {} bytes, expected 4",
+                bytes.len()
+            ))
+        })?;
+        Ok(u32::from_le_bytes(arr))
+    }
+
+    /// Compare and advance in one transaction. A permitted downgrade must
+    /// leave the original evidence intact for the next boot.
     pub fn record_protocol_version(&self, version: u32) -> Result<(), StorageError> {
-        let encrypted = encrypt_value(self.encryption.as_ref(), &version.to_le_bytes())?;
         let write_txn = self.db.begin_write()?;
         {
             let mut meta = write_txn.open_table(META_TABLE)?;
+            if let Some(raw) = meta.get(META_PROTOCOL_VERSION)? {
+                if self.decode_protocol_version(raw.value())? >= version {
+                    return Ok(());
+                }
+            }
+            let encrypted = encrypt_value(self.encryption.as_ref(), &version.to_le_bytes())?;
             meta.insert(META_PROTOCOL_VERSION, encrypted.as_slice())?;
         }
         write_txn.commit()?;
         Ok(())
     }
 
+    /// Persist the permissionless replay-seen map to the meta table (#1845).
+    ///
+    /// Callers must prune TTL-expired entries before calling so the snapshot
+    /// stays bounded.
     pub fn save_permissionless_replay(
         &self,
         map: &std::collections::HashMap<String, i64>,
@@ -2183,10 +2196,10 @@ fn persist_finalized_height_sync(
     Ok(())
 }
 
-fn decode_bft_last_voted(raw: &[u8]) -> Result<(u64, [u8; 32]), StorageError> {
+fn decode_high_water_pair(key: &str, raw: &[u8]) -> Result<(u64, [u8; 32]), StorageError> {
     if raw.len() != 40 {
         return Err(StorageCorruptionError::MetaLengthInvalid {
-            key: META_BFT_LAST_VOTED.to_string(),
+            key: key.to_string(),
             expected: 40,
             actual: raw.len(),
         }
@@ -2197,6 +2210,10 @@ fn decode_bft_last_voted(raw: &[u8]) -> Result<(u64, [u8; 32]), StorageError> {
     let mut hash = [0u8; 32];
     hash.copy_from_slice(&raw[8..40]);
     Ok((u64::from_le_bytes(h_bytes), hash))
+}
+
+fn decode_bft_last_voted(raw: &[u8]) -> Result<(u64, [u8; 32]), StorageError> {
+    decode_high_water_pair(META_BFT_LAST_VOTED, raw)
 }
 
 #[cfg(test)]
@@ -2274,6 +2291,7 @@ fn persist_bft_last_voted_sync(
 /// `wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard`.
 #[derive(Clone)]
 pub struct StorageProducerSigningGuard {
+    record: Option<std::path::PathBuf>,
     db: Arc<Database>,
     encryption: Option<StorageEncryption>,
 }
@@ -2289,27 +2307,40 @@ impl StorageProducerSigningGuard {
     pub fn last(&self) -> Result<Option<(u64, [u8; 32])>, StorageError> {
         let read_txn = self.db.begin_read()?;
         let meta = read_txn.open_table(META_TABLE)?;
-        let Some(raw) = meta.get(META_PRODUCER_LAST_SIGNED)? else {
-            return Ok(None);
-        };
-        let plaintext = decrypt_value(self.encryption.as_ref(), raw.value())?;
-        Ok(Some(decode_bft_last_voted(&plaintext)?))
+        let (local, external) = self.proposal_records(&meta)?;
+        Ok(local.max(external))
     }
 }
 
 impl wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard for StorageProducerSigningGuard {
+    fn reserve_before_activation(&self) -> bool {
+        cfg!(feature = "local-proposal-reservation")
+    }
+
     /// One write transaction: read the watermark, apply the rule, write the
     /// new pair and commit (durable) before the caller signs.
     fn reserve(&self, height: u64, digest: [u8; 32]) -> anyhow::Result<()> {
         let write_txn = self.db.begin_write()?;
         {
             let mut meta = write_txn.open_table(META_TABLE)?;
-            let last = match meta.get(META_PRODUCER_LAST_SIGNED)?.map(|g| g.value().to_vec()) {
-                Some(raw) => Some(decode_bft_last_voted(&decrypt_value(self.encryption.as_ref(), &raw)?)?),
-                None => None,
-            };
+            let (last, external) = self.proposal_records(&meta)?;
+            anyhow::ensure!(external <= last, "proposal recovery requires operator reconciliation");
             wrfcoin_shared_protocol::consensus::block_producer_auth::check_signing_watermark(last, height, digest)?;
-            if last == Some((height, digest)) {
+            if cfg!(feature = "proposal-restore-fence") {
+                anyhow::ensure!(height > 0, "invalid proposal height");
+                let enrolled = meta.get(bft_high_water::PROPOSAL_ENROLLED)?.is_some();
+                if last == Some((height, digest))
+                    && external == Some((height, digest))
+                    && enrolled
+                {
+                    return Ok(());
+                }
+                let path = self.record.as_deref().ok_or_else(|| anyhow::anyhow!("read-only archive"))?;
+                bft_high_water::publish_proposal(path, (height, digest))?;
+                if !enrolled {
+                    meta.insert(bft_high_water::PROPOSAL_ENROLLED, &[1u8][..])?;
+                }
+            } else if last == Some((height, digest)) {
                 return Ok(());
             }
             let mut payload = [0u8; 40];
@@ -3451,6 +3482,55 @@ mod tests {
 
     fn test_storage_key(byte: u8) -> String {
         format!("{byte:02x}").repeat(32)
+    }
+
+    #[test]
+    fn protocol_version_record_repeats_clean_downgrade_warning_across_reopens() {
+        use wrfcoin_shared_protocol::crypto::protocol_support::{
+            rollback_decision, RollbackDecision, PROTOCOL_VERSION,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        for key in [None, Some(test_storage_key(0x47))] {
+            let path = dir.path().join(if key.is_some() { "encrypted" } else { "plain" });
+            let open = || Storage::open_with_encryption(&path, key.as_deref(), 10).unwrap();
+            let higher = PROTOCOL_VERSION + 1;
+            {
+                let store = open();
+                assert_eq!(store.load_recorded_protocol_version().unwrap(), None);
+                store.record_protocol_version(PROTOCOL_VERSION).unwrap();
+                assert_eq!(store.load_recorded_protocol_version().unwrap(), Some(PROTOCOL_VERSION));
+                store.record_protocol_version(higher).unwrap();
+            }
+            for _ in 0..2 {
+                let store = open();
+                let seen = store.load_recorded_protocol_version().unwrap();
+                assert_eq!(rollback_decision(seen), RollbackDecision::DowngradeNoted { recorded: higher });
+                store.record_protocol_version(PROTOCOL_VERSION).unwrap();
+            }
+            let store = open();
+            assert_eq!(store.load_recorded_protocol_version().unwrap(), Some(higher));
+            store.record_protocol_version(u32::MAX).unwrap();
+            store.record_protocol_version(0).unwrap();
+            assert_eq!(store.load_recorded_protocol_version().unwrap(), Some(u32::MAX));
+        }
+    }
+
+    #[test]
+    fn protocol_version_record_unreadable_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Storage::open(&dir.path().join("bad"), 10).unwrap();
+        let txn = store.db.begin_write().unwrap();
+        {
+            let mut meta = txn.open_table(META_TABLE).unwrap();
+            meta.insert(META_PROTOCOL_VERSION, &[1u8, 2, 3][..]).unwrap();
+        }
+        txn.commit().unwrap();
+        assert!(matches!(store.load_recorded_protocol_version(), Err(StorageError::Serialization(_))));
+        assert!(matches!(store.record_protocol_version(3), Err(StorageError::Serialization(_))));
+        let txn = store.db.begin_read().unwrap();
+        let meta = txn.open_table(META_TABLE).unwrap();
+        assert_eq!(meta.get(META_PROTOCOL_VERSION).unwrap().unwrap().value(), &[1, 2, 3]);
     }
 
     fn json_bearing_transition() -> StateTransition {

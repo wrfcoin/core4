@@ -5,7 +5,8 @@
 
 # Step 1: Create a dedicated wallet for Interledger transactions
 echo "Creating wallet for Interledger transactions..."
-ILP_WALLET_ADDRESS=$(wrfcoin wallet new-address --name "Interledger Wallet" --json | jq -r '.address')
+# Throwaway example wallet: --allow-unencrypted-for-scripts avoids a prompt here; use a hidden prompt or --passphrase-fd for real wallets.
+ILP_WALLET_ADDRESS=$(wrfcoin wallet new-address --allow-unencrypted-for-scripts --name "Interledger Wallet" --json | jq -r '.address')
 echo "Interledger wallet address: $ILP_WALLET_ADDRESS"
 
 # Step 2: Set up Interledger connector with Wrfcoin CLI

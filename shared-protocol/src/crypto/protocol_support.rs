@@ -13,7 +13,7 @@
 //!    the activation at which an old binary must stop cleanly instead of
 //!    forking silently (#1972 class).
 //! 3. **Is a rollback safe?** [`rollback_decision`] refuses a boot on a version
-//!    older than the one that last ran the volume when that older version is
+//!    older than the highest recorded on the volume when that older version is
 //!    in [`KNOWN_VULNERABLE`] — a committed, reviewable table.
 //!
 //! The feature-name list ([`KNOWN_FEATURES`]) is by name so this module has no
@@ -109,6 +109,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "producer_equivocation_v1",
     "attester_equivocation_v1",
     "short_schedule_runup_v1",
+    "station_owner_upgrade_guard_v1",
 ];
 
 /// One entry of the known-vulnerable registry: a version that must never be
@@ -275,17 +276,17 @@ pub fn upgrade_required_message(required: &UpgradeRequired, at_height: u64) -> S
     )
 }
 
-/// The outcome of comparing this binary's version with the version recorded
-/// by the binary that last ran the volume.
+/// The outcome of comparing this binary's version with the highest version
+/// recorded on the volume.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RollbackDecision {
     /// Same or newer version, or no record (first boot with this check).
     Proceed,
-    /// Older than what last ran, but not in the vulnerable registry: allowed
+    /// Below the recorded high, but not in the vulnerable registry: allowed
     /// and logged, because an operator rolling an image back on purpose is
     /// the #3091 recovery path.
     DowngradeNoted { recorded: u32 },
-    /// Older than what last ran AND known vulnerable: refuse
+    /// Below the recorded high AND known vulnerable: refuse
     /// (`EXIT_ROLLBACK_REFUSED`).
     Refuse { recorded: u32, running: u32, advisory: &'static str },
 }
@@ -321,7 +322,7 @@ pub fn rollback_decision_in(
 /// The operator-facing message for a refused rollback.
 pub fn rollback_refused_message(recorded: u32, running: u32, advisory: &str) -> String {
     format!(
-        "EXIT_ROLLBACK_REFUSED: this volume was last run by protocol v{recorded}; this binary is \
+        "EXIT_ROLLBACK_REFUSED: highest recorded protocol on this volume is v{recorded}; this binary is \
          protocol v{running}, which is in the known-vulnerable registry ({advisory}). Refusing to \
          boot an older, vulnerable version on a newer volume (#3093, #2157). Install a release \
          at protocol v{recorded} or later."
@@ -394,7 +395,8 @@ mod tests {
                 "producer_turn_order_v1",
                 "producer_equivocation_v1",
                 "attester_equivocation_v1",
-                "short_schedule_runup_v1"
+                "short_schedule_runup_v1",
+                "station_owner_upgrade_guard_v1"
             ]
         );
     }

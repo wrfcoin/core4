@@ -12,9 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE = "adb8896864414c3616d5df89c7c5d732b7c07b45"  # pragma: allowlist secret
 FIXTURE = ROOT / "shared-protocol/tests/common/staged-mainnet-schedule.json"
 SOURCES = {
-    "src/crypto/mainnet.rs": "0c7ebf2983a02275d862e2b5d0271317d374ab4e78144cc78805fca3bbd50fd7",  # pragma: allowlist secret
-    "src/crypto/chain_binding.rs": "225b48a468810f961846742339f491374fa36d39fde9325ba69ad8954da4157c",  # pragma: allowlist secret
-    "tests/common/mainnet_fixture.rs": "7f7ea4b6f60720053337f9d467613a0ab82a03662f632ac246033fec5b479a3f",  # pragma: allowlist secret
+    "src/crypto/mainnet.rs": "a5edc63e753b098360826a60ce81e4c5c44550e0d74f6da6f71b900d71641856",  # pragma: allowlist secret
+    "src/crypto/chain_binding.rs": "a4331b9b63a224fca4fd4f0d9e22b1e40ce3e7718d845bc5e49e404c84258221",  # pragma: allowlist secret
+    "tests/common/mainnet_fixture.rs": "ec28a96f00708ea94d6236825a5cbcbfa9564ee8725dad6ee5e6834a3f3d3317",  # pragma: allowlist secret
 }
 DEFERRED = ["paymaster", "transfer_fee_burn"]
 KEY = "station_submitter_key"
@@ -51,7 +51,7 @@ def source(root=ROOT):
     )
     ordered = re.findall(r'",2:([a-z0-9_]+)"', original)
     require(
-        len(ordered) == len(set(names)) == len(names) == 27 and set(ordered) == set(names),
+        len(ordered) == len(set(names)) == len(names) == 28 and set(ordered) == set(names),
         "base roster",
     )
     require(set(names).isdisjoint(DEFERRED), "base fee pair")
@@ -75,7 +75,7 @@ def check(packet, ordered):
     require(packet["deferred"] == DEFERRED, "fee pair must stay deferred")
     entries = packet["entries"]
     require(
-        type(entries) is list and len(entries) == 28 and entries[0] == "0:v2", "version or count"
+        type(entries) is list and len(entries) == 29 and entries[0] == "0:v2", "version or count"
     )
     heights = {}
     for field in entries[1:]:
@@ -110,7 +110,7 @@ def main():
     staged = check(read(Path(sys.argv[1]) if len(sys.argv) == 2 else FIXTURE), ordered)
     original = dict.fromkeys(ordered, 2)
     print("Review source", BASE)
-    print("27 named entries, 25 unchanged at 2, both fee features deferred")
+    print("28 named entries, 26 unchanged at 2, both fee features deferred")
     print(
         "height   current   proposed    bits: submitter, device flag, effective device limit, late pay"
     )
@@ -120,7 +120,7 @@ def main():
         )
         print(f"{h:>6}   {before}      {after}")
     print(
-        "HOLD: both lead intervals fit, but this revision requires all 27 base features at height 2."
+        "HOLD: both lead intervals fit, but this revision requires all 28 base features at height 2."
     )
 
 

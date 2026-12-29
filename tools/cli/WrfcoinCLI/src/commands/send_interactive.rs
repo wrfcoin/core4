@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use zeroize::Zeroizing;
 
 use crate::cli::commands::{ExecutionContext, Transaction, Wallet};
 use crate::commands::wrf_amount_to_units;
@@ -77,12 +78,33 @@ pub fn reject_unsupported_send_options(fee: Option<f64>, memo: Option<&str>) -> 
     Ok(())
 }
 
+/// Unlock the primary key once for send: returns `None` for plaintext keys,
+/// `Some(passphrase)` for encrypted keys, and never reads a passphrase on dry-run.
+fn unlock_primary_for_send(
+    wallet: &Wallet,
+    dry_run: bool,
+    mut read_pw: impl FnMut() -> Result<Zeroizing<Vec<u8>>>,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    if dry_run {
+        return Ok(None);
+    }
+    let pw = if wallet.primary_key_is_encrypted()? {
+        Some(read_pw()?)
+    } else {
+        None
+    };
+    let pw_slice = pw.as_deref().map(Vec::as_slice);
+    wallet.primary_signing_address_with_passphrase(pw_slice)?;
+    Ok(pw)
+}
+
 /// Entry point for interactive/dry-run send.
 pub async fn handle_send_interactive(
     to: &str,
     amount: f64,
     dry_run: bool,
     nonce_override: Option<u64>,
+    passphrase_fd: Option<i32>,
     ctx: &ExecutionContext,
 ) -> Result<Value> {
     let wallet = Arc::new(RwLock::new(Wallet::try_default()?));
@@ -92,9 +114,9 @@ pub async fn handle_send_interactive(
     let from = w.get_primary_address().ok_or_else(|| {
         anyhow::anyhow!("No primary wallet address. Run: wrfcoin wallet new-address")
     })?;
-    if !dry_run {
-        w.primary_signing_address()?;
-    }
+    let pw = unlock_primary_for_send(&w, dry_run, || {
+        crate::keystore::read_passphrase(passphrase_fd, false)
+    })?;
 
     // Chain state is the only balance/nonce source of truth.
     let client = ApiClient::new(ApiConfig::default())?;
@@ -173,9 +195,11 @@ pub async fn handle_send_interactive(
             ));
         },
     };
+    let pw_slice = pw.as_deref().map(Vec::as_slice);
     let (from, auth_pubkey, auth_signature) =
-        w.sign_transparent_transfer(to, amount_units, nonce)?;
+        w.sign_transparent_transfer_with_passphrase(to, amount_units, nonce, pw_slice)?;
     drop(w);
+    drop(pw);
     // `security_key_spend`: a protected account also needs its key.
     let security_key_auth = crate::commands::security_key::spend_assertion_if_required(
         &client, &from, to, amount_units, nonce,
@@ -294,4 +318,104 @@ fn render_preview(preview: &TransactionPreview) {
         }
     }
     println!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::fs;
+
+    #[cfg(unix)]
+    fn passphrase_pipe_fd(secret: &[u8]) -> i32 {
+        use std::io::Write;
+        use std::os::unix::io::FromRawFd;
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let mut writer = unsafe { fs::File::from_raw_fd(fds[1]) };
+        writer.write_all(secret).unwrap();
+        writer.write_all(b"\n").unwrap();
+        drop(writer);
+        fds[0]
+    }
+
+    #[test]
+    fn unlock_primary_for_send_reads_once_and_zero_on_dry_run() {
+        let base = std::env::temp_dir().join(format!(
+            "wrfcoin-send-int-once-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let mut wallet = Wallet::load_or_initialize_at(base.clone()).unwrap();
+        let (addr, _) = wallet
+            .generate_new_address_with_mnemonic_encrypted(b"send-int-pass")
+            .unwrap();
+        let reloaded = Wallet::load_or_initialize_at(base.clone()).unwrap();
+
+        let reads = Cell::new(0usize);
+        let dry_pw = unlock_primary_for_send(&reloaded, true, || {
+            reads.set(reads.get() + 1);
+            Ok(Zeroizing::new(b"send-int-pass".to_vec()))
+        })
+        .unwrap();
+        assert!(dry_pw.is_none());
+        assert_eq!(reads.get(), 0, "dry-run must not read passphrase");
+
+        let pw = unlock_primary_for_send(&reloaded, false, || {
+            reads.set(reads.get() + 1);
+            Ok(Zeroizing::new(b"send-int-pass".to_vec()))
+        })
+        .unwrap();
+        assert_eq!(reads.get(), 1, "send must read passphrase exactly once");
+        let pw_slice = pw.as_deref().map(Vec::as_slice);
+        let (from, pub_hex, sig_hex) = reloaded
+            .sign_transparent_transfer_with_passphrase(&addr, 100, 1, pw_slice)
+            .unwrap();
+        assert_eq!(from, addr);
+        assert!(!pub_hex.is_empty() && !sig_hex.is_empty());
+        assert_eq!(reads.get(), 1, "signing must reuse the cached passphrase");
+
+        let err = unlock_primary_for_send(&reloaded, false, || {
+            Ok(Zeroizing::new(b"wrong-int-pass".to_vec()))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("failed to decrypt keystore"), "{err}");
+        assert!(!err.contains("wrong-int-pass"), "{err}");
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlock_primary_for_send_consumes_passphrase_fd_once() {
+        let base = std::env::temp_dir().join(format!(
+            "wrfcoin-send-int-fd-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let mut wallet = Wallet::load_or_initialize_at(base.clone()).unwrap();
+        let (addr, _) = wallet
+            .generate_new_address_with_mnemonic_encrypted(b"pipe-int-pass")
+            .unwrap();
+        let reloaded = Wallet::load_or_initialize_at(base.clone()).unwrap();
+        let fd = passphrase_pipe_fd(b"pipe-int-pass");
+
+        let pw = unlock_primary_for_send(&reloaded, false, || {
+            crate::keystore::read_passphrase(Some(fd), false)
+        })
+        .unwrap();
+        let (from, pub_hex, sig_hex) = reloaded
+            .sign_transparent_transfer_with_passphrase(
+                &addr,
+                50,
+                2,
+                pw.as_deref().map(Vec::as_slice),
+            )
+            .unwrap();
+        assert_eq!(from, addr);
+        assert!(!pub_hex.is_empty() && !sig_hex.is_empty());
+
+        let _ = fs::remove_dir_all(base);
+    }
 }

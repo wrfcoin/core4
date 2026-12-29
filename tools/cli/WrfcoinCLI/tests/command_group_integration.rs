@@ -2,8 +2,9 @@ use mockito::{Matcher, Server};
 use ring::{hmac, signature::{Ed25519KeyPair, KeyPair}};
 use serde_json::Value;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use wrfcoin_shared_protocol::blockchain::transaction::TransparentTransferPayload;
 
@@ -134,13 +135,68 @@ fn wallet_primary(home: &PathBuf) -> String {
         .to_string()
 }
 
+fn run_wrfcoin_with_stdin(
+    args: &[&str],
+    home: &PathBuf,
+    api_url: Option<&str>,
+    stdin_bytes: &[u8],
+) -> (bool, String, String) {
+    static WRFCOIN_BIN: OnceLock<String> = OnceLock::new();
+
+    let bin = WRFCOIN_BIN.get_or_init(resolve_wrfcoin_bin);
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .env("HOME", home)
+        .env("RUST_LOG", "error")
+        .env_remove("WRFCOIN_API_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if let Some(url) = api_url {
+        cmd.env("WRFCOIN_API_URL", url);
+    }
+
+    let mut child = cmd.spawn().expect("spawn wrfcoin");
+    child
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(stdin_bytes)
+        .expect("write stdin");
+    let out = child.wait_with_output().expect("wait wrfcoin");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    )
+}
+
 fn assert_list_addresses_skips_bad_public_key(name: &str, public_key: &str) {
     let home = temp_home(name);
+    // Read command on an empty home must never create a key file silently.
     let (ok, stdout, stderr) = run_wrfcoin(&["--json", "wallet", "list-addresses"], &home, None);
-    assert!(ok, "initial wallet list failed: {stdout} {stderr}");
-    let valid_address = wallet_primary(&home);
-
+    assert!(ok, "empty wallet list failed: {stdout} {stderr}");
     let keys_dir = home.join(".wrfcoin/keys");
+    if keys_dir.exists() {
+        assert_eq!(
+            fs::read_dir(&keys_dir).expect("read keys dir").count(),
+            0,
+            "wallet list-addresses must not create a key file on an empty home"
+        );
+    }
+    let (ok, stdout, stderr) = run_wrfcoin(
+        &[
+            "--json",
+            "wallet",
+            "new-address",
+            "--allow-unencrypted-for-scripts",
+        ],
+        &home,
+        None,
+    );
+    assert!(ok, "opt-out wallet create failed: {stdout} {stderr}");
+    let valid_address = wallet_primary(&home);
     let valid_key_path = keys_dir.join(format!("{valid_address}.json"));
     let mut bad_key: Value =
         serde_json::from_slice(&fs::read(&valid_key_path).expect("read generated valid key"))
@@ -513,8 +569,28 @@ async fn wallet_subcommands_produce_structured_output() {
     let home = temp_home("wallet-sub");
     let mut server = Server::new_async().await;
 
-    // new-address creates a wallet and returns structured JSON with mnemonic
+    // Bare new-address without a TTY or passphrase must refuse (encrypted by default).
     let (ok, stdout, stderr) = run_wrfcoin(&["--json", "wallet", "new-address"], &home, None);
+    assert!(
+        !ok,
+        "bare wallet new-address must refuse without TTY/passphrase\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stderr.contains("TTY") || stdout.contains("TTY") || stderr.contains("passphrase") || stdout.contains("passphrase"),
+        "refusal should explain passphrase/TTY requirement\nstdout={stdout}\nstderr={stderr}"
+    );
+
+    // Explicit opt-out creates a plaintext wallet and returns structured JSON with mnemonic
+    let (ok, stdout, stderr) = run_wrfcoin(
+        &[
+            "--json",
+            "wallet",
+            "new-address",
+            "--allow-unencrypted-for-scripts",
+        ],
+        &home,
+        None,
+    );
     assert!(
         ok,
         "wallet new-address failed\nstdout={}\nstderr={}",
@@ -631,7 +707,14 @@ async fn wallet_send_posts_signed_transparent_transfer() {
         .as_str().expect("vector public key");
     let home = temp_home("wallet-send-signed");
     let (ok, _, stderr) = run_wrfcoin(
-        &["--json", "wallet", "recover", "--mnemonic", phrase],
+        &[
+            "--json",
+            "wallet",
+            "recover",
+            "--mnemonic",
+            phrase,
+            "--allow-unencrypted-for-scripts",
+        ],
         &home,
         None,
     );
@@ -708,7 +791,11 @@ async fn wallet_send_posts_signed_transparent_transfer() {
 #[tokio::test(flavor = "multi_thread")]
 async fn wallet_send_without_nonce_source_fails_closed() {
     let home = temp_home("wallet-send-no-nonce");
-    let (ok, stdout, stderr) = run_wrfcoin(&["--json", "wallet", "new-address"], &home, None);
+    let (ok, stdout, stderr) = run_wrfcoin(
+        &["--json", "wallet", "new-address", "--allow-unencrypted-for-scripts"],
+        &home,
+        None,
+    );
     assert!(ok, "wallet creation failed: {stdout} {stderr}");
     let address = wallet_primary(&home);
     let mut server = Server::new_async().await;
@@ -729,7 +816,11 @@ async fn wallet_send_without_nonce_source_fails_closed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn wallet_send_node_error_leaves_no_local_record() {
     let home = temp_home("wallet-send-node-error");
-    let (ok, stdout, stderr) = run_wrfcoin(&["--json", "wallet", "new-address"], &home, None);
+    let (ok, stdout, stderr) = run_wrfcoin(
+        &["--json", "wallet", "new-address", "--allow-unencrypted-for-scripts"],
+        &home,
+        None,
+    );
     assert!(ok, "wallet creation failed: {stdout} {stderr}");
     let address = wallet_primary(&home);
     let state_path = home.join(".wrfcoin/wallet/wallet-state.json");
@@ -761,7 +852,11 @@ async fn wallet_send_dry_run_preview_shows_no_network_fee() {
     // `amount`, and the submitted body has no fee: the preview must not invent
     // a fee, a fee-inclusive total, or a confirmation estimate.
     let home = temp_home("wallet-send-preview-no-fee");
-    let (ok, stdout, stderr) = run_wrfcoin(&["--json", "wallet", "new-address"], &home, None);
+    let (ok, stdout, stderr) = run_wrfcoin(
+        &["--json", "wallet", "new-address", "--allow-unencrypted-for-scripts"],
+        &home,
+        None,
+    );
     assert!(ok, "wallet creation failed: {stdout} {stderr}");
     let address = wallet_primary(&home);
     let mut server = Server::new_async().await;
@@ -802,7 +897,11 @@ async fn wallet_send_dry_run_preview_shows_the_burned_transfer_fee_when_active()
     // Once the node reports `transfer_fee_burn` in force at the next block,
     // the preview shows the burned fee and subtracts it from what remains.
     let home = temp_home("wallet-send-preview-burned-fee");
-    let (ok, stdout, stderr) = run_wrfcoin(&["--json", "wallet", "new-address"], &home, None);
+    let (ok, stdout, stderr) = run_wrfcoin(
+        &["--json", "wallet", "new-address", "--allow-unencrypted-for-scripts"],
+        &home,
+        None,
+    );
     assert!(ok, "wallet creation failed: {stdout} {stderr}");
     let address = wallet_primary(&home);
     let mut server = Server::new_async().await;
@@ -833,7 +932,11 @@ async fn wallet_send_dry_run_preview_shows_the_burned_transfer_fee_when_active()
 #[tokio::test(flavor = "multi_thread")]
 async fn wallet_send_rejects_memo_and_fee_before_any_request() {
     let home = temp_home("wallet-send-reject-memo-fee");
-    let (ok, stdout, stderr) = run_wrfcoin(&["--json", "wallet", "new-address"], &home, None);
+    let (ok, stdout, stderr) = run_wrfcoin(
+        &["--json", "wallet", "new-address", "--allow-unencrypted-for-scripts"],
+        &home,
+        None,
+    );
     assert!(ok, "wallet creation failed: {stdout} {stderr}");
     let mut server = Server::new_async().await;
     let any_request = server.mock("GET", Matcher::Any).expect(0).create_async().await;
@@ -879,7 +982,16 @@ fn wallet_persists_keys_and_migrates_legacy_metadata() {
     )
     .expect("write legacy wallet");
 
-    let (ok, stdout, stderr) = run_wrfcoin(&["--json", "wallet", "new-address"], &home, None);
+    let (ok, stdout, stderr) = run_wrfcoin(
+        &[
+            "--json",
+            "wallet",
+            "new-address",
+            "--allow-unencrypted-for-scripts",
+        ],
+        &home,
+        None,
+    );
     assert!(
         ok,
         "wallet new-address failed\nstdout={}\nstderr={}",
@@ -1679,4 +1791,75 @@ mod bridge_revision_3247 {
             &["bridge", "watch", "--once"],
         ]);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn send_command_dry_run_skips_passphrase_prompt_for_encrypted_wallet() {
+    let home = temp_home("wallet-send-dryrun-enc");
+    let (ok, stdout, stderr) = run_wrfcoin_with_stdin(
+        &["--json", "wallet", "new-address", "--passphrase-fd", "0"],
+        &home,
+        None,
+        b"dryrun-pass\n",
+    );
+    assert!(
+        ok,
+        "encrypted wallet creation via --passphrase-fd 0 failed\nstdout={stdout}\nstderr={stderr}"
+    );
+    let created: Value = serde_json::from_str(&stdout).expect("new-address json");
+    assert_eq!(created["data"]["encrypted"], true, "{created}");
+    let addr = created["data"]["address"]
+        .as_str()
+        .expect("address string")
+        .to_string();
+
+    let mut server = Server::new_async().await;
+    let _addr_mock = server
+        .mock("GET", format!("/addresses/{addr}").as_str())
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            serde_json::json!({
+                "address": addr,
+                "balance": "1000000000",
+                "spendable_balance": "1000000000",
+                "stake_locked": "0",
+                "earned_balance_total": "0",
+                "nonce": "1"
+            })
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    let _info_mock = server
+        .mock("GET", "/network/info")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({"transfer_fee": {"active": false}}).to_string())
+        .create_async()
+        .await;
+
+    let (ok, stdout, stderr) = run_wrfcoin(
+        &[
+            "--json",
+            "--yes",
+            "wallet",
+            "send",
+            "--to",
+            &addr,
+            "--amount",
+            "1",
+            "--dry-run",
+        ],
+        &home,
+        Some(&server.url()),
+    );
+    assert!(
+        ok,
+        "wallet send --dry-run failed on encrypted wallet\nstdout={stdout}\nstderr={stderr}"
+    );
+    let parsed: Value = serde_json::from_str(&stdout).expect("dry-run json");
+    assert_eq!(parsed["data"]["dry_run"], true, "{parsed}");
+
+    let _ = fs::remove_dir_all(home);
 }

@@ -74,9 +74,13 @@ fn mainnet_inventory_accounts_for_every_registered_feature() {
     let raw = &block.metadata[GENESIS_ACTIVATION_SCHEDULE_KEY];
     let schedule = FeatureSchedule::from_genesis(&block).unwrap();
     mainnet::validate_schedule(raw).unwrap();
-    assert_eq!(schedule.entries().len(), 28); // 27 named features plus the derived signing version.
+    assert_eq!(schedule.entries().len(), 29); // 28 named features plus the derived signing version.
     assert_eq!(schedule.activation_height("signing_v2"), Some(0));
-    assert_eq!(ConsensusFeature::ALL.len(), 56);
+    assert_eq!(schedule.activation_height("station_owner_upgrade_guard_v1"), Some(2));
+    assert_eq!(schedule.activation_height("pq_hybrid_sig_v1"), Some(2));
+    assert!(mainnet::validate_schedule(&raw.replace(",2:station_owner_upgrade_guard_v1", "")).is_err());
+    assert!(mainnet::validate_schedule(&raw.replace("2:station_owner_upgrade_guard_v1", "3:station_owner_upgrade_guard_v1")).is_err());
+    assert_eq!(ConsensusFeature::ALL.len(), 57);
     let mut omitted = Vec::new();
     for &feature in ConsensusFeature::ALL {
         let name = feature.name();

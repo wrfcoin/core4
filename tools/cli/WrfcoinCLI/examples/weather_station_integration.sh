@@ -18,7 +18,8 @@ wrfcoin setup configure-station \
 
 # Step 3: Create a dedicated wallet for the station
 echo "Creating wallet for weather station..."
-STATION_ADDRESS=$(wrfcoin wallet new-address --name "NYC Weather Station" --json | jq -r '.address')
+# Throwaway example wallet: --allow-unencrypted-for-scripts avoids a prompt here; use a hidden prompt or --passphrase-fd for real wallets.
+STATION_ADDRESS=$(wrfcoin wallet new-address --allow-unencrypted-for-scripts --name "NYC Weather Station" --json | jq -r '.address')
 echo "Weather station wallet address: $STATION_ADDRESS"
 
 # Step 4: Submit individual temperature reading

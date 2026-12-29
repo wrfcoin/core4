@@ -137,6 +137,60 @@ mod tests {
         ]);
     }
 
+    fn activate_owner_guard() {
+        use ConsensusFeature::*;
+        refresh_feature_schedule_extensions(vec![
+            (AccountAuthorizationDispatch.name().to_string(), 0),
+            (CryptoAgilityV1.name().to_string(), 1),
+            (PqHybridSigV1.name().to_string(), 1),
+            (StationOwnerConsent.name().to_string(), 1),
+            (StationOwnerUpgradeGuardV1.name().to_string(), 1),
+        ]);
+    }
+
+    #[cfg(feature = "p2p")]
+    #[actix_web::test]
+    async fn owner_guard_rechecks_http_and_gossip_on_parent_change() {
+        const NAME: &str = "tests::tagged_key_route::tests::owner_guard_rechecks_http_and_gossip_on_parent_change";
+        if crate::helpers::test_env::isolated_chain_domain(
+            NAME, "777", "testnet", "0x2727272727272727272727272727272727272727", "none",
+        ) { return; }
+        use crate::p2p_events::{GossipIngest, ingest_gossiped_transaction_with_chain_commits};
+        use wrfcoin_shared_protocol::{config::settings::Config, mempool::pool::Mempool};
+        activate_owner_guard();
+        let server = test_state(None);
+        let (payload, _, _) = classical_to_hybrid_upgrade(false);
+        let sender = owner_address().to_string();
+        let submit = || crate::helpers::enqueue_protocol_transaction_with_nonce(
+            server.clone(), TransactionType::TaggedKeyUpgrade, &sender,
+            serde_json::to_value(&payload).unwrap(), 0,
+        );
+        submit().await.unwrap();
+        let tx = server.mempool.read().await.get_all_transactions()[0].as_ref().clone();
+        server.mempool.write().await.remove_transaction(&tx.id.unwrap());
+        let gossip = |chain: &wrfcoin_shared_protocol::blockchain::chain::Blockchain| {
+            let mut pool = Mempool::new(&Config::default());
+            ingest_gossiped_transaction_with_chain_commits(
+                &mut pool, tx.clone(), &chain.state.signing_keys, Some(chain.height),
+                &|id| chain.state.pending_commits.contains_key(id), Some(chain),
+            )
+        };
+        let prefilter = |chain: &wrfcoin_shared_protocol::blockchain::chain::Blockchain| {
+            crate::p2p_events::admissible_gossip_txs(&chain.state, chain.height, vec![tx.clone()])
+        };
+        assert_eq!(prefilter(&*server.blockchain.read().await).len(), 1);
+        assert_eq!(gossip(&*server.blockchain.read().await), GossipIngest::Admitted);
+        let mut owned = station(sender.clone());
+        owned.is_active = false;
+        server.blockchain.write().await.state.register_weather_station(owned).unwrap();
+        assert!(prefilter(&*server.blockchain.read().await).is_empty());
+        // Deliberately bypass the prefilter with the previously valid switch.
+        assert_eq!(gossip(&*server.blockchain.read().await), GossipIngest::Rejected);
+        let err = submit().await.err().expect("stale owner switch accepted");
+        assert!(err.contains("SP_STATION_OWNER_UPGRADE_REFUSED"), "{err}");
+        assert_eq!(server.mempool.read().await.size(), 0);
+    }
+
     #[actix_web::test]
     async fn inactive_feature_reports_status_and_refuses_upgrade_and_spend() {
         const NAME: &str = "tests::tagged_key_route::tests::inactive_feature_reports_status_and_refuses_upgrade_and_spend";
@@ -277,6 +331,48 @@ mod tests {
         let pending = server.mempool.read().await.get_all_transactions();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].tx_type, TransactionType::TaggedKeyUpgrade);
+    }
+
+    #[actix_web::test]
+    async fn owner_account_form_at_next_block() {
+        const NAME: &str = "tests::tagged_key_route::tests::owner_account_form_at_next_block";
+        if crate::helpers::test_env::isolated_chain_domain(
+            NAME, "777", "testnet", "0x2727272727272727272727272727272727272727", "none",
+        ) {
+            return;
+        }
+        use ConsensusFeature::*;
+        refresh_feature_schedule_extensions(vec![
+            (AccountAuthorizationDispatch.name().to_string(), 0),
+            (CryptoAgilityV1.name().to_string(), 1),
+            (PqHybridSigV1.name().to_string(), 1),
+            (StationOwnerUpgradeGuardV1.name().to_string(), 2),
+        ]);
+        let (payload, _, _) = classical_to_hybrid_upgrade(false);
+        for (tip, expected) in [(0, StatusCode::ACCEPTED), (1, StatusCode::CONFLICT)] {
+            let server = test_state(None);
+            {
+                let mut chain = server.blockchain.write().await;
+                chain.height = tip;
+                let alias = format!("0xwrf{}", hex::encode(owner_address().as_bytes()));
+                chain.state.register_weather_station(station(alias)).unwrap();
+            }
+            let app = test::init_service(test_app(server.clone())).await;
+            let request = test::TestRequest::post()
+                .uri("/accounts/tagged-key/upgrade")
+                .insert_header(bearer())
+                .set_json(&payload)
+                .to_request();
+            let response = test::call_service(&app, request).await;
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::CONFLICT {
+                let body: serde_json::Value = test::read_body_json(response).await;
+                assert!(body.to_string().contains("TAGGED_KEY_UPGRADE_STATION_OWNER"), "{body}");
+                assert!(server.mempool.read().await.get_all_transactions().is_empty());
+            } else {
+                assert_eq!(server.mempool.read().await.get_all_transactions().len(), 1);
+            }
+        }
     }
 
     #[actix_web::test]
@@ -551,4 +647,373 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         assert_eq!(server.mempool.read().await.get_all_transactions().len(), 1);
     }
+
+    #[actix_web::test]
+    async fn owner_guard_producer_peer_and_reopened_wal_share_order() {
+        const NAME: &str = "tests::tagged_key_route::tests::owner_guard_producer_peer_and_reopened_wal_share_order";
+        if crate::helpers::test_env::isolated_chain_domain(
+            NAME,
+            "owner-fixture",
+            "dev",
+            "0x2727272727272727272727272727272727272727",
+            "none",
+        ) {
+            return;
+        }
+        use std::sync::Arc;
+        use wrfcoin_native_chain::storage::Storage;
+        use wrfcoin_shared_protocol::{
+            blockchain::{
+                state::StateTransition,
+                transaction::{StationRegistrationPayload, Transaction},
+            },
+            config::settings::Config,
+            consensus::{
+                proof_of_publishing::ProofOfPublishing,
+                station_registrar::{PHONE_HARDWARE_MODEL, mobile_station_id},
+            },
+            crypto::chain_binding::{ConsensusFeature::*, governance_before_launch},
+            governance::schedule_extension::{
+                install_schedule_extension_authority_for_tests,
+                install_station_registrar_pin_for_tests,
+            },
+            mempool::pool::Mempool,
+            station_registry::{ContributionProvenanceClass, DataQualityTier},
+        };
+        let registrar = PrivateKey::from_bytes(&[0x31; 32]).unwrap();
+        let neighbor = PrivateKey::from_bytes(&[0x32; 32]).unwrap();
+        let hash = "42".repeat(32);
+        install_schedule_extension_authority_for_tests(
+            "owner-fixture",
+            "dev",
+            &hash,
+            vec![PublicKey::from_private_key(&neighbor).to_hex()],
+        );
+        install_station_registrar_pin_for_tests(
+            &hash,
+            vec![PublicKey::from_private_key(&registrar).to_hex()],
+        );
+        refresh_feature_schedule_extensions(vec![
+            (AccountAuthorizationDispatch.name().to_string(), 0),
+            (CryptoAgilityV1.name().to_string(), 1),
+            (PqHybridSigV1.name().to_string(), 1),
+            (StationOwnerConsent.name().to_string(), 1),
+            (StationRegistrationNonce.name().to_string(), 1),
+            (StationRegistrarKey.name().to_string(), 1),
+            (StationOwnerUpgradeGuardV1.name().to_string(), 1),
+            (StateRootCheckV1.name().to_string(), 1),
+        ]);
+        assert!(!governance_before_launch(0));
+        assert!(governance_before_launch(1) && governance_before_launch(2));
+        let server = test_state(None);
+        let (upgrade, _, _) = classical_to_hybrid_upgrade(false);
+        crate::helpers::enqueue_protocol_transaction_with_nonce(
+            server.clone(),
+            TransactionType::TaggedKeyUpgrade,
+            &owner_address().to_string(),
+            serde_json::to_value(upgrade).unwrap(),
+            0,
+        )
+        .await
+        .unwrap();
+        let switch = server.mempool.read().await.get_all_transactions()[0]
+            .as_ref()
+            .clone();
+        let phone = |key: &PrivateKey| {
+            let owner = PublicKey::from_private_key(key).to_address();
+            let id = mobile_station_id(&owner, 0).unwrap();
+            let mut p = StationRegistrationPayload::new(
+                id.clone(),
+                owner,
+                0.,
+                0.,
+                PHONE_HARDWARE_MODEL,
+                DataQualityTier::Unverified,
+                ContributionProvenanceClass::Real,
+            )
+            .with_expected_nonce(0);
+            p.sign_ownership(key);
+            let tx = Transaction::new_station_registration_with_domain(
+                "owner-fixture",
+                "dev",
+                p,
+                &registrar,
+            );
+            assert!(matches!(
+                tx.station_registration_step(1),
+                Some(StateTransition::ApplyStationRegistrarRegistration { .. })
+            ));
+            (id, tx)
+        };
+        let (bad_id, bad) = phone(&owner_ed_key());
+        let (good_id, good) = phone(&neighbor);
+        let parent = server.blockchain.read().await.clone();
+        {
+            let mut pool = server.mempool.write().await;
+            pool.add_owner_transaction(bad.clone(), &parent).unwrap();
+            pool.add_owner_transaction(good.clone(), &parent).unwrap();
+        }
+        let mut pop = ProofOfPublishing::new(1, 60, 0, 16);
+        pop.declare_no_genesis_oracles();
+        let miner = PublicKey::from_private_key(&neighbor).to_address();
+        let mined = pop
+            .create_next_block(server.blockchain.clone(), server.mempool.clone(), &miner)
+            .await
+            .unwrap();
+        let produced = server.blockchain.read().await.state.clone();
+        assert!(mined.transactions.iter().any(|tx| tx.id == switch.id));
+        assert!(mined.transactions.iter().any(|tx| tx.id == good.id));
+        assert!(!mined.transactions.iter().any(|tx| tx.id == bad.id));
+        assert!(
+            server
+                .mempool
+                .read()
+                .await
+                .get_transaction(&bad.id.unwrap())
+                .is_none()
+        );
+        assert!(produced.classical_signing_disabled(&owner_address(), 1)); // secret-leak-ok: test assertion checks boolean signing flag, no secret value
+        assert!(produced.station_registry.get(&bad_id).is_none());
+        assert!(produced.station_owner_ledger.get(&bad_id).is_none());
+        assert_eq!(produced.station_owner_ledger[&good_id].owner_nonce, 1);
+        assert!(produced.station_registry.get(&good_id).is_some());
+
+        // A peer can carry both. Keep coinbase first and present the refused
+        // phone before the valid phone in both permutations.
+        for first in [true, false] {
+            let mut block = mined.clone();
+            block
+                .transactions
+                .retain(|tx| tx.id != switch.id && tx.id != good.id);
+            if first {
+                block.transactions.push(switch.clone());
+            }
+            block.transactions.extend([bad.clone(), good.clone()]);
+            if !first {
+                block.transactions.push(switch.clone());
+            }
+            block.set_hash(block.calculate_hash());
+            ProofOfPublishing::verify_launch_state_invariants(&parent, &block).unwrap();
+            let mut follower = parent.clone();
+            pop.replay_received_block_for_test_support(&mut follower, &mut block)
+                .unwrap();
+            assert_eq!(follower.state.state_root, produced.state_root);
+            // A stale or missing cache cannot supply instructions to WAL.
+            // The independent peer metadata gate must still detect mismatch.
+            let extract = |b: &wrfcoin_shared_protocol::blockchain::block::Block| {
+                crate::transition_extractor::extract_transitions(
+                    &parent.state,
+                    b,
+                    b.height,
+                    b.timestamp.timestamp(),
+                )
+            };
+            let steps = extract(&block);
+            let bytes = serde_json::to_vec(&steps).unwrap();
+            for cache in [None, Some("[]"), Some("broken")] {
+                let mut stale = block.clone();
+                stale.metadata.remove("governance_transitions");
+                if let Some(value) = cache {
+                    stale
+                        .metadata
+                        .insert("governance_transitions".into(), value.into());
+                }
+                assert!(
+                    pop.producer_metadata_mismatches(&parent.state, &stale)
+                        .iter()
+                        .any(|m| m.key == "governance_transitions")
+                );
+                assert_eq!(serde_json::to_vec(&extract(&stale)).unwrap(), bytes);
+            }
+            let gov = steps
+                .iter()
+                .position(|step| {
+                    matches!(step,
+                StateTransition::ProcessGovernanceTransaction{tx,..} if tx.id==switch.id)
+                })
+                .unwrap();
+            let stations: Vec<_> = steps
+                .iter()
+                .enumerate()
+                .filter_map(|(i, step)| match step {
+                    StateTransition::ApplyStationRegistrarRegistration { station, .. } => {
+                        Some((i, station.station_id.as_str()))
+                    },
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stations.len(), 1);
+            assert!(gov < stations[0].0);
+            assert_eq!(stations[0].1, good_id.as_str());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("owner.redb");
+            {
+                let mut db = Storage::open(&path, 100).unwrap();
+                db.persist_genesis_state(&parent.state).await.unwrap();
+                db.persist_block(block, steps, None).await.unwrap();
+            }
+            let reopened = Storage::open(&path, 100).unwrap();
+            let rows: Vec<_> = reopened
+                .load_wal_transitions_range(1, 1)
+                .unwrap()
+                .into_iter()
+                .map(|(_, step)| step)
+                .collect();
+            assert_eq!(serde_json::to_vec(&rows).unwrap(), bytes);
+            let restored = reopened.load_state().unwrap().unwrap();
+            assert_eq!(restored.state.state_root, produced.state_root);
+            assert_eq!(restored.state.station_owner_ledger[&good_id].owner_nonce, 1);
+            assert!(!restored.state.station_owner_ledger.contains_key(&bad_id));
+        }
+
+        // The upgrade was admitted on a different parent. It must now be
+        // evicted even when the new station is inactive. Keep the neighbor.
+        let mut pool = Mempool::new(&Config::default());
+        pool.add_owner_transaction(switch.clone(), &parent).unwrap();
+        pool.add_owner_transaction(good.clone(), &parent).unwrap();
+        let mut changed = parent.clone();
+        let mut existing = station(owner_address().to_string());
+        existing.is_active = false;
+        changed.state.register_weather_station(existing).unwrap();
+        changed.state.recalculate_state_root();
+        let changed_chain = Arc::new(tokio::sync::RwLock::new(changed.clone()));
+        let queued = Arc::new(tokio::sync::RwLock::new(pool));
+        let mut engine = ProofOfPublishing::new(1, 60, 0, 16);
+        engine.declare_no_genesis_oracles();
+        let mut block = engine
+            .create_next_block(changed_chain.clone(), queued.clone(), &miner)
+            .await
+            .unwrap();
+        assert!(
+            queued
+                .read()
+                .await
+                .get_transaction(&switch.id.unwrap())
+                .is_none()
+        );
+        assert!(!block.transactions.iter().any(|tx| tx.id == switch.id));
+        assert!(block.transactions.iter().any(|tx| tx.id == good.id));
+        let expected = changed_chain.read().await.state.state_root;
+        block.transactions.push(switch);
+        block.set_hash(block.calculate_hash());
+        ProofOfPublishing::verify_launch_state_invariants(&changed, &block).unwrap();
+        let replay = crate::transition_extractor::extract_transitions(
+            &changed.state,
+            &block,
+            block.height,
+            block.timestamp.timestamp(),
+        );
+        assert!(!replay.iter().any(|s| matches!(s,
+            StateTransition::ProcessGovernanceTransaction { tx, .. }
+                if tx.tx_type == TransactionType::TaggedKeyUpgrade)));
+        changed
+            .state
+            .apply_transitions_batch_at_height(block.height, replay)
+            .unwrap();
+        changed
+            .state
+            .apply_block_finalization_checked(&block)
+            .unwrap();
+        assert_eq!(changed.state.state_root, expected);
+        assert!( // secret-leak-ok: test assertion checks boolean signing flag, no secret value
+            !changed
+                .state
+                .classical_signing_disabled(&owner_address(), 1)
+        );
+    }
+    #[actix_web::test]
+    async fn pending_recipient_switch_and_recovery_body_orders_agree() {
+        const NAME: &str = "tests::tagged_key_route::tests::pending_recipient_switch_and_recovery_body_orders_agree";
+        if crate::helpers::test_env::isolated_chain_domain(
+            NAME, "111", "mainnet", "0x2727272727272727272727272727272727272727", "none",
+        ) {
+            return;
+        }
+        use wrfcoin_shared_protocol::{
+            blockchain::{
+                block::Block,
+                chain::Blockchain,
+                station_owner::{
+                    StationOwnerRecoveryCancelPayload, StationOwnerRecoveryExecutePayload,
+                    StationOwnerRecoveryFilingPayload, STATION_OWNER_RECOVERY_NOTICE_BLOCKS,
+                },
+                transaction::{StationOwnerActionKind, Transaction},
+            },
+            consensus::proof_of_publishing::ProofOfPublishing,
+            governance::schedule_extension::install_schedule_extension_authority_for_tests,
+        };
+        activate_owner_guard();
+        let governance = PrivateKey::from_bytes(&[31; 32]).unwrap();
+        install_schedule_extension_authority_for_tests(
+            "111", "mainnet", &"33".repeat(32), vec![PublicKey::from_private_key(&governance).to_hex()],
+        );
+        let original = PrivateKey::from_bytes(&[32; 32]).unwrap();
+        let a = PublicKey::from_private_key(&original);
+        let b = PublicKey::from_private_key(&owner_ed_key());
+        let name = "synthetic-owner";
+        let mut clean = Blockchain::default();
+        clean.state.register_weather_station(station(a.to_address())).unwrap();
+        clean.state.apply_station_owner_action(name, &a.to_address(), StationOwnerActionKind::ReportStolen, 0, 2).unwrap();
+        let envelope = |value: serde_json::Value| {
+            Transaction::canonical_station_owner_tx(&value.to_string(), 1_765_000_000).unwrap()
+        };
+        let mut filing = StationOwnerRecoveryFilingPayload::new(
+            name, a.to_address(), b.to_address(), b.to_hex(), 1,
+        );
+        filing.sign_as_governance_with_domain("111", "mainnet", &governance);
+        let unsigned = envelope(serde_json::to_value(&filing).unwrap());
+        assert!(unsigned.station_owner_ledger_transition(3).is_none());
+        filing.accept_with_domain("111", "mainnet", &owner_ed_key());
+        let file = envelope(serde_json::to_value(&filing).unwrap());
+        let mut pending = clean.clone();
+        pending.state.apply_transition(file.station_owner_ledger_transition(3).unwrap()).unwrap();
+        let mut cancel = StationOwnerRecoveryCancelPayload::new(name, a.to_address(), a.to_hex(), 1);
+        cancel.sign_with_domain("111", "mainnet", &original);
+        let cancel = envelope(serde_json::to_value(cancel).unwrap());
+        let execute = envelope(serde_json::to_value(StationOwnerRecoveryExecutePayload::new(name, 1)).unwrap());
+        let server = test_state(None);
+        let (payload, _, _) = classical_to_hybrid_upgrade(false);
+        crate::helpers::enqueue_protocol_transaction_with_nonce(
+            server.clone(), TransactionType::TaggedKeyUpgrade, &owner_address().to_string(),
+            serde_json::to_value(payload).unwrap(), 0,
+        ).await.unwrap();
+        let switch = server.mempool.read().await.get_all_transactions()[0].as_ref().clone();
+        for (kind, parent, tx, h) in [
+            ("file", &clean, file, 3),
+            ("cancel", &pending, cancel, 4),
+            ("execute", &pending, execute, 3 + STATION_OWNER_RECOVERY_NOTICE_BLOCKS),
+        ] {
+            assert!(tx.station_owner_ledger_transition(h).is_some());
+            let mut expected = None;
+            for body in [vec![switch.clone(), tx.clone()], vec![tx.clone(), switch.clone()]] {
+                let block = Block::new(1, parent.tip, body, 1, h);
+                let time = block.timestamp.timestamp();
+                let gov = parent.state.governance_transitions_for_block(&block.transactions, h, time);
+                let (mut producer, _) =
+                    ProofOfPublishing::pre_reward_state_for_replay(&parent.state, &block, &gov).unwrap();
+                ProofOfPublishing::verify_launch_state_invariants(parent, &block).unwrap();
+                let rows = crate::transition_extractor::extract_transitions(&parent.state, &block, h, time);
+                let mut peer = parent.state.clone();
+                peer.apply_transitions_batch_at_height(h, rows).unwrap();
+                producer.recalculate_state_root();
+                assert_eq!(producer.state_root, peer.state_root, "{kind}");
+                assert_eq!(peer.classical_signing_disabled(&owner_address(), h), kind == "file"); // secret-leak-ok: test assertion checks boolean signing flag, no secret value
+                let entry = &peer.station_owner_ledger[name];
+                assert!(entry.pending_recovery.is_none());
+                assert_eq!(entry.owner_nonce, if kind == "file" { 1 } else { 2 });
+                assert_eq!(entry.frozen.is_some(), kind != "execute");
+                let owner = if kind == "execute" { b.to_address() } else { a.to_address() };
+                assert_eq!(peer.station_registry.get(name).unwrap().owner_address, owner);
+                assert_eq!(peer.first_owner_upgrade_refusal(&owner_address(), h + 1).is_some(), kind == "execute");
+                if kind == "cancel" {
+                    assert_eq!(peer.governance_dropped_indices_for_block(
+                        std::slice::from_ref(&switch), h + 1, time,
+                    ), Vec::<usize>::new());
+                }
+                if let Some(root) = expected { assert_eq!(peer.state_root, root, "{kind}"); }
+                expected = Some(peer.state_root);
+            }
+        }
+    }
+
 }

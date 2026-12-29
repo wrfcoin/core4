@@ -105,7 +105,7 @@ fn rollback_to_a_known_vulnerable_version_is_refused_and_a_plain_downgrade_is_no
     );
     let message = rollback_refused_message(2, 1, "CVE-test: v1 signs unbound preimages");
     assert!(message.starts_with("EXIT_ROLLBACK_REFUSED"));
-    assert!(message.contains("last run by protocol v2"));
+    assert!(message.contains("highest recorded protocol on this volume is v2"));
     assert!(message.contains("CVE-test"));
     // Older but not vulnerable: allowed and noted.
     assert_eq!(

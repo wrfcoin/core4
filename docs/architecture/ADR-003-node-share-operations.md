@@ -118,9 +118,9 @@ payout/governance keys. This key holds the bond and owner funds, so a host compr
 risks those funds. No command here approves generation, signing, funding or deployment.
 
 Use a fresh isolated owner HOME under the node's operator state directory.
-`wallet list-addresses` on first initialization creates one random persisted key
-without a mnemonic; recommend this path with an owner-approved encrypted backup.
-`wallet new-address` emits a mnemonic: never run it into logs or tmux scrollback.
+`wallet list-addresses` is read-only and does not create a key. Create the key
+explicitly with `wallet new-address` (hidden prompt, or `--passphrase-fd <fd>`
+in automation); it emits a mnemonic, so never run it into logs or tmux scrollback.
 The normal wallet JSON is accepted directly, with no seed extraction or format
 conversion. `node bond key-info --key-file OWNER_WALLET_JSON` prints only its
 canonical address and public key and makes no API request.

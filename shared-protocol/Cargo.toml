@@ -9,6 +9,8 @@ edition = "2021"
 # #2888 registration guard through this crate's re-export (dev-dependencies only).
 integration-guard = ["wrf-primitives/integration-guard"]
 default = []
+# Local producer selection only.
+share-block-slots = []
 test-support = []
 # Test-only switch that turns the producer's node-service / reveal separation
 # guard off for a process (`disable_node_service_guard_for_tests`). Enabled
@@ -27,6 +29,7 @@ consensus-test-hooks = []
 # to run without a PKCS#11 module installed. See core4#1394 and
 # `docs/operator/hsm-migration.md`.
 hsm = ["dep:cryptoki", "dep:cryptoki-sys", "dep:libloading"]
+pin-rejection-fence = ["hsm", "dep:libc"]
 # External data-hub connectors (HTTP/CSV ingestion of third-party weather
 # feeds). OFF by default — see the note on `reqwest`/`csv` below.
 # `src/data_hub/sources.rs` already carried `#[cfg(feature = "data_hub")]` on
@@ -100,6 +103,9 @@ wrfcoin-privacy = { path = "../privacy" }
 # Optional: PKCS#11 client for the HSM-backed block signer (core4#1394).
 cryptoki = { version = "0.7", optional = true }
 cryptoki-sys = { version = "0.1", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 # Windows only: read a key file's owner and DACL so `security::key_file::
 # open_owner_only_key_file` can refuse a key another account can read (the

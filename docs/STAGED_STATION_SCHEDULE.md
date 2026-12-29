@@ -8,7 +8,7 @@
 | Device submission limit | 2 | 2,002 | The flag moves. Effective enforcement still begins at 2,002. |
 | Late-data pay | 2 | 4,002 | The age adjustment would first apply at 4,002. |
 
-Each interval spans 2,000 blocks. The [base fixture](../shared-protocol/tests/common/mainnet_fixture.rs) supplies the entry order. The proposal retains `0:v2` and all 27 named features. The other 24 entries remain at 2, making 25 at that height including the submitter key. Both `paymaster` and `transfer_fee_burn` stay absent.
+Each interval spans 2,000 blocks. The [base fixture](../shared-protocol/tests/common/mainnet_fixture.rs) supplies the entry order. The proposal retains `0:v2` and all 28 named features. The other 25 entries remain at 2, making 26 at that height including the submitter key. Both `paymaster` and `transfer_fee_burn` stay absent.
 
 ## Why the difference matters
 

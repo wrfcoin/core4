@@ -24,6 +24,9 @@ on:
       - 'scripts/test_release_gates.py'
       - 'scripts/test_release_features.py'
       - 'scripts/check_release_features.py'
+      - 'scripts/verify_release_digest_signer.py'
+      - 'scripts/test_verify_release_digest_signer.py'
+      - 'scripts/test_release_signing_integration.py'
       - 'scripts/write_build_info.py'
       - '.github/workflows/windows-node-build.yml'
       - 'scripts/test_release_records.py'
@@ -42,6 +45,9 @@ on:
       - 'scripts/test_release_gates.py'
       - 'scripts/test_release_features.py'
       - 'scripts/check_release_features.py'
+      - 'scripts/verify_release_digest_signer.py'
+      - 'scripts/test_verify_release_digest_signer.py'
+      - 'scripts/test_release_signing_integration.py'
       - 'scripts/write_build_info.py'
       - '.github/workflows/windows-node-build.yml'
       - 'scripts/test_release_records.py'
@@ -79,6 +85,9 @@ jobs:
       - name: Check release feature profiles and measured build fixtures
         run: python3 -m unittest scripts/test_release_features.py -v
 
+      - name: Check offline release digest and pinned-signer verifier fixtures
+        run: python3 -m unittest scripts.test_verify_release_digest_signer -v
+
       - name: Install pyyaml
         # Lets the deploy-gate startup-probe case run. Without it the harness SKIPS that
         # case (loudly) rather than silently passing; gpg is preinstalled on ubuntu-latest.
@@ -99,3 +108,6 @@ jobs:
       - name: Run release record fixtures
         # Every refusal of the candidate record, the intake and the exact-set check has a case.
         run: python3 scripts/test_release_records.py
+
+      - name: Run real-GPG and parsed-workflow release signing integration fixtures
+        run: python3 -m unittest scripts.test_release_signing_integration -v

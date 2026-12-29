@@ -412,6 +412,16 @@ fn a_pkcs11_signed_attestation_passes_the_same_verification_as_a_test_key() {
         std::env::set_var("WRFCOIN_HSM_PIN_ENV", PIN_HOLDER_VAR);
         std::env::set_var(PIN_HOLDER_VAR, USER_PIN);
     }
+    // With the PIN fence compiled in, the signer also needs its marker: an
+    // existing empty file, provisioned by the operator and never created here.
+    #[cfg(feature = "pin-rejection-fence")]
+    let marker = {
+        let marker = _token.dir.join("pin-hold");
+        std::fs::File::create_new(&marker).expect("provision empty marker");
+        // SAFETY: single-test binary; nothing else reads this var concurrently.
+        unsafe { std::env::set_var("WRFCOIN_PIN_FENCE_FILE", &marker) };
+        marker
+    };
 
     // The same construction the oracle_attester daemon performs, custody
     // inventory included.
@@ -439,6 +449,23 @@ fn a_pkcs11_signed_attestation_passes_the_same_verification_as_a_test_key() {
     let payload = attester
         .attest(&observation, verdict.approved, Some(verdict.confidence), now, "hsm-proof-1")
         .expect("attest() through PKCS#11 — includes the protocol self-verification");
+
+    // Successful signing leaves the marker empty. Once it holds anything, the
+    // same signer refuses before it reaches the token.
+    #[cfg(feature = "pin-rejection-fence")]
+    {
+        assert_eq!(std::fs::read(&marker).expect("read marker"), b"");
+        std::fs::write(&marker, b"!").expect("trip marker");
+        let refused = attester.attest(
+            &observation,
+            verdict.approved,
+            Some(verdict.confidence),
+            now,
+            "hsm-proof-2",
+        );
+        assert!(refused.is_err(), "a held marker must stop signing");
+        std::fs::write(&marker, b"").expect("clear marker");
+    }
 
     // ---- the same verification paths a test-key attestation passes --------
     assert!(payload.has_valid_signature(), "protocol verifier");

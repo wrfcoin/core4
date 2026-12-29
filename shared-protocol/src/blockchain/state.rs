@@ -1623,8 +1623,7 @@ pub struct State {
     /// freeze, owner ruling Q4). Appended at checkpoint format 11;
     /// `#[serde(default)]` so JSON snapshots without it deserialize.
     #[serde(default)]
-    pub station_owner_ledger:
-        BTreeMap<String, crate::blockchain::station_owner::StationOwnerLedgerEntry>,
+    pub station_owner_ledger: crate::blockchain::station_owner::StationOwnerLedger,
     #[serde(default)]
     pub node_bond_registry: Option<crate::consensus::node_bond_registry::NodeBondRegistry>,
     #[serde(default)]
@@ -1823,7 +1822,7 @@ impl State {
             paymasters: BTreeMap::new(),
             feature_schedule_extensions: Vec::new(),
             station_weather_accepted_block_unix: BTreeMap::new(),
-            station_owner_ledger: BTreeMap::new(),
+            station_owner_ledger: Default::default(),
             node_bond_registry: None,
             node_receipt_registry: None,
             node_settlement: None,
@@ -2219,6 +2218,15 @@ impl State {
         &mut self,
         station: WeatherStation,
     ) -> Result<(), StateError> {
+        // Direct callers use the open block height. Extracted transitions
+        // carry their own height and check before touching the ledger.
+        if self.owner_recipient_refusal(&station.owner_address, self.emission_ledger.height()).is_some() {
+            return Ok(());
+        }
+        self.write_station_registration(station)
+    }
+
+    fn write_station_registration(&mut self, station: WeatherStation) -> Result<(), StateError> {
         let is_active = station.is_active;
         let new_cell = crate::consensus::data_desert::cell_for_station(
             station.location.latitude,
@@ -2843,7 +2851,9 @@ impl State {
     ) -> (Vec<StateTransition>, Vec<usize>) {
         let mut transitions = Vec::new();
         let mut dropped = Vec::new();
-        let mut simulated = self.clone();
+        // No routed transaction means no simulated writes. Both kinds of
+        // deadline below must still be evaluated, even for an empty body.
+        let mut simulated = std::borrow::Cow::Borrowed(self);
 
         for (index, tx) in transactions.iter().enumerate() {
             match tx.tx_type {
@@ -2859,7 +2869,7 @@ impl State {
                     // observability. The gating is unchanged (we still only push
                     // on success, so `state_root` is identical for identical
                     // input); we only make the drop LOUD on the `Err` path.
-                    match simulated.apply_transition_inner(transition.clone()) {
+                    match simulated.to_mut().apply_transition_inner(transition.clone()) {
                         Ok(()) => transitions.push(transition),
                         Err(err) => {
                             let reason = tx_drop_reason(&err);
@@ -6449,13 +6459,17 @@ impl State {
                 // Never emitted below activation; refusing it there keeps a
                 // forged or mis-built transition from changing pre-activation
                 // state (same fail-closed shape as the AA feature arms).
-                if !crate::crypto::chain_binding::feature_active(
+                let consent = crate::crypto::chain_binding::feature_active(
                     crate::crypto::chain_binding::ConsensusFeature::StationOwnerConsent,
                     block_height,
-                ) {
+                );
+                if !consent && !crate::crypto::chain_binding::station_owner_upgrade_guard_active(block_height) {
                     return Err(StateError::InvalidTransition);
                 }
-                if self.station_registration_changes_owner(&station) {
+                if self.owner_recipient_refusal(&station.owner_address, block_height).is_some() {
+                    return Ok(());
+                }
+                if consent && self.station_registration_changes_owner(&station) {
                     tracing::warn!(
                         station_id = %station.station_id,
                         block_height,
@@ -6463,7 +6477,7 @@ impl State {
                          registered owner without the current owner's consent (inert no-op)"
                     );
                 } else {
-                    self.apply_station_registration(station)?;
+                    self.write_station_registration(station)?;
                 }
             }
             StateTransition::ApplyStationRegistrationV2 {
@@ -6487,7 +6501,7 @@ impl State {
                         // Applies like a v1 registration, then advances the
                         // per-station nonce (and with it voids any pending
                         // recovery: its nonce no longer matches).
-                        self.apply_station_registration(station)?;
+                        self.write_station_registration(station)?;
                         let _ = entry.advance_nonce_for_registration();
                         self.station_owner_ledger.insert(station_id, entry);
                     },
@@ -6550,7 +6564,7 @@ impl State {
                     crate::consensus::station_registrar::registrar_state_refusal(self, &station);
                 match (refusal, self.precheck_station_registration_v2(&station, 0, block_height)) {
                     (None, Ok(mut entry)) => {
-                        self.apply_station_registration(station)?;
+                        self.write_station_registration(station)?;
                         let _ = entry.advance_nonce_for_registration();
                         self.station_owner_ledger.insert(station_id, entry);
                     },
@@ -6579,11 +6593,12 @@ impl State {
                 let result = self
                     .refuse_classical_owner_after_upgrade(&from_owner_address, block_height)
                     .and_then(|()| {
-                        self.apply_station_owner_transfer(
+                        self.apply_station_owner_transfer_at_height(
                             &station_id,
                             &from_owner_address,
                             &to_owner_address,
                             transfer_nonce,
+                            block_height,
                         )
                     });
                 Self::log_station_owner_refusal("transfer", &station_id, block_height, result);
@@ -6926,6 +6941,35 @@ impl State {
     where
         I: IntoIterator<Item = StateTransition>,
     {
+        if crate::crypto::chain_binding::station_owner_upgrade_guard_active(height) {
+            // Validate the entire owner batch before changing even the first row.
+            // A stale embedded height must not select a pre-guard rule on replay.
+            let steps: Vec<_> = transitions.into_iter().collect();
+            for step in &steps {
+                use StateTransition::*;
+                let recorded = match step {
+                    ApplyStationRegistration { .. } => return Err(StateError::InvalidTransition),
+                    ApplyStationRegistrationWithOwnerConsent { block_height, .. }
+                    | ApplyStationRegistrationV2 { block_height, .. }
+                    | ApplyStationRegistrarRegistration { block_height, .. }
+                    | ApplyStationOwnerTransfer { block_height, .. }
+                    | ApplyStationOwnerRecoveryFiling { block_height, .. }
+                    | ApplyStationOwnerRecoveryExecute { block_height, .. }
+                    | ApplyStationOwnerRecoveryCancel { block_height, .. }
+                    | ApplyStationOwnerAction { block_height, .. }
+                    | ApplyStationSubmitterKey { block_height, .. } => *block_height,
+                    ProcessGovernanceTransaction { tx, current_block }
+                    | ProcessSlashingReport { tx, current_block }
+                        if tx.tx_type == TransactionType::TaggedKeyUpgrade => *current_block,
+                    _ => continue,
+                };
+                if recorded != height {
+                    return Err(StateError::InvalidTransition);
+                }
+            }
+            self.open_emission_block(height);
+            return self.apply_transitions_batch_deferring_root(steps);
+        }
         self.open_emission_block(height);
         self.apply_transitions_batch_deferring_root(transitions)
     }
@@ -6950,8 +6994,9 @@ impl State {
     where
         I: IntoIterator<Item = StateTransition>,
     {
-        self.open_emission_block(height);
-        self.apply_transitions_batch(transitions)
+        self.apply_transitions_batch_at_height_deferring_root(height, transitions)?;
+        self.recalculate_state_root();
+        Ok(())
     }
 
     fn parent_partition(&self, height: u64) -> crate::consensus::proof_of_publishing::EmissionPartition {
@@ -9491,6 +9536,13 @@ impl State {
                     ));
                 }
                 let identity = crate::crypto::chain_binding::ChainIdentity::active();
+                // The governance simulation omits a refused switch. Refuse at
+                // the sink too, before writing a declaration or revoking sessions.
+                if let Some(reason) = payload.account.trim().parse::<Address>().ok()
+                    .and_then(|account| self.first_owner_upgrade_refusal(&account, current_block))
+                {
+                    return Err(StateError::Governance(reason.to_string()));
+                }
                 let (account, _suite) = crate::accounts::tagged_key::apply_upgrade(
                     &mut self.authorization_declarations,
                     &payload,
@@ -12443,8 +12495,8 @@ pub enum StateTransition {
     /// #3345: the owner-consent form of [`Self::ApplyStationRegistration`],
     /// emitted by EVERY extractor (producer, P2P applier, WAL replay — one
     /// shared constructor, `Transaction::station_registration_transition`)
-    /// only from `ConsensusFeature::StationOwnerConsent`'s activation height.
-    /// Below that height the legacy variant is emitted unchanged, so blocks,
+    /// from owner consent or the upgrade guard, whichever activates first.
+    /// Before both the legacy variant is emitted unchanged, so blocks,
     /// WAL entries and `state_root` are byte-identical to main.
     ///
     /// Applying it: a registration for a NEW `station_id`, or one whose
@@ -12643,6 +12695,16 @@ pub fn same_station_owner(a: &str, b: &str) -> bool {
     matches!((raw(a), raw(b)), (Some(x), Some(y)) if x == y)
 }
 
+/// Compare owner accounts in the same form as key binding from guard activation.
+/// Earlier blocks retain the original spelling rules.
+pub fn same_station_owner_at_height(a: &str, b: &str, height: u64) -> bool {
+    use crate::consensus::station_registrar::owner_address_bytes;
+    if !crate::crypto::chain_binding::station_owner_upgrade_guard_active(height) {
+        return same_station_owner(a, b);
+    }
+    a == b || matches!((owner_address_bytes(a), owner_address_bytes(b)), (Some(x), Some(y)) if x == y)
+}
+
 /// State errors.
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
@@ -12728,6 +12790,9 @@ fn tx_drop_reason(err: &StateError) -> &'static str {
         StateError::InsufficientBalance => "insufficient_balance",
         StateError::AccountNotFound => "account_not_found",
         StateError::Privacy(_) => "privacy_rejected",
+        // Only instantiated by an actual post-activation refusal. Do not
+        // add a zero-valued time series to the inactive metrics surface.
+        StateError::Governance(code) if code == "SP_STATION_OWNER_UPGRADE_REFUSED" => "station_owner_upgrade",
         _ => "apply_failed",
     }
 }
@@ -13494,6 +13559,53 @@ mod tests {
     fn trust_selective_disclosure_verifier(state: &mut State) {
         let (_, oracle_id) = oracle_identity(9_121);
         state.oracle_set.insert(oracle_id);
+    }
+
+    #[test]
+    fn pending_recipient_index_restores_with_ledger_undo() {
+        let mut state = State::new();
+        let mut station = weather_station_with_elevation("pending-undo", None);
+        let from = Address([1; 20]).to_hex();
+        station.owner_address = from.clone();
+        state.register_weather_station(station).unwrap();
+        let to = Address([2; 20]);
+        state.apply_station_owner_recovery_filing("pending-undo", &from, &to.to_hex(), 0, 2).unwrap();
+        assert!(state.station_owner_ledger.holds_recipient(to.as_bytes()));
+        let step = StateTransition::ApplyStationOwnerRecoveryCancel {
+            station_id: "pending-undo".into(), owner_address: from.clone(),
+            recovery_nonce: 0, block_height: 3,
+        };
+        let undo = transition_undo::TransitionUndo::capture(&state, &step);
+        state.apply_station_owner_recovery_cancel("pending-undo", &from, 0, 3).unwrap();
+        assert!(!state.station_owner_ledger.holds_recipient(to.as_bytes()));
+        undo.restore(&mut state);
+        assert!(state.station_owner_ledger.holds_recipient(to.as_bytes()));
+    }
+
+    #[test]
+    fn guarded_owner_index_restores_with_station_undo() {
+        let mut state = State::new();
+        let mut station = weather_station_with_elevation("owner-undo", None);
+        station.owner_address = Address([1; 20]).to_hex();
+        state.register_weather_station(station.clone()).unwrap();
+        state.recalculate_state_root();
+        let root = state.state_root;
+        let before = state.station_registry.clone();
+        assert!(state.station_registry.has_guarded_owner(&[1; 20]));
+        state.recalculate_state_root();
+        assert_eq!(state.state_root, root);
+        assert_eq!(state.station_registry, before);
+        station.owner_address = Address([2; 20]).to_hex();
+        let step = StateTransition::ApplyStationRegistration { station };
+        let undo = transition_undo::TransitionUndo::capture(&state, &step);
+        state.apply_transition(step).unwrap();
+        assert!(state.station_registry.has_guarded_owner(&[2; 20]));
+        assert!(!state.station_registry.has_guarded_owner(&[1; 20]));
+        // Exercise the same before-image restoration used on late failure.
+        undo.restore(&mut state);
+        assert_eq!(state.station_registry, before);
+        assert!(state.station_registry.has_guarded_owner(&[1; 20]));
+        assert!(!state.station_registry.has_guarded_owner(&[2; 20]));
     }
 
     fn weather_station_with_elevation(station_id: &str, elevation_meters: Option<f64>) -> WeatherStation {

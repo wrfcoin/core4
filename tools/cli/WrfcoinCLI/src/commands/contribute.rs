@@ -419,8 +419,8 @@ async fn submit_tick(client: &ApiClient, station_id: &str) -> Result<Value> {
 
     // Sign
     let obs_bytes = serde_json::to_string(&observation)?;
-    let signature =
-        sign_with_wallet_key(obs_bytes.as_bytes()).unwrap_or_else(|| "cli-contribute".to_string());
+    let signature = sign_with_wallet_key(obs_bytes.as_bytes(), None)?
+        .unwrap_or_else(|| "cli-contribute".to_string());
 
     // Submit
     let result = client

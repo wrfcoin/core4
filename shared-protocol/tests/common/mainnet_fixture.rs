@@ -42,6 +42,7 @@ pub fn genesis() -> Block {
             ",2:station_registrar_key",
             ",2:late_data_pay",
             ",2:crypto_agility_v1",
+            ",2:station_owner_upgrade_guard_v1",
             ",2:pq_hybrid_sig_v1",
             ",2:bft_finality_v1",
         )),

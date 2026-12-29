@@ -23,7 +23,7 @@ use wrfcoin_shared_protocol::crypto::domain_signing::{signing_chain_id, signing_
 use crate::cli::commands::Wallet;
 
 /// Which key, and under which relying party.
-#[derive(Args, Clone, Debug)]
+#[derive(Args, Clone, Debug)] // secret-leak-ok: passphrase_fd is an integer fd number, not secret material
 pub struct KeyArgs {
     /// FIDO2 device path (default: the first key `fido2-token -L` lists)
     #[clap(long, env = "WRFCOIN_FIDO2_DEVICE")]
@@ -31,6 +31,9 @@ pub struct KeyArgs {
     /// WebAuthn relying party ID the key is enrolled under (the web wallet uses wrfcoin.com)
     #[clap(long, env = "WRFCOIN_SECURITY_KEY_RP_ID", default_value = DEFAULT_RP_ID)]
     pub rp_id: String,
+    /// Read wallet passphrase from an open file descriptor instead of hidden prompt
+    #[clap(long)]
+    pub passphrase_fd: Option<i32>,
 }
 
 impl KeyArgs {
@@ -79,6 +82,9 @@ pub enum SecurityKeyCommands {
         /// Confirm: after the delay, the phrase alone can send again
         #[clap(long)]
         yes: bool,
+        /// Read wallet passphrase from an open file descriptor instead of hidden prompt
+        #[clap(long)]
+        passphrase_fd: Option<i32>,
     },
     /// Cancel a pending escape (needs a registered key)
     CancelEscape {
@@ -149,7 +155,9 @@ pub async fn handle_security_key_command(command: &SecurityKeyCommands) -> Resul
     if let SecurityKeyCommands::Status { address } = command {
         let address = match address {
             Some(address) => address.clone(),
-            None => wallet.primary_signing_address()?,
+            None => wallet
+                .get_primary_address()
+                .ok_or_else(|| anyhow!("No wallet found. Create one with: wrfcoin wallet new-address"))?,
         };
         let status = client.get_security_key_status(&address).await?;
         let required = status.get("required_to_spend").and_then(Value::as_bool).unwrap_or(false);
@@ -163,7 +171,22 @@ pub async fn handle_security_key_command(command: &SecurityKeyCommands) -> Resul
         }));
     }
 
-    let address = wallet.primary_signing_address()?;
+    let passphrase_fd = match command {
+        SecurityKeyCommands::Status { .. } => unreachable!("handled above"),
+        SecurityKeyCommands::Enable { key, .. }
+        | SecurityKeyCommands::Add { key }
+        | SecurityKeyCommands::Remove { key, .. }
+        | SecurityKeyCommands::Disable { key }
+        | SecurityKeyCommands::CancelEscape { key } => key.passphrase_fd,
+        SecurityKeyCommands::Escape { passphrase_fd, .. } => *passphrase_fd,
+    };
+    let pw = if wallet.primary_key_is_encrypted()? {
+        Some(crate::keystore::read_passphrase(passphrase_fd, false)?)
+    } else {
+        None
+    };
+    let pw_slice = pw.as_deref().map(Vec::as_slice);
+    let address = wallet.primary_signing_address_with_passphrase(pw_slice)?;
     let account: Address = address.parse().map_err(|_| anyhow!("primary address is not an address"))?;
     let status = client.get_security_key_status(&address).await?;
     if !status.get("feature_active_at_next_height").and_then(Value::as_bool).unwrap_or(false) {
@@ -204,7 +227,7 @@ pub async fn handle_security_key_command(command: &SecurityKeyCommands) -> Resul
         SecurityKeyCommands::CancelEscape { key } => {
             (SecurityKeyActionBody::CancelEscape, Some(key.tools()), None)
         },
-        SecurityKeyCommands::Escape { yes } => {
+        SecurityKeyCommands::Escape { yes, .. } => {
             if !yes {
                 bail!(
                     "`escape` lets the phrase alone send again after the escape delay; \
@@ -232,7 +255,9 @@ pub async fn handle_security_key_command(command: &SecurityKeyCommands) -> Resul
         }
     }
 
-    let (signer, owner_public_key, owner_signature) = wallet.sign_with_primary(&message)?;
+    let (signer, owner_public_key, owner_signature) =
+        wallet.sign_with_primary_with_passphrase(&message, pw_slice)?;
+    drop(pw);
     if signer != address {
         bail!("primary address changed while signing");
     }
