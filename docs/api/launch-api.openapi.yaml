@@ -693,7 +693,7 @@ components:
         propagation_error: {type: string, enum: [serialize, full, closed], description: Only sent when propagation failed}
     NetworkInfo:
       type: object
-      required: [network_id, chain_id, genesis_hash, chain_height, sync_status, peer_count, local_peer_id, node_version, node_build, compiled_features, disclaimer_url, transfer_fee]
+      required: [network_id, chain_id, genesis_hash, chain_height, sync_status, peer_count, local_peer_id, node_version, node_build, disclaimer_url, transfer_fee]
       properties:
         network_id: {type: string}
         chain_id: {type: string}
@@ -704,7 +704,7 @@ components:
         local_peer_id: {type: string, nullable: true}
         node_version: {type: string}
         node_build: {type: string, nullable: true}
-        compiled_features: {type: array, items: {type: string}, description: Sorted list of release-relevant Cargo features compiled into this binary}
+        compiled_features: {type: array, items: {type: string}, description: Sorted list of release-relevant Cargo features compiled into this binary. Older nodes do not send it.}
         disclaimer_url: {type: string}
         transfer_fee: {$ref: '#/components/schemas/TransferFee'}
         weather_work: {type: object, additionalProperties: true}

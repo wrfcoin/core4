@@ -21,7 +21,10 @@ import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonTypeName;
 import com.fasterxml.jackson.annotation.JsonValue;
 import com.wrfcoin.sdk.model.TransferFee;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 import com.fasterxml.jackson.annotation.JsonTypeName;
@@ -42,6 +45,7 @@ import java.util.StringJoiner;
   NetworkInfo.JSON_PROPERTY_LOCAL_PEER_ID,
   NetworkInfo.JSON_PROPERTY_NODE_VERSION,
   NetworkInfo.JSON_PROPERTY_NODE_BUILD,
+  NetworkInfo.JSON_PROPERTY_COMPILED_FEATURES,
   NetworkInfo.JSON_PROPERTY_DISCLAIMER_URL,
   NetworkInfo.JSON_PROPERTY_TRANSFER_FEE,
   NetworkInfo.JSON_PROPERTY_WEATHER_WORK,
@@ -84,6 +88,10 @@ public class NetworkInfo {
   public static final String JSON_PROPERTY_NODE_BUILD = "node_build";
   @javax.annotation.Nullable
   private String nodeBuild;
+
+  public static final String JSON_PROPERTY_COMPILED_FEATURES = "compiled_features";
+  @javax.annotation.Nullable
+  private List<String> compiledFeatures;
 
   public static final String JSON_PROPERTY_DISCLAIMER_URL = "disclaimer_url";
   @javax.annotation.Nonnull
@@ -329,6 +337,39 @@ public class NetworkInfo {
     this.nodeBuild = nodeBuild;
   }
 
+  public NetworkInfo compiledFeatures(@javax.annotation.Nullable List<String> compiledFeatures) {
+    
+    this.compiledFeatures = compiledFeatures;
+    return this;
+  }
+
+  public NetworkInfo addCompiledFeaturesItem(String compiledFeaturesItem) {
+    if (this.compiledFeatures == null) {
+      this.compiledFeatures = new ArrayList<>();
+    }
+    this.compiledFeatures.add(compiledFeaturesItem);
+    return this;
+  }
+
+  /**
+   * Sorted list of release-relevant Cargo features compiled into this binary. Older nodes do not send it.
+   * @return compiledFeatures
+   */
+  @javax.annotation.Nullable
+  @JsonProperty(JSON_PROPERTY_COMPILED_FEATURES)
+  @JsonInclude(value = JsonInclude.Include.USE_DEFAULTS)
+
+  public List<String> getCompiledFeatures() {
+    return compiledFeatures;
+  }
+
+
+  @JsonProperty(JSON_PROPERTY_COMPILED_FEATURES)
+  @JsonInclude(value = JsonInclude.Include.USE_DEFAULTS)
+  public void setCompiledFeatures(@javax.annotation.Nullable List<String> compiledFeatures) {
+    this.compiledFeatures = compiledFeatures;
+  }
+
   public NetworkInfo disclaimerUrl(@javax.annotation.Nonnull String disclaimerUrl) {
     
     this.disclaimerUrl = disclaimerUrl;
@@ -463,6 +504,7 @@ public class NetworkInfo {
         Objects.equals(this.localPeerId, networkInfo.localPeerId) &&
         Objects.equals(this.nodeVersion, networkInfo.nodeVersion) &&
         Objects.equals(this.nodeBuild, networkInfo.nodeBuild) &&
+        Objects.equals(this.compiledFeatures, networkInfo.compiledFeatures) &&
         Objects.equals(this.disclaimerUrl, networkInfo.disclaimerUrl) &&
         Objects.equals(this.transferFee, networkInfo.transferFee) &&
         Objects.equals(this.weatherWork, networkInfo.weatherWork) &&
@@ -471,7 +513,7 @@ public class NetworkInfo {
 
   @Override
   public int hashCode() {
-    return Objects.hash(networkId, chainId, genesisHash, chainHeight, syncStatus, peerCount, localPeerId, nodeVersion, nodeBuild, disclaimerUrl, transferFee, weatherWork, supplyBaseUnits);
+    return Objects.hash(networkId, chainId, genesisHash, chainHeight, syncStatus, peerCount, localPeerId, nodeVersion, nodeBuild, compiledFeatures, disclaimerUrl, transferFee, weatherWork, supplyBaseUnits);
   }
 
   @Override
@@ -487,6 +529,7 @@ public class NetworkInfo {
     sb.append("    localPeerId: ").append(toIndentedString(localPeerId)).append("\n");
     sb.append("    nodeVersion: ").append(toIndentedString(nodeVersion)).append("\n");
     sb.append("    nodeBuild: ").append(toIndentedString(nodeBuild)).append("\n");
+    sb.append("    compiledFeatures: ").append(toIndentedString(compiledFeatures)).append("\n");
     sb.append("    disclaimerUrl: ").append(toIndentedString(disclaimerUrl)).append("\n");
     sb.append("    transferFee: ").append(toIndentedString(transferFee)).append("\n");
     sb.append("    weatherWork: ").append(toIndentedString(weatherWork)).append("\n");
@@ -625,6 +668,20 @@ public class NetworkInfo {
       } catch (UnsupportedEncodingException e) {
         // Should never happen, UTF-8 is always supported
         throw new RuntimeException(e);
+      }
+    }
+
+    // add `compiled_features` to the URL query string
+    if (getCompiledFeatures() != null) {
+      for (int i = 0; i < getCompiledFeatures().size(); i++) {
+        try {
+          joiner.add(String.format("%scompiled_features%s%s=%s", prefix, suffix,
+              "".equals(suffix) ? "" : String.format("%s%d%s", containerPrefix, i, containerSuffix),
+              URLEncoder.encode(String.valueOf(getCompiledFeatures().get(i)), "UTF-8").replaceAll("\\+", "%20")));
+        } catch (UnsupportedEncodingException e) {
+          // Should never happen, UTF-8 is always supported
+          throw new RuntimeException(e);
+        }
       }
     }
 

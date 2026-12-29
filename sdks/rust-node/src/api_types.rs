@@ -213,6 +213,9 @@ pub struct NetworkInfo {
     pub local_peer_id: Option<String>,
     pub node_version: String,
     pub node_build: Option<String>,
+    /// Sorted list of release-relevant Cargo features compiled into this binary. Older nodes do not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiled_features: Option<Vec<String>>,
     pub disclaimer_url: String,
     pub transfer_fee: TransferFee,
     #[serde(default, skip_serializing_if = "Option::is_none")]

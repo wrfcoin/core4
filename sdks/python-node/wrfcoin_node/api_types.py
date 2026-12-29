@@ -194,6 +194,8 @@ class NetworkInfo(TypedDict):
     local_peer_id: str | None
     node_version: str
     node_build: str | None
+    # Sorted list of release-relevant Cargo features compiled into this binary. Older nodes do not send it.
+    compiled_features: NotRequired[list[str]]
     disclaimer_url: str
     transfer_fee: TransferFee
     weather_work: NotRequired[dict[str, Any]]
