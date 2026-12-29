@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-GENERAL = "full-mining,p2p,hsm,upgrade-notice-fetch"
+GENERAL = "full-mining,p2p,hsm,upgrade-notice-fetch,local-proposal-reservation,pin-rejection-fence,share-block-slots"
 WINDOWS_CLIENT = "full-mining,p2p,hsm"
 ARM = "aarch64-unknown-linux-gnu"
 
@@ -41,6 +41,46 @@ def check_signing(text: str) -> None:
     require(commands == [expected, expected], "signed node build arrays must use the shared profile")
     require(lines.count("CARGO_FEATURES=${RELEASE_NODE_FEATURES}") == 2,
             "signed node manifest templates must record the shared profile")
+    # Verify feature manifests before signing and run the pinned-signer verifier before upload.
+    require("Verify release feature manifests before signing" in text,
+            "sign-binaries must check CARGO_FEATURES manifests before signing")
+    sign_check_pos = text.index("Verify release feature manifests before signing")
+    detach_sign_pos = text.index("--detach-sign")
+    require(sign_check_pos < detach_sign_pos,
+            "manifest feature check must run before signing any artifact")
+    pre_sign_block = text[sign_check_pos:detach_sign_pos]
+    require('feature_lines=$(grep -c \'^CARGO_FEATURES=\' "$manifest" || true)' in pre_sign_block
+            and 'if [[ "$feature_lines" -ne 1 ]]; then' in pre_sign_block
+            and 'manifest="${binary}.build-manifest.env"' in pre_sign_block
+            and 'if [[ ! -f "$manifest" ]]; then' in pre_sign_block,
+            "pre-sign manifest check must check every expected binary and require exactly one CARGO_FEATURES line")
+    require("Verify all signatures" in text,
+            "verify-signatures must include the expected-set signature verification step")
+    verify_all_pos = text.index("Verify all signatures")
+    verifier_pos = text.index("Verify binary digests, pinned signer, provenance, and features")
+    require(verify_all_pos < verifier_pos,
+            "Verify all signatures must run before digest/signer verification")
+    verify_all_block = text[verify_all_pos:verifier_pos]
+    require("RELEASE_SIGNING_FINGERPRINTS: ${{ vars.RELEASE_SIGNING_FINGERPRINTS }}" in verify_all_block,
+            "Verify all signatures must pass RELEASE_SIGNING_FINGERPRINTS")
+    require("Verify binary digests, pinned signer, provenance, and features" in text,
+            "verify-signatures must include the pinned-signer verification step")
+    attach_pos = text.index("\n  attach-to-release:\n")
+    require(verifier_pos < attach_pos,
+            "verify_release_digest_signer.py must run before attach-to-release uploads")
+    verifier_block = text[verifier_pos:attach_pos]
+    for flag in (
+        "scripts/verify_release_digest_signer.py",
+        "--expected-fingerprint",
+        "--require-provenance",
+        '--expected-features "${RELEASE_NODE_FEATURES}"',
+        'read -r -a fprs <<< "$RELEASE_SIGNING_FINGERPRINTS"',
+        "== *$'\\n'*",
+        '^[0-9A-Fa-f]{40}$',
+        'gpg --batch --export "${fprs[@]}"',
+    ):
+        require(flag in verifier_block,
+                f"verify_release_digest_signer.py step missing {flag}")
 
 
 def check_node_command(text: str, role: str, expected: str) -> None:

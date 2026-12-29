@@ -177,7 +177,7 @@ def release_node_profile_violations(text: str) -> list[str]:
         if '--features "${RELEASE_NODE_FEATURES}"' not in line:
             violations.append(f"networkless official build: {line}")
     required_contracts = {
-        "exact feature constant": "RELEASE_NODE_FEATURES: 'full-mining,p2p,hsm,upgrade-notice-fetch'",
+        "exact feature constant": "RELEASE_NODE_FEATURES: 'full-mining,p2p,hsm,upgrade-notice-fetch,local-proposal-reservation,pin-rejection-fence,share-block-slots'",
         "signed build manifest": ".build-manifest.env",
         "feature provenance": "CARGO_FEATURES=${RELEASE_NODE_FEATURES}",
         "artifact P2P smoke": "scripts/verify-release-p2p-artifact.sh",
@@ -311,6 +311,7 @@ class Gpg:
         self.home.mkdir(parents=True, exist_ok=True)
         self.home.chmod(stat.S_IRWXU)
         self.env = {"GNUPGHOME": str(self.home)}
+        self.fingerprint = ""
         self.ok = False
 
     def setup(self) -> bool:
@@ -328,7 +329,23 @@ class Gpg:
             capture_output=True,
             text=True,
         )
-        self.ok = r.returncode == 0
+        if r.returncode != 0:
+            self.ok = False
+            return False
+        fpr = subprocess.run(
+            ["gpg", "--batch", "--with-colons", "--list-secret-keys"],
+            env={**os.environ, **self.env},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        for line in fpr.stdout.splitlines():
+            if line.startswith("fpr:"):
+                self.fingerprint = line.split(":")[9].upper()
+                break
+        self.ok = bool(self.fingerprint)
+        if self.ok:
+            self.env["RELEASE_SIGNING_FINGERPRINTS"] = self.fingerprint
         return self.ok
 
     def sign(self, path: Path) -> None:
@@ -369,8 +386,9 @@ def test_2300() -> None:
         d = Path(td)
 
         # THE DEMONSTRATED CASE: artifacts present, no signatures at all.
+        dummy_pin = {"RELEASE_SIGNING_FINGERPRINTS": "0" * 40}
         art = make_artifacts(d / "unsigned", ["wrfcoin-node-linux-x86_64"])
-        r = run(["bash", str(VERIFY), str(art)], REPO)
+        r = run(["bash", str(VERIFY), str(art)], REPO, dummy_pin)
         check(
             "unsigned artifact set FAILS",
             r.returncode != 0,
@@ -385,8 +403,16 @@ def test_2300() -> None:
         # An empty artifact directory must not pass vacuously either.
         empty = (d / "empty" / "artifacts")
         empty.mkdir(parents=True)
-        r = run(["bash", str(VERIFY), str(empty)], REPO)
+        r = run(["bash", str(VERIFY), str(empty)], REPO, dummy_pin)
         check("empty artifact set FAILS", r.returncode != 0, f"exit {r.returncode}")
+
+        # Omitting RELEASE_SIGNING_FINGERPRINTS must fail closed.
+        r = run(["bash", str(VERIFY), str(art)], REPO, {"RELEASE_SIGNING_FINGERPRINTS": ""})
+        check(
+            "omitted RELEASE_SIGNING_FINGERPRINTS FAILS closed",
+            r.returncode != 0 and "RELEASE_SIGNING_FINGERPRINTS" in r.stderr,
+            f"exit {r.returncode}: {r.stderr.strip()[:200]}",
+        )
 
         gpg = Gpg(d / "gnupg")
         if not gpg.setup():
