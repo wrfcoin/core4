@@ -3774,6 +3774,194 @@ impl ProofOfPublishing {
         err
     }
 
+    // Read all observations before ranking, but bound every other bucket
+    // during the same pool traversal. A separate fee index orders ordinary work.
+    #[cfg(feature = "share-block-slots")]
+    fn shared_priority_buckets(pool: &Mempool, limit: usize) -> [Vec<Arc<Transaction>>; 5] {
+        let mut buckets: [Vec<_>; 5] = Default::default();
+        for tx in pool.iter_transactions() {
+            let i = match tx.tx_type {
+                TransactionType::ContributionCommit => 0,
+                TransactionType::ForecastCommit => 1,
+                TransactionType::OracleAttestation => 2,
+                TransactionType::ContributionReveal => 3,
+                TransactionType::ForecastReveal => 4,
+                _ => continue,
+            };
+            if i == 3 || buckets[i].len() < limit {
+                buckets[i].push(Arc::clone(tx));
+            }
+        }
+        buckets
+    }
+
+    // Rank before the per-kind cutoff. Use provenance captured at commit
+    // time, never a claim in the reveal. Break equal deadlines by transaction ID.
+    #[cfg(feature = "share-block-slots")]
+    fn rank_observations(state: &State, height: u64, observations: &mut [Arc<Transaction>]) {
+        observations.sort_by_cached_key(|tx| {
+            let Some(r) = tx.parse_reveal_payload() else {
+                return (2, u64::MAX, tx.id);
+            };
+            let Some(c) = state.pending_commits.get(&r.commit_id) else {
+                return (2, u64::MAX, tx.id);
+            };
+            let deadline = c.commit_expires_at.min(c.reveal_expires_at);
+            if c.station_id != r.station_id
+                || c.contribution_type != r.contribution_type
+                || height < c.committed_at
+                || deadline < height
+            {
+                return (2, u64::MAX, tx.id);
+            }
+            (
+                u8::from(c.provenance_class != ContributionProvenanceClass::Real),
+                deadline,
+                tx.id,
+            )
+        });
+    }
+
+    #[cfg(feature = "share-block-slots")]
+    fn select_block_slots<const RANK: bool>(
+        &self,
+        state: &State,
+        next_height: u64,
+        pool: &Mempool,
+        priority_buckets: [Vec<Arc<Transaction>>; 5],
+    ) -> ([Vec<Arc<Transaction>>; 6], FxHashSet<String>) {
+        let [
+            mut contributions,
+            mut forecasts,
+            mut approvals,
+            mut observations,
+            forecast_reveals,
+        ] = priority_buckets;
+        if RANK && observations.len() > 1 {
+            Self::rank_observations(state, next_height, &mut observations);
+        }
+        observations.truncate(self.max_tx_per_block.saturating_sub(1));
+        // Dynamic oracle quorum: scale with oracle set size for BFT safety (#811).
+        // BFT quorum only applies with >= 3 oracles.
+        let required_oracle_quorum =
+            if next_height >= DYNAMIC_QUORUM_ACTIVATION_HEIGHT && state.oracle_set.len() >= 3 {
+                compute_oracle_quorum(state.oracle_set.len())
+            } else {
+                state.oracle_quorum.max(1)
+            };
+
+        let capacity = self.max_tx_per_block.saturating_sub(1);
+        // Ask the existing fee/nonce selector for actual candidates. Counting
+        // raw entries here would reserve empty slots for capped node kinds.
+        let regular = crate::mempool::node_admission::node_kinds_first(
+            pool.iter_by_fee_order().filter(|tx| {
+                !matches!(
+                    tx.tx_type,
+                    TransactionType::ContributionCommit
+                        | TransactionType::ForecastCommit
+                        | TransactionType::ContributionReveal
+                        | TransactionType::ForecastReveal
+                        | TransactionType::OracleAttestation
+                )
+            }),
+            capacity,
+        );
+        // One slot in sixteen keeps ordinary traffic moving while leaving
+        // most capacity for short deadlines. Tiny blocks need room for a
+        // commit, its opening and an approval before reserving a fourth kind.
+        let floor = if capacity >= 4 {
+            regular.len().min(capacity.div_ceil(16))
+        } else {
+            0
+        };
+        let slots = capacity - floor;
+        let commits = contributions.len() + forecasts.len();
+        // Share the remaining capacity among commits, approvals and observations.
+        let share =
+            if commits + approvals.len() + observations.len() + forecast_reveals.len() > slots {
+                slots / 3
+            } else {
+                0
+            };
+        let backed = |tx: &Arc<Transaction>| {
+            tx.parse_reveal_payload().is_some_and(|r| {
+                state.pending_commits.get(&r.commit_id).is_some_and(|c| {
+                    c.station_id == r.station_id
+                        && c.contribution_type == r.contribution_type
+                        && c.committed_at <= next_height
+                        && next_height <= c.commit_expires_at
+                        && next_height <= c.reveal_expires_at
+                })
+            })
+        };
+        let wanted = observations
+            .iter()
+            .chain(&forecast_reveals)
+            .filter(|tx| backed(tx))
+            .take(share)
+            .count();
+        let attestation_limit = slots.saturating_sub(commits).max(share).min(slots - wanted);
+        let selected_attestations = approvals.len().min(attestation_limit);
+        // Only the retained approval prefix can justify a low-quality opening.
+        let low_quality_quorum_commit_ids = self.collect_quorum_approved_commit_ids(
+            &approvals[..selected_attestations],
+            required_oracle_quorum,
+            Some(&state.oracle_set),
+            Some(&state.signing_keys),
+        );
+        if next_height
+            >= self
+                .data_quality_policy
+                .quality_enforcement_activation_height
+        {
+            observations.retain(|tx| {
+                self.is_contribution_quality_acceptable(tx)
+                    || tx
+                        .parse_reveal_payload()
+                        .is_some_and(|r| low_quality_quorum_commit_ids.contains(&r.commit_id))
+            });
+        }
+        // Reclaim unused reservations after quality filtering. Preserve the
+        // original order within each group and keep commits before reveals.
+        let prioritize = |txs: Vec<Arc<Transaction>>| {
+            if wanted == 0 {
+                return (txs, 0);
+            }
+            let (mut first, rest): (Vec<_>, Vec<_>) = txs.into_iter().partition(&backed);
+            let count = first.len();
+            first.extend(rest);
+            (first, count)
+        };
+        let (mut observations, ready) = prioritize(observations);
+        let (mut forecast_reveals, ready_forecasts) = prioritize(forecast_reveals);
+        let reserved = share.min(ready + ready_forecasts);
+        let commit_budget = slots - selected_attestations - reserved;
+        contributions.truncate(commit_budget);
+        forecasts.truncate(commit_budget - contributions.len());
+        let commit_slots = commit_budget - contributions.len() - forecasts.len();
+        approvals.truncate(selected_attestations + commit_slots);
+        let mut remaining_priority_slots =
+            slots - contributions.len() - forecasts.len() - approvals.len();
+        observations.truncate(remaining_priority_slots - reserved.saturating_sub(ready));
+        remaining_priority_slots -= observations.len();
+        forecast_reveals.truncate(remaining_priority_slots);
+        remaining_priority_slots -= forecast_reveals.len();
+
+        let available = remaining_priority_slots + floor;
+        let regular_transactions = regular.into_iter().take(available).cloned().collect();
+        (
+            [
+                contributions,
+                forecasts,
+                approvals,
+                observations,
+                forecast_reveals,
+                regular_transactions,
+            ],
+            low_quality_quorum_commit_ids,
+        )
+    }
+
     /// Creates a new block with verified publications
     pub async fn create_next_block(
         &mut self,
@@ -3899,10 +4087,24 @@ impl ProofOfPublishing {
         // Reserve one slot for coinbase and treat the remaining capacity as transaction count.
         let mut remaining_priority_slots = self.max_tx_per_block.saturating_sub(1);
 
+        // Shared selection returns bounded buckets and the quorum evidence
+        // used by the later transaction screen. Keep the same assembly order.
+        #[cfg(feature = "share-block-slots")]
+        let (mut priority_buckets, low_quality_quorum_commit_ids) = self.select_block_slots::<true>(
+            &chain.state, next_height, &mempool_guard,
+            Self::shared_priority_buckets(&mempool_guard, remaining_priority_slots),
+        );
+        #[cfg(feature = "share-block-slots")]
+        let regular_transactions = priority_buckets[5]
+            .iter()
+            .map(|tx| (**tx).clone())
+            .collect::<Vec<_>>();
+
         // Bucket all priority transaction classes in a single O(n) mempool pass
         // instead of one full scan per type (#1978). The grouped result is
         // byte-for-byte identical to calling get_transactions_by_type once per
         // type with the same limit: same source order, same per-type cap.
+        #[cfg(not(feature = "share-block-slots"))]
         let mut priority_buckets = mempool_guard.get_transactions_grouped_by_types(
             &[
                 // Commits first so reveals can apply against same-block commits.
@@ -3926,6 +4128,7 @@ impl ProofOfPublishing {
 
         // Dynamic oracle quorum: scale with oracle set size for BFT safety (#811).
         // BFT quorum only applies with >= 3 oracles.
+        #[cfg(not(feature = "share-block-slots"))]
         let required_oracle_quorum = if next_height >= DYNAMIC_QUORUM_ACTIVATION_HEIGHT
             && chain.state.oracle_set.len() >= 3
         {
@@ -3949,12 +4152,14 @@ impl ProofOfPublishing {
         // reveal admitted here based on prior-block attestation state would
         // fail re-validation — a mining/verify split.  Keeping these two
         // paths symmetric is the invariant that prevents consensus forks.
+        #[cfg(not(feature = "share-block-slots"))]
         let low_quality_quorum_commit_ids = self.collect_quorum_approved_commit_ids(
             &oracle_attestation_transactions,
             required_oracle_quorum,
             Some(&chain.state.oracle_set),
             Some(&chain.state.signing_keys),
         );
+        #[cfg(not(feature = "share-block-slots"))]
         let contribution_reveal_transactions = if next_height
             >= self
                 .data_quality_policy
@@ -3980,6 +4185,7 @@ impl ProofOfPublishing {
 
         // Regular transactions are selected by count (not byte-size), and we exclude
         // commit/reveal classes already handled in priority selection.
+        #[cfg(not(feature = "share-block-slots"))]
         let priority_ids = contribution_commit_transactions
             .iter()
             .chain(forecast_commit_transactions.iter())
@@ -3990,6 +4196,7 @@ impl ProofOfPublishing {
             .collect::<FxHashSet<_>>();
 
         // Priority classes above already took their slots, so this cannot touch them.
+        #[cfg(not(feature = "share-block-slots"))]
         let regular_transactions = if remaining_priority_slots > 0 {
             crate::mempool::node_admission::node_kinds_first(
                 mempool_guard
@@ -17705,6 +17912,301 @@ mod tests {
         // We just assert it's not rejected due to prev_hash mismatch (result is whatever
         // verify_block returns for a minimal coinbase-only block).
         let _ = result; // value depends on PoP scoring; we only care no panic/error occurs
+    }
+
+    #[cfg(feature = "share-block-slots")]
+    #[test]
+    fn share_block_slots_equal_deadlines_use_transaction_id() {
+        use crate::contributions::commit_reveal::CommitRecord;
+        let mut state = State::new();
+        let mut observations = Vec::new();
+        for id in ["east", "west"] {
+            state.pending_commits.insert(
+                id.into(),
+                CommitRecord {
+                    commit_id: id.into(),
+                    station_id: id.into(),
+                    contribution_type: "contribution".into(),
+                    provenance_class: ContributionProvenanceClass::Real,
+                    committed_at: 1,
+                    commit_expires_at: 4,
+                    reveal_expires_at: 4,
+                },
+            );
+            let data = serde_json::json!({
+                "commit_id": id, "station_id": id, "timestamp": FIXED_TEST_NOW_SECS,
+                "contribution_type": "contribution", "data": {"quality": 0.95}, "nonce": id
+            });
+            observations.push(Arc::new(build_tx(
+                TransactionType::ContributionReveal,
+                Some(&data.to_string()),
+                id,
+            )));
+        }
+        observations.sort_by_key(|tx| std::cmp::Reverse(tx.id));
+        assert!(observations[0].id > observations[1].id);
+        ProofOfPublishing::rank_observations(&state, 2, &mut observations);
+        assert!(observations[0].id < observations[1].id);
+    }
+
+    #[cfg(feature = "share-block-slots")]
+    #[test]
+    fn share_block_slots_transfers_keep_fee_order_and_return_space() {
+        let pop = ProofOfPublishing::new(1, 60, 0, 17);
+        let state = State::new();
+        let mut pool = Mempool::new(&Config::default());
+        let choose = |pool: &Mempool| {
+            let mut buckets: [Vec<_>; 5] = Default::default();
+            buckets[0] = (0..16)
+                .map(|i| {
+                    Arc::new(build_tx(
+                        TransactionType::ContributionCommit,
+                        None,
+                        &format!("c-{i}"),
+                    ))
+                })
+                .collect();
+            pop.select_block_slots::<true>(&state, 2, pool, buckets).0
+        };
+        assert_eq!(choose(&pool)[0].len(), 16);
+        for fee in [0, 1] {
+            let mut tx = build_governance_transparent_transfer(
+                &governance_transfer_key(81 + fee),
+                &addr(9).to_hex(),
+                10,
+                fee,
+            );
+            tx.fee = fee;
+            tx.set_id();
+            pool.add_transaction(tx).unwrap();
+        }
+        let selected = choose(&pool);
+        assert_eq!(selected[0].len(), 15);
+        assert_eq!(selected[5].len(), 1);
+        assert_eq!(selected[5][0].fee, 1);
+    }
+
+    #[cfg(feature = "share-block-slots")]
+    #[test]
+    fn share_block_slots_ten_round_observation_deadlines() {
+        use crate::contributions::commit_reveal::CommitRecord;
+        // Count-only simulation. Start with a full parent cohort, then carry
+        // forward exactly as many openings as commits selected in each round.
+        // The same pool order puts newer background observations first.
+        fn run<const RANK: bool>() -> (usize, usize) {
+            let pop = ProofOfPublishing::new(1, 60, 0, 31);
+            let mut state = State::new();
+            let pool = Mempool::new(&Config::default());
+            let mut queued: Vec<Arc<Transaction>> = Vec::new();
+            let mut prior = 20;
+            let mut completed = 0;
+            let mut expired = 0;
+            for height in 2u64..=11 {
+                let parent = height - 1;
+                let deadline =
+                    parent + reveal_window_blocks(parent).min(commit_window_blocks(parent));
+                assert_eq!(deadline, parent + 3);
+                let mut arrivals = Vec::new();
+                for i in 0..prior {
+                    let real = i < 5;
+                    let station_id = format!("station-{i}");
+                    let id = format!("observation-{parent}-{i}");
+                    let data = serde_json::json!({
+                        "commit_id": id, "station_id": station_id, "timestamp": FIXED_TEST_NOW_SECS,
+                        "contribution_type": "contribution", "data": {"quality": 0.95}, "nonce": id
+                    });
+                    state.pending_commits.insert(
+                        id.clone(),
+                        CommitRecord {
+                            commit_id: id.clone(),
+                            station_id,
+                            contribution_type: "contribution".into(),
+                            provenance_class: if real {
+                                ContributionProvenanceClass::Real
+                            } else {
+                                ContributionProvenanceClass::Unclassified
+                            },
+                            committed_at: parent,
+                            commit_expires_at: deadline,
+                            reveal_expires_at: deadline,
+                        },
+                    );
+                    arrivals.push(Arc::new(build_tx(
+                        TransactionType::ContributionReveal,
+                        Some(&data.to_string()),
+                        &id,
+                    )));
+                }
+                arrivals.reverse();
+                arrivals.append(&mut queued);
+                queued = arrivals;
+                let mut buckets: [Vec<_>; 5] = Default::default();
+                // Only the bounded prefix of 200 pending requests reaches selection.
+                buckets[0] = (0..200)
+                    .take(pop.max_tx_per_block - 1)
+                    .map(|i| {
+                        Arc::new(build_tx(
+                            TransactionType::ContributionCommit,
+                            None,
+                            &format!("next-{i}"),
+                        ))
+                    })
+                    .collect();
+                buckets[3] = queued.clone();
+                let (selected, _) = pop.select_block_slots::<RANK>(&state, height, &pool, buckets);
+                prior = selected[0].len();
+                assert_eq!(prior, 20);
+                assert_eq!(selected[3].len(), 10);
+                for tx in &selected[3] {
+                    let id = tx.parse_reveal_payload().unwrap().commit_id;
+                    let c = state.pending_commits.remove(&id).unwrap();
+                    if c.provenance_class == ContributionProvenanceClass::Real {
+                        completed += 1;
+                    }
+                }
+                state.pending_commits.retain(|_, c| {
+                    if c.reveal_expires_at > height {
+                        return true;
+                    }
+                    if c.provenance_class == ContributionProvenanceClass::Real {
+                        expired += 1;
+                    }
+                    false
+                });
+                queued.retain(|tx| {
+                    state
+                        .pending_commits
+                        .contains_key(&tx.parse_reveal_payload().unwrap().commit_id)
+                });
+            }
+            (completed, expired)
+        }
+        // Two cohorts are still open at the end of the unranked run.
+        assert_eq!(run::<false>(), (0, 40));
+        assert_eq!(run::<true>(), (50, 0));
+    }
+
+    #[tokio::test]
+    async fn share_block_slots_between_message_kinds() {
+        mixed_station_block(0.95).await;
+    }
+
+    #[cfg(feature = "share-block-slots")]
+    #[tokio::test]
+    async fn share_block_slots_full_block_preserves_low_quality_quorum() {
+        mixed_station_block(0.20).await;
+    }
+
+    async fn mixed_station_block(quality: f64) {
+        // Small dev block, two observations already committed by the parent.
+        // Exercise admission, selection and application with both policies.
+        let mut pop = ProofOfPublishing::new(1, 60, 0, 10);
+        pop.declare_no_genesis_oracles();
+        pop.set_clock(fixed_clock());
+        let mut parent = Blockchain::default();
+        let mut pool = Mempool::new(&Config::default());
+        let (oracle, oracle_id) = oracle_identity(7401);
+        parent
+            .apply_state_transition(StateTransition::SetOracleConfig {
+                oracle_set: vec![oracle_id.clone()],
+                oracle_quorum: 1,
+            })
+            .unwrap();
+        for station in ["north", "south"] {
+            register_real_test_station(&mut parent, station, addr(1));
+            let (commit, mut reveal, id) = build_commit_and_reveal(
+                TransactionType::ContributionReveal,
+                station,
+                "contribution",
+                FIXED_TEST_NOW_SECS - 10,
+                serde_json::json!({"quality": quality}),
+                station,
+            );
+            parent
+                .apply_state_transition(StateTransition::RegisterCommit {
+                    payload: commit.parse_commit_payload().unwrap(),
+                    block_height: parent.height,
+                })
+                .unwrap();
+            if quality < 0.5 {
+                assert!(
+                    pop.data_quality_policy
+                        .quality_enforcement_activation_height
+                        <= 1
+                );
+                assert!(!pop.is_contribution_quality_acceptable(&reveal));
+            }
+            reveal.fee = 1;
+            reveal.set_id();
+            pool.add_transaction_with_chain_commits(
+                reveal,
+                Some(&parent.state.signing_keys),
+                Some(parent.height),
+                &|key| parent.state.pending_commits.contains_key(key),
+            )
+            .unwrap();
+            let approval = signed_attestation_tx(
+                &id,
+                &oracle,
+                &oracle_id,
+                true,
+                FIXED_TEST_NOW_SECS - 9,
+                station,
+            );
+            pool.add_transaction_with_signing_keys(approval, Some(&parent.state.signing_keys))
+                .unwrap();
+        }
+        // New stations may submit their first observation before registration.
+        for i in 0..9 {
+            let station = format!("local-{i}");
+            let (commit, _, _) = build_commit_and_reveal(
+                TransactionType::ContributionReveal,
+                &station,
+                "contribution",
+                FIXED_TEST_NOW_SECS - 5,
+                serde_json::json!({"quality": 0.95}),
+                &station,
+            );
+            pool.add_transaction(commit).unwrap();
+        }
+        let pool = Arc::new(RwLock::new(pool));
+        let block = pop
+            .create_next_block(
+                Arc::new(RwLock::new(parent)),
+                pool.clone(),
+                "wrf-local-miner",
+            )
+            .await
+            .unwrap();
+        let count = |kind| {
+            block
+                .transactions
+                .iter()
+                .filter(|tx| tx.tx_type == kind)
+                .count()
+        };
+        let completed = if cfg!(feature = "share-block-slots") {
+            2
+        } else {
+            0
+        };
+        assert_eq!(count(TransactionType::ContributionReveal), completed);
+        assert_eq!(count(TransactionType::OracleAttestation), completed);
+        assert_eq!(
+            count(TransactionType::ContributionCommit),
+            9 - 2 * completed
+        );
+        assert_eq!(block.transactions.len(), 10);
+        if quality < 0.5 {
+            assert_eq!(
+                block
+                    .metadata
+                    .get("quality_challenge_count")
+                    .map(String::as_str),
+                Some("2")
+            );
+        }
+        assert_eq!(pool.read().await.size(), 4);
     }
 
     #[tokio::test]
