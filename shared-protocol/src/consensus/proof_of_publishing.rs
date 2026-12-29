@@ -4548,6 +4548,29 @@ impl ProofOfPublishing {
             ));
         }
 
+        // Count approvals again on the final candidate. Removing a reveal can
+        // strand something that leaned on it, and that prune can remove another
+        // approval, so repeat until nothing changes. Every round removes at
+        // least one transaction, so this ends.
+        loop {
+            let held = self.hold_reveals_without_final_approval(
+                &chain.state,
+                next_height,
+                &mut transactions,
+            );
+            if held == 0 {
+                break;
+            }
+            info!("held {held} reveal(s) without a final approval at height {next_height}");
+            skipped_mempool_tx_ids.extend(self.prune_invalid_launch_transactions(
+                &chain.state,
+                next_height,
+                block_creation_time.timestamp(),
+                *chain.tip.as_bytes(),
+                &mut transactions,
+            ));
+        }
+
         // Calculate the publishing score for this block after stale/invalid entries have been
         // removed so the metadata matches the final candidate block.
         let publishing_score = self.calculate_publishing_score_for_policy(&transactions, next_height, native_mainnet);
@@ -5335,6 +5358,45 @@ impl ProofOfPublishing {
                 (unique_oracles.len() >= required_quorum.max(1)).then_some(commit_id)
             })
             .collect()
+    }
+
+    /// Producer selection only (no block-validity change): hold back every
+    /// low-quality contribution reveal that the approvals still in
+    /// `transactions` no longer support, and return how many were held.
+    ///
+    /// Peers count approvals in the block body they receive. Selection counts
+    /// them earlier, and a later step may remove one, so the final candidate
+    /// has to be counted again. Held reveals stay in the mempool.
+    fn hold_reveals_without_final_approval(
+        &self,
+        state: &State,
+        height: u64,
+        transactions: &mut Vec<Transaction>,
+    ) -> usize {
+        if height < self.data_quality_policy.quality_enforcement_activation_height {
+            return 0;
+        }
+        let required_quorum =
+            if height >= DYNAMIC_QUORUM_ACTIVATION_HEIGHT && state.oracle_set.len() >= 3 {
+                compute_oracle_quorum(state.oracle_set.len())
+            } else {
+                state.oracle_quorum.max(1)
+            };
+        let approved = self.collect_quorum_approved_commit_ids(
+            transactions,
+            required_quorum,
+            Some(&state.oracle_set),
+            Some(&state.signing_keys),
+        );
+        let before = transactions.len();
+        transactions.retain(|tx| {
+            tx.tx_type != TransactionType::ContributionReveal
+                || self.is_contribution_quality_acceptable(tx)
+                || tx
+                    .parse_reveal_payload()
+                    .is_some_and(|reveal| approved.contains(&reveal.commit_id))
+        });
+        before - transactions.len()
     }
 
     #[allow(clippy::excessive_nesting)]
@@ -18207,6 +18269,101 @@ mod tests {
             );
         }
         assert_eq!(pool.read().await.size(), 4);
+    }
+
+    /// An approval that leaves the candidate after selection must take the
+    /// low-quality reveal it supported with it. A second instance, which only
+    /// sees the finished block, has to accept the result.
+    #[tokio::test]
+    async fn create_next_block_counts_approvals_in_the_final_body() {
+        for (name, approval_time) in [
+            ("removed", FIXED_TEST_NOW_SECS - 9),
+            ("outside-window", FIXED_TEST_NOW_SECS - 600),
+        ] {
+            let mut pop = ProofOfPublishing::new(1, 60, 0, 10);
+            pop.declare_no_genesis_oracles();
+            pop.set_clock(fixed_clock());
+            pop.set_submission_time_window(60);
+            let (oracle, oracle_id) = oracle_identity(7411);
+            let mut parent = Blockchain::default();
+            parent
+                .apply_state_transition(StateTransition::SetOracleConfig {
+                    oracle_set: vec![oracle_id.clone()],
+                    oracle_quorum: 1,
+                })
+                .unwrap();
+            let mut pool = Mempool::new(&Config::default());
+            let mut ids = Vec::new();
+            // The second station keeps its approval and stays in the block.
+            for (station, time) in [(name, approval_time), ("kept", FIXED_TEST_NOW_SECS - 9)] {
+                register_real_test_station(&mut parent, station, addr(1));
+                let (commit, mut reveal, commit_id) = build_commit_and_reveal(
+                    TransactionType::ContributionReveal,
+                    station,
+                    "contribution",
+                    FIXED_TEST_NOW_SECS - 10,
+                    serde_json::json!({"quality": 0.20}),
+                    station,
+                );
+                assert!(!pop.is_contribution_quality_acceptable(&reveal));
+                parent
+                    .apply_state_transition(StateTransition::RegisterCommit {
+                        payload: commit.parse_commit_payload().unwrap(),
+                        block_height: parent.height,
+                    })
+                    .unwrap();
+                reveal.fee = 1;
+                reveal.set_id();
+                let mut approval = signed_attestation_tx(
+                    &commit_id,
+                    &oracle,
+                    &oracle_id,
+                    true,
+                    FIXED_TEST_NOW_SECS - 9,
+                    station,
+                );
+                approval.timestamp = chrono::DateTime::from_timestamp(time, 0).unwrap();
+                approval.set_id();
+                ids.push((reveal.id.unwrap(), approval.id.unwrap()));
+                pool.add_transaction_with_chain_commits(
+                    reveal,
+                    Some(&parent.state.signing_keys),
+                    Some(parent.height),
+                    &|key| parent.state.pending_commits.contains_key(key),
+                )
+                .unwrap();
+                pool.add_transaction_with_signing_keys(approval, Some(&parent.state.signing_keys))
+                    .unwrap();
+            }
+            let oracle_set = parent.state.oracle_set.clone();
+            let signing_keys = parent.state.signing_keys.clone();
+            if name == "removed" {
+                hold_after_first_prune_for_tests(vec![ids[0].1]);
+            }
+            let pool = Arc::new(RwLock::new(pool));
+            let block = pop
+                .create_next_block(Arc::new(RwLock::new(parent)), pool.clone(), "wrf-local-miner")
+                .await;
+            hold_after_first_prune_for_tests(Vec::new());
+            let block = block.unwrap();
+
+            let mut peer = ProofOfPublishing::new(1, 60, 0, 10);
+            peer.set_clock(fixed_clock());
+            peer.set_submission_time_window(60);
+            peer.set_authorized_oracles(oracle_set);
+            peer.set_oracle_signing_keys(signing_keys);
+            assert!(
+                peer.verify_block_transactions_fused(&block, 1).unwrap(),
+                "{name}: a peer must accept the produced body"
+            );
+            let has = |id| block.transactions.iter().any(|tx| tx.id == Some(id));
+            assert!(!has(ids[0].0), "{name}: reveal without an approval in the body");
+            assert!(has(ids[1].0) && has(ids[1].1), "{name}: supported reveal stays");
+            assert!(
+                pool.read().await.get_transaction(&ids[0].0).is_some(),
+                "{name}: the held reveal stays pending"
+            );
+        }
     }
 
     #[tokio::test]
