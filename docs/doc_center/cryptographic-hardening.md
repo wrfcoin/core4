@@ -115,10 +115,8 @@ Migration Strategy:
 
 ### Quantum Resistance Roadmap
 
-- **2025 Q1**: Hybrid signature implementation
-- **2025 Q2**: Quantum-safe key exchange protocols
-- **2025 Q3**: Post-quantum encryption deployment
-- **2026**: Full quantum-resistant blockchain
+- Historical roadmap note: chain-wide post-quantum coverage and post-quantum key exchange/encryption are not shipped.
+- Current code: opt-in hybrid Ed25519 + ML-DSA-65 account signing (`pq_hybrid_sig_v1`) is implemented for wallets without a station once the chain switches it on. Station owners and accounts on a pending recovery are refused because station management does not support upgraded accounts yet; other roles continue using classical Ed25519. Not active on 888; not FIPS-validated or independently audited.
 
 ## Advanced Key Management
 

@@ -40,7 +40,7 @@ The node image for chain 888 is built with the `native-chain` Cargo features
 | Solidity contracts | Roadmap | In `wrfcoin/smart-contracts`; not deployed on 888 |
 | DeFi (AMM, lending, derivatives, insurance) | Roadmap | Separate `defi-protocols` repo, not wired to the chain |
 | Carbon credits | Roadmap | No carbon-credit logic in `core4` |
-| Post-quantum cryptography | Roadmap | Not implemented; see [Roadmap](#7-roadmap) |
+| Post-quantum cryptography | Built; opt-in | Opt-in hybrid Ed25519 + ML-DSA-65 (`pq_hybrid_sig_v1`) is implemented for wallets without a station once the chain switches it on; other roles stay Ed25519. Not active on 888; not FIPS-validated or independently audited |
 | Security certifications, third-party audit | Roadmap | No certifications held; audit planned before mainnet |
 
 ---
@@ -169,7 +169,7 @@ yet had a third-party security audit**; one is planned before mainnet (see
 | **Slashing** | On-chain slashing for double-sign and for sustained low-quality contribution streaks (issues #1393, #1425). |
 | **Fast-sync trust** | Trusted snapshot signer allow-list for fast-sync clients (issues #1390, #1413) — clients only accept snapshots signed by a known producer. |
 | **Cryptography (live on 888)** | Ed25519 for transactions, blocks, and producer and node keys; ECDSA P-256 for WebAuthn passkeys; a secp256k1 path; Blake3, SHA-256 and SHA-3 hashes; optional node storage encryption (ChaCha20-Poly1305); libp2p transport security. |
-| **Cryptography (not on 888)** | ZK proofs (ark-groth16 over BN254) exist in `zk-circuits/` and `native-chain/src/zk_service.rs` but the `zk` feature is not in the 888 build. There is no post-quantum cryptography in `core4`; it is on the roadmap. |
+| **Cryptography (not on 888)** | ZK proofs (ark-groth16 over BN254) exist in `zk-circuits/` and `native-chain/src/zk_service.rs` but the `zk` feature is not in the 888 build. Opt-in hybrid Ed25519 + ML-DSA-65 signing (`pq_hybrid_sig_v1`) is implemented in `core4` for wallets without a station once the chain switches it on; other roles remain classical Ed25519, and station owners are refused because station management does not support upgraded accounts yet. |
 | **Compliance** | No certifications (no SOC 2, ISO 27001, PCI-DSS or ISO 14064). A third-party security audit is planned before mainnet. |
 | **Arithmetic and dependencies** | Overflow-safe checked math throughout; supply-chain dep hygiene via SBOM, sigstore, dependabot, and supply-chain-security workflow. |
 | **Network** | TLS 1.3, DDoS mitigation, rate limiting, helmet middleware, JWT + MFA. |
