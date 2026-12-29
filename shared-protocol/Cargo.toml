@@ -9,6 +9,8 @@ edition = "2021"
 # #2888 registration guard through this crate's re-export (dev-dependencies only).
 integration-guard = ["wrf-primitives/integration-guard"]
 default = []
+# Local producer selection only.
+share-block-slots = []
 test-support = []
 # Test-only switch that turns the producer's node-service / reveal separation
 # guard off for a process (`disable_node_service_guard_for_tests`). Enabled

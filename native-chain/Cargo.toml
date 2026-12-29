@@ -111,6 +111,8 @@ dev-endpoints = []
 # `src/data_hub` here is a bare `pub use` of that module, so it can only exist
 # when the underlying feature does.
 data-hub = ["wrfcoin-shared-protocol/data-hub"]
+# Opt-in producer policy. No change to block validation.
+share-block-slots = ["wrfcoin-shared-protocol/share-block-slots"]
 # Manual genesis-cut composition harness. Kept off by default because the
 # integration target deliberately references the still-open cut-gate APIs that
 # the harness composes before enabling it.
