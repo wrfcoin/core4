@@ -26,7 +26,7 @@ fn proposal() -> String {
 fn schedule(raw: &str) -> FeatureSchedule {
     let parsed = parse_genesis_activation_schedule(raw).unwrap();
     assert_eq!(parsed.versions, [(0, SigningProtocolVersion::V2)]);
-    assert_eq!(parsed.features.len(), 27);
+    assert_eq!(parsed.features.len(), 28);
     FeatureSchedule::from_entries(parsed.features).unwrap()
 }
 

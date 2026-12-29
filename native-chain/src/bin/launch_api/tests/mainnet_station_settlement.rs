@@ -724,15 +724,23 @@ async fn run_chain(practice: Option<Work>, fees: bool) {
         let keys = blockchain.read().await.state.signing_keys.clone();
         for t in txs {
             let ty = t.tx_type.clone();
-            pool.write()
-                .await
-                .add_transaction_with_chain_commits(
+            // Chain before pool, as the node's own routes do: station traffic
+            // is admitted against the parent it will be built on.
+            let parent = blockchain.read().await;
+            let mut pool = pool.write().await;
+            let admitted = if ty
+                == wrfcoin_native_chain::blockchain::transaction::TransactionType::StationRegistration
+            {
+                pool.add_owner_transaction(stamped(t, now), &parent)
+            } else {
+                pool.add_transaction_with_chain_commits(
                     stamped(t, now),
                     Some(&keys),
                     Some(h - 1),
                     &|id| wal.pending_commits.contains_key(id),
                 )
-                .unwrap_or_else(|e| panic!("h={h} {ty:?} {e}"));
+            };
+            admitted.unwrap_or_else(|e| panic!("h={h} {ty:?} {e}"));
         }
         let mut block = pop
             .create_next_block(blockchain.clone(), pool.clone(), &roster[i].payout_address)

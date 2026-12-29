@@ -61,6 +61,7 @@ const FEATURES: &[&str] = &[
     "station_owner_actions",
     "station_owner_consent",
     "station_owner_slash_identity",
+    "station_owner_upgrade_guard_v1",
     "station_registrar_key",
     "station_registration_nonce",
     "station_submitter_key",
