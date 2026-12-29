@@ -54,6 +54,9 @@ wrfcoin-build-provenance = { path = "../../../build-provenance" }
 # #3096: `ceremony sign` reads the token PIN from /dev/tty into zeroizing memory
 # when built with --features hsm; the plain build has the key-file/hex path only.
 zeroize = { version = "1", features = ["serde"] }
+# Passphrase-encrypted CLI keystore (Argon2id + ChaCha20-Poly1305).
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
 
 [features]
 # PKCS#11 signing and the no-PIN token enumeration for `ceremony custody --check`.

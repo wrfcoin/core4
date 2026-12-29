@@ -3,8 +3,16 @@ use clap::Subcommand;
 /// Commands for wallet management
 #[derive(Subcommand)]
 pub enum WalletCommands {
-    /// Create a new wallet address
-    NewAddress,
+    /// Create a new wallet address (encrypted by default)
+    NewAddress {
+        /// Read passphrase from an open file descriptor instead of hidden prompt
+        #[clap(long)]
+        passphrase_fd: Option<i32>,
+
+        /// Explicit opt-out for scripts: write an unencrypted plaintext wallet file
+        #[clap(long)]
+        allow_unencrypted_for_scripts: bool,
+    },
 
     /// List all wallet addresses
     ListAddresses,
@@ -51,6 +59,10 @@ pub enum WalletCommands {
         /// Account nonce (required until the node exposes it on the address route)
         #[clap(long)]
         nonce: Option<u64>,
+
+        /// Read passphrase from an open file descriptor instead of hidden prompt
+        #[clap(long)]
+        passphrase_fd: Option<i32>,
     },
 
     /// Explicitly migrate legacy wallet addresses to the chain format
@@ -62,13 +74,36 @@ pub enum WalletCommands {
         /// Confirm the backed-up wallet index rewrite
         #[clap(long)]
         yes: bool,
+
+        /// Read passphrase from an open file descriptor instead of hidden prompt
+        #[clap(long)]
+        passphrase_fd: Option<i32>,
     },
 
-    /// Recover wallet from BIP-39 mnemonic phrase
+    /// Encrypt a legacy plaintext keystore file with Argon2id + ChaCha20-Poly1305
+    Encrypt {
+        /// Path to the plaintext keystore JSON file
+        #[clap(long)]
+        file: std::path::PathBuf,
+
+        /// Read passphrase from an open file descriptor instead of /dev/tty prompt
+        #[clap(long)]
+        passphrase_fd: Option<i32>,
+    },
+
+    /// Recover wallet from BIP-39 mnemonic phrase (encrypted by default)
     Recover {
         /// BIP-39 mnemonic phrase (24 words, quoted)
         #[clap(long)]
         mnemonic: String,
+
+        /// Read passphrase from an open file descriptor instead of hidden prompt
+        #[clap(long)]
+        passphrase_fd: Option<i32>,
+
+        /// Explicit opt-out for scripts: write an unencrypted plaintext wallet file
+        #[clap(long)]
+        allow_unencrypted_for_scripts: bool,
     },
 
     /// View transaction history

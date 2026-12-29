@@ -148,6 +148,10 @@ pub enum FaucetPopCommands {
         /// Proof output path (hand it to the governance signer)
         #[clap(long)]
         out: PathBuf,
+
+        /// Read passphrase from an open file descriptor when the faucet keystore is encrypted
+        #[clap(long)]
+        passphrase_fd: Option<i32>,
     },
 }
 
@@ -520,11 +524,14 @@ fn read_extension_input(path: &Path) -> Result<SignedFeatureScheduleExtension> {
 
 /// The faucet key, from a `wrfcoin wallet` keystore JSON or a raw hex
 /// ed25519 private key file. Yields `(public key hex, signer)`.
-fn read_faucet_key(path: &Path) -> Result<(String, Box<dyn Fn(&[u8]) -> Result<String>>)> {
+fn read_faucet_key(
+    path: &Path,
+    passphrase_fd: Option<i32>,
+) -> Result<(String, Box<dyn Fn(&[u8]) -> Result<String>>)> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("failed to read faucet key {}", path.display()))?;
     if raw.trim_start().starts_with('{') {
-        let keystore = wrfcoin_cli::crypto::WrfKeyPair::load_from_file(path)?;
+        let keystore = wrfcoin_cli::crypto::WrfKeyPair::load_auto_from_file(path, passphrase_fd)?;
         let public_key = keystore.public_key_hex()?;
         return Ok((public_key, Box::new(move |message| keystore.sign_hex(message))));
     }
@@ -559,9 +566,10 @@ fn handle_faucet_pop_with_bindings(
             network_id,
             genesis_hash,
             out,
+            passphrase_fd,
         } => {
             let genesis = canonical_genesis_hash(genesis_hash);
-            let (public_key, sign) = read_faucet_key(faucet_key)?;
+            let (public_key, sign) = read_faucet_key(faucet_key, *passphrase_fd)?;
             let key = wrfcoin_shared_protocol::crypto::signature::PublicKey::from_hex(&public_key)
                 .map_err(|err| anyhow!("faucet key does not yield an ed25519 public key: {err}"))?;
             let address = Address::from_public_key(&key);
@@ -1606,6 +1614,7 @@ mod tests {
                 network_id: network.into(),
                 genesis_hash: genesis.into(),
                 out: out.clone(),
+                passphrase_fd: None,
             },
             rows,
         )?;

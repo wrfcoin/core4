@@ -291,7 +291,8 @@ impl Wallet {
 
     /// Base-dir-parameterized init, so tests can drive it against a scratch
     /// directory instead of the process home (#2735).
-    fn load_or_initialize_at(base_dir: PathBuf) -> Result<Self> {
+    /// Read/list commands must never silently create an unencrypted key file.
+    pub(crate) fn load_or_initialize_at(base_dir: PathBuf) -> Result<Self> {
         let wallet_dir = base_dir.join("wallet");
         if !wallet_dir.exists() {
             fs::create_dir_all(&wallet_dir)?;
@@ -313,9 +314,6 @@ impl Wallet {
             state,
         };
         wallet.sync_with_key_store()?;
-        if wallet.state.addresses.is_empty() {
-            let _ = wallet.generate_new_address()?;
-        }
         wallet.persist_state()?;
         Ok(wallet)
     }
@@ -437,19 +435,29 @@ impl Wallet {
         // restored legacy index back to one canonical managed address.
         let mut groups: BTreeMap<String, Vec<(String, PathBuf)>> = BTreeMap::new();
         for (address, path) in key_pairs {
-            let key = match crate::crypto::WrfKeyPair::load_from_file(&path) {
-                Ok(key) => key,
-                Err(error) => {
-                    eprintln!("{}", malformed_key_file_warning(&path, &error));
-                    continue;
-                },
-            };
-            let canonical = match key.canonical_address() {
-                Ok(canonical) => canonical,
-                Err(error) => {
-                    eprintln!("{}", malformed_key_file_warning(&path, &error));
-                    continue;
-                },
+            let canonical = if crate::keystore::is_file_encrypted(&path).unwrap_or(false) {
+                match crate::keystore::read_encrypted_envelope_address(&path) {
+                    Ok(addr) => addr,
+                    Err(error) => {
+                        eprintln!("{}", malformed_key_file_warning(&path, &error));
+                        continue;
+                    },
+                }
+            } else {
+                let key = match crate::crypto::WrfKeyPair::load_auto_with_passphrase(&path, None) {
+                    Ok((key, _)) => key,
+                    Err(error) => {
+                        eprintln!("{}", malformed_key_file_warning(&path, &error));
+                        continue;
+                    },
+                };
+                match key.canonical_address() {
+                    Ok(canonical) => canonical,
+                    Err(error) => {
+                        eprintln!("{}", malformed_key_file_warning(&path, &error));
+                        continue;
+                    },
+                }
             };
             groups.entry(canonical).or_default().push((address, path));
         }
@@ -524,6 +532,18 @@ impl Wallet {
         Ok(address)
     }
 
+    /// Generate a new address with BIP-39 mnemonic, encrypted by default.
+    pub fn generate_new_address_with_mnemonic_encrypted(
+        &mut self,
+        passphrase: &[u8],
+    ) -> Result<(String, String)> {
+        let manager = self.key_manager()?;
+        let (key_pair, mnemonic) = manager.generate_key_pair_with_mnemonic_encrypted(None, passphrase)?;
+        let address = key_pair.address.clone();
+        self.register_address(&address)?;
+        Ok((address, mnemonic))
+    }
+
     /// Generate a new address with BIP-39 mnemonic. Returns `(address, mnemonic)`.
     pub fn generate_new_address_with_mnemonic(&mut self) -> Result<(String, String)> {
         let manager = self.key_manager()?;
@@ -531,6 +551,19 @@ impl Wallet {
         let address = key_pair.address.clone();
         self.register_address(&address)?;
         Ok((address, mnemonic))
+    }
+
+    /// Recover a wallet address from a BIP-39 mnemonic phrase, encrypted by default.
+    pub fn recover_from_mnemonic_encrypted(
+        &mut self,
+        mnemonic: &str,
+        passphrase: &[u8],
+    ) -> Result<String> {
+        let manager = self.key_manager()?;
+        let key_pair = manager.recover_key_pair_encrypted(mnemonic, None, passphrase)?;
+        let address = key_pair.address.clone();
+        self.register_address(&address)?;
+        Ok(address)
     }
 
     /// Recover a wallet address from a BIP-39 mnemonic phrase.
@@ -582,14 +615,57 @@ impl Wallet {
     }
 
     /// Return the explicit legacy-to-chain address plan and, when requested,
-    /// apply it only after preserving the old wallet index.
+    /// apply it only after preserving the old wallet index. Encrypted wallet
+    /// files stay encrypted after migration.
     pub fn migrate_addresses(
         &mut self,
         dry_run: bool,
     ) -> Result<(Vec<(String, String)>, Option<String>)> {
+        self.migrate_addresses_with_passphrase(dry_run, None, None)
+    }
+
+    pub fn migrate_addresses_with_fd(
+        &mut self,
+        dry_run: bool,
+        passphrase_fd: Option<i32>,
+    ) -> Result<(Vec<(String, String)>, Option<String>)> {
+        self.migrate_addresses_with_passphrase(dry_run, None, passphrase_fd)
+    }
+
+    pub fn migrate_addresses_with_passphrase(
+        &mut self,
+        dry_run: bool,
+        provided_passphrase: Option<&[u8]>,
+        passphrase_fd: Option<i32>,
+    ) -> Result<(Vec<(String, String)>, Option<String>)> {
         let mut mappings = Vec::new();
+        let mut needs_unlock = false;
+        let mut unlocked_pw: Option<zeroize::Zeroizing<Vec<u8>>> = None;
+
         for entry in &self.state.addresses {
-            let key = crate::crypto::WrfKeyPair::load_from_file(Path::new(&entry.key_path))?;
+            let path = Path::new(&entry.key_path);
+            let encrypted = crate::keystore::is_file_encrypted(path)?;
+            if encrypted {
+                needs_unlock = true;
+            }
+            if dry_run && encrypted {
+                let envelope_addr = crate::keystore::read_encrypted_envelope_address(path)?;
+                if entry.address != envelope_addr {
+                    mappings.push((entry.address.clone(), envelope_addr));
+                }
+                continue;
+            }
+            let (key, _) = if encrypted {
+                let pw = match provided_passphrase {
+                    Some(p) => p,
+                    None => unlocked_pw
+                        .get_or_insert(crate::keystore::read_passphrase(passphrase_fd, false)?)
+                        .as_slice(),
+                };
+                crate::crypto::WrfKeyPair::load_auto_with_passphrase(path, Some(pw))?
+            } else {
+                crate::crypto::WrfKeyPair::load_auto_with_passphrase(path, None)?
+            };
             let canonical = key.canonical_address()?;
             if entry.address != canonical {
                 mappings.push((entry.address.clone(), canonical));
@@ -598,6 +674,11 @@ impl Wallet {
         if dry_run || mappings.is_empty() {
             return Ok((mappings, None));
         }
+
+        if needs_unlock && provided_passphrase.is_none() && unlocked_pw.is_none() {
+            unlocked_pw = Some(crate::keystore::read_passphrase(passphrase_fd, false)?);
+        }
+        let pw_slice = provided_passphrase.or_else(|| unlocked_pw.as_deref().map(Vec::as_slice));
 
         let backup = self.state_path.with_file_name(format!(
             "wallet-state.json.backup-{}",
@@ -610,14 +691,22 @@ impl Wallet {
         for entry in &mut self.state.addresses {
             let old_address = entry.address.clone();
             let old_path = PathBuf::from(&entry.key_path);
-            let mut key = crate::crypto::WrfKeyPair::load_from_file(&old_path)?;
+            let (mut key, was_encrypted) =
+                crate::crypto::WrfKeyPair::load_auto_with_passphrase(&old_path, pw_slice)?;
             let canonical = key.canonical_address()?;
             if old_address == canonical {
                 continue;
             }
             key.set_canonical_address()?;
             let new_path = old_path.with_file_name(format!("{canonical}.json"));
-            key.save_to_file(&new_path)?;
+            if was_encrypted {
+                let pw = pw_slice.ok_or_else(|| {
+                    anyhow!("passphrase required to keep migrated keystore encrypted")
+                })?;
+                key.save_encrypted_to_file(&new_path, pw)?;
+            } else {
+                key.save_to_file(&new_path)?;
+            }
             // Keep the legacy key file alongside the timestamped old index.
             // If a later write fails, that index must still point at usable
             // key material and the migration remains recoverable.
@@ -664,8 +753,21 @@ impl Wallet {
         amount: u64,
         nonce: u64,
     ) -> Result<(String, String, String)> {
-        let from = self.primary_signing_address()?;
-        let key_pair = self.key_manager()?.load_key_pair(&from)?;
+        self.sign_transparent_transfer_with_passphrase(to, amount, nonce, None)
+    }
+
+    /// Same as [`sign_transparent_transfer`] using an already-unlocked passphrase.
+    pub fn sign_transparent_transfer_with_passphrase(
+        &self,
+        to: &str,
+        amount: u64,
+        nonce: u64,
+        passphrase: Option<&[u8]>,
+    ) -> Result<(String, String, String)> {
+        let from = self.primary_signing_address_with_passphrase(passphrase)?;
+        let (key_pair, _) = self
+            .key_manager()?
+            .load_key_pair_with_passphrase(&from, passphrase)?;
         let payload = TransparentTransferPayload {
             from: from.clone(),
             to: to.to_string(),
@@ -689,8 +791,19 @@ impl Wallet {
     /// security-key actions (`security_key_spend`); the key never leaves
     /// this process.
     pub fn sign_with_primary(&self, message: &[u8]) -> Result<(String, String, String)> {
-        let from = self.primary_signing_address()?;
-        let key_pair = self.key_manager()?.load_key_pair(&from)?;
+        self.sign_with_primary_with_passphrase(message, None)
+    }
+
+    /// Same as [`sign_with_primary`] using an already-unlocked passphrase.
+    pub fn sign_with_primary_with_passphrase(
+        &self,
+        message: &[u8],
+        passphrase: Option<&[u8]>,
+    ) -> Result<(String, String, String)> {
+        let from = self.primary_signing_address_with_passphrase(passphrase)?;
+        let (key_pair, _) = self
+            .key_manager()?
+            .load_key_pair_with_passphrase(&from, passphrase)?;
         let signature = key_pair.sign_hex(message)?;
         Ok((from, key_pair.public_key_hex()?, signature))
     }
@@ -699,15 +812,24 @@ impl Wallet {
     /// legacy wallet receives the migration hint instead of an unrelated
     /// address-route 400 response.
     pub(crate) fn primary_signing_address(&self) -> Result<String> {
+        self.primary_signing_address_with_passphrase(None)
+    }
+
+    pub(crate) fn primary_signing_address_with_passphrase(
+        &self,
+        passphrase: Option<&[u8]>,
+    ) -> Result<String> {
         let from = self
             .state
             .primary_address
             .clone()
-            .ok_or_else(|| anyhow!("No primary address set"))?;
+            .ok_or_else(|| anyhow!("No primary address set. Run: wrfcoin wallet new-address"))?;
         if !self.owns_address(&from) {
             return Err(anyhow!("Primary address not managed by local wallet"));
         }
-        let key_pair = self.key_manager()?.load_key_pair(&from)?;
+        let (key_pair, _) = self
+            .key_manager()?
+            .load_key_pair_with_passphrase(&from, passphrase)?;
         let canonical = key_pair.canonical_address()?;
         if from != canonical || key_pair.address != canonical {
             return Err(anyhow!(
@@ -715,6 +837,21 @@ impl Wallet {
             ));
         }
         Ok(from)
+    }
+
+    pub(crate) fn primary_key_is_encrypted(&self) -> Result<bool> {
+        let from = self
+            .state
+            .primary_address
+            .clone()
+            .ok_or_else(|| anyhow!("No primary address set. Run: wrfcoin wallet new-address"))?;
+        let entry = self
+            .state
+            .addresses
+            .iter()
+            .find(|e| e.address == from)
+            .ok_or_else(|| anyhow!("Primary address not managed by local wallet"))?;
+        crate::keystore::is_file_encrypted(Path::new(&entry.key_path))
     }
 
     /// Get transaction history.
@@ -785,13 +922,22 @@ fn set_file_permissions_owner_only(path: &Path) -> Result<()> {
 /// Wallet CLI commands
 #[derive(Subcommand)]
 pub enum WalletCommands {
-    /// Generate a new address
-    NewAddress,
+    /// Generate a new address (encrypted by default)
+    NewAddress {
+        #[clap(long)]
+        passphrase_fd: Option<i32>,
+        #[clap(long)]
+        allow_unencrypted_for_scripts: bool,
+    },
 
-    /// Recover wallet from BIP-39 mnemonic phrase
+    /// Recover wallet from BIP-39 mnemonic phrase (encrypted by default)
     Recover {
         /// BIP-39 mnemonic phrase (24 words, quoted)
         mnemonic: String,
+        #[clap(long)]
+        passphrase_fd: Option<i32>,
+        #[clap(long)]
+        allow_unencrypted_for_scripts: bool,
     },
 
     /// List all addresses in the wallet
@@ -823,6 +969,8 @@ pub enum WalletCommands {
         /// Account nonce (required until the node exposes it on the address route)
         #[clap(long)]
         nonce: Option<u64>,
+        #[clap(long)]
+        passphrase_fd: Option<i32>,
     },
 
     /// Explicitly migrate legacy Wrf addresses to chain-canonical addresses
@@ -831,6 +979,16 @@ pub enum WalletCommands {
         dry_run: bool,
         #[clap(long)]
         yes: bool,
+        #[clap(long)]
+        passphrase_fd: Option<i32>,
+    },
+
+    /// Encrypt a legacy plaintext keystore file with Argon2id + ChaCha20-Poly1305
+    Encrypt {
+        #[clap(long)]
+        file: PathBuf,
+        #[clap(long)]
+        passphrase_fd: Option<i32>,
     },
 
     /// Show transaction history
@@ -949,21 +1107,52 @@ pub async fn handle_wallet_command(
     wallet: Arc<RwLock<Wallet>>,
 ) -> Result<Value> {
     match command {
-        WalletCommands::NewAddress => {
+        WalletCommands::NewAddress {
+            passphrase_fd,
+            allow_unencrypted_for_scripts,
+        } => {
             let mut wallet = wallet.write().await;
-            let (address, mnemonic) = wallet.generate_new_address_with_mnemonic()?;
+            let (address, mnemonic, encrypted) = if *allow_unencrypted_for_scripts {
+                eprintln!(
+                    "WARNING: Writing an unencrypted plaintext wallet file (--allow-unencrypted-for-scripts)."
+                );
+                let (addr, mn) = wallet.generate_new_address_with_mnemonic()?;
+                (addr, mn, false)
+            } else {
+                let passphrase = crate::keystore::read_passphrase(*passphrase_fd, true)?;
+                let (addr, mn) =
+                    wallet.generate_new_address_with_mnemonic_encrypted(passphrase.as_slice())?;
+                (addr, mn, true)
+            };
             Ok(json!({
                 "summary": "Generated new wallet address with BIP-39 mnemonic",
                 "address": address,
                 "mnemonic": mnemonic,
+                "encrypted": encrypted,
             }))
         },
-        WalletCommands::Recover { mnemonic } => {
+        WalletCommands::Recover {
+            mnemonic,
+            passphrase_fd,
+            allow_unencrypted_for_scripts,
+        } => {
             let mut wallet = wallet.write().await;
-            let address = wallet.recover_from_mnemonic(mnemonic)?;
+            let (address, encrypted) = if *allow_unencrypted_for_scripts {
+                eprintln!(
+                    "WARNING: Writing an unencrypted plaintext wallet file (--allow-unencrypted-for-scripts)."
+                );
+                (wallet.recover_from_mnemonic(mnemonic)?, false)
+            } else {
+                let passphrase = crate::keystore::read_passphrase(*passphrase_fd, true)?;
+                (
+                    wallet.recover_from_mnemonic_encrypted(mnemonic, passphrase.as_slice())?,
+                    true,
+                )
+            };
             Ok(json!({
                 "summary": "Recovered wallet from mnemonic",
                 "address": address,
+                "encrypted": encrypted,
             }))
         },
         WalletCommands::ListAddresses => {
@@ -979,7 +1168,7 @@ pub async fn handle_wallet_command(
                 })
                 .collect();
             Ok(json!({
-                "summary": if addresses.is_empty() { "No wallet addresses configured" } else { "Wallet addresses retrieved" },
+                "summary": if addresses.is_empty() { "No wallet addresses configured. Run: wrfcoin wallet new-address" } else { "Wallet addresses retrieved" },
                 "addresses": entries,
             }))
         },
@@ -989,7 +1178,7 @@ pub async fn handle_wallet_command(
                 Some(a) => a.clone(),
                 None => wallet
                     .get_primary_address()
-                    .ok_or_else(|| anyhow!("No primary address configured"))?,
+                    .ok_or_else(|| anyhow!("No wallet found. Create one with: wrfcoin wallet new-address"))?,
             };
             if !wallet.owns_address(&addr) {
                 return Err(anyhow!("Address not found in wallet: {addr}"));
@@ -1016,9 +1205,20 @@ pub async fn handle_wallet_command(
                 "address": address,
             }))
         },
-        WalletCommands::Send { to, amount, nonce } => {
+        WalletCommands::Send {
+            to,
+            amount,
+            nonce,
+            passphrase_fd,
+        } => {
             let wallet_guard = wallet.read().await;
-            let from = wallet_guard.primary_signing_address()?;
+            let pw = if wallet_guard.primary_key_is_encrypted()? {
+                Some(crate::keystore::read_passphrase(*passphrase_fd, false)?)
+            } else {
+                None
+            };
+            let pw_slice = pw.as_deref().map(Vec::as_slice);
+            let from = wallet_guard.primary_signing_address_with_passphrase(pw_slice)?;
             let amount_units = wrf_amount_to_units(*amount)?;
             drop(wallet_guard);
             let client = ApiClient::new(ApiConfig::default())?;
@@ -1037,7 +1237,7 @@ pub async fn handle_wallet_command(
             let (from, auth_pubkey, auth_signature) = wallet
                 .read()
                 .await
-                .sign_transparent_transfer(to, amount_units, nonce)?;
+                .sign_transparent_transfer_with_passphrase(to, amount_units, nonce, pw_slice)?;
             // Burned transfer fee: declared when the node reports one in
             // force; otherwise omitted, and the node declares its own.
             let fee = client.get_transfer_fee().await;
@@ -1096,19 +1296,47 @@ pub async fn handle_wallet_command(
                 "history": history,
             }))
         },
-        WalletCommands::MigrateAddresses { dry_run, yes } => {
+        WalletCommands::MigrateAddresses {
+            dry_run,
+            yes,
+            passphrase_fd,
+        } => {
             if !dry_run && !yes {
                 return Err(anyhow!(
                     "Migration rewrites the wallet index; inspect `--dry-run` then repeat with `--yes`"
                 ));
             }
             let mut wallet = wallet.write().await;
-            let (mappings, backup) = wallet.migrate_addresses(*dry_run)?;
+            let (mappings, backup) = wallet.migrate_addresses_with_fd(*dry_run, *passphrase_fd)?;
             Ok(json!({
                 "summary": if *dry_run { "Address migration dry run; no files changed" } else { "Wallet addresses migrated" },
                 "dry_run": dry_run,
                 "mappings": mappings.into_iter().map(|(legacy, chain)| json!({"legacy": legacy, "chain": chain})).collect::<Vec<_>>(),
                 "backup": backup,
+            }))
+        },
+        WalletCommands::Encrypt {
+            file,
+            passphrase_fd,
+        } => {
+            let passphrase = crate::keystore::read_passphrase(*passphrase_fd, true)?;
+            let backup = crate::keystore::encrypt_existing_file(file, passphrase.as_slice())?;
+            let warning = format!(
+                "WARNING: Plaintext backup kept at {}. Leaving it there defeats encryption. \
+                 After verifying you can unlock {}, move {} offline or delete it. \
+                 This command does not delete it for you.",
+                backup.display(),
+                file.display(),
+                backup.display()
+            );
+            eprintln!("{warning}");
+            Ok(json!({
+                "summary": "Keystore encrypted with Argon2id + ChaCha20-Poly1305",
+                "file": file.display().to_string(),
+                "backup": backup.display().to_string(),
+                "warning": warning,
+                "version": crate::keystore::KEYSTORE_VERSION,
+                "kdf": crate::keystore::KEYSTORE_KDF_ALG,
             }))
         },
     }
@@ -1932,5 +2160,148 @@ mod wallet_address_migration_tests {
         );
 
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    fn passphrase_pipe_fd(secret: &[u8]) -> i32 {
+        use std::io::Write;
+        use std::os::unix::io::FromRawFd;
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let mut writer = unsafe { fs::File::from_raw_fd(fds[1]) };
+        writer.write_all(secret).unwrap();
+        writer.write_all(b"\n").unwrap();
+        drop(writer);
+        fds[0]
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_encrypts_by_default_and_script_opt_out_writes_plaintext() {
+        let base = std::env::temp_dir().join(format!(
+            "wrfcoin-wallet-create-enc-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let wallet = Arc::new(RwLock::new(Wallet::load_or_initialize_at(base.clone()).unwrap()));
+
+        let fd = passphrase_pipe_fd(b"create-secret-pass");
+        let res = handle_wallet_command(
+            &WalletCommands::NewAddress {
+                passphrase_fd: Some(fd),
+                allow_unencrypted_for_scripts: false,
+            },
+            Arc::clone(&wallet),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["encrypted"], true);
+        let addr = res["address"].as_str().unwrap();
+        let key_path = base.join("keys").join(format!("{addr}.json"));
+        assert!(crate::keystore::is_file_encrypted(&key_path).unwrap());
+
+        let opt_out = handle_wallet_command(
+            &WalletCommands::NewAddress {
+                passphrase_fd: None,
+                allow_unencrypted_for_scripts: true,
+            },
+            Arc::clone(&wallet),
+        )
+        .await
+        .unwrap();
+        assert_eq!(opt_out["encrypted"], false);
+        let plain_addr = opt_out["address"].as_str().unwrap();
+        let plain_path = base.join("keys").join(format!("{plain_addr}.json"));
+        assert!(!crate::keystore::is_file_encrypted(&plain_path).unwrap());
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn send_path_unlocks_encrypted_wallet_and_rejects_wrong_passphrase() {
+        let base = std::env::temp_dir().join(format!(
+            "wrfcoin-wallet-send-enc-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let mut wallet = Wallet::load_or_initialize_at(base.clone()).unwrap();
+        let (addr, _) = wallet
+            .generate_new_address_with_mnemonic_encrypted(b"send-pass-ok")
+            .unwrap();
+        // Reload from disk: sync_with_key_store must index encrypted wallet without prompting.
+        let reloaded = Wallet::load_or_initialize_at(base.clone()).unwrap();
+        assert_eq!(reloaded.get_addresses(), vec![addr.clone()]);
+
+        let (from, pub_hex, sig_hex) = reloaded
+            .sign_transparent_transfer_with_passphrase(&addr, 100, 1, Some(b"send-pass-ok"))
+            .unwrap();
+        assert_eq!(from, addr);
+        assert!(!pub_hex.is_empty() && !sig_hex.is_empty());
+
+        let err = reloaded
+            .sign_transparent_transfer_with_passphrase(&addr, 100, 1, Some(b"wrong-pass"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("failed to decrypt keystore"), "{err}");
+        assert!(!err.contains("wrong-pass"), "{err}");
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn migrate_keeps_encrypted_wallet_encrypted() {
+        let (mut wallet, base, legacy_path, legacy, canonical) = legacy_wallet("enc-migrate");
+        crate::keystore::encrypt_existing_file(&legacy_path, b"migrate-secret").unwrap();
+        assert!(crate::keystore::is_file_encrypted(&legacy_path).unwrap());
+
+        let (mappings, backup) = wallet
+            .migrate_addresses_with_passphrase(false, Some(b"migrate-secret"), None)
+            .unwrap();
+        assert_eq!(mappings, vec![(legacy, canonical.clone())]);
+        assert!(backup.is_some());
+
+        let new_path = base.join("keys").join(format!("{canonical}.json"));
+        assert!(crate::keystore::is_file_encrypted(&new_path).unwrap());
+        let (unlocked, was_enc) =
+            WrfKeyPair::load_auto_with_passphrase(&new_path, Some(b"migrate-secret")).unwrap();
+        assert!(was_enc);
+        assert_eq!(unlocked.address, canonical);
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn encrypt_command_warns_about_backup_and_keeps_it() {
+        let (wallet, base, legacy_path, _legacy, _canonical) = legacy_wallet("enc-cmd");
+        let wallet = Arc::new(RwLock::new(wallet));
+        let fd = passphrase_pipe_fd(b"convert-secret");
+        let res = handle_wallet_command(
+            &WalletCommands::Encrypt {
+                file: legacy_path.clone(),
+                passphrase_fd: Some(fd),
+            },
+            wallet,
+        )
+        .await
+        .unwrap();
+        let backup = PathBuf::from(res["backup"].as_str().unwrap());
+        assert!(backup.exists(), "backup must remain on disk until user deletes it");
+        let warning = res["warning"].as_str().unwrap();
+        assert!(warning.contains(backup.to_string_lossy().as_ref()), "{warning}");
+        assert!(warning.contains("defeats encryption"), "{warning}");
+        assert!(warning.contains("does not delete"), "{warning}");
+        assert!(crate::keystore::is_file_encrypted(&legacy_path).unwrap());
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn script_without_terminal_refuses_cleanly() {
+        let err = crate::keystore::ensure_tty_for_prompt(false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no interactive terminal"), "{err}");
+        assert!(err.contains("--passphrase-fd"), "{err}");
     }
 }
