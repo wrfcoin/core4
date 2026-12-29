@@ -458,3 +458,112 @@ fn check_terminal_events(now: Instant) {
     });
     assert_eq!(events.0.lock().unwrap().as_slice(), ["ERROR event_code=SIGNER_SESSION_HALTED"; 3]);
 }
+
+#[test]
+fn reconnect_requires_every_device_field_and_the_original_public_key() {
+    use super::super::DeviceIdentity;
+    let device = || DeviceIdentity {
+        label: "fixture".into(),
+        manufacturer: "synthetic".into(),
+        model: "model".into(),
+        serial: "serial".into(),
+    };
+    let original = device();
+    let stop = AtomicBool::new(false);
+    let now = Instant::now();
+    for change in 0..=5 {
+        let mut replacement = device();
+        let mut key = [1u8; 32];
+        match change {
+            0 => replacement.label.push('x'),
+            1 => replacement.manufacturer.push('x'),
+            2 => replacement.model.push('x'),
+            3 => replacement.serial.push('x'),
+            4 => key[31] ^= 1,
+            _ => {},
+        }
+        let mut guard = SessionGuard::Waiting { due: now, attempt: 0 };
+        let calls = Cell::new(0);
+        let result = guard.run(now, &stop, |_| unreachable!(), || {
+            check_binding((&original, &[1u8; 32]), (&replacement, &key), false)
+        }, |_, reopened| {
+            assert!(reopened);
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert_eq!(result.is_ok(), change == 5);
+        assert_eq!(calls.get(), if change == 5 { 1 } else { 0 });
+        assert_eq!(matches!(guard, SessionGuard::Halted), change != 5);
+    }
+}
+
+#[test]
+fn final_reopen_uses_only_current_request_and_resets_budget_after_success() {
+    let stop = AtomicBool::new(false);
+    let mut now = Instant::now();
+    let mut guard = SessionGuard::Ready(0u8);
+    let mut issued = Vec::new();
+    for episode in [1u8, 2] {
+        assert!(guard.run(now, &stop, // secret-leak-ok: synthetic token-absent error, no secret value
+            |_| Err(fault(RvError::TokenNotPresent, Function::GetTokenInfo)),
+            || unreachable!(), |_, _| -> Result<()> { panic!("stale request") }).is_err());
+        for delay in [250, 1000] {
+            now += Duration::from_millis(delay);
+            assert!(guard.run(now, &stop, |_| unreachable!(),
+                || Err(fault(RvError::DeviceRemoved, Function::OpenSession)),
+                |_, _| -> Result<()> { panic!("failed reopen") }).is_err());
+        }
+        now += Duration::from_secs(4);
+        guard.run(now, &stop, |_| unreachable!(), || Ok(episode), |id, reopened| {
+            assert!(reopened);
+            issued.push((*id, episode));
+            Ok(())
+        }).unwrap();
+    }
+    assert_eq!(issued, [(1, 1), (2, 2)]);
+}
+
+#[test]
+fn uncertain_reopened_request_never_retries_in_instance() {
+    let now = Instant::now();
+    let stop = AtomicBool::new(false);
+    let mut guard = SessionGuard::Waiting { due: now, attempt: 2 };
+    let calls = Cell::new(0);
+    for seconds in [0, 60] {
+        let result = guard.run(now + Duration::from_secs(seconds), &stop,
+            |_| panic!("reused uncertain session"), || Ok(()), |_, reopened| {
+                assert!(reopened);
+                calls.set(calls.get() + 1);
+                Err::<(), _>(fault(RvError::DeviceRemoved, Function::Sign))
+            });
+        assert!(result.is_err());
+        assert!(matches!(guard, SessionGuard::Halted));
+    }
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn reconstruction_forgets_terminal_login_and_uncertain_dispatch() {
+    // Characterize the missing cross-instance fence. No driver, PIN or key.
+    for (code, function) in [
+        (RvError::PinIncorrect, Function::Login),
+        (RvError::DeviceRemoved, Function::Sign),
+    ] {
+        let reservations = MemoryProducerSigningGuard::default();
+        let calls = Cell::new(0);
+        for _ in 0..2 {
+            let stop = AtomicBool::new(false);
+            let mut guard = SessionGuard::checked((), |_| Ok(())).unwrap();
+            // Even retaining the prior watermark permits the identical digest.
+            reservations.reserve(17, [1; 32]).unwrap();
+            assert!(reservations.reserve(17, [2; 32]).is_err());
+            let result = guard.run(Instant::now(), &stop, |_| Ok(()), || unreachable!(), |_, _| {
+                calls.set(calls.get() + 1);
+                Err::<(), _>(fault(code, function))
+            });
+            assert!(result.is_err());
+            assert!(matches!(guard, SessionGuard::Halted));
+        }
+        assert_eq!(calls.get(), 2);
+    }
+}

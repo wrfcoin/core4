@@ -26,6 +26,8 @@ use std::time::Instant;
 use zeroize::Zeroizing;
 
 mod recovery;
+#[cfg(feature = "pin-rejection-fence")]
+mod pin_fence;
 use recovery::{SessionGuard, SessionIssue, check_binding};
 
 /// Config parsed from the `WRFCOIN_HSM_*` env vars.
@@ -643,6 +645,18 @@ impl Pkcs11Signer {
         pin: Zeroizing<String>,
         context_credential: ContextCredential,
     ) -> Result<Self> {
+        let open = || Self::open_session(config, pin, context_credential);
+        #[cfg(feature = "pin-rejection-fence")]
+        return pin_fence::configured(open);
+        #[cfg(not(feature = "pin-rejection-fence"))]
+        open()
+    }
+
+    fn open_session(
+        config: Pkcs11Config,
+        pin: Zeroizing<String>,
+        context_credential: ContextCredential,
+    ) -> Result<Self> {
         // #2724: one initialised context per module, per process. Constructing a
         // second signer here previously re-ran `C_Initialize` and failed.
         let (ctx, entry_points) = shared_context_with_entry_points(&config.module_path)?;
@@ -671,6 +685,9 @@ impl Pkcs11Signer {
                 _,
             )) => {}
             Err(error) => {
+                #[cfg(feature = "pin-rejection-fence")]
+                return Err(pin_fence::login_error(error));
+                #[cfg(not(feature = "pin-rejection-fence"))]
                 return Err(anyhow!(
                     // secret-leak-ok: cryptoki error contains CK_RV/status only; AuthPin bytes are never formatted
                     "PIN LOGIN FAILED: wrong PIN, blocked PIN, or token login fault. ONE PIN RETRY \
@@ -852,8 +869,8 @@ fn validate_session(same_slot: bool, state: SessionState, device_error: u64) -> 
     Ok(())
 }
 
-impl BlockSigner for Pkcs11Signer {
-    fn sign(&self, payload: &[u8]) -> Result<Signature> {
+impl Pkcs11Signer {
+    fn issue_checked(&self, payload: &[u8]) -> Result<Signature> {
         let mut guard = self.session.lock()
             .map_err(|_| anyhow!("PKCS#11 session mutex poisoned"))?;
         // determinism-ok: monotonic time gates local device availability only, never consensus data.
@@ -883,6 +900,16 @@ impl BlockSigner for Pkcs11Signer {
                 Ok(signed)
             },
         )
+    }
+}
+
+impl BlockSigner for Pkcs11Signer {
+    fn sign(&self, payload: &[u8]) -> Result<Signature> {
+        // Covers context login and both the typed and split signing paths.
+        #[cfg(feature = "pin-rejection-fence")]
+        return pin_fence::configured(|| self.issue_checked(payload));
+        #[cfg(not(feature = "pin-rejection-fence"))]
+        self.issue_checked(payload)
     }
 
     fn public_key(&self) -> PublicKey {
@@ -1021,6 +1048,12 @@ fn raw_object_handle(handle: ObjectHandle) -> Result<cryptoki_sys::CK_OBJECT_HAN
 }
 
 fn ensure_ck_ok(rv: cryptoki_sys::CK_RV, op: &str) -> Result<()> {
+    #[cfg(feature = "pin-rejection-fence")]
+    if matches!(rv, cryptoki_sys::CKR_PIN_INCORRECT | cryptoki_sys::CKR_PIN_LOCKED | cryptoki_sys::CKR_PIN_EXPIRED) {
+        use cryptoki::context::Function;
+        let function = if op == "C_SignInit" { Function::SignInit } else { Function::Sign };
+        return cryptoki::error::Rv::from(rv).into_result(function).map_err(Into::into);
+    }
     if rv == cryptoki_sys::CKR_OK {
         Ok(())
     } else {
