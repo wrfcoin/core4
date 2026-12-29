@@ -5,15 +5,16 @@
 
 # Step 1: Create wallets for different participants
 echo "Creating wallet for weather station operator..."
-STATION_ADDRESS=$(wrfcoin wallet new-address --name "Weather Station Operator" --json | jq -r '.address')
+# Throwaway example wallet: --allow-unencrypted-for-scripts avoids a prompt here; use a hidden prompt or --passphrase-fd for real wallets.
+STATION_ADDRESS=$(wrfcoin wallet new-address --allow-unencrypted-for-scripts --name "Weather Station Operator" --json | jq -r '.address')
 echo "Weather station wallet address: $STATION_ADDRESS"
 
 echo "Creating wallet for validator node..."
-VALIDATOR_ADDRESS=$(wrfcoin wallet new-address --name "Validator Node" --json | jq -r '.address')
+VALIDATOR_ADDRESS=$(wrfcoin wallet new-address --allow-unencrypted-for-scripts --name "Validator Node" --json | jq -r '.address')
 echo "Validator wallet address: $VALIDATOR_ADDRESS"
 
 echo "Creating wallet for compute node..."
-COMPUTE_ADDRESS=$(wrfcoin wallet new-address --name "Compute Node" --json | jq -r '.address')
+COMPUTE_ADDRESS=$(wrfcoin wallet new-address --allow-unencrypted-for-scripts --name "Compute Node" --json | jq -r '.address')
 echo "Compute node wallet address: $COMPUTE_ADDRESS"
 
 # Step 2: Configure Interledger payment pointers for each participant

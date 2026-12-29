@@ -4,7 +4,8 @@
 
 # Step 1: Create a dedicated wallet for cross-chain operations
 echo "Creating wallet for cross-chain operations..."
-WALLET_ADDRESS=$(wrfcoin wallet new-address --name "Cross-Chain Operator" --json | jq -r '.address')
+# Throwaway example wallet: --allow-unencrypted-for-scripts avoids a prompt here; use a hidden prompt or --passphrase-fd for real wallets.
+WALLET_ADDRESS=$(wrfcoin wallet new-address --allow-unencrypted-for-scripts --name "Cross-Chain Operator" --json | jq -r '.address')
 echo "Cross-chain wallet address: $WALLET_ADDRESS"
 
 # Step 2: Set up Polkadot integration

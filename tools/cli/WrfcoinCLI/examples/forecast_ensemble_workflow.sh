@@ -4,7 +4,8 @@
 
 # Step 1: Create a dedicated wallet for the forecast provider
 echo "Creating wallet for forecast provider..."
-PROVIDER_ADDRESS=$(wrfcoin wallet new-address --name "Global Weather Forecaster" --json | jq -r '.address')
+# Throwaway example wallet: --allow-unencrypted-for-scripts avoids a prompt here; use a hidden prompt or --passphrase-fd for real wallets.
+PROVIDER_ADDRESS=$(wrfcoin wallet new-address --allow-unencrypted-for-scripts --name "Global Weather Forecaster" --json | jq -r '.address')
 echo "Forecast provider wallet address: $PROVIDER_ADDRESS"
 
 # Step 2: Set up directory structure for ensemble members

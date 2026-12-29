@@ -38,6 +38,13 @@ pub struct WrfKeyPair {
     pub address: String,
 }
 
+impl Drop for WrfKeyPair {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.private_key.zeroize();
+    }
+}
+
 impl std::fmt::Debug for WrfKeyPair {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WrfKeyPair")
@@ -243,13 +250,113 @@ impl WrfKeyPair {
             return Err(anyhow!("Key pair file not found: {}", path.display()));
         }
 
-        let json = fs::read_to_string(path)
-            .map_err(|e| anyhow!("failed to read key pair file {}: {e}", path.display()))?;
-        let key_pair: WrfKeyPair = serde_json::from_str(&json)
-            .map_err(|e| anyhow!("failed to parse key pair file {}: {e}", path.display()))?;
+        let raw = crate::keystore::read_regular_limited_nofollow(path, 64 * 1024)?;
+        let json = std::str::from_utf8(raw.as_slice())
+            .map_err(|_| anyhow!("key pair file {} is not valid UTF-8", path.display()))?;
+        if crate::keystore::is_encrypted_keystore_json(json) {
+            return Err(anyhow!(
+                "Keystore file {} is passphrase-encrypted (version 1); use \
+                 load_encrypted_from_file with a hidden prompt or --passphrase-fd",
+                path.display()
+            ));
+        }
+        log::warn!(
+            "Keystore file {} is unencrypted legacy JSON; run `wrfcoin wallet encrypt --file {}` \
+             to protect it with Argon2id",
+            path.display(),
+            path.display()
+        );
+        let key_pair: WrfKeyPair = serde_json::from_str(json)
+            .map_err(|_| anyhow!("failed to parse key pair file {}", path.display()))?;
 
         debug!("Key pair loaded from {}", path.display());
         Ok(key_pair)
+    }
+
+    /// Save key pair as a versioned Argon2id + ChaCha20-Poly1305 encrypted keystore.
+    pub fn save_encrypted_to_file(&self, path: &Path, passphrase: &[u8]) -> Result<()> {
+        let envelope = crate::keystore::encrypt_keypair(self, passphrase)?;
+        let encoded = serde_json::to_vec_pretty(&envelope)?;
+        crate::keystore::write_atomic_owner_only(path, &encoded)?;
+        debug!("Encrypted key pair saved to {}", path.display());
+        Ok(())
+    }
+
+    /// Shared loader for every wallet command: detects encrypted envelopes and
+    /// unlocks via `passphrase` (or leaves plaintext JSON working with a warning).
+    /// Returns `(key_pair, was_encrypted)`.
+    pub fn load_auto_with_passphrase(
+        path: &Path,
+        passphrase: Option<&[u8]>,
+    ) -> Result<(Self, bool)> {
+        if !path.exists() {
+            return Err(anyhow!("Key pair file not found: {}", path.display()));
+        }
+        let raw = crate::keystore::read_regular_limited_nofollow(path, 64 * 1024)?;
+        let json = std::str::from_utf8(raw.as_slice())
+            .map_err(|_| anyhow!("keystore file {} is not valid UTF-8", path.display()))?;
+        if crate::keystore::is_encrypted_keystore_json(json) {
+            let pw = passphrase.ok_or_else(|| {
+                anyhow!(
+                    "Keystore file {} is passphrase-encrypted; unlock it via hidden prompt or --passphrase-fd",
+                    path.display()
+                )
+            })?;
+            let envelope: crate::keystore::EncryptedKeystore = serde_json::from_str(json)
+                .map_err(|_| anyhow!("failed to parse encrypted keystore {}", path.display()))?;
+            let kp = crate::keystore::decrypt_keypair(&envelope, pw)?;
+            return Ok((kp, true));
+        }
+        log::warn!(
+            "Keystore file {} is unencrypted legacy JSON; run `wrfcoin wallet encrypt --file {}` \
+             to protect it with Argon2id",
+            path.display(),
+            path.display()
+        );
+        let key_pair: WrfKeyPair = serde_json::from_str(json)
+            .map_err(|_| anyhow!("failed to parse key pair file {}", path.display()))?;
+        debug!("Key pair loaded from {}", path.display());
+        Ok((key_pair, false))
+    }
+
+    /// Shared loader for every wallet command: detects encrypted envelopes and
+    /// unlocks via hidden `/dev/tty` prompt or `--passphrase-fd`.
+    pub fn load_auto_from_file(path: &Path, passphrase_fd: Option<i32>) -> Result<Self> {
+        if !path.exists() {
+            return Err(anyhow!("Key pair file not found: {}", path.display()));
+        }
+        let raw = crate::keystore::read_regular_limited_nofollow(path, 64 * 1024)?;
+        let json = std::str::from_utf8(raw.as_slice())
+            .map_err(|_| anyhow!("keystore file {} is not valid UTF-8", path.display()))?;
+        if crate::keystore::is_encrypted_keystore_json(json) {
+            let pw = crate::keystore::read_passphrase(passphrase_fd, false)?;
+            let envelope: crate::keystore::EncryptedKeystore = serde_json::from_str(json)
+                .map_err(|_| anyhow!("failed to parse encrypted keystore {}", path.display()))?;
+            return crate::keystore::decrypt_keypair(&envelope, pw.as_slice());
+        }
+        log::warn!(
+            "Keystore file {} is unencrypted legacy JSON; run `wrfcoin wallet encrypt --file {}` \
+             to protect it with Argon2id",
+            path.display(),
+            path.display()
+        );
+        let key_pair: WrfKeyPair = serde_json::from_str(json)
+            .map_err(|_| anyhow!("failed to parse key pair file {}", path.display()))?;
+        debug!("Key pair loaded from {}", path.display());
+        Ok(key_pair)
+    }
+
+    /// Load and decrypt a versioned encrypted keystore file.
+    pub fn load_encrypted_from_file(path: &Path, passphrase: &[u8]) -> Result<Self> {
+        if !path.exists() {
+            return Err(anyhow!("Key pair file not found: {}", path.display()));
+        }
+        let raw = crate::keystore::read_regular_limited_nofollow(path, 64 * 1024)?;
+        let json = std::str::from_utf8(raw.as_slice())
+            .map_err(|_| anyhow!("keystore file {} is not valid UTF-8", path.display()))?;
+        let envelope: crate::keystore::EncryptedKeystore = serde_json::from_str(json)
+            .map_err(|_| anyhow!("failed to parse encrypted keystore {}", path.display()))?;
+        crate::keystore::decrypt_keypair(&envelope, passphrase)
     }
 }
 
@@ -394,8 +501,56 @@ impl KeyManager {
         Ok(key_pair)
     }
 
-    /// Load a key pair by address
+    /// Generate a new key pair with BIP-39 mnemonic and save it encrypted.
+    pub fn generate_key_pair_with_mnemonic_encrypted(
+        &self,
+        label: Option<&str>,
+        passphrase: &[u8],
+    ) -> Result<(WrfKeyPair, String)> {
+        let (key_pair, mnemonic) = WrfKeyPair::generate_with_mnemonic()?;
+
+        let file_name = match label {
+            Some(l) => format!("{}-{l}.json", key_pair.address),
+            None => format!("{}.json", key_pair.address),
+        };
+
+        let path = self.key_dir().join(file_name);
+        key_pair.save_encrypted_to_file(&path, passphrase)?;
+
+        Ok((key_pair, mnemonic))
+    }
+
+    /// Recover a key pair from BIP-39 mnemonic and save it encrypted.
+    pub fn recover_key_pair_encrypted(
+        &self,
+        mnemonic: &str,
+        label: Option<&str>,
+        passphrase: &[u8],
+    ) -> Result<WrfKeyPair> {
+        let key_pair = WrfKeyPair::from_mnemonic(mnemonic)?;
+
+        let file_name = match label {
+            Some(l) => format!("{}-{l}.json", key_pair.address),
+            None => format!("{}.json", key_pair.address),
+        };
+
+        let path = self.key_dir().join(file_name);
+        key_pair.save_encrypted_to_file(&path, passphrase)?;
+
+        Ok(key_pair)
+    }
+
+    /// Load a key pair by address using the shared loader (unlocks encrypted files).
     pub fn load_key_pair(&self, address: &str) -> Result<WrfKeyPair> {
+        self.load_key_pair_with_fd(address, None)
+    }
+
+    /// Load a key pair by address using the shared loader and optional `--passphrase-fd`.
+    pub fn load_key_pair_with_fd(
+        &self,
+        address: &str,
+        passphrase_fd: Option<i32>,
+    ) -> Result<WrfKeyPair> {
         let key_dir = self.key_dir();
 
         // Find key file for address
@@ -403,7 +558,26 @@ impl KeyManager {
         for entry in entries.flatten() {
             let file_name = entry.file_name().to_string_lossy().to_string();
             if file_name.starts_with(address) {
-                return WrfKeyPair::load_from_file(&entry.path());
+                return WrfKeyPair::load_auto_from_file(&entry.path(), passphrase_fd);
+            }
+        }
+
+        Err(anyhow!("No key pair found for address: {address}"))
+    }
+
+    /// Load a key pair by address using an already-collected passphrase.
+    pub fn load_key_pair_with_passphrase(
+        &self,
+        address: &str,
+        passphrase: Option<&[u8]>,
+    ) -> Result<(WrfKeyPair, bool)> {
+        let key_dir = self.key_dir();
+
+        let entries = fs::read_dir(&key_dir)?;
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            if file_name.starts_with(address) {
+                return WrfKeyPair::load_auto_with_passphrase(&entry.path(), passphrase);
             }
         }
 

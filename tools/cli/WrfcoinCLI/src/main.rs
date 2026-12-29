@@ -12,6 +12,7 @@ mod cli;
 mod commands;
 mod completion;
 mod crypto;
+mod keystore;
 mod tui;
 
 // Re-enable essential command imports
@@ -546,6 +547,7 @@ async fn run() -> Result<()> {
                     interactive,
                     dry_run,
                     nonce,
+                    passphrase_fd,
                 } = &action
                 {
                     if let Err(err) = commands::send_interactive::reject_unsupported_send_options(
@@ -561,6 +563,7 @@ async fn run() -> Result<()> {
                             *amount,
                             *dry_run,
                             *nonce,
+                            *passphrase_fd,
                             &context,
                         )
                         .await
@@ -637,11 +640,21 @@ async fn run() -> Result<()> {
 
                 // Convert the commands::WalletCommands to cli::commands::WalletCommands
                 let cli_action = match action {
-                    WalletCommands::NewAddress => cli::commands::WalletCommands::NewAddress,
-                    WalletCommands::Recover { mnemonic } => {
-                        cli::commands::WalletCommands::Recover {
-                            mnemonic: mnemonic.clone(),
-                        }
+                    WalletCommands::NewAddress {
+                        passphrase_fd,
+                        allow_unencrypted_for_scripts,
+                    } => cli::commands::WalletCommands::NewAddress {
+                        passphrase_fd,
+                        allow_unencrypted_for_scripts,
+                    },
+                    WalletCommands::Recover {
+                        mnemonic,
+                        passphrase_fd,
+                        allow_unencrypted_for_scripts,
+                    } => cli::commands::WalletCommands::Recover {
+                        mnemonic: mnemonic.clone(),
+                        passphrase_fd,
+                        allow_unencrypted_for_scripts,
                     },
                     WalletCommands::ListAddresses => cli::commands::WalletCommands::ListAddresses,
                     WalletCommands::Balance { address } => cli::commands::WalletCommands::Balance {
@@ -653,18 +666,36 @@ async fn run() -> Result<()> {
                         }
                     },
                     WalletCommands::Send {
-                        to, amount, nonce, ..
+                        to,
+                        amount,
+                        nonce,
+                        passphrase_fd,
+                        ..
                     } => cli::commands::WalletCommands::Send {
                         to: to.clone(),
                         amount,
                         nonce,
+                        passphrase_fd,
                     },
                     WalletCommands::History {
                         address: _,
                         limit: _,
                     } => cli::commands::WalletCommands::History,
-                    WalletCommands::MigrateAddresses { dry_run, yes } => {
-                        cli::commands::WalletCommands::MigrateAddresses { dry_run, yes }
+                    WalletCommands::MigrateAddresses {
+                        dry_run,
+                        yes,
+                        passphrase_fd,
+                    } => cli::commands::WalletCommands::MigrateAddresses {
+                        dry_run,
+                        yes,
+                        passphrase_fd,
+                    },
+                    WalletCommands::Encrypt {
+                        file,
+                        passphrase_fd,
+                    } => cli::commands::WalletCommands::Encrypt {
+                        file: file.clone(),
+                        passphrase_fd,
                     },
                     WalletCommands::Watch { .. }
                     | WalletCommands::Swap { .. }

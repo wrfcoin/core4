@@ -33,6 +33,9 @@ chmod +x examples/create_wallet.sh
 ## Usage Notes
 
 - These examples are designed to work with the CLI in development mode.
+- Example scripts that create throwaway wallets pass `--allow-unencrypted-for-scripts` so they can
+  run non-interactively without a passphrase prompt. Never use that flag for a real wallet; use
+  interactive `wrfcoin wallet new-address` (hidden prompt) or `--passphrase-fd <fd>` instead.
 - In a production environment, you would use the full path to the executable.
 - Some commands like `start` won't fully execute in these examples since they would block the
   script. In real usage, you would run them in the background or in a separate terminal.
@@ -43,8 +46,9 @@ Here's a summary of the main CLI commands:
 
 ### Wallet Commands
 
-- `wallet new-address` - Generate a new wallet address
-- `wallet list-addresses` - List all addresses in the wallet
+- `wallet new-address` - Generate a new encrypted wallet address (hidden prompt; use `--passphrase-fd <fd>` for scripts)
+- `wallet encrypt --file PATH` - Encrypt an existing plaintext keystore JSON file (move the plaintext backup offline after verifying unlock)
+- `wallet list-addresses` - List all addresses in the wallet (read-only; never creates a key)
 - `wallet balance` - Show wallet balance
 - `wallet set-primary ADDRESS` - Set primary address
 - `wallet send --to ADDRESS --amount AMOUNT` - Send tokens

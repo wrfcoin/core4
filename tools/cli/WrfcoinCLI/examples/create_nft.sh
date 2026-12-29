@@ -11,9 +11,10 @@ WRFCOIN_CLI="cargo run --"
 echo "Checking for wallet address..."
 WALLET_OUTPUT=$($WRFCOIN_CLI wallet list-addresses)
 
-if [[ $WALLET_OUTPUT == *"No addresses in wallet"* ]]; then
+if [[ $WALLET_OUTPUT == *"No addresses in wallet"* || $WALLET_OUTPUT == *"No wallet addresses configured"* ]]; then
   echo "No addresses found. Creating a new wallet address..."
-  $WRFCOIN_CLI wallet new-address
+  # Throwaway example wallet: --allow-unencrypted-for-scripts avoids a prompt here; use a hidden prompt or --passphrase-fd for real wallets.
+  $WRFCOIN_CLI wallet new-address --allow-unencrypted-for-scripts
 fi
 
 # Show available NFT categories
