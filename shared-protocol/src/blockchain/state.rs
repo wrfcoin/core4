@@ -12695,6 +12695,16 @@ pub fn same_station_owner(a: &str, b: &str) -> bool {
     matches!((raw(a), raw(b)), (Some(x), Some(y)) if x == y)
 }
 
+/// Compare owner accounts in the same form as key binding from guard activation.
+/// Earlier blocks retain the original spelling rules.
+pub fn same_station_owner_at_height(a: &str, b: &str, height: u64) -> bool {
+    use crate::consensus::station_registrar::owner_address_bytes;
+    if !crate::crypto::chain_binding::station_owner_upgrade_guard_active(height) {
+        return same_station_owner(a, b);
+    }
+    a == b || matches!((owner_address_bytes(a), owner_address_bytes(b)), (Some(x), Some(y)) if x == y)
+}
+
 /// State errors.
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {

@@ -37,7 +37,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::blockchain::state::same_station_owner;
+use crate::blockchain::state::{same_station_owner, same_station_owner_at_height};
 use crate::blockchain::state::{State, StateTransition};
 use crate::blockchain::transaction::{
     CommitSignerClass, STATION_OWNER_TRANSFER_ACCEPT_DOMAIN, STATION_OWNER_TRANSFER_DOMAIN,
@@ -227,7 +227,7 @@ impl StationOwnerTransferPayload {
         {
             return Err(R::Malformed);
         }
-        if same_station_owner(&self.from_owner_address, &self.to_owner_address) {
+        if same_station_owner_at_height(&self.from_owner_address, &self.to_owner_address, block_height) {
             return Err(R::SameOwner);
         }
         if !owner_address_bound_to_pubkey(&self.from_owner_address, &self.from_owner_pubkey) {
@@ -437,19 +437,30 @@ impl StationOwnerRecoveryFilingPayload {
         self.to_owner_signature = Some(new_owner_key.sign(&message).to_hex());
     }
 
-    /// Stateless checks: allowlisted governance signature, new-owner key
-    /// binding and acceptance, and `to != from`.
+    /// Heightless verification retains the legacy owner comparison for offline callers.
     pub fn verify_stateless_with_domain(
         &self,
         chain_id: &str,
         network_id: &str,
     ) -> Result<(), StationOwnerRecoveryRefusal> {
-        self.verify_stateless_for(chain_id, network_id, &is_authorized_oracle_governance)
+        self.verify_stateless_for(chain_id, network_id, &is_authorized_oracle_governance, same_station_owner)
+    }
+
+    /// Admission and extraction use the height of the block carrying the filing.
+    pub fn verify_stateless_at_height(
+        &self,
+        chain_id: &str,
+        network_id: &str,
+        block_height: u64,
+    ) -> Result<(), StationOwnerRecoveryRefusal> {
+        self.verify_stateless_for(chain_id, network_id, &is_authorized_oracle_governance, |a, b| {
+            same_station_owner_at_height(a, b, block_height)
+        })
     }
 
     /// Offline (CLI) form of [`Self::verify_stateless_with_domain`] against the
     /// governance keys the caller names, lowercase hex, instead of the ones this
-    /// process resolves. An empty list authorizes nobody. No node calls it.
+    /// process resolves. Uses legacy owner equality without a carrying height.
     pub fn verify_stateless_with_governance_keys(
         &self,
         chain_id: &str,
@@ -458,7 +469,7 @@ impl StationOwnerRecoveryFilingPayload {
     ) -> Result<(), StationOwnerRecoveryRefusal> {
         self.verify_stateless_for(chain_id, network_id, &|key| {
             governance_keys.contains(&key.trim().to_ascii_lowercase())
-        })
+        }, same_station_owner)
     }
 
     fn verify_stateless_for(
@@ -466,6 +477,7 @@ impl StationOwnerRecoveryFilingPayload {
         chain_id: &str,
         network_id: &str,
         authorized: &dyn Fn(&str) -> bool,
+        same_owner: impl FnOnce(&str, &str) -> bool,
     ) -> Result<(), StationOwnerRecoveryRefusal> {
         use StationOwnerRecoveryRefusal as R;
         if self.tx_kind != Self::TX_KIND
@@ -474,7 +486,7 @@ impl StationOwnerRecoveryFilingPayload {
         {
             return Err(R::Malformed);
         }
-        if same_station_owner(&self.from_owner_address, &self.to_owner_address) {
+        if same_owner(&self.from_owner_address, &self.to_owner_address) {
             return Err(R::SameOwner);
         }
         let Some(auth_pubkey) = self.auth_pubkey.as_deref() else {
@@ -621,7 +633,7 @@ impl PendingStationOwnerRecovery {
         !self.is_executable_at(block_height)
             && cancel.station_id == station_id
             && cancel.recovery_nonce == self.recovery_nonce
-            && same_station_owner(&cancel.owner_address, &self.from_owner_address)
+            && same_station_owner_at_height(&cancel.owner_address, &self.from_owner_address, block_height)
     }
 }
 
@@ -1402,12 +1414,13 @@ impl State {
         &self,
         station_id: &str,
         claimed_owner: &str,
+        block_height: u64,
     ) -> Result<(WeatherStation, StationOwnerLedgerEntry), StationOwnerLedgerRefusal> {
         let station = self
             .station_registry
             .get(station_id)
             .ok_or(StationOwnerLedgerRefusal::UnknownStation)?;
-        if !same_station_owner(&station.owner_address, claimed_owner) {
+        if !same_station_owner_at_height(&station.owner_address, claimed_owner, block_height) {
             return Err(StationOwnerLedgerRefusal::NotRegisteredOwner);
         }
         let entry = self
@@ -1465,7 +1478,7 @@ impl State {
         if self.owner_recipient_refusal(to_owner_address, block_height).is_some() {
             return Err(R::UpgradedRecipient);
         }
-        let (station, mut entry) = self.owner_ledger_view(station_id, from_owner_address)?;
+        let (station, mut entry) = self.owner_ledger_view(station_id, from_owner_address, block_height)?;
         if entry.owner_nonce != transfer_nonce {
             return Err(R::NonceMismatch);
         }
@@ -1489,7 +1502,7 @@ impl State {
         block_height: u64,
     ) -> Result<(), StationOwnerLedgerRefusal> {
         use StationOwnerLedgerRefusal as R;
-        let (_, mut entry) = self.owner_ledger_view(station_id, owner_address)?;
+        let (_, mut entry) = self.owner_ledger_view(station_id, owner_address, block_height)?;
         if entry.owner_nonce != action_nonce {
             return Err(R::NonceMismatch);
         }
@@ -1556,7 +1569,7 @@ impl State {
         if self.owner_recipient_refusal(to_owner_address, block_height).is_some() {
             return Err(R::UpgradedRecipient);
         }
-        let (_, mut entry) = self.owner_ledger_view(station_id, from_owner_address)?;
+        let (_, mut entry) = self.owner_ledger_view(station_id, from_owner_address, block_height)?;
         if entry.owner_nonce != recovery_nonce {
             return Err(R::NonceMismatch);
         }
@@ -1584,7 +1597,7 @@ impl State {
         block_height: u64,
     ) -> Result<(), StationOwnerLedgerRefusal> {
         use StationOwnerLedgerRefusal as R;
-        let (_, mut entry) = self.owner_ledger_view(station_id, owner_address)?;
+        let (_, mut entry) = self.owner_ledger_view(station_id, owner_address, block_height)?;
         let pending = entry
             .pending_recovery
             .as_ref()
@@ -1595,7 +1608,7 @@ impl State {
         if pending.is_executable_at(block_height) {
             return Err(R::NoticeWindowElapsed);
         }
-        if !same_station_owner(owner_address, &pending.from_owner_address) {
+        if !same_station_owner_at_height(owner_address, &pending.from_owner_address, block_height) {
             return Err(R::NotRegisteredOwner);
         }
         entry.consume_nonce().ok_or(R::NonceExhausted)?;
@@ -1631,7 +1644,7 @@ impl State {
         if self.owner_recipient_refusal(&pending.to_owner_address, block_height).is_some() {
             return Err(R::UpgradedRecipient);
         }
-        let (station, _) = self.owner_ledger_view(station_id, &pending.from_owner_address)?;
+        let (station, _) = self.owner_ledger_view(station_id, &pending.from_owner_address, block_height)?;
         entry.frozen = None;
         entry.owner_deactivated = false;
         entry.consume_nonce().ok_or(R::NonceExhausted)?;
@@ -1655,7 +1668,7 @@ impl State {
         block_height: u64,
     ) -> Result<(), StationOwnerLedgerRefusal> {
         use StationOwnerLedgerRefusal as R;
-        let (_, mut entry) = self.owner_ledger_view(station_id, owner_address)?;
+        let (_, mut entry) = self.owner_ledger_view(station_id, owner_address, block_height)?;
         if entry.owner_nonce != action_nonce {
             return Err(R::NonceMismatch);
         }
@@ -1903,7 +1916,7 @@ impl Transaction {
             StationOwnerRecoveryFilingPayload::TX_KIND if consent => {
                 let p: StationOwnerRecoveryFilingPayload =
                     self.parse_station_owner_payload(StationOwnerRecoveryFilingPayload::TX_KIND)?;
-                p.verify_stateless_with_domain(chain_id, network_id).ok()?;
+                p.verify_stateless_at_height(chain_id, network_id, block_height).ok()?;
                 Some(StateTransition::ApplyStationOwnerRecoveryFiling {
                     station_id: p.station_id,
                     from_owner_address: p.from_owner_address,
@@ -2203,7 +2216,7 @@ impl State {
                 let p: StationOwnerRecoveryFilingPayload = tx
                     .parse_station_owner_payload(StationOwnerRecoveryFilingPayload::TX_KIND)
                     .ok_or(Rej::Malformed)?;
-                p.verify_stateless_with_domain(chain_id, network_id)
+                p.verify_stateless_at_height(chain_id, network_id, block_height)
                     .map_err(Rej::Recovery)?;
                 // The one-station scratch view does not include account declarations.
                 if self.owner_upgrade_refusal(tx, block_height).is_some() {
