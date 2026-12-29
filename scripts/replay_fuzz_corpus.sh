@@ -97,7 +97,7 @@ for target_dir in "${CORPUS_DIR}"/*/; do
     echo "==> replay ${target} < ${base}"
     # Single-input replay: cargo-fuzz runs the target once on the given file and exits
     # non-zero (and prints the panic) if it crashes.
-    if ! ( cd "${REPO_ROOT}/fuzz" && cargo +nightly fuzz run "${target}" "${entry}" -- -runs=1 ); then
+    if ! ( cd "${REPO_ROOT}/fuzz" && cargo "+${FUZZ_TOOLCHAIN:-nightly}" fuzz run "${target}" "${entry}" -- -runs=1 ); then
       echo "CRASH: ${target} panicked on committed corpus entry ${base}" >&2
       fail=1
     fi
