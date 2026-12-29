@@ -422,6 +422,14 @@ async fn node_sdk_contract_matches_the_committed_fixture() {
     assert_eq!(get!("node bonds refused", "listNodeBonds", "/node/bonds?after=zz", "reader").0, 400);
 
     /// Everything about `got` that a kit could notice and `want` does not say.
+    // The feature list depends on how this binary was built. Check the real
+    // one here and compare the committed sample for every build shape.
+    let built = &mut captured
+        .iter_mut()
+        .find(|call| call["body"]["compiled_features"].is_array())
+        .expect("network info lists the compiled features")["body"]["compiled_features"];
+    assert_eq!(*built, json!(crate::routes::network::compiled_features()));
+    *built = json!(["full-mining", "p2p"]);
     fn differences(want: &serde_json::Value, got: &serde_json::Value) -> Vec<String> {
         let name = got["name"].as_str().unwrap();
         let mut errors = Vec::new();

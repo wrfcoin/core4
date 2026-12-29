@@ -5,6 +5,10 @@
       "body": {
         "chain_height": 2,
         "chain_id": "777",
+        "compiled_features": [
+          "full-mining",
+          "p2p"
+        ],
         "disclaimer_url": "https://wrfcoin.com/testnet-disclaimer.html",
         "genesis_hash": "0xb380dfbbe44c86ad9f235d9a770c9082ecb121a72a535a39db86d21b6aab6896",
         "local_peer_id": null,

@@ -322,6 +322,9 @@ pub fn header_commitment_preimage(
 /// allowed (idempotent). The node's implementation persists in its database
 /// (the same pattern as the BFT vote watermark).
 pub trait ProducerSigningGuard: Send + Sync {
+    /// Node-local custody policy only. Never consulted by verification or replay.
+    fn reserve_before_activation(&self) -> bool { false }
+
     fn reserve(&self, height: u64, digest: [u8; 32]) -> anyhow::Result<()>;
 }
 
@@ -423,6 +426,16 @@ pub fn attest_block_producer(
     identity: &ChainIdentity,
     version: SigningProtocolVersion,
 ) -> anyhow::Result<ProducerAttestation> {
+    attest_with_reservation(block, signer, identity, version, None)
+}
+
+pub(super) fn attest_with_reservation(
+    block: &Block,
+    signer: &dyn crate::crypto::signer::BlockSigner,
+    identity: &ChainIdentity,
+    version: SigningProtocolVersion,
+    guard: Option<&dyn ProducerSigningGuard>,
+) -> anyhow::Result<ProducerAttestation> {
     let pubkey = signer.public_key();
     let producer_pubkey: [u8; 32] = pubkey
         .as_bytes()
@@ -431,6 +444,10 @@ pub fn attest_block_producer(
     // #2728: a YubiKey refuses `C_Sign` above ~1 KiB (CKR_DATA_LEN_RANGE), and
     // the preimage grows with the block's transaction count. Sign the digest.
     let digest = block_producer_signing_digest(block, &producer_pubkey, identity, version);
+    if let Some(guard) = guard {
+        anyhow::ensure!(producer_pubkey == block.producer_pubkey, "SP_CONS_PRODUCER_WATERMARK: producer binding changed");
+        guard.reserve(block.height, digest)?;
+    }
     let signature = signer.sign_at_height(&digest, block.height)?;
     Ok(ProducerAttestation {
         producer_pubkey,

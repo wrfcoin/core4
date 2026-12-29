@@ -621,3 +621,23 @@ async fn network_info_promotes_archive_genesis_and_stops_reading_the_archive() {
         );
     }
 }
+
+#[actix_web::test]
+async fn network_info_reports_sorted_compiled_features() {
+    let app = test::init_service(
+        App::new()
+            .app_data(test_state())
+            .route("/network/info", web::get().to(network::get_network_info)),
+    )
+    .await;
+    let req = test::TestRequest::get().uri("/network/info").to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    let arr = body["compiled_features"]
+        .as_array()
+        .expect("compiled_features array must be present");
+    let got: Vec<&str> = arr.iter().map(|v| v.as_str().expect("string")).collect();
+    let expected = network::compiled_features();
+    assert_eq!(got, expected);
+}

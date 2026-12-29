@@ -16,6 +16,7 @@
 |**localPeerId** | **String** |  |  |
 |**nodeVersion** | **String** |  |  |
 |**nodeBuild** | **String** |  |  |
+|**compiledFeatures** | **List&lt;String&gt;** | Sorted list of release-relevant Cargo features compiled into this binary. Older nodes do not send it. |  [optional] |
 |**disclaimerUrl** | **String** |  |  |
 |**transferFee** | [**TransferFee**](TransferFee.md) |  |  |
 |**weatherWork** | **Map&lt;String, Object&gt;** |  |  [optional] |

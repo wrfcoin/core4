@@ -704,6 +704,7 @@ components:
         local_peer_id: {type: string, nullable: true}
         node_version: {type: string}
         node_build: {type: string, nullable: true}
+        compiled_features: {type: array, items: {type: string}, description: Sorted list of release-relevant Cargo features compiled into this binary. Older nodes do not send it.}
         disclaimer_url: {type: string}
         transfer_fee: {$ref: '#/components/schemas/TransferFee'}
         weather_work: {type: object, additionalProperties: true}

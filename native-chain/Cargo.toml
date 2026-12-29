@@ -78,6 +78,10 @@ libp2p = { version = "0.57.1", default-features = false, optional = true }
 reqwest = { version = "0.12", features = ["json"], optional = true }
 
 [features]
+# Optional restore guard feature. No consensus activation.
+proposal-restore-fence = []
+# Reserve native proposals before signing.
+local-proposal-reservation = ["proposal-restore-fence"]
 # Standalone offline settlement review. No node routes or consensus wiring.
 forecast-settlement-preview = []
 full-mining = []   # enables wallet + NFT-dependent mining code (pending those crate migrations)
@@ -96,6 +100,7 @@ tokio-console = ["dep:console-subscriber"]
 # OFF by default so testnet keeps the env-key path; operators opt in once a
 # PKCS#11 token is provisioned. See docs/operator/hsm-migration.md.
 hsm = ["wrfcoin-shared-protocol/hsm"]
+pin-rejection-fence = ["hsm", "wrfcoin-shared-protocol/pin-rejection-fence"]
 # Dev endpoints (#2139): debug/trace/profiling routes are compiled OUT of every
 # binary that does not opt in here. OFF by default, never enabled by a release
 # profile, the Docker images, or release-signing.yml — enforced by

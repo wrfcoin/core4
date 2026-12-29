@@ -2924,7 +2924,7 @@ pub struct ProofOfPublishing {
     /// activation height. Mirrors `zk_verifier`'s inject-at-startup pattern.
     producer_signer: Option<Arc<dyn crate::crypto::signer::BlockSigner>>,
     /// Durable signing watermark (`producer_equivocation_v1`): consulted
-    /// before every block signature while the feature is in force.
+    /// before signing under consensus activation or explicit local policy.
     producer_signing_guard: Option<Arc<dyn crate::consensus::block_producer_auth::ProducerSigningGuard>>,
 
     /// The oracle posture to declare in block 1 (#2523), as the canonical
@@ -3661,28 +3661,24 @@ impl ProofOfPublishing {
     /// production fails loudly rather than emitting an unsigned block peers reject.
     pub fn attach_producer_signature(&self, block: &mut Block) -> Result<()> {
         if let Some(signer) = self.producer_signer.as_ref() {
-            // `producer_equivocation_v1`: reserve (height, digest) in the
-            // durable watermark BEFORE signing, so this node never signs two
-            // different blocks at one height (restart and reorg included).
-            // A node with no watermark configured refuses to sign while the
-            // feature is in force. Inactive, nothing is read or written.
-            if feature_active(ConsensusFeature::ProducerEquivocationV1, block.height) {
-                let digest = crate::consensus::block_producer_auth::block_producer_signing_digest(
-                    block,
-                    &block.producer_pubkey,
-                    crate::crypto::chain_binding::ChainIdentity::active(),
-                    protocol_version_at(block.height),
-                );
-                let guard = self.producer_signing_guard.as_ref().ok_or_else(|| {
+            // Both native builders reach this seam. Local reservations do
+            // not select the signing format or enable evidence transactions.
+            let guard = self.producer_signing_guard.as_deref();
+            let required = feature_active(ConsensusFeature::ProducerEquivocationV1, block.height)
+                || guard.is_some_and(|g| g.reserve_before_activation());
+            let reservation = if required {
+                Some(guard.ok_or_else(|| {
                     anyhow!("SP_CONS_PRODUCER_WATERMARK: no producer signing watermark is configured")
-                })?;
-                guard.reserve(block.height, digest)?;
-            }
-            let attestation = crate::consensus::block_producer_auth::attest_block_producer(
+                })?)
+            } else {
+                None
+            };
+            let attestation = crate::consensus::block_producer_auth::attest_with_reservation(
                 block,
                 signer.as_ref(),
                 crate::crypto::chain_binding::ChainIdentity::active(),
                 protocol_version_at(block.height),
+                reservation,
             )?;
             block.producer_sig = attestation.producer_sig.to_vec();
         }

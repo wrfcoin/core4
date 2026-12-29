@@ -3,7 +3,7 @@
 //!
 //! Two child processes (the feature schedule is process-wide):
 //! - **off**: blocks are built one second apart; the watermark is never
-//!   written (inactive = today).
+//!   written unless local-proposal-reservation is enabled.
 //! - **on** (`producer_turn_order_v1` and `producer_equivocation_v1` at H = 3):
 //!   below H the same. At H a block before the producer's turn is refused and
 //!   leaves the watermark untouched (the turn is checked before signing); the
@@ -167,9 +167,11 @@ async fn run(on: bool) {
             ChainIdentity::active(),
             protocol_version_at(height),
         );
-        if gated {
+        if gated || cfg!(feature = "local-proposal-reservation") {
             assert_eq!(guard.last().unwrap(), Some((height, digest)), "watermark records the signed block");
-            assert!(SignedBlockHeader::from_block(&block).verifies(ChainIdentity::active(), protocol_version_at(height)));
+            if gated {
+                assert!(SignedBlockHeader::from_block(&block).verifies(ChainIdentity::active(), protocol_version_at(height)));
+            }
             // A second, different block at this height is refused.
             let mut sibling = block.clone();
             sibling.metadata.insert("sibling".into(), "1".into());
@@ -180,7 +182,7 @@ async fn run(on: bool) {
             assert_eq!(guard.last().unwrap(), None, "inactive: the watermark is never written");
         }
     }
-    if on {
+    if on || cfg!(feature = "local-proposal-reservation") {
         // Restart: a reopened database still refuses a sibling at the tip.
         let tip = chain.read().await.blocks().get(&(H + 1)).unwrap().clone();
         drop(pop);
@@ -198,4 +200,62 @@ async fn run(on: bool) {
         );
         assert!(g.reserve(H + 1, d).is_err());
     }
+}
+
+#[test]
+fn local_policy_reserves_exact_digest_before_failed_dispatch() {
+    use std::sync::atomic::AtomicUsize;
+    use wrfcoin_native_chain::storage::StorageProducerSigningGuard;
+    use wrfcoin_shared_protocol::crypto::signature::Signature;
+    use wrfcoin_shared_protocol::crypto::signer::{BlockSigner, SignerProvenance};
+
+    #[derive(Debug)]
+    struct Synthetic {
+        guard: StorageProducerSigningGuard,
+        calls: AtomicUsize,
+        source: SignerProvenance,
+    }
+    impl BlockSigner for Synthetic {
+        fn sign(&self, _: &[u8]) -> anyhow::Result<Signature> {
+            panic!("heightless dispatch")
+        }
+        fn sign_at_height(&self, payload: &[u8], height: u64) -> anyhow::Result<Signature> {
+            let expected = cfg!(feature = "local-proposal-reservation")
+                .then(|| (height, <[u8; 32]>::try_from(payload).unwrap()));
+            assert_eq!(self.guard.last().unwrap(), expected);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("synthetic uncertain outcome")
+        }
+        fn public_key(&self) -> PublicKey {
+            PublicKey::from_private_key(&key(1))
+        }
+        fn provenance(&self) -> &SignerProvenance {
+            &self.source
+        }
+    }
+
+    let local = cfg!(feature = "local-proposal-reservation");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chain.redb");
+    let db = Storage::open(&path, 100).unwrap();
+    let signer = Arc::new(Synthetic {
+        guard: db.producer_signing_guard(),
+        calls: AtomicUsize::new(0),
+        source: SignerProvenance::EnvKey { var_name: "fixture".into() },
+    });
+    let mut pop = ProofOfPublishing::new(1, 60, 0, 16);
+    pop.set_producer_signing_guard(Arc::new(db.producer_signing_guard()));
+    pop.set_producer_signer(signer.clone());
+    let mut block = Block::new(1, Hash::default(), vec![], 1, 2);
+    assert!(!feature_active(ConsensusFeature::ProducerEquivocationV1, block.height));
+    pop.stamp_producer_pubkey(&mut block);
+    block.set_hash(block.calculate_hash());
+    let error = pop.attach_producer_signature(&mut block).unwrap_err();
+    assert!(error.to_string().contains("synthetic uncertain outcome"));
+    assert_eq!(signer.calls.load(Ordering::SeqCst), 1);
+    block.metadata.insert("sibling".into(), "1".into());
+    block.set_hash(block.calculate_hash());
+    assert!(pop.attach_producer_signature(&mut block).is_err());
+    assert_eq!(signer.calls.load(Ordering::SeqCst), if local { 1 } else { 2 });
+    assert!(block.producer_sig.is_empty());
 }

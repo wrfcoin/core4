@@ -188,6 +188,8 @@ export interface NetworkInfo {
   readonly local_peer_id: string | null;
   readonly node_version: string;
   readonly node_build: string | null;
+  /** Sorted list of release-relevant Cargo features compiled into this binary. Older nodes do not send it. */
+  readonly compiled_features?: ReadonlyArray<string>;
   readonly disclaimer_url: string;
   readonly transfer_fee: TransferFee;
   readonly weather_work?: Readonly<Record<string, unknown>>;
