@@ -2973,8 +2973,8 @@ async fn main() -> std::io::Result<()> {
         // #3093 / #2157 rollback protection: never boot a KNOWN-VULNERABLE
         // older version on a volume a newer version has run. A plain
         // downgrade is allowed and logged — rolling an image back on purpose
-        // is the #3091 recovery path. Recorded after the check so the next
-        // boot sees this binary's version.
+        // is the #3091 recovery path. After this check storage retains the highest
+        // recorded version so each clean downgrade warns again.
         {
             use wrfcoin_native_chain::upgrade::EXIT_CODE_ROLLBACK_REFUSED;
             use wrfcoin_shared_protocol::crypto::protocol_support::{
@@ -3001,7 +3001,7 @@ async fn main() -> std::io::Result<()> {
                     std::process::exit(EXIT_CODE_ROLLBACK_REFUSED);
                 },
                 RollbackDecision::DowngradeNoted { recorded } => log::warn!(
-                    "Protocol downgrade: this volume was last run by protocol v{recorded}, this \
+                    "Protocol downgrade: highest recorded protocol on this volume is v{recorded}, this \
                      binary is protocol v{PROTOCOL_VERSION} (not known vulnerable; proceeding, #3093)"
                 ),
                 RollbackDecision::Proceed => {},
