@@ -9,7 +9,8 @@ WRFCOIN_CLI="cargo run --"
 
 # Generate a new wallet address
 echo "Generating a new wallet address..."
-$WRFCOIN_CLI wallet new-address
+# Throwaway example wallet: --allow-unencrypted-for-scripts avoids a prompt here; use a hidden prompt or --passphrase-fd for real wallets.
+$WRFCOIN_CLI wallet new-address --allow-unencrypted-for-scripts
 
 # List all addresses in the wallet
 echo -e "\nListing all wallet addresses..."

@@ -28,12 +28,29 @@ Manage device keys, balances, and history.
 
 | Subcommand | Purpose | Example |
 | --- | --- | --- |
-| `new-address` | Generate a fresh address in your wallet. | `wrfcoin wallet new-address --json` |
-| `list-addresses` | Enumerate configured addresses and highlight the primary. | `wrfcoin wallet list-addresses --quiet` |
+| `new-address` | Generate a fresh address in your wallet (encrypted by default via hidden prompt). | `wrfcoin wallet new-address --json` |
+| `encrypt` | Encrypt an existing plaintext keystore JSON file in place (keeps a plaintext backup you must move offline or delete). | `wrfcoin wallet encrypt --file ~/.wrfcoin/keys/Wrf....json` |
+| `recover` | Recover a wallet from a BIP-39 mnemonic (encrypted by default via hidden prompt). | `wrfcoin wallet recover --mnemonic "..."` |
+| `list-addresses` | Enumerate configured addresses and highlight the primary. Read-only: never creates a key. | `wrfcoin wallet list-addresses --quiet` |
 | `balance` | Poll the API for the balance of the primary address. | `wrfcoin wallet balance --address 0xAbc123 --json` |
 | `set-primary` | Promote an address to be your default signer. | `wrfcoin wallet set-primary 0xAbc123` |
 | `send` | Send tokens from the primary address. The testnet charges no network fee, and `--fee`/`--memo` are refused (a transparent transfer carries neither). Add `--dry-run` to preview or `--interactive` to confirm. | `wrfcoin wallet send --to 0xDef456 --amount 10.0 --json` |
 | `history` | List recent transactions for an address. | `wrfcoin wallet history --address 0xAbc123 --limit 20 --json` |
+
+Keystore encryption and migration:
+
+- **Normal (interactive):** run `wrfcoin wallet new-address` (or `recover`) in a terminal. It prompts twice with hidden input and writes an Argon2id + ChaCha20-Poly1305 encrypted keystore file.
+- **Scripts and automation:** pass `--passphrase-fd <fd>` (non-TTY open file descriptor, e.g. a pipe) so the passphrase never appears in argv or logs:
+  ```bash
+  wrfcoin wallet new-address --passphrase-fd 3 3<"$PASSPHRASE_FILE"
+  wrfcoin wallet send --to 0xDef456 --amount 10.0 --passphrase-fd 3 3<"$PASSPHRASE_FILE"
+  ```
+  `--passphrase-fd` is also accepted by `wallet security-key`, `governance faucet-pop sign`, and `weather submit`/`submit-wind`. Throwaway test fixtures only may pass `--allow-unencrypted-for-scripts`; bare `new-address` or `recover` refuses without a terminal or passphrase.
+- **Wallets created earlier:** existing plaintext keystore files keep working without prompting. To convert one, run:
+  ```bash
+  wrfcoin wallet encrypt --file ~/.wrfcoin/keys/<ADDRESS>.json
+  ```
+  `wallet encrypt` does **not** delete the plaintext backup it writes alongside the file. After verifying you can unlock the encrypted file, move that backup offline or delete it — leaving it on disk defeats encryption.
 
 ### chain
 Inspect the blockchain and import/export snapshots.

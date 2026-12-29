@@ -4,7 +4,8 @@
 
 # Step 1: Create a dedicated wallet for IPR transactions
 echo "Creating wallet for IPR transactions..."
-IPR_WALLET_ADDRESS=$(wrfcoin wallet new-address --name "IPR Weather API Wallet" --json | jq -r '.address')
+# Throwaway example wallet: --allow-unencrypted-for-scripts avoids a prompt here; use a hidden prompt or --passphrase-fd for real wallets.
+IPR_WALLET_ADDRESS=$(wrfcoin wallet new-address --allow-unencrypted-for-scripts --name "IPR Weather API Wallet" --json | jq -r '.address')
 echo "IPR wallet address: $IPR_WALLET_ADDRESS"
 
 # Step 2: Set up Interledger payment server for the Weather API

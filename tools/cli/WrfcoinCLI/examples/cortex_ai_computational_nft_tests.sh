@@ -7,7 +7,8 @@
 echo "Setting up test environment..."
 
 # Wrfcoin wallet
-WRFCOIN_WALLET=$(wrfcoin wallet new-address --name "AI NFT Creator" --json | jq -r '.address')
+# Throwaway example wallet: --allow-unencrypted-for-scripts avoids a prompt here; use a hidden prompt or --passphrase-fd for real wallets.
+WRFCOIN_WALLET=$(wrfcoin wallet new-address --allow-unencrypted-for-scripts --name "AI NFT Creator" --json | jq -r '.address')
 echo "Wrfcoin wallet address: $WRFCOIN_WALLET"
 
 # Initialize cross-chain configuration
