@@ -4100,6 +4100,9 @@ impl ProofOfPublishing {
             crate::governance::schedule_extension::schedule_extension_authority()
                 .map(|authority| authority.context().genesis_hash),
         ));
+        // The guarded trial apply simulates governance first. The existing
+        // governance drop pass below evicts refused upgrades, then the final
+        // prune rechecks the survivors after all candidate removals.
         // The candidate header's timestamp (captured above) is the block time
         // the reveals will be applied at — #3270's skew allowance reads it.
         skipped_mempool_tx_ids.extend(self.prune_invalid_launch_transactions(
@@ -7162,15 +7165,22 @@ impl ProofOfPublishing {
         // block, by transaction order; the applier's extractor uses the same
         // slot, so producer == applier == WAL replay. Inert while inactive.
         let mut registrar_slot = crate::consensus::station_registrar::RegistrarBlockSlot::new();
+        let guarded = crate::crypto::chain_binding::station_owner_upgrade_guard_active(block.height);
+        let mut owner_view = (guarded && crate::consensus::station_registrar::RegistrarBlockSlot::needs_owner_replay(
+            &block.transactions,
+        )).then(|| state.clone());
         for (tx_index, tx) in block.transactions.iter().enumerate() {
-            if let Some(transition) = registrar_slot.admit(
-                Self::launch_transition_for_transaction(
-                    tx,
-                    block.height,
-                    block.timestamp.timestamp(),
-                    tx_index,
-                )?,
-            ) {
+            let mut step = Self::launch_transition_for_transaction(
+                tx, block.height, block.timestamp.timestamp(), tx_index,
+            )?;
+            if tx.tx_type == TransactionType::StationRegistration {
+                step = if guarded && owner_view.is_none() {
+                    registrar_slot.admit_from_governed(state, step, block.height)
+                } else {
+                    registrar_slot.admit_station(owner_view.as_mut(), step, block.height)
+                };
+            }
+            if let Some(transition) = step {
                 if let StateTransition::ApplyReveal { payload, .. } = &transition {
                     revealed_commit_ids.insert(payload.commit_id.clone());
                 }
@@ -7180,6 +7190,8 @@ impl ProofOfPublishing {
                 }
             }
         }
+
+        drop(owner_view); // release any scratch history before the diagnostic copy
 
         // `forecast_late_score`: one bucket close per block, after the
         // block's transactions, whenever the feature is in force. The
@@ -7228,6 +7240,16 @@ impl ProofOfPublishing {
     ) -> Result<(State, FxHashSet<String>)> {
         let mut replay = state.clone();
         replay.begin_node_service_block(block.height, *block.prev_block_hash.as_bytes())?;
+        Self::pre_reward_state_after_begin(replay, block, governance_transitions)
+    }
+
+    /// Continue the exact pre-reward replay on a consumed parent copy whose
+    /// only mutation is begin_node_service_block for this block.
+    pub fn pre_reward_state_after_begin(
+        mut replay: State,
+        block: &Block,
+        governance_transitions: &[StateTransition],
+    ) -> Result<(State, FxHashSet<String>)> {
         // The returned state is a view: its `state_root` is stale (never
         // recomputed here) and must not be read. Callers read only streak,
         // attestation and policy state from it.
@@ -8907,6 +8929,13 @@ impl ProofOfPublishing {
         if let Some(transition) =
             Self::launch_transition_for_transaction(tx, block_height, block_timestamp, tx_index)?
         {
+            // Peer replay omits a refused effect. Selection must evict the
+            // transaction instead, before reserving a registrar slot.
+            if let Some(reason) = state.owner_transition_refusal(&transition, block_height) {
+                return Err(ConsensusInvariantError::PopStateTransitionFailed {
+                    height: block_height, tx_index, tx_type: tx.tx_type, reason: reason.to_string(),
+                });
+            }
             // Both callers run this on a scratch copy for screening and never
             // read its root; recomputing it per transaction was pure cost.
             state

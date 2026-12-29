@@ -1361,8 +1361,28 @@
       "target": "equivocation_v1"
     },
     {
+      "package": "wrfcoin-shared-protocol",
+      "target": "pq_owner_switch_orderings"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "owner_protect_acceptance"
+    },
+    {
+      "package": "wrfcoin-shared-protocol",
+      "target": "owner_set_parity"
+    },
+    {
       "package": "wrfcoin-native-chain",
       "target": "producer_equivocation_v1_parity"
+    },
+    {
+      "package": "wrfcoin-native-chain",
+      "target": "owner_protect_block_wal"
+    },
+    {
+      "package": "wrfcoin-native-chain",
+      "target": "owner_protect_crossing"
     },
     {
       "package": "wrfcoin-forecast-score",

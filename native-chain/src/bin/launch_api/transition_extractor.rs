@@ -43,6 +43,44 @@ pub fn extract_transitions(
     // `governance_before_launch`: here, straight after the node-service begin and before the
     // launch batch, which is the order the producer applies them in.
     let governance_slot = transitions.len();
+    // The active guard cannot trust cached governance rows: the body and
+    // canonical parent determine which declarations survive. Keep any failing
+    // prefix intact so normal application still propagates unrelated errors.
+    let guarded = wrfcoin_shared_protocol::crypto::chain_binding::station_owner_upgrade_guard_active(block_height);
+    // With no station work this same begun parent is the input to streak
+    // replay. Governance simulation borrows it and never changes it.
+    let mut reuse_begun = false;
+    let mut owner_view = None;
+    let derived_governance = if guarded {
+        let mut view = state.clone();
+        if view.begin_node_service_block(block_height, *block.prev_block_hash.as_bytes()).is_err() {
+            // Even an inconsistent parent without a scheduled begin must
+            // reproduce the failure, never return a successful empty batch.
+            if transitions.is_empty() {
+                transitions.push(StateTransition::BeginNodeServiceBlock {
+                    block_height, parent_hash: *block.prev_block_hash.as_bytes(),
+                });
+            }
+            return transitions;
+        }
+        let steps = view.governance_transitions_for_block(
+            &block.transactions, block_height, block_timestamp,
+        );
+        if block.transactions.iter().any(|tx| tx.tx_type == TransactionType::StationRegistration) {
+            if view.apply_transitions_batch_deferring_root(steps.iter().cloned()).is_err() {
+                transitions.extend(steps);
+                return transitions;
+            }
+        } else {
+            // The legacy entry point permits a caller-supplied height. Never
+            // transfer a begin for another height into producer replay.
+            reuse_begun = block_height == block.height;
+        }
+        owner_view = Some(view);
+        Some(steps)
+    } else {
+        None
+    };
     let mut launch_transitions = Vec::new();
     if let Some(config) = wrfcoin_shared_protocol::crypto::chain_binding::GenesisEmissionConfig::from_block(block) {
         let transition = StateTransition::RecordGenesisEmissionConfig { config };
@@ -293,24 +331,15 @@ pub fn extract_transitions(
             // cannot forge one classified `Real`, which is the only class that
             // earns.
             TransactionType::StationRegistration => {
-                if tx.parse_station_registration().is_some() {
-                    // The SAME shared step as the PoP producer arm: the
-                    // format-vs-activation rule, authorization and the variant
-                    // by height, so producer == applier == WAL replay.
-                    if let Some(transition) =
-                        registrar_slot.admit(tx.station_registration_step(block_height))
-                    {
-                        transitions.push(transition);
-                    }
-                } else if tx.parse_station_registration().is_none() {
-                    // #3345 / #3347: the owner-ledger kinds carried on the
-                    // same tx type — the SAME shared constructor as the PoP
-                    // producer arm (which also tries it only when the tx is
-                    // not a registration), so producer == applier == WAL
-                    // replay. Nothing below the unscheduled activations.
-                    if let Some(transition) = tx.station_owner_ledger_transition(block_height) {
-                        transitions.push(transition);
-                    }
+                let step = if tx.parse_station_registration().is_some() {
+                    tx.station_registration_step(block_height)
+                } else {
+                    tx.station_owner_ledger_transition(block_height)
+                };
+                if let Some(transition) = registrar_slot.admit_station(
+                    owner_view.as_mut(), step, block_height,
+                ) {
+                    transitions.push(transition);
                 }
             },
 
@@ -426,7 +455,9 @@ pub fn extract_transitions(
     // Governance transitions — read from block metadata if available (miner
     // already computed them in apply_governance_transitions, #940), otherwise
     // fall back to simulation (needed for legacy blocks without the key).
-    let governance_transitions = if let Some(gov_json) =
+    let governance_transitions = if let Some(steps) = derived_governance {
+        steps
+    } else if let Some(gov_json) =
         block.metadata.get("governance_transitions")
     {
         if let Ok(gov_transitions) = serde_json::from_str::<Vec<StateTransition>>(gov_json) {
@@ -468,11 +499,17 @@ pub fn extract_transitions(
     // From `streak_replay_recipient_parity` the replay is the producer's own
     // pre-reward state and recipient rule; it implies the node-service begin
     // above, so `streak_replay_node_service` is not consulted then.
-    let low_quality_streak_transitions = if wrfcoin_shared_protocol::crypto::chain_binding::feature_active(
+    // Under the owner guard the legacy partial replay lacks station steps.
+    // Use the producer view even on schedules without the older parity flag.
+    let low_quality_streak_transitions = if guarded || wrfcoin_shared_protocol::crypto::chain_binding::feature_active(
         wrfcoin_shared_protocol::crypto::chain_binding::ConsensusFeature::StreakReplayRecipientParity,
         block_height,
     ) {
-        derive_low_quality_streak_transitions_from_producer_state(state, block, &governance_transitions)
+        let begun = if reuse_begun { owner_view.take() } else { None };
+        drop(owner_view);
+        derive_low_quality_streak_transitions_from_producer_state(
+            state, block, &governance_transitions, begun,
+        )
     } else {
         derive_low_quality_streak_transitions(
             state,
@@ -487,7 +524,7 @@ pub fn extract_transitions(
     // rewards). A forecast score reads the oracle set, the quorum and the
     // signing-key registry, and a bucket close reads `stake_required`, all of
     // which a governance transition of the same block can change; so from
-    // `forecast_late_score` the replay uses the producer's order. Below it the
+    // either late scoring or the owner guard the replay uses producer order. Otherwise the
     // order is unchanged (governance after the launch batch), so no existing
     // block replays differently.
     if wrfcoin_shared_protocol::crypto::chain_binding::governance_before_launch(block_height) {
@@ -710,10 +747,15 @@ fn derive_low_quality_streak_transitions_from_producer_state(
     state: &State,
     block: &Block,
     governance_transitions: &[StateTransition],
+    begun: Option<State>,
 ) -> Vec<StateTransition> {
     use wrfcoin_native_chain::consensus::proof_of_publishing::ProofOfPublishing;
+    let replay = match begun {
+        Some(view) => ProofOfPublishing::pre_reward_state_after_begin(view, block, governance_transitions),
+        None => ProofOfPublishing::pre_reward_state_for_replay(state, block, governance_transitions),
+    };
     let (mut replay_state, revealed_commit_ids) =
-        match ProofOfPublishing::pre_reward_state_for_replay(state, block, governance_transitions) {
+        match replay {
             Ok(replayed) => replayed,
             Err(err) => {
                 log::warn!(
@@ -1217,6 +1259,47 @@ mod tests {
         };
         payload.signature = Some(signature.to_hex());
         serde_json::to_string(&payload).unwrap()
+    }
+
+    #[test]
+    fn owner_guard_empty_body_keeps_deadlines_and_failed_begin() {
+        use wrfcoin_shared_protocol::{
+            crypto::chain_binding::refresh_feature_schedule_extensions,
+            governance::advisory::{AdvisoryProposal, AdvisoryStatus},
+        };
+        if crate::helpers::test_env::isolated_chain_domain(
+            "transition_extractor::tests::owner_guard_empty_body_keeps_deadlines_and_failed_begin",
+            "777", "testnet", "0x2727272727272727272727272727272727272727", "none",
+        ) {
+            return;
+        }
+        refresh_feature_schedule_extensions(vec![
+            ("station_owner_upgrade_guard_v1".into(), 3),
+            ("advisory_governance".into(), 1),
+        ]);
+        // Exercise the existing legacy deadline under the new replay path too.
+        extract_transitions_includes_due_governance_finalization();
+        let mut state = State::new();
+        state.advisory_proposals.insert("due".into(), AdvisoryProposal {
+            id: "due".into(), proposer: addr(9), title: "fixture".into(), summary: String::new(),
+            created_at_block: 1, voting_deadline: 3, deposit: Balance::new(0),
+            eligible_voters: Default::default(), eligible_count: 0, votes: Default::default(),
+            yes_votes: 0, no_votes: 0, status: AdvisoryStatus::Active, finalized_at_block: None,
+        });
+        let mut block = make_block(vec![], 3);
+        block.metadata.insert("governance_transitions".into(), "[]".into());
+        let steps = extract_transitions(&state, &block, 3, 3);
+        assert!(matches!(steps.as_slice(), [StateTransition::FinalizeAdvisoryProposal {
+            proposal_id, current_block: 3,
+        }] if proposal_id == "due"));
+        assert_eq!(state.advisory_proposals["due"].status, AdvisoryStatus::Active);
+
+        // A registry without an activation must still fail before finalization.
+        use wrfcoin_shared_protocol::consensus::node_bond_registry::NodeBondRegistry;
+        state.node_bond_registry = Some(NodeBondRegistry::begin(2, [1;32], 2, [2;32]).unwrap());
+        let steps = extract_transitions(&state, &block, 3, 3);
+        assert!(matches!(steps.as_slice(), [StateTransition::BeginNodeServiceBlock { .. }]));
+        assert!(state.apply_transitions_batch_at_height(3, steps).is_err());
     }
 
     #[test]

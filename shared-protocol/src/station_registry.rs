@@ -1,6 +1,7 @@
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use std::sync::OnceLock;
 use wrfcoin_reputation_engine::{
     ContributorRole, ReputationEngine, ReputationEvent, ReputationScore,
 };
@@ -107,11 +108,31 @@ pub struct WeatherStation {
     pub ring_public_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StationRegistry {
     stations: FxHashMap<String, WeatherStation>,
     reputation_engine: ReputationEngine,
+    // Derived from all entries, including inactive stations. OnceLock shares
+    // the cold build across readers. The persistent map copies only changed
+    // paths when a staged clone diverges from its parent or an undo image.
+    #[serde(skip)]
+    guarded_owners: GuardedOwners,
+}
+
+impl PartialEq for StationRegistry {
+    fn eq(&self, other: &Self) -> bool {
+        self.stations == other.stations && self.reputation_engine == other.reputation_engine
+    }
+}
+
+impl std::fmt::Debug for StationRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StationRegistry")
+            .field("stations", &self.stations)
+            .field("reputation_engine", &self.reputation_engine)
+            .finish()
+    }
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -122,7 +143,75 @@ pub enum StationRegistryError {
     AlreadyRegistered(String),
 }
 
+/// Derived membership shared by registered owners and live recovery targets.
+/// Counts matter: moving one station must not release another station's hold.
+#[derive(Clone, Default)]
+pub(crate) struct GuardedOwners(OnceLock<im::HashMap<[u8; 20], usize>>);
+
+impl GuardedOwners {
+    pub(crate) fn contains<'a>(
+        &self,
+        account: &[u8; 20],
+        owners: impl Iterator<Item = &'a str> + Clone,
+    ) -> bool {
+        use crate::consensus::station_registrar::owner_address_bytes;
+        let counts = self.0.get_or_init(|| {
+            let mut counts = im::HashMap::new();
+            for owner in owners.clone().filter_map(owner_address_bytes) {
+                *counts.entry(owner).or_insert(0usize) += 1;
+            }
+            counts
+        });
+        let present = counts.contains_key(account);
+        #[cfg(test)]
+        debug_assert_eq!(present, owners.filter_map(owner_address_bytes).any(|a| &a == account));
+        present
+    }
+
+    pub(crate) fn replace(&mut self, previous: Option<&str>, next: Option<&str>) {
+        use crate::consensus::station_registrar::owner_address_bytes;
+        let Some(counts) = self.0.get_mut() else { return };
+        let outgoing = previous.and_then(owner_address_bytes);
+        let incoming = next.and_then(owner_address_bytes);
+        if outgoing == incoming {
+            return;
+        }
+        if let Some(old) = outgoing {
+            match counts.get(&old).copied() {
+                Some(1) => { counts.remove(&old); },
+                Some(n) if n > 1 => { counts.insert(old, n - 1); },
+                _ => {
+                    // Rebuild from canonical rows on any inconsistent decrement.
+                    self.0.take();
+                    return;
+                },
+            }
+        }
+        if let Some(new) = incoming {
+            *counts.entry(new).or_insert(0) += 1;
+        }
+    }
+}
+
 impl StationRegistry {
+    /// Only called after checking station_owner_upgrade_guard_active.
+    pub(crate) fn has_guarded_owner(&self, account: &[u8; 20]) -> bool {
+        // determinism-ok: guarded_owners.contains only builds an order-independent membership count; iteration order never leaves this function.
+        self.guarded_owners.contains(account, self.stations.values().map(|s| s.owner_address.as_str()))
+    }
+
+    // The sole insertion/replacement primitive. No mutable station reference
+    // escapes. Deactivation and reputation updates never change ownership.
+    fn replace_station(&mut self, station: WeatherStation) -> Option<WeatherStation> {
+        if self.guarded_owners.0.get().is_some() {
+            self.guarded_owners.replace(
+                self.stations.get(&station.station_id).map(|s| s.owner_address.as_str()),
+                Some(&station.owner_address),
+            );
+        }
+        self.stations.insert(station.station_id.clone(), station)
+    }
+
     pub fn register(&mut self, station: WeatherStation) -> Result<(), StationRegistryError> {
         validate_station_id(&station.station_id)?;
         if self.stations.contains_key(&station.station_id) {
@@ -132,7 +221,7 @@ impl StationRegistry {
         }
         let station_id = station.station_id.clone();
         let seeded_score = station.reputation_score;
-        self.stations.insert(station.station_id.clone(), station);
+        self.replace_station(station);
         let _ =
             self.reputation_engine
                 .seed_score(&station_id, ContributorRole::User, seeded_score, 0);
@@ -158,7 +247,7 @@ impl StationRegistry {
         validate_station_id(&station.station_id)?;
         let station_id = station.station_id.clone();
         let seeded_score = station.reputation_score;
-        let previous = self.stations.insert(station_id.clone(), station);
+        let previous = self.replace_station(station);
         if previous.is_none() {
             let _ =
                 self.reputation_engine
@@ -300,6 +389,44 @@ mod tests {
             provenance_class: ContributionProvenanceClass::Real,
             ring_public_key: None,
         }
+    }
+
+    #[test]
+    fn guarded_owner_index_is_lazy_unserialized_and_counts_distinct_stations() {
+        let mut registry = StationRegistry::default();
+        let mut first = sample_station();
+        first.owner_address = format!("0xwrf{}", "ab".repeat(20));
+        registry.register(first.clone()).unwrap();
+        assert!(registry.guarded_owners.0.get().is_none());
+        let cold = registry.clone();
+        let bytes = bincode::serialize(&registry).unwrap();
+        let json = serde_json::to_vec(&registry).unwrap();
+        assert!(registry.has_guarded_owner(&[0xab; 20]));
+        assert!(registry.guarded_owners.0.get().is_some());
+        assert_eq!(cold, registry);
+        assert_eq!(bytes, bincode::serialize(&registry).unwrap());
+        assert_eq!(json, serde_json::to_vec(&registry).unwrap());
+        let restored: StationRegistry = bincode::deserialize(&bytes).unwrap();
+        assert!(restored.guarded_owners.0.get().is_none());
+        assert!(restored.has_guarded_owner(&[0xab; 20]));
+        let mut second = first.clone();
+        second.station_id = "other".into();
+        second.owner_address = "AB".repeat(20);
+        registry.register(second.clone()).unwrap();
+        assert!(registry.deactivate("other"));
+        first.owner_address = "cd".repeat(20);
+        registry.upsert(first.clone()).unwrap();
+        assert!(registry.has_guarded_owner(&[0xab; 20]));
+        assert!(registry.has_guarded_owner(&[0xcd; 20]));
+        let branch = registry.clone();
+        first.owner_address = "ef".repeat(20);
+        assert!(registry.register(first).is_err());
+        assert!(!registry.has_guarded_owner(&[0xef; 20]));
+        second.owner_address = "malformed".into();
+        registry.upsert(second).unwrap();
+        assert!(registry.guarded_owners.0.get().is_some());
+        assert!(!registry.has_guarded_owner(&[0xab; 20]));
+        assert!(branch.has_guarded_owner(&[0xab; 20]));
     }
 
     #[test]

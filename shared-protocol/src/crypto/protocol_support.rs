@@ -109,6 +109,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "producer_equivocation_v1",
     "attester_equivocation_v1",
     "short_schedule_runup_v1",
+    "station_owner_upgrade_guard_v1",
 ];
 
 /// One entry of the known-vulnerable registry: a version that must never be
@@ -394,7 +395,8 @@ mod tests {
                 "producer_turn_order_v1",
                 "producer_equivocation_v1",
                 "attester_equivocation_v1",
-                "short_schedule_runup_v1"
+                "short_schedule_runup_v1",
+                "station_owner_upgrade_guard_v1"
             ]
         );
     }

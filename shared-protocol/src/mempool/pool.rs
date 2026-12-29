@@ -678,7 +678,7 @@ impl Mempool {
     pub fn add_transaction_with_signing_keys_at_height(
         &mut self, tx: Transaction, signing_keys: Option<&SigningKeyRegistry>, current_height: Option<u64>,
     ) -> Result<()> {
-        self.add_transaction_checked(tx, signing_keys, current_height, None)
+        self.add_transaction_checked(tx, signing_keys, current_height, None, None)
     }
 
     /// Admission for the node's own ingress (submit route, gossip): as
@@ -694,7 +694,20 @@ impl Mempool {
         &mut self, tx: Transaction, signing_keys: Option<&SigningKeyRegistry>, current_height: Option<u64>,
         commit_on_chain: &dyn Fn(&str) -> bool,
     ) -> Result<()> {
-        self.add_transaction_checked(tx, signing_keys, current_height, Some(commit_on_chain))
+        self.add_transaction_checked(tx, signing_keys, current_height, Some(commit_on_chain), None)
+    }
+
+    /// Parent-bound admission only for station and key-rotation traffic.
+    /// Never grant unrelated callers a signing registry or bypass reveal admission.
+    pub fn add_owner_transaction(
+        &mut self,
+        tx: Transaction,
+        parent: &crate::blockchain::chain::Blockchain,
+    ) -> Result<()> {
+        if !matches!(tx.tx_type, TransactionType::StationRegistration | TransactionType::TaggedKeyUpgrade) {
+            return Err(anyhow!("SP_OWNER_TRANSACTION_TYPE"));
+        }
+        self.add_transaction_checked(tx, None, Some(parent.height), None, Some(&parent.state))
     }
 
     /// Whether a commit id is pending in this pool (its commit replay key).
@@ -705,6 +718,7 @@ impl Mempool {
     fn add_transaction_checked(
         &mut self, tx: Transaction, signing_keys: Option<&SigningKeyRegistry>, current_height: Option<u64>,
         commit_on_chain: Option<&dyn Fn(&str) -> bool>,
+        owner_parent: Option<&crate::blockchain::state::State>,
     ) -> Result<()> {
         // Partition-mode gate (#1217). A node in a minority partition
         // must refuse new writes because any block it produces with
@@ -862,11 +876,50 @@ impl Mempool {
             if !crate::accounts::tagged_key::tagged_key_upgrade_active(next_height) {
                 return Err(anyhow!("SP_TAGGED_KEY_UPGRADE_INACTIVE"));
             }
+            // Refuse registered first switches before verifying the dual
+            // proof under the parent lock. No admission on this fast path.
+            let guarded = crate::crypto::chain_binding::station_owner_upgrade_guard_active(next_height);
+            if guarded && tx.data.as_ref().is_some_and(|d| d.len() > self.config.max_transaction_size) {
+                return Err(anyhow!("Transaction exceeds maximum size"));
+            }
             let payload = tx
                 .parse_tagged_key_upgrade_payload()
                 .ok_or_else(|| anyhow!("SP_TAGGED_KEY_UPGRADE_PAYLOAD_INVALID"))?;
+            if guarded {
+                let next = height.checked_add(1).ok_or_else(|| anyhow!("SP_OWNER_HEIGHT_OVERFLOW"))?;
+                let state = owner_parent.ok_or_else(|| anyhow!("SP_OWNER_PARENT_REQUIRED"))?;
+                if let Some(reason) = payload.account.trim().parse().ok()
+                    .and_then(|account| state.first_owner_upgrade_refusal(&account, next))
+                {
+                    return Err(reason.into());
+                }
+            }
             if !crate::accounts::tagged_key::stateless_payload_valid(&payload, next_height) {
                 return Err(anyhow!("SP_TAGGED_KEY_UPGRADE_AUTHORIZATION"));
+            }
+            if !guarded && height == u64::MAX {
+                return Err(anyhow!("SP_OWNER_HEIGHT_OVERFLOW"));
+            }
+        }
+
+        if tx.tx_type == TransactionType::StationRegistration {
+            use crate::crypto::chain_binding::{
+                ConsensusFeature, feature_scheduled, station_owner_upgrade_guard_active,
+            };
+            match current_height {
+                Some(tip) => {
+                    let next = tip.checked_add(1).ok_or_else(|| anyhow!("SP_OWNER_HEIGHT_OVERFLOW"))?;
+                    if station_owner_upgrade_guard_active(next) {
+                        let state = owner_parent.ok_or_else(|| anyhow!("SP_OWNER_PARENT_REQUIRED"))?;
+                        if let Some(reason) = state.owner_upgrade_refusal(&tx, next) {
+                            return Err(reason.into());
+                        }
+                    }
+                },
+                None if feature_scheduled(ConsensusFeature::StationOwnerUpgradeGuardV1) => {
+                    return Err(anyhow!("SP_OWNER_PARENT_REQUIRED"));
+                },
+                None => {},
             }
         }
 
