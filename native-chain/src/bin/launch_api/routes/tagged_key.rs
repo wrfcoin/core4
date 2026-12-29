@@ -22,7 +22,7 @@ use wrfcoin_shared_protocol::accounts::authorization::AuthorizationRule;
 use wrfcoin_shared_protocol::accounts::tagged_key::{
     TaggedKeyUpgradePayload, apply_upgrade, tagged_key_upgrade_active,
 };
-use wrfcoin_shared_protocol::blockchain::state::same_station_owner;
+use wrfcoin_shared_protocol::blockchain::state::same_station_owner_at_height;
 use wrfcoin_shared_protocol::crypto::chain_binding::ChainIdentity;
 
 use crate::helpers::{
@@ -181,7 +181,7 @@ pub async fn submit_tagged_key_upgrade(
                 }
                 let owner = account.to_string();
                 chain.state.station_registry.entries()
-                    .any(|(_, station)| same_station_owner(&station.owner_address, &owner))
+                    .any(|(_, station)| same_station_owner_at_height(&station.owner_address, &owner, next_height))
             });
             (result, refused)
         };
