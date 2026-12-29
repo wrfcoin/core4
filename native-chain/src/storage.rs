@@ -6,6 +6,7 @@
 #![allow(clippy::result_large_err)]
 
 mod bft_high_water;
+pub use bft_high_water::RecoveryFenceReason;
 
 use crate::blockchain::block::Block;
 use crate::blockchain::chain::{Blockchain, MAX_REORG_DEPTH, configured_max_in_memory_blocks};
@@ -220,6 +221,10 @@ pub enum StorageError {
     /// with the already-persisted `META_BFT_LAST_VOTED` watermark.
     #[error("BFT anti-equivocation vote guard refused: {0}")]
     BftVoteRegressionOrConflict(String),
+    /// `proposal-restore-fence`: refusing a proposal reservation or startup
+    /// because the proposal high-water record is missing, malformed, or ahead.
+    #[error("proposal anti-equivocation guard refused: {0}")]
+    ProposalGuardRefused(String),
     /// The state at a reorg fork point cannot be rebuilt from this database:
     /// the newest checkpoint at or below the fork is below the height above
     /// which the write-ahead log is complete. Rebuilding anyway would replay a
@@ -1586,7 +1591,11 @@ impl Storage {
 
     /// This database's durable producer signing watermark.
     pub fn producer_signing_guard(&self) -> StorageProducerSigningGuard {
-        StorageProducerSigningGuard { db: Arc::clone(&self.db), encryption: self.encryption.clone() }
+        StorageProducerSigningGuard {
+            db: Arc::clone(&self.db),
+            encryption: self.encryption.clone(),
+            record: self.bft_record.as_deref().map(bft_high_water::proposal_path),
+        }
     }
 
     pub fn needs_checkpoint(&self, height: u64) -> bool {
@@ -2183,10 +2192,10 @@ fn persist_finalized_height_sync(
     Ok(())
 }
 
-fn decode_bft_last_voted(raw: &[u8]) -> Result<(u64, [u8; 32]), StorageError> {
+fn decode_high_water_pair(key: &str, raw: &[u8]) -> Result<(u64, [u8; 32]), StorageError> {
     if raw.len() != 40 {
         return Err(StorageCorruptionError::MetaLengthInvalid {
-            key: META_BFT_LAST_VOTED.to_string(),
+            key: key.to_string(),
             expected: 40,
             actual: raw.len(),
         }
@@ -2197,6 +2206,10 @@ fn decode_bft_last_voted(raw: &[u8]) -> Result<(u64, [u8; 32]), StorageError> {
     let mut hash = [0u8; 32];
     hash.copy_from_slice(&raw[8..40]);
     Ok((u64::from_le_bytes(h_bytes), hash))
+}
+
+fn decode_bft_last_voted(raw: &[u8]) -> Result<(u64, [u8; 32]), StorageError> {
+    decode_high_water_pair(META_BFT_LAST_VOTED, raw)
 }
 
 #[cfg(test)]
@@ -2274,6 +2287,7 @@ fn persist_bft_last_voted_sync(
 /// `wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard`.
 #[derive(Clone)]
 pub struct StorageProducerSigningGuard {
+    record: Option<std::path::PathBuf>,
     db: Arc<Database>,
     encryption: Option<StorageEncryption>,
 }
@@ -2289,27 +2303,40 @@ impl StorageProducerSigningGuard {
     pub fn last(&self) -> Result<Option<(u64, [u8; 32])>, StorageError> {
         let read_txn = self.db.begin_read()?;
         let meta = read_txn.open_table(META_TABLE)?;
-        let Some(raw) = meta.get(META_PRODUCER_LAST_SIGNED)? else {
-            return Ok(None);
-        };
-        let plaintext = decrypt_value(self.encryption.as_ref(), raw.value())?;
-        Ok(Some(decode_bft_last_voted(&plaintext)?))
+        let (local, external) = self.proposal_records(&meta)?;
+        Ok(local.max(external))
     }
 }
 
 impl wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard for StorageProducerSigningGuard {
+    fn reserve_before_activation(&self) -> bool {
+        cfg!(feature = "local-proposal-reservation")
+    }
+
     /// One write transaction: read the watermark, apply the rule, write the
     /// new pair and commit (durable) before the caller signs.
     fn reserve(&self, height: u64, digest: [u8; 32]) -> anyhow::Result<()> {
         let write_txn = self.db.begin_write()?;
         {
             let mut meta = write_txn.open_table(META_TABLE)?;
-            let last = match meta.get(META_PRODUCER_LAST_SIGNED)?.map(|g| g.value().to_vec()) {
-                Some(raw) => Some(decode_bft_last_voted(&decrypt_value(self.encryption.as_ref(), &raw)?)?),
-                None => None,
-            };
+            let (last, external) = self.proposal_records(&meta)?;
+            anyhow::ensure!(external <= last, "proposal recovery requires operator reconciliation");
             wrfcoin_shared_protocol::consensus::block_producer_auth::check_signing_watermark(last, height, digest)?;
-            if last == Some((height, digest)) {
+            if cfg!(feature = "proposal-restore-fence") {
+                anyhow::ensure!(height > 0, "invalid proposal height");
+                let enrolled = meta.get(bft_high_water::PROPOSAL_ENROLLED)?.is_some();
+                if last == Some((height, digest))
+                    && external == Some((height, digest))
+                    && enrolled
+                {
+                    return Ok(());
+                }
+                let path = self.record.as_deref().ok_or_else(|| anyhow::anyhow!("read-only archive"))?;
+                bft_high_water::publish_proposal(path, (height, digest))?;
+                if !enrolled {
+                    meta.insert(bft_high_water::PROPOSAL_ENROLLED, &[1u8][..])?;
+                }
+            } else if last == Some((height, digest)) {
                 return Ok(());
             }
             let mut payload = [0u8; 40];

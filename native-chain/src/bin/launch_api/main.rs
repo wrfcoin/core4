@@ -52,7 +52,7 @@ use wrfcoin_native_chain::security::api_auth::{ApiRole, AuthPrincipal, Identity}
 use wrfcoin_shared_protocol::invariants::balance::SharedSupplyInvariant;
 use wrfcoin_shared_protocol::invariants::finality::SharedFinalityInvariant;
 use wrfcoin_shared_protocol::crypto::signer::{self as protocol_signer, BlockSigner};
-use wrfcoin_native_chain::storage::{DEFAULT_CHECKPOINT_INTERVAL, Storage};
+use wrfcoin_native_chain::storage::{DEFAULT_CHECKPOINT_INTERVAL, RecoveryFenceReason, Storage};
 
 #[cfg(feature = "p2p")]
 use libp2p::Multiaddr;
@@ -759,10 +759,51 @@ fn bft_vote_at_boot(storage: &Storage, role: NodeRole) -> std::io::Result<Option
     })
 }
 
-fn mark_bft_recovery_fence(status: &mut ProducerAuthorityBootStatus) {
-    status.status = "bft_recovery_fenced".into();
+fn mark_recovery_fence(status: &mut ProducerAuthorityBootStatus, reason: RecoveryFenceReason) {
+    match reason {
+        RecoveryFenceReason::None => return,
+        RecoveryFenceReason::Vote => {
+            status.status = "bft_recovery_fenced".into();
+            status.message =
+                "Non-producing recovery: verify vote history and custody before restart".into();
+        },
+        RecoveryFenceReason::Proposal => {
+            status.status = "proposal_recovery_fenced".into();
+            status.message =
+                "Non-producing recovery: verify proposal high-water record (*.proposal.json) and custody before restart"
+                    .into();
+        },
+        RecoveryFenceReason::VoteAndProposal => {
+            status.status = "bft_and_proposal_recovery_fenced".into();
+            status.message =
+                "Non-producing recovery: verify vote (*.json) and proposal (*.proposal.json) high-water records and custody before restart"
+                    .into();
+        },
+    }
     status.readiness_gate = true;
-    status.message = "Non-producing recovery: verify vote history and custody before restart".into();
+}
+
+fn mark_bft_recovery_fence(status: &mut ProducerAuthorityBootStatus) {
+    mark_recovery_fence(status, RecoveryFenceReason::Vote);
+}
+
+fn recovery_fence_log_message(reason: RecoveryFenceReason) -> Option<&'static str> {
+    match reason {
+        RecoveryFenceReason::None => None,
+        RecoveryFenceReason::Vote => Some(
+            "BFT recovery fence: sync-only until past the recorded vote on matching history. \
+             Verify custody and signing history before a supervised restart.",
+        ),
+        RecoveryFenceReason::Proposal => Some(
+            "Proposal recovery fence: sync-only because the proposal high-water record (*.proposal.json) \
+             requires reconciliation. Verify custody and proposal history before a supervised restart.",
+        ),
+        RecoveryFenceReason::VoteAndProposal => Some(
+            "BFT and proposal recovery fence: sync-only because both the vote record (*.json) and \
+             proposal record (*.proposal.json) require reconciliation. Verify custody and signing history \
+             before a supervised restart.",
+        ),
+    }
 }
 
 const P2P_PROFILE_ENV: &str = "WRFCOIN_P2P_PROFILE";
@@ -3312,17 +3353,20 @@ async fn main() -> std::io::Result<()> {
 
     // A restored DB may precede a durable BFT vote. Resolve the effective
     // role before loading any producer signer or enabling block production.
-    let recovery_fenced = node_role == NodeRole::Producing
-        && storage.bft_recovery_fenced(blockchain.height).map_err(|e| {
+    let recovery_fence_reason = if node_role == NodeRole::Producing {
+        storage.bft_recovery_fence_reason(blockchain.height).map_err(|e| {
             std::io::Error::other(format!("refusing producer startup: {e}"))
-        })?;
+        })?
+    } else {
+        RecoveryFenceReason::None
+    };
+    let recovery_fenced = recovery_fence_reason.is_fenced();
     // Check using the requested role before any downgrade for catch-up.
     let bft_last_voted_init = bft_vote_at_boot(&storage, node_role)?;
     let node_role = if recovery_fenced {
-        log::error!(
-            "BFT recovery fence: sync-only until past the recorded vote on matching history. \
-             Verify custody and signing history before a supervised restart."
-        );
+        if let Some(msg) = recovery_fence_log_message(recovery_fence_reason) {
+            log::error!("{msg}");
+        }
         NodeRole::SyncOnly
     } else {
         node_role
@@ -3360,7 +3404,7 @@ async fn main() -> std::io::Result<()> {
         ))
     })?;
     if recovery_fenced {
-        mark_bft_recovery_fence(&mut producer_authority_boot);
+        mark_recovery_fence(&mut producer_authority_boot, recovery_fence_reason);
     }
     // Retain a shared handle for `bft_finality_v1` vote signing so the BFT
     // overlay reuses the node's exact producer signer (YubiKey / HSM / keyfile).
@@ -5700,7 +5744,7 @@ mod tests {
     use wrfcoin_native_chain::common::types::{Address, Balance};
     use wrfcoin_native_chain::crypto::hash::Hash;
     use wrfcoin_native_chain::crypto::signature::PublicKey;
-    use wrfcoin_native_chain::storage::{DEFAULT_CHECKPOINT_INTERVAL, Storage};
+    use wrfcoin_native_chain::storage::{DEFAULT_CHECKPOINT_INTERVAL, RecoveryFenceReason, Storage};
     use wrfcoin_shared_protocol::weather::validation::DataQualityBand;
 
     use crate::routes::governance::{
@@ -10645,6 +10689,64 @@ mod tests {
         let check = &body["checks"]["next_block_producer_authority"];
         assert_eq!(check["status"], "bft_recovery_fenced");
         assert_eq!(check["readiness_gate"], true);
+    }
+
+    #[actix_web::test]
+    async fn vote_only_fence_preserves_exact_boot_log_and_readyz() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Storage::open(&dir.path().join("wrfcoin.redb"), 100).unwrap();
+        db.persist_bft_last_voted(10, [1; 32]).await.unwrap();
+        let reason = db.bft_recovery_fence_reason(5).unwrap();
+        assert_eq!(reason, RecoveryFenceReason::Vote);
+        assert_eq!(
+            recovery_fence_log_message(reason),
+            Some(
+                "BFT recovery fence: sync-only until past the recorded vote on matching history. \
+                 Verify custody and signing history before a supervised restart."
+            )
+        );
+        let mut boot = ProducerAuthorityBootStatus::default();
+        mark_recovery_fence(&mut boot, reason);
+        assert_eq!(boot.status, "bft_recovery_fenced");
+        assert!(boot.readiness_gate);
+        assert_eq!(
+            boot.message,
+            "Non-producing recovery: verify vote history and custody before restart"
+        );
+    }
+
+    #[actix_web::test]
+    async fn proposal_only_fence_names_proposal_record_in_readyz() {
+        let base = test_state(None);
+        let mut boot = ProducerAuthorityBootStatus::default();
+        mark_recovery_fence(&mut boot, RecoveryFenceReason::Proposal);
+        let state = web::Data::new(AppState {
+            producer_authority_boot: Arc::new(boot),
+            ..(**base).clone()
+        });
+        let app = test::init_service(test_app(state)).await;
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/readyz")
+                .insert_header(("Authorization", format!("Bearer {TEST_OPERATOR_TOKEN}"))) // secret-leak-ok: fixed test bearer, never a deployed credential.
+                .to_request(),
+        ).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        let check = &body["checks"]["next_block_producer_authority"];
+        assert_eq!(check["status"], "proposal_recovery_fenced");
+        assert_eq!(check["readiness_gate"], true);
+        let message = check["message"].as_str().unwrap();
+        assert!(message.contains("*.proposal.json"), "{message}");
+        assert!(!message.contains("vote history"), "{message}");
+
+        let mut both = ProducerAuthorityBootStatus::default();
+        mark_recovery_fence(&mut both, RecoveryFenceReason::VoteAndProposal);
+        assert_eq!(both.status, "bft_and_proposal_recovery_fenced");
+        assert!(both.readiness_gate);
+        assert!(both.message.contains("*.json"));
+        assert!(both.message.contains("*.proposal.json"));
     }
 
     #[actix_web::test]

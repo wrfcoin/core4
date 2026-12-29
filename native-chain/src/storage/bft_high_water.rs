@@ -10,8 +10,34 @@ use std::path::{Path, PathBuf};
 pub(super) const ENROLLED: &str = "bft_high_water_v1";
 pub(super) type Vote = (u64, [u8; 32]);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryFenceReason {
+    None,
+    Vote,
+    Proposal,
+    VoteAndProposal,
+}
+
+impl RecoveryFenceReason {
+    pub fn is_fenced(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+fn refusal_for(proposal: bool, reason: impl std::fmt::Display) -> StorageError {
+    if proposal {
+        StorageError::ProposalGuardRefused(format!("proposal high-water record: {reason}"))
+    } else {
+        StorageError::BftVoteRegressionOrConflict(format!("BFT high-water record: {reason}"))
+    }
+}
+
 fn refusal(reason: impl std::fmt::Display) -> StorageError {
-    StorageError::BftVoteRegressionOrConflict(format!("BFT high-water record: {reason}"))
+    refusal_for(false, reason)
+}
+
+fn proposal_refusal(reason: impl std::fmt::Display) -> StorageError {
+    refusal_for(true, reason)
 }
 
 pub(super) fn path_for(db: &Path) -> Result<PathBuf, StorageError> {
@@ -50,10 +76,19 @@ impl Record {
 }
 
 pub(super) fn read(path: &Path, enrolled: bool) -> Result<Option<Vote>, StorageError> {
+    read_labeled(path, enrolled, false)
+}
+
+fn read_labeled(
+    path: &Path,
+    enrolled: bool,
+    proposal: bool,
+) -> Result<Option<Vote>, StorageError> {
+    let err = |reason: String| refusal_for(proposal, reason);
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound && !enrolled => return Ok(None),
-        Err(e) => return Err(refusal(e)),
-        Ok(meta) if !meta.is_file() => return Err(refusal("expected a regular file")),
+        Err(e) => return Err(err(e.to_string())),
+        Ok(meta) if !meta.is_file() => return Err(err("expected a regular file".into())),
         Ok(_) => {},
     }
     let mut options = OpenOptions::new();
@@ -66,17 +101,17 @@ pub(super) fn read(path: &Path, enrolled: bool) -> Result<Option<Vote>, StorageE
     let mut bytes = Vec::new();
     options
         .open(path)
-        .map_err(refusal)?
+        .map_err(|e| err(e.to_string()))?
         .take(1025)
         .read_to_end(&mut bytes)
-        .map_err(refusal)?;
+        .map_err(|e| err(e.to_string()))?;
     if bytes.len() > 1024 {
-        return Err(refusal("oversized record"));
+        return Err(err("oversized record".into()));
     }
-    let record: Record = serde_json::from_slice(&bytes).map_err(refusal)?;
+    let record: Record = serde_json::from_slice(&bytes).map_err(|e| err(e.to_string()))?;
     let vote = (record.height, record.block_hash);
     if record.height == 0 || Record::new(vote).crc32 != record.crc32 {
-        return Err(refusal("invalid height or checksum"));
+        return Err(err("invalid height or checksum".into()));
     }
     Ok(Some(vote))
 }
@@ -85,9 +120,17 @@ pub(super) fn reconcile(
     local: Option<Vote>,
     external: Option<Vote>,
 ) -> Result<Option<Vote>, StorageError> {
+    reconcile_labeled(local, external, false)
+}
+
+fn reconcile_labeled(
+    local: Option<Vote>,
+    external: Option<Vote>,
+    proposal: bool,
+) -> Result<Option<Vote>, StorageError> {
     match (local, external) {
         (Some(a), Some(b)) if a.0 == b.0 && a.1 != b.1 => {
-            Err(refusal("conflicting hashes at one height"))
+            Err(refusal_for(proposal, "conflicting hashes at one height"))
         },
         _ => Ok(local.max(external)),
     }
@@ -96,7 +139,16 @@ pub(super) fn reconcile(
 /// Publish before committing redb. If that commit fails, the higher file
 /// remains a conservative reservation even though no signature was issued.
 pub(super) fn publish(path: &Path, vote: Vote) -> Result<(), StorageError> {
-    let data = serde_json::to_vec(&Record::new(vote)).map_err(refusal)?;
+    publish_labeled(path, vote, false)
+}
+
+pub(super) fn publish_proposal(path: &Path, vote: Vote) -> Result<(), StorageError> {
+    publish_labeled(path, vote, true)
+}
+
+fn publish_labeled(path: &Path, vote: Vote, proposal: bool) -> Result<(), StorageError> {
+    let err = |reason: String| refusal_for(proposal, reason);
+    let data = serde_json::to_vec(&Record::new(vote)).map_err(|e| err(e.to_string()))?;
     // Never reuse or remove a previous attempt. A crash or failed sync
     // can leave a partial file, but only the final pathname is authoritative.
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -116,20 +168,20 @@ pub(super) fn publish(path: &Path, vote: Vote) -> Result<(), StorageError> {
             Err(error) if error.kind() == ErrorKind::AlreadyExists && collisions < 32 => {
                 collisions += 1;
             },
-            Err(error) => return Err(refusal(error)),
+            Err(error) => return Err(err(error.to_string())),
         }
     };
-    file.write_all(&data).map_err(refusal)?;
-    file.sync_all().map_err(refusal)?;
+    file.write_all(&data).map_err(|e| err(e.to_string()))?;
+    file.sync_all().map_err(|e| err(e.to_string()))?;
     drop(file);
-    fs::rename(&pending, path).map_err(refusal)?;
+    fs::rename(&pending, path).map_err(|e| err(e.to_string()))?;
     #[cfg(unix)]
     fs::File::open(
         path.parent()
-            .ok_or_else(|| refusal("missing parent directory"))?,
+            .ok_or_else(|| err("missing parent directory".into()))?,
     )
     .and_then(|dir| dir.sync_all())
-    .map_err(refusal)?;
+    .map_err(|e| err(e.to_string()))?;
     Ok(())
 }
 
@@ -161,12 +213,19 @@ impl Storage {
     /// A stale store follows without signing until a supervised restart past
     /// the reserved height with matching archived history.
     pub fn bft_recovery_fenced(&self, tip: u64) -> Result<bool, StorageError> {
+        self.bft_recovery_fence_reason(tip)
+            .map(RecoveryFenceReason::is_fenced)
+    }
+
+    pub fn bft_recovery_fence_reason(&self, tip: u64) -> Result<RecoveryFenceReason, StorageError> {
+        let proposal_fenced = cfg!(feature = "proposal-restore-fence")
+            && self.producer_signing_guard().proposal_fenced(tip)?;
         let path = self
             .bft_record
             .as_deref()
             .ok_or_else(|| refusal("read-only archive"))?;
         let txn = self.db.begin_write()?;
-        let fence = {
+        let vote_fenced = {
             let mut meta = txn.open_table(META_TABLE)?;
             let local = match meta.get(super::META_BFT_LAST_VOTED)? {
                 Some(v) => Some(super::decode_bft_last_voted(
@@ -178,7 +237,11 @@ impl Storage {
             let external = read(path, enrolled)?;
             let Some(highest) = reconcile(local, external)? else {
                 // Fresh store with no previous reservation.
-                return Ok(false);
+                return Ok(if proposal_fenced {
+                    RecoveryFenceReason::Proposal
+                } else {
+                    RecoveryFenceReason::None
+                });
             };
             let height = highest.0;
             if height == 0 {
@@ -212,7 +275,12 @@ impl Storage {
             }
         };
         txn.commit()?;
-        Ok(fence)
+        Ok(match (vote_fenced, proposal_fenced) {
+            (false, false) => RecoveryFenceReason::None,
+            (true, false) => RecoveryFenceReason::Vote,
+            (false, true) => RecoveryFenceReason::Proposal,
+            (true, true) => RecoveryFenceReason::VoteAndProposal,
+        })
     }
 }
 
@@ -358,5 +426,295 @@ mod tests {
         }
         assert!(db.bft_recovery_fenced(2).unwrap());
         assert!(db.persist_bft_last_voted(2, parent.into()).await.is_err());
+    }
+}
+
+pub(super) const PROPOSAL_ENROLLED: &str = "proposal_high_water_v1";
+
+pub(super) fn proposal_path(vote: &Path) -> PathBuf {
+    vote.with_extension("proposal.json")
+}
+
+impl super::StorageProducerSigningGuard {
+    pub(super) fn proposal_records(
+        &self,
+        meta: &impl ReadableTable<&'static str, &'static [u8]>,
+    ) -> Result<(Option<Vote>, Option<Vote>), StorageError> {
+        let local = match meta.get(super::META_PRODUCER_LAST_SIGNED)? {
+            Some(raw) => {
+                let decrypted = super::decrypt_value(self.encryption.as_ref(), raw.value())?;
+                if cfg!(feature = "proposal-restore-fence") {
+                    Some(super::decode_high_water_pair(
+                        super::META_PRODUCER_LAST_SIGNED,
+                        &decrypted,
+                    )?)
+                } else {
+                    Some(super::decode_bft_last_voted(&decrypted)?)
+                }
+            },
+            None => None,
+        };
+        if !cfg!(feature = "proposal-restore-fence") {
+            return Ok((local, None));
+        }
+        if matches!(local, Some((0, _))) {
+            return Err(proposal_refusal("invalid proposal height"));
+        }
+        let external = match &self.record {
+            Some(path) => read_labeled(
+                path,
+                meta.get(PROPOSAL_ENROLLED)?.is_some(),
+                true,
+            )?,
+            None => None,
+        };
+        reconcile_labeled(local, external, true)?;
+        Ok((local, external))
+    }
+
+    // A proposal digest is not a block hash. Never clear an external lead
+    // from tip progress alone or silently promote it into the local slot.
+    fn proposal_fenced(&self, tip: u64) -> Result<bool, StorageError> {
+        let path = self
+            .record
+            .as_deref()
+            .ok_or_else(|| proposal_refusal("read-only archive"))?;
+        let txn = self.db.begin_write()?;
+        let fenced = {
+            let mut meta = txn.open_table(META_TABLE)?;
+            let (local, external) = self.proposal_records(&meta)?;
+            let Some(highest) = local.max(external) else {
+                return Ok(false);
+            };
+            if external != Some(highest) {
+                publish_proposal(path, highest)?;
+            }
+            if meta.get(PROPOSAL_ENROLLED)?.is_none() {
+                meta.insert(PROPOSAL_ENROLLED, &[1u8][..])?;
+            }
+            external > local || tip < highest.0
+        };
+        txn.commit()?;
+        Ok(fenced)
+    }
+}
+
+#[cfg(all(test, feature = "proposal-restore-fence"))]
+mod restore_tests {
+    use super::*;
+    use crate::db::backup::{create_backup, restore_native_store_from_backup};
+    use wrfcoin_shared_protocol::consensus::block_producer_auth::ProducerSigningGuard;
+
+    #[test]
+    fn proposal_only_restore_blocks_conflict_and_catch_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wrfcoin.redb");
+        let backup = dir.path().join("old.redb");
+        let db = Storage::open(&path, 100).unwrap();
+        db.producer_signing_guard().reserve(7, [7; 32]).unwrap();
+        drop(db);
+        create_backup(&path, &backup).unwrap();
+        let db = Storage::open(&path, 100).unwrap();
+        db.producer_signing_guard().reserve(8, [8; 32]).unwrap();
+        drop(db);
+        restore_native_store_from_backup(&backup, &path).unwrap();
+        let db = Storage::open(&path, 100).unwrap();
+        let guard = db.producer_signing_guard();
+        assert!(guard.reserve(8, [9; 32]).is_err());
+        assert_eq!(db.load_bft_last_voted().unwrap(), None);
+        assert_eq!(guard.last().unwrap(), Some((8, [8; 32])));
+        for tip in [7, 8, 9] {
+            assert!(db.bft_recovery_fenced(tip).unwrap());
+        }
+        assert!(guard.reserve(9, [9; 32]).is_err());
+    }
+
+    #[test]
+    fn truncated_local_history_refuses_startup() {
+        for key in [
+            super::super::META_BFT_LAST_VOTED,
+            super::super::META_PRODUCER_LAST_SIGNED,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Storage::open(&dir.path().join("chain.redb"), 100).unwrap();
+            assert!(!db.bft_recovery_fenced(0).unwrap());
+            let txn = db.db.begin_write().unwrap();
+            txn.open_table(META_TABLE)
+                .unwrap()
+                .insert(key, &[1u8][..])
+                .unwrap();
+            txn.commit().unwrap();
+            assert!(db.bft_recovery_fenced(1).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn paired_rollback_loses_both_newer_reservations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wrfcoin.redb");
+        let backup = dir.path().join("old.redb");
+        let mut db = Storage::open(&path, 100).unwrap();
+        let vote = path_for(&path).unwrap();
+        let proposal = proposal_path(&vote);
+        let mut block = super::super::Block::new(1, Default::default(), vec![], 1, 1);
+        let hash = block.calculate_hash();
+        block.set_hash(hash);
+        db.persist_block(block, vec![], None).await.unwrap();
+        db.persist_bft_last_voted(1, hash.into()).await.unwrap();
+        let first = hash;
+        db.producer_signing_guard().reserve(1, [2; 32]).unwrap();
+        drop(db);
+        create_backup(&path, &backup).unwrap();
+        let saved = [fs::read(&vote).unwrap(), fs::read(&proposal).unwrap()];
+        let mut db = Storage::open(&path, 100).unwrap();
+        let mut block = super::super::Block::new(1, first, vec![], 3, 2);
+        let hash = block.calculate_hash();
+        block.set_hash(hash);
+        db.persist_block(block, vec![], None).await.unwrap();
+        db.persist_bft_last_voted(2, hash.into()).await.unwrap();
+        let original = hash;
+        db.producer_signing_guard().reserve(2, [4; 32]).unwrap();
+        drop(db);
+        restore_native_store_from_backup(&backup, &path).unwrap();
+        fs::write(vote, &saved[0]).unwrap();
+        fs::write(proposal, &saved[1]).unwrap();
+        let mut db = Storage::open(&path, 100).unwrap();
+        // Characterization only. Local state has no evidence of height two.
+        assert!(!db.bft_recovery_fenced(1).unwrap());
+        let mut block = super::super::Block::new(1, first, vec![], 5, 2);
+        let hash = block.calculate_hash();
+        block.set_hash(hash);
+        db.persist_block(block, vec![], None).await.unwrap();
+        db.persist_bft_last_voted(2, hash.into()).await.unwrap();
+        assert_ne!(original, hash);
+        db.producer_signing_guard().reserve(2, [6; 32]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_and_stale_files_remain_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.redb");
+        let db = Storage::open(&path, 100).unwrap();
+        let vote = path_for(&path).unwrap();
+        let proposal = proposal_path(&vote);
+        let txn = db.db.begin_write().unwrap();
+        let mut bytes = 5u64.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&[2; 32]);
+        txn.open_table(META_TABLE)
+            .unwrap()
+            .insert(super::super::META_PRODUCER_LAST_SIGNED, bytes.as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+        db.persist_bft_last_voted(5, [1; 32]).await.unwrap();
+        assert!(db.bft_recovery_fenced(4).unwrap());
+        for tip in [5, 6] {
+            assert!(!db.bft_recovery_fenced(tip).unwrap());
+            assert_eq!(read(&vote, true).unwrap(), Some((5, [1; 32])));
+            assert_eq!(read(&proposal, true).unwrap(), Some((5, [2; 32])));
+            publish(&vote, (3, [3; 32])).unwrap();
+            publish(&proposal, (3, [4; 32])).unwrap();
+        }
+        assert!(db.bft_recovery_fenced(4).unwrap());
+        assert_eq!(read(&vote, true).unwrap(), Some((5, [1; 32])));
+        assert_eq!(read(&proposal, true).unwrap(), Some((5, [2; 32])));
+    }
+
+    #[test]
+    fn proposal_damage_and_interrupted_commit_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.redb");
+        let db = Storage::open(&path, 100).unwrap();
+        let proposal = proposal_path(&path_for(&path).unwrap());
+        let guard = db.producer_signing_guard();
+        guard.reserve(5, [2; 32]).unwrap();
+        assert!(db.bft_recovery_fenced(4).unwrap());
+        for damage in 0..3 {
+            match damage {
+                0 => fs::remove_file(&proposal).unwrap(),
+                1 => fs::write(&proposal, b"{").unwrap(),
+                _ => publish(&proposal, (5, [3; 32])).unwrap(),
+            }
+            assert!(db.bft_recovery_fenced(6).is_err());
+            assert!(guard.last().is_err());
+            assert!(guard.reserve(6, [4; 32]).is_err());
+        }
+        // Rename succeeded, redb commit did not.
+        publish(&proposal, (6, [6; 32])).unwrap();
+        assert!(db.bft_recovery_fenced(7).unwrap());
+        assert!(guard.reserve(6, [6; 32]).is_err());
+    }
+
+    #[test]
+    fn proposal_only_fence_reason_and_errors_name_proposal_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.redb");
+        let db = Storage::open(&path, 100).unwrap();
+        let proposal = proposal_path(&path_for(&path).unwrap());
+        let guard = db.producer_signing_guard();
+        guard.reserve(5, [2; 32]).unwrap();
+        assert_eq!(
+            db.bft_recovery_fence_reason(4).unwrap(),
+            RecoveryFenceReason::Proposal
+        );
+        assert_eq!(
+            db.bft_recovery_fence_reason(5).unwrap(),
+            RecoveryFenceReason::None
+        );
+        fs::write(&proposal, b"{").unwrap();
+        let err = db.bft_recovery_fence_reason(6).unwrap_err().to_string();
+        assert!(err.contains("proposal anti-equivocation guard refused"), "{err}");
+        assert!(err.contains("proposal high-water record"), "{err}");
+        assert!(!err.to_ascii_lowercase().contains("bft"), "{err}");
+        assert!(!err.to_ascii_lowercase().contains("vote"), "{err}");
+
+        // Truncated local META_PRODUCER_LAST_SIGNED must also identify only the proposal key.
+        let dir2 = tempfile::tempdir().unwrap();
+        let db2 = Storage::open(&dir2.path().join("chain.redb"), 100).unwrap();
+        let txn = db2.db.begin_write().unwrap();
+        txn.open_table(META_TABLE)
+            .unwrap()
+            .insert(super::super::META_PRODUCER_LAST_SIGNED, &[1u8][..])
+            .unwrap();
+        txn.commit().unwrap();
+        let db_err = db2.bft_recovery_fence_reason(1).unwrap_err().to_string();
+        assert!(db_err.contains(super::super::META_PRODUCER_LAST_SIGNED), "{db_err}");
+        assert!(!db_err.to_ascii_lowercase().contains("bft"), "{db_err}");
+        assert!(!db_err.to_ascii_lowercase().contains("vote"), "{db_err}");
+    }
+
+    #[tokio::test]
+    async fn both_vote_and_proposal_above_tip_report_vote_and_proposal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.redb");
+        let db = Storage::open(&path, 100).unwrap();
+        db.persist_bft_last_voted(10, [1; 32]).await.unwrap();
+        db.producer_signing_guard().reserve(10, [2; 32]).unwrap();
+        assert_eq!(
+            db.bft_recovery_fence_reason(9).unwrap(),
+            RecoveryFenceReason::VoteAndProposal
+        );
+    }
+
+    #[test]
+    fn identical_repeat_reservation_does_not_rewrite_agreeing_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.redb");
+        let db = Storage::open(&path, 100).unwrap();
+        let proposal = proposal_path(&path_for(&path).unwrap());
+        let guard = db.producer_signing_guard();
+        guard.reserve(5, [2; 32]).unwrap();
+        let bytes_before = fs::read(&proposal).unwrap();
+        #[cfg(unix)]
+        let ino_before = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&proposal).unwrap().ino()
+        };
+        guard.reserve(5, [2; 32]).unwrap();
+        assert_eq!(fs::read(&proposal).unwrap(), bytes_before);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(&proposal).unwrap().ino(), ino_before);
+        }
     }
 }
