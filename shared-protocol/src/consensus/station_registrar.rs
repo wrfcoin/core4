@@ -446,6 +446,7 @@ pub fn registrar_state_refusal(
 /// and the P2P/WAL applier) walk a block's transactions in order through one
 /// of these: the FIRST registrar registration in the block keeps its
 /// transition, whether or not it later applies; every later one yields none.
+/// An active owner-guard refusal is filtered before competing for the slot.
 /// Pure over the block, so producer == applier == WAL replay.
 ///
 /// `station_registrar_web_v1`: phones and website stations each have their
@@ -461,6 +462,44 @@ pub struct RegistrarBlockSlot {
 impl RegistrarBlockSlot {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A recovery execution is the only station check whose recipient is
+    /// read from the ledger, not the transition. Its parser and well-formed
+    /// check are the same as station_owner_ledger_transition. Conservatively
+    /// keep a scratch copy if any prior station row might change that ledger.
+    pub fn needs_owner_replay(txs: &[crate::blockchain::transaction::Transaction]) -> bool {
+        txs.iter()
+            .filter(|tx| tx.tx_type == crate::blockchain::transaction::TransactionType::StationRegistration)
+            .skip(1)
+            .any(|tx| tx.recovery_execute_station().is_some())
+    }
+
+    /// Read the governed declarations without applying station writes twice.
+    pub fn admit_from_governed(
+        &mut self,
+        view: &State,
+        transition: Option<StateTransition>,
+        height: u64,
+    ) -> Option<StateTransition> {
+        self.admit(transition.filter(|step| view.owner_transition_refusal(step, height).is_none()))
+    }
+
+    /// Producer and native replay share one station-only scratch view.
+    /// Key declarations are final after governance. Only earlier station
+    /// steps can change the pending recovery recipient during launch.
+    pub fn admit_station(
+        &mut self,
+        view: Option<&mut State>,
+        transition: Option<StateTransition>,
+        height: u64,
+    ) -> Option<StateTransition> {
+        let Some(view) = view else { return self.admit(transition) };
+        let step = self.admit_from_governed(view, transition, height)?;
+        // Retain even a failing step: the authoritative full batch below
+        // must report unrelated errors rather than masking them as refusals.
+        let _ = view.apply_transition_without_root_recompute(step.clone());
+        Some(step)
     }
 
     /// Pass `transition` through, unless it is a registrar registration and
@@ -770,6 +809,26 @@ mod tests {
         assert!(on_tenth_degree_grid_e7(-921_000_000));
         assert!(!on_tenth_degree_grid_e7(467_800_000));
         assert!(!on_tenth_degree_grid_e7(1));
+    }
+
+    #[test]
+    fn owner_replay_only_for_a_later_recovery_execution() {
+        use crate::blockchain::{
+            station_owner::StationOwnerRecoveryExecutePayload,
+            transaction::{Transaction, TransactionType},
+        };
+        let mut row = Transaction::new(vec![], vec![]);
+        row.tx_type = TransactionType::StationRegistration;
+        let mut execute = row.clone();
+        execute.data = Some(serde_json::to_string(
+            &StationOwnerRecoveryExecutePayload::new("fixture", 3),
+        ).unwrap());
+        let needs = RegistrarBlockSlot::needs_owner_replay;
+        assert!(!needs(&[]));
+        assert!(!needs(&[row.clone(), row.clone()]));
+        assert!(!needs(&[execute.clone(), row.clone()]));
+        assert!(needs(&[row, execute.clone()]));
+        assert!(needs(&[execute.clone(), execute]));
     }
 
     #[test]

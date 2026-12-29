@@ -1080,6 +1080,76 @@ impl StationOwnerLedgerEntry {
     }
 }
 
+/// Keep the existing ordered map as the complete wire representation.
+/// Each ledger owns its derived counts, including across fork and undo clones.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StationOwnerLedger {
+    rows: BTreeMap<String, StationOwnerLedgerEntry>,
+    #[serde(skip)]
+    pending: crate::station_registry::GuardedOwners,
+}
+
+impl StationOwnerLedger {
+    fn live_recipient(entry: &StationOwnerLedgerEntry) -> Option<&str> {
+        let pending = entry.pending_recovery.as_ref()?;
+        (pending.recovery_nonce == entry.owner_nonce).then_some(pending.to_owner_address.as_str())
+    }
+
+    pub(super) fn holds_recipient(&self, account: &[u8; 20]) -> bool {
+        self.pending.contains(account, self.rows.values().filter_map(Self::live_recipient))
+    }
+
+    /// All consensus writes replace an entire row, including nonce consumption.
+    pub fn insert(&mut self, id: String, entry: StationOwnerLedgerEntry) -> Option<StationOwnerLedgerEntry> {
+        self.pending.replace(
+            self.rows.get(&id).and_then(Self::live_recipient),
+            Self::live_recipient(&entry),
+        );
+        self.rows.insert(id, entry)
+    }
+}
+
+impl std::ops::Deref for StationOwnerLedger {
+    type Target = BTreeMap<String, StationOwnerLedgerEntry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl std::ops::DerefMut for StationOwnerLedger {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // Raw map edits (e.g. fixture setup) may mutate arbitrary rows.
+        // Drop the derived view before lending out mutable access.
+        self.pending = Default::default();
+        &mut self.rows
+    }
+}
+
+impl<'a> IntoIterator for &'a StationOwnerLedger {
+    type Item = (&'a String, &'a StationOwnerLedgerEntry);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, StationOwnerLedgerEntry>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.rows.iter()
+    }
+}
+
+impl PartialEq for StationOwnerLedger {
+    fn eq(&self, other: &Self) -> bool {
+        self.rows == other.rows
+    }
+}
+
+impl Eq for StationOwnerLedger {}
+
+impl std::fmt::Debug for StationOwnerLedger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.rows, f)
+    }
+}
+
 /// Why a stateful owner-ledger step was refused. Every variant is an inert,
 /// deterministic no-op (state unchanged); exposed so tests can prove WHICH
 /// guard fired.
@@ -1107,6 +1177,116 @@ pub enum StationOwnerLedgerRefusal {
     /// classical owner signature (ed25519 or passkey P-256) no longer
     /// authorizes its station owner steps (from `pq_hybrid_sig_v1`).
     ClassicalOwnerKeyDisabledByUpgrade,
+    /// Registration or a pending owner change would assign the station to an account with incompatible signing.
+    UpgradedRecipient,
+}
+
+/// Local decision shared by admission, selection and state application.
+/// Never encoded in a transaction, checkpoint or WAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum OwnerUpgradeRefusal {
+    #[error("SP_STATION_OWNER_UPGRADE_REFUSED")]
+    StationOwner,
+    #[error("SP_STATION_UPGRADED_RECIPIENT")]
+    UpgradedRecipient,
+}
+
+// Match every spelling accepted by owner_address_bound_to_pubkey, including
+// repeated prefixes. Keep the legacy owner comparator unchanged below activation.
+fn guarded_owner_account(owner: &str) -> Option<crate::common::types::Address> {
+    crate::consensus::station_registrar::owner_address_bytes(owner)
+        .map(crate::common::types::Address)
+}
+
+impl State {
+    pub fn first_owner_upgrade_refusal(
+        &self,
+        account: &crate::common::types::Address,
+        height: u64,
+    ) -> Option<OwnerUpgradeRefusal> {
+        if !crate::crypto::chain_binding::station_owner_upgrade_guard_active(height)
+            || self.classical_signing_disabled(account, height)
+        {
+            return None;
+        }
+        // Inactive stations still have owners. A rotation must remain possible
+        // for accounts that had already disabled classical signing at activation.
+        // A countersigned live recovery reserves its recipient until it is
+        // voided or executed. Execution transfers the hold to the registry.
+        (self.station_registry.has_guarded_owner(account.as_bytes())
+            || self.station_owner_ledger.holds_recipient(account.as_bytes()))
+            .then_some(OwnerUpgradeRefusal::StationOwner)
+    }
+
+    pub(crate) fn owner_recipient_refusal(
+        &self,
+        owner: &str,
+        height: u64,
+    ) -> Option<OwnerUpgradeRefusal> {
+        if !crate::crypto::chain_binding::station_owner_upgrade_guard_active(height) {
+            return None;
+        }
+        self.classical_signing_disabled(&guarded_owner_account(owner)?, height)
+            .then_some(OwnerUpgradeRefusal::UpgradedRecipient)
+    }
+
+    /// State-dependent owner check only. Keep ordinary format, nonce and
+    /// authorization checks at each caller. Use the actual carrying height.
+    pub fn owner_upgrade_refusal(&self, tx: &Transaction, height: u64) -> Option<OwnerUpgradeRefusal> {
+        if !crate::crypto::chain_binding::station_owner_upgrade_guard_active(height) {
+            return None;
+        }
+        match tx.tx_type {
+            TransactionType::TaggedKeyUpgrade => {
+                let payload = tx.parse_tagged_key_upgrade_payload()?;
+                self.first_owner_upgrade_refusal(&payload.account.trim().parse().ok()?, height)
+            },
+            TransactionType::StationRegistration => {
+                if let Some(reg) = tx.parse_station_registration() {
+                    self.owner_recipient_refusal(&reg.owner_address, height)
+                } else if let Some(transfer) = tx.parse_station_owner_transfer() {
+                    self.owner_recipient_refusal(&transfer.to_owner_address, height)
+                } else if let Some(filing) = tx.parse_station_owner_payload::<StationOwnerRecoveryFilingPayload>(
+                    StationOwnerRecoveryFilingPayload::TX_KIND,
+                ) {
+                    self.owner_recipient_refusal(&filing.to_owner_address, height)
+                } else {
+                    let id = tx.recovery_execute_station()?;
+                    let pending = self.station_owner_ledger.get(&id)?.pending_recovery.as_ref()?;
+                    self.owner_recipient_refusal(&pending.to_owner_address, height)
+                }
+            },
+            _ => None,
+        }
+    }
+
+    /// Apply to the staged state before assigning any per-block registration slot.
+    pub fn owner_transition_refusal(
+        &self,
+        step: &StateTransition,
+        height: u64,
+    ) -> Option<OwnerUpgradeRefusal> {
+        use StateTransition::*;
+        if !crate::crypto::chain_binding::station_owner_upgrade_guard_active(height) {
+            return None;
+        }
+        let recipient = match step {
+            ProcessGovernanceTransaction { tx, .. } | ProcessSlashingReport { tx, .. } => {
+                return self.owner_upgrade_refusal(tx, height);
+            },
+            ApplyStationRegistration { station }
+            | ApplyStationRegistrationWithOwnerConsent { station, .. }
+            | ApplyStationRegistrationV2 { station, .. }
+            | ApplyStationRegistrarRegistration { station, .. } => &station.owner_address,
+            ApplyStationOwnerTransfer { to_owner_address, .. }
+            | ApplyStationOwnerRecoveryFiling { to_owner_address, .. } => to_owner_address,
+            ApplyStationOwnerRecoveryExecute { station_id, .. } => {
+                &self.station_owner_ledger.get(station_id)?.pending_recovery.as_ref()?.to_owner_address
+            },
+            _ => return None,
+        };
+        self.owner_recipient_refusal(recipient, height)
+    }
 }
 
 /// The account an owner address names, decoded exactly as
@@ -1153,7 +1333,12 @@ impl State {
         if !feature_active(ConsensusFeature::PqHybridSigV1, block_height) {
             return Ok(());
         }
-        let upgraded = station_owner_account(owner_address).is_some_and(|account| {
+        let owner = if crate::crypto::chain_binding::station_owner_upgrade_guard_active(block_height) {
+            guarded_owner_account(owner_address)
+        } else {
+            station_owner_account(owner_address)
+        };
+        let upgraded = owner.is_some_and(|account| {
             self.authorization_declarations
                 .get(&account)
                 .and_then(|declaration| declaration.current.as_ref())
@@ -1263,7 +1448,23 @@ impl State {
         to_owner_address: &str,
         transfer_nonce: u64,
     ) -> Result<(), StationOwnerLedgerRefusal> {
+        self.apply_station_owner_transfer_at_height(
+            station_id, from_owner_address, to_owner_address, transfer_nonce, self.emission_ledger.height(),
+        )
+    }
+
+    pub(crate) fn apply_station_owner_transfer_at_height(
+        &mut self,
+        station_id: &str,
+        from_owner_address: &str,
+        to_owner_address: &str,
+        transfer_nonce: u64,
+        block_height: u64,
+    ) -> Result<(), StationOwnerLedgerRefusal> {
         use StationOwnerLedgerRefusal as R;
+        if self.owner_recipient_refusal(to_owner_address, block_height).is_some() {
+            return Err(R::UpgradedRecipient);
+        }
         let (station, mut entry) = self.owner_ledger_view(station_id, from_owner_address)?;
         if entry.owner_nonce != transfer_nonce {
             return Err(R::NonceMismatch);
@@ -1352,6 +1553,9 @@ impl State {
         block_height: u64,
     ) -> Result<(), StationOwnerLedgerRefusal> {
         use StationOwnerLedgerRefusal as R;
+        if self.owner_recipient_refusal(to_owner_address, block_height).is_some() {
+            return Err(R::UpgradedRecipient);
+        }
         let (_, mut entry) = self.owner_ledger_view(station_id, from_owner_address)?;
         if entry.owner_nonce != recovery_nonce {
             return Err(R::NonceMismatch);
@@ -1421,6 +1625,11 @@ impl State {
         }
         if !pending.is_executable_at(block_height) {
             return Err(R::NoticeWindowNotElapsed);
+        }
+        // Filing predates execution by a full notice window. Check the
+        // current declaration again before unfreezing or consuming anything.
+        if self.owner_recipient_refusal(&pending.to_owner_address, block_height).is_some() {
+            return Err(R::UpgradedRecipient);
         }
         let (station, _) = self.owner_ledger_view(station_id, &pending.from_owner_address)?;
         entry.frozen = None;
@@ -1837,6 +2046,7 @@ impl StationOwnerTxRejection {
             Self::Ledger(L::NoticeWindowNotElapsed) => "OWNER_TX_NOTICE_WINDOW_NOT_ELAPSED",
             Self::Ledger(L::WrongTransition) => "OWNER_TX_MALFORMED",
             Self::Ledger(L::ClassicalOwnerKeyDisabledByUpgrade) => "OWNER_TX_TAGGED_KEY_REQUIRED",
+            Self::Ledger(L::UpgradedRecipient) => "SP_STATION_UPGRADED_RECIPIENT",
         }
     }
 }
@@ -1966,13 +2176,18 @@ impl State {
                     .map_err(Rej::Transfer)?;
                 self.refuse_classical_owner_after_upgrade(&p.from_owner_address, block_height)
                     .map_err(Rej::Ledger)?;
+                // The one-station scratch view does not include account declarations.
+                if self.owner_upgrade_refusal(tx, block_height).is_some() {
+                    return Err(Rej::Ledger(StationOwnerLedgerRefusal::UpgradedRecipient));
+                }
                 let mut scratch = self.owner_scratch(&p.station_id);
                 scratch
-                    .apply_station_owner_transfer(
+                    .apply_station_owner_transfer_at_height(
                         &p.station_id,
                         &p.from_owner_address,
                         &p.to_owner_address,
                         p.transfer_nonce,
+                        block_height,
                     )
                     .map_err(Rej::Ledger)?;
                 Ok(AdmittedStationOwnerStep {
@@ -1990,6 +2205,10 @@ impl State {
                     .ok_or(Rej::Malformed)?;
                 p.verify_stateless_with_domain(chain_id, network_id)
                     .map_err(Rej::Recovery)?;
+                // The one-station scratch view does not include account declarations.
+                if self.owner_upgrade_refusal(tx, block_height).is_some() {
+                    return Err(Rej::Ledger(StationOwnerLedgerRefusal::UpgradedRecipient));
+                }
                 let mut scratch = self.owner_scratch(&p.station_id);
                 scratch
                     .apply_station_owner_recovery_filing(
@@ -2041,6 +2260,10 @@ impl State {
                     .ok_or(Rej::Malformed)?;
                 if !p.well_formed() {
                     return Err(Rej::Malformed);
+                }
+                // The one-station scratch view does not include account declarations.
+                if self.owner_upgrade_refusal(tx, block_height).is_some() {
+                    return Err(Rej::Ledger(StationOwnerLedgerRefusal::UpgradedRecipient));
                 }
                 let mut scratch = self.owner_scratch(&p.station_id);
                 scratch
@@ -2232,6 +2455,7 @@ pub enum StationRegistrationRefusal {
     OwnerChangeWithoutConsent,
     /// The ledger nonce is at `u64::MAX`.
     NonceExhausted,
+    UpgradedRecipient,
 }
 
 impl StationRegistrationRefusal {
@@ -2241,6 +2465,7 @@ impl StationRegistrationRefusal {
             Self::NonceMismatch => "STATION_REGISTRATION_NONCE_MISMATCH",
             Self::OwnerChangeWithoutConsent => "STATION_OWNER_CHANGE_REQUIRES_CONSENT",
             Self::NonceExhausted => "STATION_REGISTRATION_NONCE_EXHAUSTED",
+            Self::UpgradedRecipient => "SP_STATION_UPGRADED_RECIPIENT",
         }
     }
 }
@@ -2264,6 +2489,9 @@ impl State {
         block_height: u64,
     ) -> Result<StationOwnerLedgerEntry, StationRegistrationRefusal> {
         use StationRegistrationRefusal as R;
+        if self.owner_recipient_refusal(&station.owner_address, block_height).is_some() {
+            return Err(R::UpgradedRecipient);
+        }
         let entry = self
             .station_owner_ledger
             .get(&station.station_id)
