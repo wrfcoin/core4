@@ -535,7 +535,7 @@ pub fn export_answer(
     if page.iter().map(|(k, v)| export_entry_cost(k.len(), v.len())).sum::<usize>() > MAX_RESPONSE_BYTES - 4096 {
         return BondedFetchResponse::error(
             "SNAPSHOT_ENTRY_TOO_LARGE",
-            "a snapshot entry exceeds the P2P frame ceiling; update the fetching client or fetch over HTTP",
+            "a snapshot entry exceeds the P2P frame ceiling; fetch over HTTP, or with a client that takes slices",
         );
     }
     BondedFetchResponse::ExportPage {
@@ -1121,6 +1121,16 @@ mod tests {
         }
         let answer = export_answer(5, "ab", &cut, 0, 10, Some(1));
         assert!(matches!(answer, BondedFetchResponse::Error { ref code, .. } if code == "SNAPSHOT_SLICE_OUT_OF_RANGE"));
+    }
+
+    #[test]
+    fn an_entry_with_a_longer_key_than_a_slice_may_repeat_travels_whole() {
+        for (key_len, sliced) in [(MAX_SLICED_KEY_BYTES, true), (MAX_SLICED_KEY_BYTES + 1, false)] {
+            let cut: Cut = vec![(vec![7u8; key_len], large_value(ENTRY_SLICE_BYTES + 1))];
+            let answer = export_answer(5, "ab", &cut, 0, 10, Some(0));
+            assert_eq!(matches!(answer, BondedFetchResponse::EntrySlice { .. }), sliced, "key of {key_len} bytes");
+            assert_eq!(matches!(answer, BondedFetchResponse::ExportPage { .. }), !sliced, "key of {key_len} bytes");
+        }
     }
 
     #[test]
