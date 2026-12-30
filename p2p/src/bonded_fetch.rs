@@ -25,6 +25,21 @@
 //! The receipt, ticket, claim and endorsement formats are untouched: the
 //! server answers with the same objects the HTTP routes return.
 //!
+//! # Large entries
+//!
+//! A page always carries whole entries, so an entry larger than one page needs
+//! another way across. A client that can take one in slices says so by setting
+//! `value_offset` on `ExportPage`; the server then answers a request whose
+//! first entry exceeds [`EXPORT_PAGE_BUDGET_BYTES`] with an `EntrySlice`
+//! instead of a page, and the client repeats the request with the next
+//! `value_offset` until it holds the whole value ([`CutAssembler`]).
+//!
+//! Both sides of the addition are optional fields or messages the other end
+//! must have asked for, so the protocol id stays the same: an older server
+//! ignores `value_offset` and answers as it always did (a page, or
+//! `SNAPSHOT_ENTRY_TOO_LARGE`), and an older client never sends it and never
+//! receives an `EntrySlice`.
+//!
 //! # One source, two crates
 //!
 //! This file is compiled into `wrfcoin-p2p` (the serving node, and the test
@@ -61,6 +76,18 @@ pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// Small enough that a page crosses a 10 Mbit/s home uplink well inside
 /// [`REQUEST_TIMEOUT`]; a page always carries at least one entry.
 pub const EXPORT_PAGE_BUDGET_BYTES: usize = 4 * 1024 * 1024;
+/// Value bytes a server puts in one slice of a large entry: in hex, one page
+/// budget, so a slice takes no longer to send than a full page.
+pub const ENTRY_SLICE_BYTES: usize = EXPORT_PAGE_BUDGET_BYTES / 2;
+/// Fewest value bytes a client accepts in a slice that is not the last of its
+/// entry. Bounds the number of requests one entry can take.
+pub const MIN_ENTRY_SLICE_BYTES: usize = 256 * 1024;
+/// Longest key of an entry served in slices; every slice repeats the key.
+pub const MAX_SLICED_KEY_BYTES: usize = 64 * 1024;
+/// Most a client assembles for one cut, counted by [`export_entry_cost`]. A
+/// receiver installs a snapshot from one JSON body of at most 1 GiB, so a
+/// larger cut could not be installed anyway.
+pub const MAX_FETCH_BYTES: usize = 1024 * 1024 * 1024;
 /// Most entries a client may ask for in one page (the HTTP route's cap).
 pub const MAX_EXPORT_PAGE_ENTRIES: u32 = 1_000;
 /// Per-request timeout on both ends.
@@ -246,6 +273,12 @@ pub enum BondedFetchRequest {
         snapshot_root_hex: String,
         offset: u64,
         limit: u32,
+        /// Set by a client that accepts an [`BondedFetchResponse::EntrySlice`]
+        /// when the entry at `offset` is larger than a page: the value byte
+        /// the slice starts at, 0 for the first request. Absent from older
+        /// clients, ignored by older servers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_offset: Option<u64>,
     },
     /// The server's signed ticket for an installed receipt (the body of
     /// `POST /network/snapshot-sync/bonded-ticket`).
@@ -292,6 +325,19 @@ pub enum BondedFetchResponse {
         total: u64,
         next_offset: Option<u64>,
         entries: Vec<ExportEntry>,
+    },
+    /// Part of the value of the one entry at `offset`, sent only to a client
+    /// that set `value_offset`. The value has `value_len` bytes in all; this
+    /// part starts at byte `value_offset`.
+    EntrySlice {
+        height: u64,
+        snapshot_root_hex: String,
+        total: u64,
+        offset: u64,
+        key_hex: String,
+        value_len: u64,
+        value_offset: u64,
+        value_hex: String,
     },
     BondedTicket { claim_hex: String },
     ReceiptAck { accepted: bool, recorded_receipts: u64 },
@@ -437,6 +483,246 @@ pub fn export_page_end(
         end += 1;
     }
     end
+}
+
+/// Whether an entry is served in slices to a client that accepts them.
+fn entry_is_sliced(key_len: usize, value_len: usize) -> bool {
+    key_len <= MAX_SLICED_KEY_BYTES && export_entry_cost(key_len, value_len) > EXPORT_PAGE_BUDGET_BYTES
+}
+
+/// The answer to one `ExportPage` request on the cut `entries` (sorted by key).
+pub fn export_answer(
+    height: u64,
+    snapshot_root_hex: &str,
+    entries: &[(Vec<u8>, Vec<u8>)],
+    offset: u64,
+    limit: u32,
+    value_offset: Option<u64>,
+) -> BondedFetchResponse {
+    let total = entries.len();
+    let offset = usize::try_from(offset).unwrap_or(usize::MAX).min(total);
+    let rest = entries.get(offset..).unwrap_or(&[]);
+    if let (Some(value_offset), Some((key, value))) = (value_offset, rest.first()) {
+        if entry_is_sliced(key.len(), value.len()) {
+            let start = usize::try_from(value_offset).unwrap_or(usize::MAX);
+            let end = start.saturating_add(ENTRY_SLICE_BYTES).min(value.len());
+            let Some(slice) = value.get(start..end).filter(|slice| !slice.is_empty()) else {
+                return BondedFetchResponse::error(
+                    "SNAPSHOT_SLICE_OUT_OF_RANGE",
+                    "value_offset is past the end of that entry",
+                );
+            };
+            return BondedFetchResponse::EntrySlice {
+                height,
+                snapshot_root_hex: snapshot_root_hex.to_string(),
+                total: total as u64,
+                offset: offset as u64,
+                key_hex: hex::encode(key),
+                value_len: value.len() as u64,
+                value_offset,
+                value_hex: hex::encode(slice),
+            };
+        }
+        if value_offset != 0 {
+            return BondedFetchResponse::error(
+                "SNAPSHOT_SLICE_OUT_OF_RANGE",
+                "that entry is not served in slices",
+            );
+        }
+    }
+    let end = export_page_end(offset, total, limit, rest.iter().map(|(k, v)| (k.len(), v.len())));
+    let page = entries.get(offset..end).unwrap_or(&[]);
+    if page.iter().map(|(k, v)| export_entry_cost(k.len(), v.len())).sum::<usize>() > MAX_RESPONSE_BYTES - 4096 {
+        return BondedFetchResponse::error(
+            "SNAPSHOT_ENTRY_TOO_LARGE",
+            "a snapshot entry exceeds the P2P frame ceiling; update the fetching client or fetch over HTTP",
+        );
+    }
+    BondedFetchResponse::ExportPage {
+        height,
+        snapshot_root_hex: snapshot_root_hex.to_string(),
+        total: total as u64,
+        next_offset: (end < total).then_some(end as u64),
+        entries: page
+            .iter()
+            .map(|(k, v)| ExportEntry { key_hex: hex::encode(k), value_hex: hex::encode(v) })
+            .collect(), // panic-ok: at most MAX_EXPORT_PAGE_ENTRIES of this node's own entries, under the frame ceiling checked above
+    }
+}
+
+/// The large entry a [`CutAssembler`] is part-way through.
+#[derive(Debug)]
+struct PartialEntry {
+    key_hex: String,
+    value_len: usize,
+    value_hex: String,
+}
+
+/// Client side of the export: turns the server's pages and slices into the
+/// whole entry list of one cut. It holds the server to the cut it was created
+/// for: entries arrive in order without gaps, every answer moves the fetch
+/// forward, and the total stays under a limit; a large entry counts with the
+/// size it claims, on its first slice. What the bytes say is not judged here;
+/// the caller rebuilds the signed snapshot root from them.
+#[derive(Debug)]
+pub struct CutAssembler {
+    height: u64,
+    snapshot_root_hex: String,
+    total: u64,
+    max_bytes: usize,
+    used: usize,
+    entries: Vec<ExportEntry>,
+    partial: Option<PartialEntry>,
+}
+
+impl CutAssembler {
+    /// For the cut a signed payload names; `total` is its entry count.
+    pub fn new(height: u64, snapshot_root_hex: String, total: u64) -> Self {
+        Self {
+            height,
+            snapshot_root_hex,
+            total,
+            max_bytes: MAX_FETCH_BYTES,
+            used: 0,
+            entries: Vec::new(),
+            partial: None,
+        }
+    }
+
+    /// Replace the [`MAX_FETCH_BYTES`] limit.
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.partial.is_none() && self.entries.len() as u64 >= self.total
+    }
+
+    /// The request for what is still missing.
+    pub fn next_request(&self, auth: BondedFetchAuth, limit: u32) -> BondedFetchRequest {
+        BondedFetchRequest::ExportPage {
+            auth,
+            height: self.height,
+            snapshot_root_hex: self.snapshot_root_hex.clone(),
+            offset: self.entries.len() as u64,
+            limit,
+            value_offset: Some(self.partial.as_ref().map_or(0, |p| (p.value_hex.len() / 2) as u64)),
+        }
+    }
+
+    /// Take the server's answer to [`Self::next_request`]. An error is final:
+    /// the server does not serve the cut it signed.
+    pub fn accept(&mut self, response: BondedFetchResponse) -> Result<(), String> {
+        match response {
+            BondedFetchResponse::ExportPage { height, snapshot_root_hex, total, next_offset, entries } => {
+                self.check_cut(height, &snapshot_root_hex, total)?;
+                if self.partial.is_some() {
+                    return Err("server answered the rest of a large entry with a page".into());
+                }
+                let end = self.entries.len() as u64 + entries.len() as u64;
+                if entries.is_empty() || end > self.total || next_offset != (end < self.total).then_some(end) {
+                    return Err(format!(
+                        "export page at offset {} does not continue the snapshot (entries {}, next offset {next_offset:?}, total {})",
+                        self.entries.len(),
+                        entries.len(),
+                        self.total
+                    ));
+                }
+                for entry in &entries {
+                    self.charge(entry.key_hex.len(), entry.value_hex.len())?;
+                }
+                self.entries.extend(entries);
+                Ok(())
+            },
+            BondedFetchResponse::EntrySlice {
+                height,
+                snapshot_root_hex,
+                total,
+                offset,
+                key_hex,
+                value_len,
+                value_offset,
+                value_hex,
+            } => {
+                self.check_cut(height, &snapshot_root_hex, total)?;
+                let value_len = usize::try_from(value_len)
+                    .map_err(|_| "a snapshot entry exceeds this platform".to_string())?;
+                if self.partial.is_none() {
+                    self.charge(key_hex.len(), value_len.saturating_mul(2))?;
+                }
+                let partial = self.partial.get_or_insert_with(|| PartialEntry {
+                    key_hex: key_hex.clone(),
+                    value_len,
+                    value_hex: String::new(),
+                });
+                let have = partial.value_hex.len() / 2;
+                if offset != self.entries.len() as u64
+                    || partial.key_hex != key_hex
+                    || partial.value_len != value_len
+                    || value_offset != have as u64
+                {
+                    return Err(format!(
+                        "slice at entry {offset} byte {value_offset} of {value_len} does not continue entry {} byte {have} of {}",
+                        self.entries.len(),
+                        partial.value_len
+                    ));
+                }
+                let got = value_hex.len() / 2;
+                let missing = partial.value_len.saturating_sub(have);
+                if value_hex.len() % 2 != 0 || !value_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!("slice at entry {offset} byte {value_offset} is not hex"));
+                }
+                if got == 0 || got > missing || (got < missing && got < MIN_ENTRY_SLICE_BYTES) {
+                    return Err(format!(
+                        "slice at entry {offset} byte {value_offset} carries {got} bytes with {missing} missing"
+                    ));
+                }
+                partial.value_hex.push_str(&value_hex);
+                if got == missing {
+                    if let Some(PartialEntry { key_hex, value_hex, .. }) = self.partial.take() {
+                        self.entries.push(ExportEntry { key_hex, value_hex });
+                    }
+                }
+                Ok(())
+            },
+            BondedFetchResponse::Error { code, message, .. } => {
+                Err(format!("server refused export_page: {code}: {message}"))
+            },
+            _ => Err("server answered export_page with the wrong message".into()),
+        }
+    }
+
+    /// Every entry of the cut, in order; an error while some are missing.
+    pub fn into_entries(self) -> Result<Vec<ExportEntry>, String> {
+        if !self.is_complete() {
+            return Err(format!("snapshot is incomplete: {} of {} entries", self.entries.len(), self.total));
+        }
+        Ok(self.entries)
+    }
+
+    fn check_cut(&self, height: u64, snapshot_root_hex: &str, total: u64) -> Result<(), String> {
+        if height != self.height || snapshot_root_hex != self.snapshot_root_hex || total != self.total {
+            return Err(format!(
+                "server answered from height {height} root {snapshot_root_hex} with {total} entries, but the signed payload is height {} root {} with {}; retry",
+                self.height, self.snapshot_root_hex, self.total
+            ));
+        }
+        Ok(())
+    }
+
+    /// Count one entry, given its hex lengths, against the limit.
+    fn charge(&mut self, key_hex_len: usize, value_hex_len: usize) -> Result<(), String> {
+        self.used = self
+            .used
+            .saturating_add(key_hex_len)
+            .saturating_add(value_hex_len)
+            .saturating_add(export_entry_cost(0, 0));
+        if self.used > self.max_bytes {
+            return Err(format!("snapshot exceeds the {} byte fetch limit", self.max_bytes));
+        }
+        Ok(())
+    }
 }
 
 /// The libp2p request-response behaviour for this protocol. `serve` decides
@@ -673,6 +959,7 @@ mod tests {
                 snapshot_root_hex: "ab".repeat(32),
                 offset: 10,
                 limit: 20,
+                value_offset: Some(30),
             },
         ];
         for request in requests {

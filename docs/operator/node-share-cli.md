@@ -120,5 +120,7 @@ fetch-only authorization with its registered consumer key
 only consumer keys in its current frozen bond roster, sent from the libp2p peer
 the authorization names. The protocol (`/wrfcoin/bonded-snapshot-fetch/1.0.0`,
 `p2p/src/bonded_fetch.rs`) carries the payload, export pages from one pinned
-cut, the ticket and the receipt hand-back, and nothing else. Receipts, tickets
+cut, the ticket and the receipt hand-back, and nothing else. An entry larger
+than a page travels in slices when both the node and the CLI support them; with
+an older CLI the node answers `SNAPSHOT_ENTRY_TOO_LARGE`. Receipts, tickets
 and claims are the HTTP ones, byte for byte. HTTP serving is unchanged.

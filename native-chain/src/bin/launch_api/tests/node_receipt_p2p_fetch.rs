@@ -199,6 +199,7 @@ async fn bonded_claim_over_p2p_matches_and_verifies_like_http() {
             snapshot_root_hex: payload.snapshot_root_hex.clone(),
             offset,
             limit: 3,
+            value_offset: None,
         }).await.unwrap();
         let BondedFetchResponse::ExportPage { height, snapshot_root_hex, total, next_offset, entries: page } = page else {
             panic!("export page: {page:?}")
@@ -218,7 +219,7 @@ async fn bonded_claim_over_p2p_matches_and_verifies_like_http() {
     assert!(pages > 1, "the fixture must take several pages");
     assert_eq!(entries.len() as u64, signed.payload.entry_count);
     let unknown_cut = fetch.call(BondedFetchRequest::ExportPage {
-        auth: auth.clone(), height: payload.height, snapshot_root_hex: "00".repeat(32), offset: 0, limit: 3,
+        auth: auth.clone(), height: payload.height, snapshot_root_hex: "00".repeat(32), offset: 0, limit: 3, value_offset: None,
     }).await.unwrap();
     assert_eq!(refused(&unknown_cut), "SNAPSHOT_CUT_EXPIRED");
 

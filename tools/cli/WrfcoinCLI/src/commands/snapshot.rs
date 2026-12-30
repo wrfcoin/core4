@@ -211,6 +211,33 @@ impl P2pServer {
         }
         Err(user_error("P2P server stayed busy; retry later"))
     }
+
+    /// Every entry of the signed cut. The payload must verify before anything
+    /// is downloaded: its entry count bounds how long the server can keep this
+    /// client asking.
+    async fn export_entries(
+        &mut self,
+        page_size: usize,
+        signed: &SignedSnapshotSyncPayload,
+        trusted: &HashSet<String>,
+        identity: &ChainIdentity,
+    ) -> Result<Vec<(String, String)>> {
+        verify_signed_payload(signed, trusted, identity)?;
+        let limit = u32::try_from(page_size).unwrap_or(bonded_fetch::MAX_EXPORT_PAGE_ENTRIES);
+        let payload = &signed.payload;
+        let mut cut = bonded_fetch::CutAssembler::new(
+            payload.height,
+            payload.snapshot_root_hex.clone(),
+            payload.entry_count,
+        );
+        while !cut.is_complete() {
+            let auth = self.authorization().await?;
+            let answer = self.call(cut.next_request(auth, limit)).await?;
+            cut.accept(answer).map_err(|e| user_error(format!("P2P fetch refused: {e}")))?;
+        }
+        let entries = cut.into_entries().map_err(user_error)?;
+        Ok(entries.into_iter().map(|e| (e.key_hex, e.value_hex)).collect())
+    }
 }
 
 /// The serving end of a fetch: the HTTP API (Reader bearer) or P2P.
@@ -257,33 +284,46 @@ impl SnapshotServer {
         }
     }
 
-    async fn export_page(&mut self, offset: usize, limit: usize, signed: &SnapshotSyncPayload) -> Result<ExportPage> {
-        match self {
-            SnapshotServer::Http(api) => {
-                let offset_s = offset.to_string();
-                let limit_s = limit.to_string();
-                api.get("/state/snapshot/export", Some(&[("offset", offset_s.as_str()), ("limit", limit_s.as_str())])).await
-            },
-            SnapshotServer::P2p(p2p) => {
-                let auth = p2p.authorization().await?;
-                let request = BondedFetchRequest::ExportPage {
-                    auth,
-                    height: signed.height,
-                    snapshot_root_hex: signed.snapshot_root_hex.clone(),
-                    offset: offset as u64,
-                    limit: u32::try_from(limit).unwrap_or(bonded_fetch::MAX_EXPORT_PAGE_ENTRIES),
-                };
-                match p2p.call(request).await? {
-                    BondedFetchResponse::ExportPage { height, snapshot_root_hex, total, next_offset, entries } => Ok(ExportPage {
-                        height,
-                        snapshot_root_hex,
-                        total: usize::try_from(total).map_err(|_| user_error("export total exceeds this platform"))?,
-                        next_offset: next_offset.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
-                        entries: entries.into_iter().map(|e| ExportEntry { key_hex: e.key_hex, value_hex: e.value_hex }).collect(),
-                    }),
-                    _ => Err(unexpected("export_page")),
-                }
-            },
+    /// Every entry of the signed cut, each page bound to its height and root.
+    async fn export_entries(
+        &mut self,
+        page_size: usize,
+        signed: &SignedSnapshotSyncPayload,
+        trusted: &HashSet<String>,
+        identity: &ChainIdentity,
+    ) -> Result<Vec<(String, String)>> {
+        let api = match self {
+            SnapshotServer::Http(api) => api,
+            SnapshotServer::P2p(p2p) => return p2p.export_entries(page_size, signed, trusted, identity).await,
+        };
+        let limit_s = page_size.to_string();
+        let mut offset = 0usize;
+        let mut entries: Vec<(String, String)> = Vec::new();
+        loop {
+            let offset_s = offset.to_string();
+            let page: ExportPage = api
+                .get("/state/snapshot/export", Some(&[("offset", offset_s.as_str()), ("limit", limit_s.as_str())]))
+                .await?;
+            if page.height != signed.payload.height
+                || page.snapshot_root_hex != signed.payload.snapshot_root_hex
+            {
+                return Err(user_error(format!(
+                    "export page at offset {offset} is from height {} root {} but the signed payload is height {} root {}; the server's state moved — retry",
+                    page.height,
+                    page.snapshot_root_hex,
+                    signed.payload.height,
+                    signed.payload.snapshot_root_hex
+                )));
+            }
+            entries.extend(
+                page.entries
+                    .iter()
+                    .map(|e| (e.key_hex.clone(), e.value_hex.clone())),
+            );
+            match page.next_offset {
+                Some(next) if next > offset && entries.len() < page.total => offset = next,
+                _ => return Ok(entries),
+            }
         }
     }
 
@@ -380,14 +420,12 @@ async fn receiver_network_identity(api: &ApiClient) -> Result<(ChainIdentity, Op
     Ok((identity, genesis))
 }
 
-/// Pure verification core: the payload must be signed by a trusted signer
-/// and the entries must reproduce its root. Returns the decoded entries.
-pub fn verify_fetched_snapshot(
+/// The payload must be signed, for this chain, by a trusted signer.
+fn verify_signed_payload(
     signed: &SignedSnapshotSyncPayload,
     trusted_signers: &HashSet<String>,
-    entries: &[(String, String)],
     identity: &ChainIdentity,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+) -> Result<()> {
     if trusted_signers.is_empty() {
         return Err(user_error(
             "no trusted signers given (--trusted-signers or WRFCOIN_SNAPSHOT_TRUSTED_SIGNERS); refusing to trust whoever signed",
@@ -404,6 +442,18 @@ pub fn verify_fetched_snapshot(
             "snapshot payload signature does not verify; refusing",
         ));
     }
+    Ok(())
+}
+
+/// Pure verification core: the payload must be signed by a trusted signer
+/// and the entries must reproduce its root. Returns the decoded entries.
+pub fn verify_fetched_snapshot(
+    signed: &SignedSnapshotSyncPayload,
+    trusted_signers: &HashSet<String>,
+    entries: &[(String, String)],
+    identity: &ChainIdentity,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    verify_signed_payload(signed, trusted_signers, identity)?;
     if entries.len() as u64 != signed.payload.entry_count {
         return Err(user_error(format!(
             "export returned {} entries but the signed payload commits to {}; refusing",
@@ -551,31 +601,7 @@ pub async fn handle_snapshot_command(
 
             // 2. The values — every page bound to the signed height and root.
             let page_size = (*page_size).clamp(1, 1_000);
-            let mut offset = 0usize;
-            let mut entries: Vec<(String, String)> = Vec::new();
-            loop {
-                let page: ExportPage = server.export_page(offset, page_size, &signed.payload).await?;
-                if page.height != signed.payload.height
-                    || page.snapshot_root_hex != signed.payload.snapshot_root_hex
-                {
-                    return Err(user_error(format!(
-                        "export page at offset {offset} is from height {} root {} but the signed payload is height {} root {}; the server's state moved — retry",
-                        page.height,
-                        page.snapshot_root_hex,
-                        signed.payload.height,
-                        signed.payload.snapshot_root_hex
-                    )));
-                }
-                entries.extend(
-                    page.entries
-                        .iter()
-                        .map(|e| (e.key_hex.clone(), e.value_hex.clone())),
-                );
-                match page.next_offset {
-                    Some(next) if next > offset && entries.len() < page.total => offset = next,
-                    _ => break,
-                }
-            }
+            let entries = server.export_entries(page_size, &signed, &trusted, &source_identity.0).await?;
 
             // 3. Local verification before anything touches the local node.
             let decoded = verify_fetched_snapshot(&signed, &trusted, &entries, &source_identity.0)?;
