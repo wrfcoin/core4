@@ -143,9 +143,11 @@ fn snapshot_sync_unknown_prefix_rejected() {
 /// are large. Reads the newest stored checkpoint of the database COPY named by
 /// `WRFCOIN_SNAPSHOT_SIZES_DB` (opened read-only; refused while a node holds
 /// the file) and prints the 20 largest state entries and the total per
-/// top-level field. Prints sizes and field names only: the item key of a map
-/// entry is record content, so it is shown as `<item>`. The `chain/` block
-/// entries a node adds to a served snapshot are not state and are not listed.
+/// top-level field. Set `WRFCOIN_CHAIN_ID` and `WRFCOIN_NETWORK_ID` to the
+/// chain's own: decoding a checkpoint reads the chain's feature schedule.
+/// Prints sizes and field names only: the item key of a map entry is record
+/// content, so it is shown as `<item>`. The `chain/` block entries a node adds
+/// to a served snapshot are not state and are not listed.
 #[test]
 #[ignore = "offline aid: set WRFCOIN_SNAPSHOT_SIZES_DB to a COPY of a node's wrfcoin.redb and run with -- --ignored --nocapture"]
 fn snapshot_entry_sizes_of_a_database_copy() {
@@ -162,6 +164,12 @@ fn snapshot_entry_sizes_of_a_database_copy() {
         .expect("set WRFCOIN_SNAPSHOT_SIZES_DB to a copy of wrfcoin.redb");
     let storage =
         Storage::open_read_only(std::path::Path::new(&path)).expect("open the copy read-only");
+    wrfcoin_native_chain::upgrade::arm_block1_protocol_at_boot(
+        &storage,
+        None,
+        wrfcoin_shared_protocol::crypto::chain_binding::ChainIdentity::active(),
+    )
+    .expect("arm the chain's protocol from its block 1");
     let height = *storage
         .checkpoint_heights()
         .expect("list checkpoints")
