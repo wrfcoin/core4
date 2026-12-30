@@ -138,3 +138,82 @@ fn snapshot_sync_unknown_prefix_rejected() {
     let err = state.apply_snapshot_entries(&entries).expect_err("unknown prefix must be rejected");
     assert!(format!("{err}").contains("unsupported entry type"), "got: {err}");
 }
+
+/// Offline size report, not a check: which snapshot entries of a node database
+/// are large. Reads the newest stored checkpoint of the database COPY named by
+/// `WRFCOIN_SNAPSHOT_SIZES_DB` (opened read-only; refused while a node holds
+/// the file) and prints the 20 largest state entries and the total per
+/// top-level field. Prints sizes and field names only: the item key of a map
+/// entry is record content, so it is shown as `<item>`. The `chain/` block
+/// entries a node adds to a served snapshot are not state and are not listed.
+#[test]
+#[ignore = "offline aid: set WRFCOIN_SNAPSHOT_SIZES_DB to a COPY of a node's wrfcoin.redb and run with -- --ignored --nocapture"]
+fn snapshot_entry_sizes_of_a_database_copy() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use wrfcoin_native_chain::storage::Storage;
+    use wrfcoin_shared_protocol::blockchain::state_snapshot::decode_snapshot_value;
+
+    /// `Option<struct>` fields of `State`: their item keys are struct field
+    /// names, which the default state (all `None`) cannot show.
+    const OPTIONAL_STRUCTS: [&str; 4] =
+        ["node_bond_registry", "node_receipt_registry", "node_settlement", "node_fraud"];
+
+    let path = std::env::var_os("WRFCOIN_SNAPSHOT_SIZES_DB")
+        .expect("set WRFCOIN_SNAPSHOT_SIZES_DB to a copy of wrfcoin.redb");
+    let storage =
+        Storage::open_read_only(std::path::Path::new(&path)).expect("open the copy read-only");
+    let height = *storage
+        .checkpoint_heights()
+        .expect("list checkpoints")
+        .last()
+        .expect("the database holds a checkpoint");
+    let state = storage
+        .load_checkpoint_at(height)
+        .expect("decode the newest checkpoint")
+        .expect("the newest checkpoint is present");
+    let entries = export_state_entries(&state).expect("export");
+
+    // An item key the default state also exports is a struct field name.
+    let struct_fields: BTreeSet<Vec<u8>> = export_state_entries(&State::default())
+        .expect("export the default state")
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    // (top-level field, printable name)
+    let describe = |key: &[u8]| -> (String, String) {
+        let text = String::from_utf8_lossy(key).into_owned();
+        let Some((field, item)) = text.strip_prefix("state/").and_then(|k| k.split_once('/')) else {
+            return (text.trim_start_matches("state/").to_string(), text);
+        };
+        let name = (struct_fields.contains(key) || OPTIONAL_STRUCTS.contains(&field))
+            .then(|| hex::decode(item).ok())
+            .flatten()
+            .and_then(|raw| decode_snapshot_value::<String>(&raw).ok())
+            .unwrap_or_else(|| "<item>".to_string());
+        (field.to_string(), format!("state/{field}/{name}"))
+    };
+
+    let mut totals: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut sizes: Vec<(usize, String)> = Vec::with_capacity(entries.len());
+    for (key, value) in &entries {
+        let (field, name) = describe(key);
+        let total = totals.entry(field).or_default();
+        total.0 += value.len();
+        total.1 += 1;
+        sizes.push((value.len(), name));
+    }
+    sizes.sort_by(|a, b| b.cmp(a));
+    let mut totals: Vec<_> = totals.into_iter().collect();
+    totals.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+
+    let bytes: usize = sizes.iter().map(|(len, _)| len).sum();
+    println!("checkpoint_height={height} state_entries={} value_bytes={bytes}", sizes.len());
+    println!("largest entries (value bytes, key):");
+    for (len, name) in sizes.iter().take(20) {
+        println!("{len:>14}  {name}");
+    }
+    println!("per top-level field (value bytes, entries, field):");
+    for (field, (len, count)) in &totals {
+        println!("{len:>14}  {count:>9}  {field}");
+    }
+}
