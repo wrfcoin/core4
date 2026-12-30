@@ -13,7 +13,8 @@ use super::*;
 use wrfcoin_shared_protocol::consensus::node_service_receipt::SignedNodeServiceReceipt;
 use wrfcoin_shared_protocol::crypto::chain_binding::ChainIdentity;
 use wrfcoin_p2p::bonded_fetch::{
-    BondedFetchAuth, BondedFetchRequest, BondedFetchResponse, client::BondedFetchClient,
+    BondedFetchAuth, BondedFetchRequest, BondedFetchResponse, CutAssembler, ExportEntry, MAX_FETCH_BYTES,
+    MAX_RESPONSE_BYTES, client::BondedFetchClient,
 };
 
 fn refused(response: &BondedFetchResponse) -> &str {
@@ -283,8 +284,39 @@ async fn bonded_claim_over_p2p_matches_and_verifies_like_http() {
     // 5. The receipt goes back over P2P into the server's evidence ledger, once.
     let ack = fetch.call(BondedFetchRequest::Receipt { auth: auth.clone(), receipt: receipt.clone() }).await.unwrap();
     assert_eq!(ack, BondedFetchResponse::ReceiptAck { accepted: true, recorded_receipts: 1 });
-    let again = fetch.call(BondedFetchRequest::Receipt { auth, receipt }).await.unwrap();
+    let again = fetch.call(BondedFetchRequest::Receipt { auth: auth.clone(), receipt }).await.unwrap();
     assert_eq!(refused(&again), "RECEIPT_DUPLICATE");
+
+    // 6. A pinned cut with one entry above the largest frame: refused to a
+    // client that does not take slices, fetched whole by one that does.
+    let large: Vec<u8> = (0..MAX_RESPONSE_BYTES / 2 + 1).map(|i| ((i % 251) ^ (i >> 16)) as u8).collect();
+    let cut = Arc::new(crate::state::snapshot_service::SnapshotExportCut {
+        height: fixture::H,
+        tip_hash_hex: "00".into(),
+        finalized_height: fixture::H,
+        stored_state_root: "00".into(),
+        state_root_hex: "00".into(),
+        snapshot_root_hex: "ee".repeat(32),
+        entries: vec![(b"a".to_vec(), b"1".to_vec()), (b"b".to_vec(), large), (b"c".to_vec(), b"2".to_vec())],
+    });
+    server.snapshot_service.pin_cut(&cut, std::time::Instant::now());
+    let without_slices = fetch.call(BondedFetchRequest::ExportPage {
+        auth: auth.clone(), height: cut.height, snapshot_root_hex: cut.snapshot_root_hex.clone(), offset: 1, limit: 3, value_offset: None,
+    }).await.unwrap();
+    assert_eq!(refused(&without_slices), "SNAPSHOT_ENTRY_TOO_LARGE");
+    let mut whole = CutAssembler::new(cut.height, cut.snapshot_root_hex.clone(), cut.entries.len() as u64);
+    while !whole.is_complete() {
+        let answer = fetch.call(whole.next_request(auth.clone(), 1_000)).await.unwrap();
+        whole.accept(answer).unwrap();
+    }
+    let expected: Vec<ExportEntry> = cut
+        .entries
+        .iter()
+        .map(|(k, v)| ExportEntry { key_hex: hex::encode(k), value_hex: hex::encode(v) })
+        .collect();
+    assert!(whole.into_entries().unwrap() == expected, "reassembled entries differ");
+    // The client's limit is the receiver's: a larger cut could not be installed.
+    assert_eq!(MAX_FETCH_BYTES, crate::routes::node_receipts::MAX_NODE_RECEIVER_SNAPSHOT_INGEST_BYTES);
 
     let _ = p2p_client.command_tx.send(wrfcoin_p2p::P2pCommand::Shutdown).await;
 }

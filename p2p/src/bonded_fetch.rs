@@ -1024,6 +1024,222 @@ mod tests {
         assert_eq!(export_page_end(1, 3, 1000, huge[1..].iter().copied()), 2, "one oversized entry still moves the page forward");
     }
 
+    type Entry = (Vec<u8>, Vec<u8>);
+    type Cut = Vec<Entry>;
+
+    /// A value no two aligned slices of which are equal.
+    fn large_value(len: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i % 251) ^ (i >> 16)) as u8).collect()
+    }
+
+    fn hexed(cut: &[Entry]) -> Vec<ExportEntry> {
+        cut.iter().map(|(k, v)| ExportEntry { key_hex: hex::encode(k), value_hex: hex::encode(v) }).collect()
+    }
+
+    fn assembler(cut: &[Entry]) -> CutAssembler {
+        CutAssembler::new(5, "ab".into(), cut.len() as u64)
+    }
+
+    /// The production server's answer to what `fetch` asks for next.
+    fn serve(cut: &[Entry], fetch: &CutAssembler) -> BondedFetchResponse {
+        let request = fetch.next_request(signed(&key(5), "S", "C", 1), 1_000);
+        let BondedFetchRequest::ExportPage { height, snapshot_root_hex, offset, limit, value_offset, .. } = request else {
+            panic!("export request")
+        };
+        export_answer(height, &snapshot_root_hex, cut, offset, limit, value_offset)
+    }
+
+    /// `response` with one JSON field replaced.
+    fn altered(response: &BondedFetchResponse, field: &str, value: serde_json::Value) -> BondedFetchResponse {
+        let mut json = serde_json::to_value(response).unwrap();
+        assert!(json.get(field).is_some(), "no field {field}");
+        json[field] = value;
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn an_entry_above_the_frame_ceiling_crosses_in_slices_byte_for_byte() {
+        let cut: Cut = vec![
+            (b"a".to_vec(), b"1".to_vec()),
+            (b"b".to_vec(), large_value(MAX_RESPONSE_BYTES / 2 + 1)),
+            (b"c".to_vec(), Vec::new()),
+            (b"d".to_vec(), large_value(ENTRY_SLICE_BYTES + 1)),
+            (b"e".to_vec(), b"2".to_vec()),
+        ];
+        let mut fetch = assembler(&cut);
+        let (mut pages, mut slices) = (0, 0);
+        while !fetch.is_complete() {
+            let response = serve(&cut, &fetch);
+            encode_frame(&response, EXPORT_PAGE_BUDGET_BYTES + 4096).expect("every answer stays near one page");
+            match response {
+                BondedFetchResponse::ExportPage { .. } => pages += 1,
+                BondedFetchResponse::EntrySlice { .. } => slices += 1,
+                ref other => panic!("{other:?}"),
+            }
+            fetch.accept(response).unwrap();
+        }
+        assert_eq!((pages, slices), (3, 9 + 2));
+        assert!(fetch.into_entries().unwrap() == hexed(&cut), "reassembled entries differ");
+        // A client that did not offer to take slices gets the refusal it knows.
+        let answer = export_answer(5, "ab", &cut, 1, 1_000, None);
+        assert!(matches!(answer, BondedFetchResponse::Error { ref code, .. } if code == "SNAPSHOT_ENTRY_TOO_LARGE"));
+        // Asking past the end of the value is refused, not answered empty.
+        for past in [(MAX_RESPONSE_BYTES / 2 + 1) as u64, u64::MAX] {
+            let answer = export_answer(5, "ab", &cut, 1, 1_000, Some(past));
+            assert!(matches!(answer, BondedFetchResponse::Error { ref code, .. } if code == "SNAPSHOT_SLICE_OUT_OF_RANGE"));
+        }
+    }
+
+    #[test]
+    fn entries_that_fit_a_page_get_the_same_pages_whether_or_not_slices_are_offered() {
+        // The second entry costs exactly the page budget.
+        let exact = (EXPORT_PAGE_BUDGET_BYTES - export_entry_cost(1, 0)) / 2;
+        let cut: Cut = vec![
+            (b"a".to_vec(), b"1".to_vec()),
+            (b"b".to_vec(), large_value(exact)),
+            (b"c".to_vec(), Vec::new()),
+            (b"d".to_vec(), b"22".to_vec()),
+        ];
+        assert_eq!(export_entry_cost(1, exact), EXPORT_PAGE_BUDGET_BYTES);
+        let all = hexed(&cut);
+        // (offset, limit) -> end of the page.
+        for (offset, limit, end) in [(0, 1_000, 1), (1, 1_000, 2), (2, 1_000, 4), (2, 1, 3), (3, 0, 4), (4, 10, 4), (9, 10, 4)] {
+            let start = usize::min(offset, 4);
+            let page = BondedFetchResponse::ExportPage {
+                height: 5,
+                snapshot_root_hex: "ab".into(),
+                total: 4,
+                next_offset: (end < 4).then_some(end as u64),
+                entries: all[start..end].to_vec(),
+            };
+            for offered in [None, Some(0)] {
+                assert!(
+                    export_answer(5, "ab", &cut, offset as u64, limit, offered) == page,
+                    "offset {offset} limit {limit} value_offset {offered:?}"
+                );
+            }
+        }
+        let answer = export_answer(5, "ab", &cut, 0, 10, Some(1));
+        assert!(matches!(answer, BondedFetchResponse::Error { ref code, .. } if code == "SNAPSHOT_SLICE_OUT_OF_RANGE"));
+    }
+
+    #[test]
+    fn export_requests_are_readable_by_both_older_and_newer_ends() {
+        /// The request as nodes and clients without slices define it.
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum OlderRequest {
+            ExportPage { auth: BondedFetchAuth, height: u64, snapshot_root_hex: String, offset: u64, limit: u32 },
+        }
+        let auth = signed(&key(5), "S", "C", 1);
+        // New client, older server: the offer is ignored.
+        let request = CutAssembler::new(5, "ab".into(), 9).next_request(auth.clone(), 20);
+        let framed = encode_frame(&request, MAX_REQUEST_BYTES).unwrap();
+        let older: OlderRequest =
+            futures_executor_block_on(read_frame(&mut &framed[..], MAX_REQUEST_BYTES)).unwrap();
+        assert_eq!(
+            older,
+            OlderRequest::ExportPage { auth: auth.clone(), height: 5, snapshot_root_hex: "ab".into(), offset: 0, limit: 20 }
+        );
+        // Older client, new server: read as "no slices", and written the same.
+        let json = serde_json::json!({
+            "op": "export_page", "auth": auth, "height": 5, "snapshot_root_hex": "ab", "offset": 0, "limit": 20,
+        });
+        let request: BondedFetchRequest = serde_json::from_value(json.clone()).unwrap();
+        assert!(matches!(request, BondedFetchRequest::ExportPage { value_offset: None, .. }));
+        assert_eq!(serde_json::to_value(&request).unwrap(), json);
+        assert_eq!(BONDED_FETCH_PROTOCOL, "/wrfcoin/bonded-snapshot-fetch/1.0.0");
+    }
+
+    #[test]
+    fn a_slice_that_does_not_continue_the_entry_is_refused() {
+        use serde_json::json;
+        let cut: Cut = vec![(b"k".to_vec(), large_value(5 * 1024 * 1024))];
+        // The honest first slice, then one altered field of the second.
+        let second = |field: &str, value: serde_json::Value| {
+            let mut fetch = assembler(&cut);
+            fetch.accept(serve(&cut, &fetch)).unwrap();
+            let honest = serve(&cut, &fetch);
+            fetch.accept(altered(&honest, field, value))
+        };
+        second("offset", json!(0)).expect("the unaltered second slice is accepted");
+        for (field, value) in [
+            ("height", json!(6)),
+            ("snapshot_root_hex", json!("cd")),
+            ("total", json!(2)),
+            ("offset", json!(1)),
+            ("key_hex", json!("ff")),
+            ("value_len", json!(6 * 1024 * 1024)),
+            ("value_offset", json!(0)),
+            ("value_offset", json!(ENTRY_SLICE_BYTES + 1)),
+            ("value_hex", json!("")),
+            ("value_hex", json!("ab".repeat(MIN_ENTRY_SLICE_BYTES - 1))),
+            ("value_hex", json!("ab".repeat(4 * 1024 * 1024))),
+            ("value_hex", json!("a".repeat(2 * ENTRY_SLICE_BYTES + 1))),
+            ("value_hex", json!("zz".repeat(ENTRY_SLICE_BYTES))),
+        ] {
+            let size = value.as_str().map(str::len);
+            assert!(second(field, value).is_err(), "altered {field} ({size:?} chars) was accepted");
+        }
+        // The first slice must start the value and fit the size it names.
+        let honest = serve(&cut, &assembler(&cut));
+        for (field, value) in [("value_offset", json!(1)), ("value_len", json!(1)), ("value_len", json!(0))] {
+            assert!(assembler(&cut).accept(altered(&honest, field, value)).is_err(), "altered first {field}");
+        }
+        // A page cannot stand in for the rest of the entry.
+        let mut fetch = assembler(&cut);
+        fetch.accept(honest).unwrap();
+        let page = BondedFetchResponse::ExportPage {
+            height: 5,
+            snapshot_root_hex: "ab".into(),
+            total: 1,
+            next_offset: None,
+            entries: vec![ExportEntry { key_hex: "00".into(), value_hex: "00".into() }],
+        };
+        assert!(fetch.accept(page).is_err());
+        assert!(fetch.into_entries().is_err(), "a partial entry is not a snapshot");
+    }
+
+    #[test]
+    fn a_fetch_stops_at_its_size_limit_and_at_pages_that_make_no_progress() {
+        use serde_json::json;
+        // A claimed size above the limit is refused on the first slice.
+        let cut: Cut = vec![(b"k".to_vec(), large_value(5 * 1024 * 1024))];
+        let honest = serve(&cut, &assembler(&cut));
+        for claimed in [MAX_FETCH_BYTES as u64 / 2, u64::MAX] {
+            let error = assembler(&cut).accept(altered(&honest, "value_len", json!(claimed))).unwrap_err();
+            assert!(error.contains("limit") || error.contains("platform"), "{error}");
+        }
+        let error = assembler(&cut).with_max_bytes(10 * 1024 * 1024).accept(honest).unwrap_err();
+        assert!(error.contains("fetch limit"), "{error}");
+        // Pages add up against the same limit.
+        let small: Cut = (0..4u8).map(|i| (vec![i], vec![i; 100])).collect();
+        let one = export_entry_cost(1, 100);
+        assembler(&small).with_max_bytes(4 * one).accept(serve(&small, &assembler(&small))).unwrap();
+        assert!(assembler(&small).with_max_bytes(4 * one - 1).accept(serve(&small, &assembler(&small))).is_err());
+        // Every page must bring entries and name exactly the next offset.
+        let page = export_answer(5, "ab", &small, 0, 2, Some(0));
+        assembler(&small).accept(page.clone()).expect("the unaltered page is accepted");
+        for (field, value) in [
+            ("entries", json!([])),
+            ("next_offset", json!(0)),
+            ("next_offset", json!(1)),
+            ("next_offset", json!(3)),
+            ("next_offset", json!(null)),
+            ("total", json!(5)),
+        ] {
+            let what = format!("{field}={value}");
+            assert!(assembler(&small).accept(altered(&page, field, value)).is_err(), "{what} was accepted");
+        }
+        // An empty page that claims to be consistent is still no progress.
+        let stuck = altered(&altered(&page, "entries", json!([])), "next_offset", json!(0));
+        assert!(assembler(&small).accept(stuck).is_err());
+        // More entries than the signed payload commits to.
+        let mut short = CutAssembler::new(5, "ab".into(), 1);
+        let extra = altered(&altered(&page, "total", json!(1)), "next_offset", json!(null));
+        assert!(short.accept(extra).is_err());
+    }
+
     fn futures_executor_block_on<F: std::future::Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(future)
     }

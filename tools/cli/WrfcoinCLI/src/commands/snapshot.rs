@@ -738,6 +738,123 @@ mod tests {
         assert!(p2p_from("/not-a-multiaddr").is_err());
     }
 
+    /// A P2P server on loopback that answers every request with `answer`, and
+    /// a client connected to it that needs no receiver to sign for it.
+    async fn p2p_server(
+        mut answer: impl FnMut(BondedFetchRequest) -> BondedFetchResponse + Send + 'static,
+    ) -> (P2pServer, tokio::task::JoinHandle<()>) {
+        use libp2p::{futures::StreamExt, noise, request_response, swarm::SwarmEvent, tcp, yamux};
+        let mut swarm = libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(tcp::Config::default().nodelay(true), noise::Config::new, yamux::Config::default)
+            .unwrap()
+            .with_dns()
+            .unwrap()
+            .with_behaviour(|_| bonded_fetch::behaviour(true))
+            .unwrap()
+            .with_swarm_config(|c| c.with_idle_connection_timeout(std::time::Duration::from_secs(600)))
+            .build();
+        swarm.listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap()).unwrap();
+        let address = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = swarm.select_next_some().await {
+                break address;
+            }
+        };
+        let address = address.with(libp2p::multiaddr::Protocol::P2p(*swarm.local_peer_id()));
+        let task = tokio::spawn(async move {
+            loop {
+                if let SwarmEvent::Behaviour(request_response::Event::Message {
+                    message: request_response::Message::Request { request, channel, .. },
+                    ..
+                }) = swarm.select_next_some().await
+                {
+                    let _ = swarm.behaviour_mut().send_response(channel, answer(request));
+                }
+            }
+        });
+        let client = bonded_fetch::client::BondedFetchClient::connect(address, P2P_CONNECT_TIMEOUT).await.unwrap();
+        let auth = BondedFetchAuth {
+            consumer_key: String::new(),
+            server_peer_id: String::new(),
+            client_peer_id: String::new(),
+            issued_at: chrono::Utc::now().timestamp(),
+            nonce: String::new(),
+            signature: String::new(),
+        };
+        let receiver = ApiClient::new(ApiConfig::default()).unwrap();
+        (P2pServer { client, receiver, auth: Some(auth), service_id: None }, task)
+    }
+
+    /// Three entries, the middle one above the largest P2P frame, signed for
+    /// `identity`. Returns the raw entries, the payload and the trusted set.
+    fn large_fixture(
+        identity: &ChainIdentity,
+    ) -> (Vec<(Vec<u8>, Vec<u8>)>, SignedSnapshotSyncPayload, HashSet<String>) {
+        let large: Vec<u8> =
+            (0..bonded_fetch::MAX_RESPONSE_BYTES / 2 + 1).map(|i| ((i % 251) ^ (i >> 16)) as u8).collect();
+        let raw = vec![(b"a".to_vec(), b"1".to_vec()), (b"b".to_vec(), large), (b"c".to_vec(), b"2".to_vec())];
+        let snapshot = build_state_snapshot(42, "ab".repeat(32), &raw);
+        let payload = build_snapshot_sync_payload(&snapshot, "cd".repeat(32), snapshot.height);
+        let sk = PrivateKey::generate(&mut StdRng::seed_from_u64(3126));
+        let mut signed = SignedSnapshotSyncPayload {
+            signer_id: PublicKey::from_private_key(&sk).to_hex().to_lowercase(),
+            timestamp: 1_000,
+            nonce: "nonce".into(),
+            payload,
+            signature: String::new(),
+        };
+        signed.signature = sk.sign(signed.canonical_signing_message_for(identity).as_bytes()).to_hex();
+        let trusted = [signed.signer_id.clone()].into_iter().collect();
+        (raw, signed, trusted)
+    }
+
+    fn answer_export(raw: &[(Vec<u8>, Vec<u8>)], request: BondedFetchRequest, slices: bool) -> BondedFetchResponse {
+        let BondedFetchRequest::ExportPage { height, snapshot_root_hex, offset, limit, value_offset, .. } = request else {
+            panic!("export requests only")
+        };
+        bonded_fetch::export_answer(height, &snapshot_root_hex, raw, offset, limit, value_offset.filter(|_| slices))
+    }
+
+    #[tokio::test]
+    async fn a_p2p_fetch_reassembles_a_large_entry_and_reproduces_the_signed_root() {
+        let identity = ChainIdentity::new("888", "testnet");
+        let (raw, signed, trusted) = large_fixture(&identity);
+        let served = raw.clone();
+        let (server, task) = p2p_server(move |request| answer_export(&served, request, true)).await;
+        let mut server = SnapshotServer::P2p(Box::new(server));
+        let entries = server.export_entries(500, &signed, &trusted, &identity).await.unwrap();
+        let decoded = verify_fetched_snapshot(&signed, &trusted, &entries, &identity).unwrap();
+        assert!(decoded == raw, "fetched entries differ");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_p2p_server_without_slices_ends_the_fetch_with_its_own_refusal() {
+        let identity = ChainIdentity::new("888", "testnet");
+        let (raw, signed, trusted) = large_fixture(&identity);
+        let (mut server, task) = p2p_server(move |request| answer_export(&raw, request, false)).await;
+        let error = server.export_entries(500, &signed, &trusted, &identity).await.unwrap_err().to_string();
+        assert!(error.contains("SNAPSHOT_ENTRY_TOO_LARGE"), "{error}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_p2p_fetch_from_an_untrusted_signer_downloads_nothing() {
+        let identity = ChainIdentity::new("888", "testnet");
+        let (raw, signed, _) = large_fixture(&identity);
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        let (mut server, task) = p2p_server(move |request| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            answer_export(&raw, request, true)
+        })
+        .await;
+        let other: HashSet<String> = ["ab".repeat(32)].into_iter().collect();
+        assert!(server.export_entries(500, &signed, &other, &identity).await.is_err());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        task.abort();
+    }
+
     #[test]
     fn stdin_credentials_need_the_server_reader_only_for_http() {
         let both = br#"{"server_reader":"r","receiver_operator":"o"}"#;
