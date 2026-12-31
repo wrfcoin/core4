@@ -20,8 +20,7 @@ use libp2p::PeerId;
 use tokio::sync::mpsc;
 use wrfcoin_native_chain::node_service_archive::{InstalledNodeReceipt, server_claim};
 use wrfcoin_p2p::bonded_fetch::{
-    BondedFetchAuth, BondedFetchRequest, BondedFetchResponse, ExportEntry, MAX_RESPONSE_BYTES,
-    export_entry_cost, export_page_end,
+    BondedFetchAuth, BondedFetchRequest, BondedFetchResponse, export_answer,
 };
 use wrfcoin_p2p::bonded_fetch_serve::InboundBondedFetch;
 use wrfcoin_p2p::{P2pClient, P2pCommand};
@@ -89,9 +88,9 @@ pub(crate) async fn answer(
             Ok(_) => sync_payload(state).await,
             Err(refused) => refused,
         },
-        BondedFetchRequest::ExportPage { auth, height, snapshot_root_hex, offset, limit } => {
+        BondedFetchRequest::ExportPage { auth, height, snapshot_root_hex, offset, limit, value_offset } => {
             match authorize(state, &auth, local, remote).await {
-                Ok(_) => export_page(state, height, &snapshot_root_hex, offset, limit).await,
+                Ok(_) => export_page(state, height, &snapshot_root_hex, offset, limit, value_offset).await,
                 Err(refused) => refused,
             }
         },
@@ -230,6 +229,7 @@ async fn export_page(
     snapshot_root_hex: &str,
     offset: u64,
     limit: u32,
+    value_offset: Option<u64>,
 ) -> BondedFetchResponse {
     // determinism-ok: process-local served-cut retention, never a consensus input.
     let now = Instant::now();
@@ -239,30 +239,9 @@ async fn export_page(
             "that cut is no longer held; request the sync payload again",
         );
     };
-    // Serving a page keeps the cut's receipt descriptor fresh, as on HTTP.
+    // Serving a page or a slice keeps the cut's receipt descriptor fresh, as on HTTP.
     state.snapshot_service.remember_cut(&cut, now);
-    let total = cut.entries.len();
-    let offset = usize::try_from(offset).unwrap_or(usize::MAX).min(total);
-    let rest = cut.entries.get(offset..).unwrap_or(&[]);
-    let end = export_page_end(offset, total, limit, rest.iter().map(|(k, v)| (k.len(), v.len())));
-    let page = cut.entries.get(offset..end).unwrap_or(&[]);
-    if page.iter().map(|(k, v)| export_entry_cost(k.len(), v.len())).sum::<usize>() > MAX_RESPONSE_BYTES - 4096 {
-        return BondedFetchResponse::error(
-            "SNAPSHOT_ENTRY_TOO_LARGE",
-            "a snapshot entry exceeds the P2P frame ceiling; fetch over HTTP",
-        );
-    }
-    let entries = page
-        .iter()
-        .map(|(k, v)| ExportEntry { key_hex: hex::encode(k), value_hex: hex::encode(v) })
-        .collect();
-    BondedFetchResponse::ExportPage {
-        height: cut.height,
-        snapshot_root_hex: cut.snapshot_root_hex.clone(),
-        total: total as u64,
-        next_offset: (end < total).then_some(end as u64),
-        entries,
-    }
+    export_answer(cut.height, &cut.snapshot_root_hex, &cut.entries, offset, limit, value_offset)
 }
 
 async fn ticket(state: &AppState, consumer: [u8; 32], installed: InstalledNodeReceipt) -> BondedFetchResponse {

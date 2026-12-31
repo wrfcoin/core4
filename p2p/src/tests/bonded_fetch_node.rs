@@ -6,7 +6,10 @@ use std::time::Duration;
 use tokio::time::timeout;
 
 use super::helpers::allocate_port;
-use crate::bonded_fetch::{BondedFetchRequest, BondedFetchResponse, client::BondedFetchClient};
+use crate::bonded_fetch::{
+    BondedFetchAuth, BondedFetchRequest, BondedFetchResponse, CutAssembler, ExportEntry,
+    MAX_RESPONSE_BYTES, client::BondedFetchClient, export_answer,
+};
 use crate::{P2pCommand, P2pConfig, P2pNode};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -88,6 +91,66 @@ async fn a_node_that_does_not_serve_refuses_the_protocol_at_negotiation() {
         .unwrap();
     let error = timeout(TEST_TIMEOUT, client.call(BondedFetchRequest::Info)).await.unwrap().unwrap_err();
     assert!(error.contains("does not serve bonded snapshots"), "{error}");
+    let _ = handle.command_tx.send(P2pCommand::Shutdown).await;
+}
+
+/// The whole path over TCP: the client's requests, the node's admission and
+/// codec, and the page/slice rule the node application uses. The fixture has
+/// one entry whose hex alone is above the largest response frame.
+#[tokio::test]
+async fn an_entry_above_the_frame_ceiling_is_fetched_whole_from_a_serving_node() {
+    let _guard = super::helpers::serialize_multi_node_test();
+    let large: Vec<u8> = (0..MAX_RESPONSE_BYTES / 2 + 1).map(|i| ((i % 251) ^ (i >> 16)) as u8).collect();
+    let cut = std::sync::Arc::new(vec![
+        (b"a".to_vec(), b"1".to_vec()),
+        (b"b".to_vec(), large),
+        (b"c".to_vec(), b"2".to_vec()),
+    ]);
+    let (mut handle, addr) = start_node(true).await;
+    let mut requests = handle.take_bonded_fetch_requests().expect("serving node exposes its queue");
+    let commands = handle.command_tx.clone();
+    let served = std::sync::Arc::clone(&cut);
+    let app = tokio::spawn(async move {
+        while let Some(inbound) = requests.recv().await {
+            let BondedFetchRequest::ExportPage { height, snapshot_root_hex, offset, limit, value_offset, .. } =
+                inbound.request
+            else {
+                panic!("export requests only")
+            };
+            let response = export_answer(height, &snapshot_root_hex, &served, offset, limit, value_offset);
+            let answer = P2pCommand::RespondToBondedFetch { request_id: inbound.request_id, response };
+            if commands.send(answer).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut client = timeout(TEST_TIMEOUT, BondedFetchClient::connect(addr, TEST_TIMEOUT))
+        .await
+        .unwrap()
+        .expect("client connects");
+    // This application does not check authorizations.
+    let auth = BondedFetchAuth {
+        consumer_key: String::new(),
+        server_peer_id: String::new(),
+        client_peer_id: String::new(),
+        issued_at: 0,
+        nonce: String::new(),
+        signature: String::new(),
+    };
+    let mut fetch = CutAssembler::new(5, "ab".into(), cut.len() as u64);
+    let mut requests_sent = 0;
+    while !fetch.is_complete() {
+        let answer = timeout(TEST_TIMEOUT, client.call(fetch.next_request(auth.clone(), 1_000))).await.unwrap().unwrap();
+        fetch.accept(answer).unwrap();
+        requests_sent += 1;
+    }
+    assert_eq!(requests_sent, 1 + 9 + 1, "one page, nine slices, one page");
+    let expected: Vec<ExportEntry> = cut
+        .iter()
+        .map(|(k, v)| ExportEntry { key_hex: hex::encode(k), value_hex: hex::encode(v) })
+        .collect();
+    assert!(fetch.into_entries().unwrap() == expected, "reassembled entries differ");
+    app.abort();
     let _ = handle.command_tx.send(P2pCommand::Shutdown).await;
 }
 
